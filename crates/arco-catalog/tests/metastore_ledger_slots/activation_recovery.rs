@@ -5,7 +5,7 @@
 
 use super::*;
 use arco_catalog::metastore::ledger::protocol::{
-    activate_ledger_protocol, load_ledger_protocol, retire_ledger_protocol,
+    LedgerActivationHold, activate_ledger_protocol, load_ledger_protocol, retire_ledger_protocol,
 };
 
 const ACTIVATION: &str = LEDGER_PROTOCOL_ACTIVATION_PATH;
@@ -294,4 +294,67 @@ async fn stale_conditional_release_preserves_replacement_hold() {
     assert_eq!(snapshot(&replacement, HOLD).await, Some(expected));
     assert_eq!(f.backend.creates_of(HOLD), 2);
     assert!(f.backend.deletes.lock().expect("delete log").is_empty());
+}
+
+async fn store_held_activation(
+    storage: &ScopedStorage,
+    drain: LedgerDrainAttestation,
+) -> (Bytes, String) {
+    let held = LedgerProtocolActivationV1::for_hold(
+        storage.scope(),
+        None,
+        drain,
+        LedgerActivationHold {
+            activation_attempt_id: uuid::Uuid::new_v4(),
+            hold_sha256: "a".repeat(64),
+            held_registry_generation: "43".into(),
+        },
+    )
+    .expect("held activation");
+    let bytes = held.encode().expect("held activation bytes");
+    let WriteResult::Success { version } = storage
+        .put_raw(ACTIVATION, bytes.clone(), WritePrecondition::DoesNotExist)
+        .await
+        .expect("write held activation")
+    else {
+        panic!("held activation lost the CAS");
+    };
+    (bytes, version)
+}
+
+#[tokio::test]
+async fn legacy_same_drain_refuses_existing_held_activation() {
+    let f = fixture();
+    let drain = proposed_drain();
+    let held = store_held_activation(&f.storage, drain.clone()).await;
+    let observed = activate_ledger_protocol(&fresh_storage(&f), drain).await;
+    assert!(matches!(
+        observed,
+        Err(CatalogError::PreconditionFailed { message }) if message == "ledger_protocol_already_active"
+    ));
+    assert_eq!(snapshot(&f.storage, ACTIVATION).await, Some(held));
+    assert_eq!(f.backend.creates_of(ACTIVATION), 1);
+}
+
+#[tokio::test]
+async fn legacy_same_drain_refuses_held_activation_after_losing_cas() {
+    let f = fixture();
+    let drain = proposed_drain();
+    let mut gate = f.backend.pause_put(ACTIVATION);
+    let legacy = fresh_storage(&f);
+    let proposed = drain.clone();
+    let pending = tokio::spawn(async move { activate_ledger_protocol(&legacy, proposed).await });
+    tokio::time::timeout(Duration::from_secs(10), gate.arrived())
+        .await
+        .expect("legacy writer reached its create");
+    let held = store_held_activation(&f.storage, drain).await;
+    gate.release();
+    let observed = pending.await.expect("legacy writer task");
+    assert!(matches!(
+        observed,
+        Err(CatalogError::PreconditionFailed { message })
+            if message == "ledger protocol activation changed concurrently"
+    ));
+    assert_eq!(snapshot(&f.storage, ACTIVATION).await, Some(held));
+    assert_eq!(f.backend.creates_of(ACTIVATION), 1);
 }

@@ -95,12 +95,13 @@ async fn lifecycle_restarts_around_every_transition_and_restores_exact_steady() 
         registry(fixture),
         PutReply::Acknowledge,
         async |addr, state| {
-            let acquire = request.actor(addr)?.prepare_acquisition(&drain).await?;
-            let original = acquire.wire.clone();
+            let actor = request.actor(addr)?;
+            let acquire = actor.prepare_acquisition(&drain).await?;
+            let original = acquire.wire().clone();
             let vector =
                 include_str!("../synthetic-hold-v4.json").replace("184467440737095516160", "42");
             assert_eq!(original.as_ref(), vector.as_bytes());
-            let WriteResult::Success { version } = acquire.dispatch().await? else {
+            let WriteResult::Success { version } = acquire.dispatch(&actor, &drain).await? else {
                 anyhow::bail!("acquisition refused");
             };
             let generation =
@@ -202,7 +203,7 @@ async fn competing_rollout_and_rollback_cas_use_the_same_generation() -> Result<
                 PutReply::Acknowledge,
                 async |addr, state| {
                     let acquire = request.actor(addr)?.prepare_acquisition(&drain).await?;
-                    let original = acquire.wire.clone();
+                    let original = acquire.wire().clone();
                     let competing = prepare_loopback_cas(
                         &request.reviewed,
                         &request.scope,
@@ -211,21 +212,25 @@ async fn competing_rollout_and_rollback_cas_use_the_same_generation() -> Result<
                     )
                     .await?;
                     let bytes = Bytes::from(to_canonical_bytes(&transition)?);
-                    let (acquisition, deployment) = if deployment_wins {
-                        let deployment = competing.write(bytes).await?;
-                        (acquire.dispatch().await?, deployment)
+                    let actor = request.actor(addr)?;
+                    if deployment_wins {
+                        reply_next(&state, PutReply::LoseAndDefer)?;
+                        assert!(acquire.dispatch(&actor, &drain).await.is_err());
+                        assert!(matches!(
+                            competing.write(bytes).await?,
+                            WriteResult::Success { .. }
+                        ));
+                        apply_delayed(&state, StatusCode::PRECONDITION_FAILED)?;
                     } else {
-                        let acquisition = acquire.dispatch().await?;
-                        (acquisition, competing.write(bytes).await?)
-                    };
-                    assert_eq!(
-                        matches!(deployment, WriteResult::Success { .. }),
-                        deployment_wins
-                    );
-                    assert_eq!(
-                        matches!(acquisition, WriteResult::Success { .. }),
-                        !deployment_wins
-                    );
+                        assert!(matches!(
+                            acquire.dispatch(&actor, &drain).await?,
+                            WriteResult::Success { .. }
+                        ));
+                        assert!(matches!(
+                            competing.write(bytes).await?,
+                            WriteResult::PreconditionFailed { .. }
+                        ));
+                    }
                     assert_eq!(
                         request
                             .actor(addr)?
@@ -262,8 +267,13 @@ async fn uncertain_acquisition_requires_exact_authoritative_hold() -> Result<()>
         let (result, trace) =
             trace_registry_controlled(registry(fixture), reply, async |addr, state| {
                 let acquire = request.actor(addr)?.prepare_acquisition(&drain).await?;
-                let original = acquire.wire.clone();
-                assert!(acquire.dispatch().await.is_err());
+                let original = acquire.wire().clone();
+                assert!(
+                    acquire
+                        .dispatch(&request.actor(addr)?, &drain)
+                        .await
+                        .is_err()
+                );
                 let observation = request
                     .actor(addr)?
                     .observe_hold(&drain, &original, None)
@@ -330,8 +340,8 @@ async fn uncertain_ledger_writes_cannot_unlock_until_exact_activation_is_observe
             let (result, trace) =
                 trace_registry_controlled(storage, PutReply::Acknowledge, async |addr, state| {
                     let acquire = request.actor(addr)?.prepare_acquisition(&drain).await?;
-                    let original = acquire.wire.clone();
-                    acquire.dispatch().await?;
+                    let original = acquire.wire().clone();
+                    acquire.dispatch(&request.actor(addr)?, &drain).await?;
                     let generation = request
                         .actor(addr)?
                         .observe_hold(&drain, &original, None)
@@ -421,8 +431,8 @@ async fn unrelated_activation_missing_drain_and_replacement_hold_refuse_mutation
                     .is_err()
             );
             let acquire = actor.prepare_acquisition(&drain).await?;
-            let original = acquire.wire.clone();
-            acquire.dispatch().await?;
+            let original = acquire.wire().clone();
+            acquire.dispatch(&request.actor(addr)?, &drain).await?;
             // The ledger changed after the acquisition preflight.
             snapshot(&state, |storage| {
                 storage.ledger = Some((legacy.encode()?, "9".into()));
@@ -472,8 +482,8 @@ async fn uncertain_release_requires_acknowledged_generation_even_if_steady_reapp
             async |addr, state| {
                 let actor = request.actor(addr)?;
                 let acquire = actor.prepare_acquisition(&drain).await?;
-                let original = acquire.wire.clone();
-                acquire.dispatch().await?;
+                let original = acquire.wire().clone();
+                acquire.dispatch(&request.actor(addr)?, &drain).await?;
                 actor.activate(&drain, &original, "43").await?;
                 reply_next(&state, reply)?;
                 assert!(actor.release(&drain, &original, "43").await.is_err());
@@ -531,8 +541,8 @@ async fn release_cas_cannot_overwrite_hold_replaced_after_verification() -> Resu
         async |addr, state| {
             let actor = request.actor(addr)?;
             let acquire = actor.prepare_acquisition(&drain).await?;
-            let original = acquire.wire.clone();
-            acquire.dispatch().await?;
+            let original = acquire.wire().clone();
+            acquire.dispatch(&request.actor(addr)?, &drain).await?;
             actor.activate(&drain, &original, "43").await?;
             reply_next(&state, PutReply::ReplaceHoldBeforeApply)?;
             assert!(actor.release(&drain, &original, "43").await.is_err());
@@ -576,8 +586,8 @@ async fn duplicate_delayed_ledger_cas_cannot_publish_after_release() -> Result<(
         async |addr, state| {
             let actor = request.actor(addr)?;
             let acquire = actor.prepare_acquisition(&drain).await?;
-            let original = acquire.wire.clone();
-            acquire.dispatch().await?;
+            let original = acquire.wire().clone();
+            acquire.dispatch(&request.actor(addr)?, &drain).await?;
             reply_next(&state, PutReply::LoseAndDefer)?;
             assert!(actor.activate(&drain, &original, "43").await.is_err());
             assert!(actor.release(&drain, &original, "43").await.is_err());
@@ -634,8 +644,8 @@ async fn legacy_retirement_cannot_race_release_of_held_activation() -> Result<()
         async |addr, state| {
             let actor = request.actor(addr)?;
             let acquire = actor.prepare_acquisition(&drain).await?;
-            let original = acquire.wire.clone();
-            acquire.dispatch().await?;
+            let original = acquire.wire().clone();
+            acquire.dispatch(&request.actor(addr)?, &drain).await?;
             actor.activate(&drain, &original, "43").await?;
             let active = actor.observe_activation(&drain, &original, "43").await?;
             let storage = arco_core::ScopedStorage::new(
@@ -691,8 +701,8 @@ async fn restart_certifies_release_only_with_exact_durable_receipt() -> Result<(
                 let drain = request.drain()?;
                 let actor = request.actor(addr)?;
                 let acquire = actor.prepare_acquisition(&drain).await?;
-                let original = acquire.wire.clone();
-                acquire.dispatch().await?;
+                let original = acquire.wire().clone();
+                acquire.dispatch(&request.actor(addr)?, &drain).await?;
                 actor.activate(&drain, &original, "43").await?;
                 let receipt = actor.release(&drain, &original, "43").await?;
                 (original, receipt.encode()?)
@@ -780,8 +790,8 @@ async fn release_refuses_different_attempt_hold_digest_or_attestation() -> Resul
         async |addr, state| {
             let actor = request.actor(addr)?;
             let acquire = actor.prepare_acquisition(&drain).await?;
-            let wire = acquire.wire.clone();
-            acquire.dispatch().await?;
+            let wire = acquire.wire().clone();
+            acquire.dispatch(&request.actor(addr)?, &drain).await?;
             actor.activate(&drain, &wire, "43").await?;
             let active = actor.observe_activation(&drain, &wire, "43").await?;
             for (field, wrong) in [
@@ -836,8 +846,8 @@ async fn delayed_release_cas_cannot_overwrite_replacement_hold() -> Result<()> {
         async |addr, state| {
             let actor = request.actor(addr)?;
             let acquire = actor.prepare_acquisition(&drain).await?;
-            let wire = acquire.wire.clone();
-            acquire.dispatch().await?;
+            let wire = acquire.wire().clone();
+            acquire.dispatch(&request.actor(addr)?, &drain).await?;
             actor.activate(&drain, &wire, "43").await?;
             reply_next(&state, PutReply::LoseAndDefer)?;
             assert!(actor.release(&drain, &wire, "43").await.is_err());

@@ -542,21 +542,24 @@ strings. The digest identifies the claimed drain evidence. The v3 reader and
 same-record CAS still require steady v3.
 
 The unwired lifecycle takes independently verified drain evidence for one exact
-deployment, workspace allocation and immutable attempt. Before acquisition it
-reads the target ledger activation from the verified catalog bucket. The same
+deployment, workspace allocation and immutable attempt. Preparation reads the
+target ledger activation from the verified catalog bucket. The same
 eligibility and encoding checks used by activation refuse an already-active
 record, an ineligible retired predecessor or a record that would exceed the
 activation size limit. The size check reserves the full decimal width of a
 [GCS generation](https://docs.cloud.google.com/storage/docs/json_api/v1/objects)
-and a ledger timestamp. This read-only preflight cannot fence a concurrent
-ledger write or guarantee that a later transition will succeed. The activation
-path checks the ledger again under the fresh hold.
+and a ledger timestamp.
 
 Acquisition wraps the unmodified canonical steady bytes and CASes their
 generation. The future caller must retain the authorized request, original
-evidence and expected hold bytes before dispatch. On restart it reads the exact
-hold and checks any previously confirmed held generation before ledger work.
-A read of the prior state after a lost acknowledgement leaves the result unknown.
+evidence and expected hold bytes before dispatch. Dispatch verifies the original
+hold bytes and generation against fresh deployment, allocation and drain
+evidence. It repeats the ledger preflight immediately before the registry CAS.
+A ledger writer can still race between that read and the registry write because
+they target distinct objects. The activation path checks the ledger again under
+the fresh hold. On restart the caller reads the exact hold and checks any
+previously confirmed held generation before ledger work. A read of the prior
+state after a lost acknowledgement leaves the result unknown.
 
 A held activation writes ledger record version 3 with the activation attempt,
 canonical hold digest and held registry generation in the activation object
@@ -584,9 +587,9 @@ The legacy retirement writer refuses held activations because it has no
 registry fence. Retiring a version 3 activation requires its own coordinated
 lifecycle.
 
-The caller contract for trusted projection loading, registry write authority,
-drain authentication and lifetime, durable dispatch history, executor handoff
-and recovery authority still needs cross-repo agreement before operator wiring.
+Operator wiring still needs a cross-repo contract for trusted projection loading,
+registry write authority, independently authenticated and enforced drain, durable
+dispatch persistence, executor handoff and authorized recovery.
 
 Exact settlement of an already-claimed owned event can use a legacy prefix with
 an explicit version 2 first activation. While the scope is drained, this

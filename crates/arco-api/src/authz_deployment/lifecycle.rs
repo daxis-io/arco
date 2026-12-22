@@ -10,7 +10,7 @@ use arco_catalog::metastore::ledger::protocol::{
 
 use super::{
     ActivationHold, ActivationHoldRecord, ActivationHoldState, AuthorityScope, Bytes, CURRENT,
-    Context, Digest, ExpectedGeneration, GcsStorageBackend, MAX_RECORD_BYTES, RegistryCas, Result,
+    Context, Digest, ExpectedGeneration, GcsStorageBackend, MAX_RECORD_BYTES, Result,
     ReviewedDeployment, ScopeBinding, ScopeGeneration, Sha256, StorageBackend, Uuid,
     WritePrecondition, WriteResult, decode_wire, ensure, lower_hex_digest, positive_decimal,
     to_canonical_bytes,
@@ -41,14 +41,36 @@ pub(super) struct ActivationLifecycle<'a> {
 /// Persist the original artifact and these exact bytes with the authorized
 /// request before dispatch. Recovery uses those bytes with `observe_hold`.
 pub(super) struct PreparedAcquisition {
-    pub(super) wire: Bytes,
-    cas: RegistryCas,
+    wire: Bytes,
+    attestation: LedgerDrainAttestation,
 }
 
 impl PreparedAcquisition {
+    pub(super) fn wire(&self) -> &Bytes {
+        &self.wire
+    }
+
     /// Dispatch once. Read back with `observe_hold` even after an acknowledgement.
-    pub(super) async fn dispatch(self) -> Result<WriteResult> {
-        self.cas.write(self.wire).await
+    pub(super) async fn dispatch(
+        self,
+        lifecycle: &ActivationLifecycle<'_>,
+        drain: &VerifiedDrain<'_>,
+    ) -> Result<WriteResult> {
+        ensure!(
+            drain.attestation == &self.attestation,
+            "drain attestation changed since hold preparation"
+        );
+        let (wire, token) = lifecycle.read_acquisition(drain).await?;
+        ensure!(
+            wire == self.wire,
+            "prepared hold no longer matches current deployment and drain"
+        );
+        lifecycle.preflight_ledger(drain, &wire).await?;
+        lifecycle
+            .registry
+            .put(CURRENT, self.wire, WritePrecondition::MatchesVersion(token))
+            .await
+            .context("hold acquisition write could not be confirmed")
     }
 }
 
@@ -155,6 +177,15 @@ impl<'a> ActivationLifecycle<'a> {
         &self,
         drain: &VerifiedDrain<'_>,
     ) -> Result<PreparedAcquisition> {
+        let (wire, _) = self.read_acquisition(drain).await?;
+        self.preflight_ledger(drain, &wire).await?;
+        Ok(PreparedAcquisition {
+            wire,
+            attestation: drain.attestation.clone(),
+        })
+    }
+
+    async fn read_acquisition(&self, drain: &VerifiedDrain<'_>) -> Result<(Bytes, String)> {
         let digest = self.check_drain(drain)?;
         let snapshot = self
             .reviewed
@@ -186,25 +217,22 @@ impl<'a> ActivationLifecycle<'a> {
             wire.len() <= MAX_RECORD_BYTES,
             "activation hold is oversized"
         );
+        Ok((wire, snapshot.token))
+    }
+
+    async fn preflight_ledger(&self, drain: &VerifiedDrain<'_>, wire: &[u8]) -> Result<()> {
         let previous = self.read_ledger().await?;
         // Reserve the full positive GCS int64 generation width before GCS assigns it.
         let mut candidate = LedgerProtocolActivationV1::for_hold(
             self.scope,
             previous.as_ref().map(|(record, _)| record),
             drain.attestation.clone(),
-            hold_provenance(drain.attempt, &wire, i64::MAX.to_string()),
+            hold_provenance(drain.attempt, wire, i64::MAX.to_string()),
         )?;
         // The sign and full width bound any timestamp at actual activation.
         candidate.activated_at_ms = i64::MIN;
         encode_activation(&candidate)?;
-        Ok(PreparedAcquisition {
-            wire,
-            cas: RegistryCas {
-                writer: self.registry.clone(),
-                token: snapshot.token,
-                bytes: snapshot.wire,
-            },
-        })
+        Ok(())
     }
 
     /// Read-only recovery. Pass the reported or durably recorded held generation

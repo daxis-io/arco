@@ -56,6 +56,7 @@ impl DiskStore {
             "pid": std::process::id(),
             "path": Self::pointer_key(),
             "version": version,
+            "precondition": "MatchesVersion",
         });
         let temp = marker.with_extension("tmp");
         std::fs::write(&temp, receipt.to_string()).unwrap();
@@ -119,6 +120,12 @@ impl StorageBackend for DiskStore {
                 .get(path)
                 .await
                 .is_ok_and(|stored| logical_pointer(&stored) != logical_pointer(&data));
+        // The selection must be a conditional CAS. An unconditional write fails here, before it
+        // applies, instead of reaching the cut.
+        assert!(
+            !selection || matches!(condition, WritePrecondition::MatchesVersion(_)),
+            "the selecting pointer write is not a conditional CAS: {condition:?}"
+        );
         let result = self.inner.put(path, data, condition).await?;
         if selection && let (Some(marker), WriteResult::Success { version }) = (&self.cut, &result)
         {
@@ -323,6 +330,7 @@ async fn interrupted_acceptance(dir: &Path) -> (u32, Value) {
     let cut: Value = serde_json::from_slice(&std::fs::read(marker.as_path()).unwrap()).unwrap();
     assert_eq!(cut["pid"], pid);
     assert_eq!(cut["path"], DiskStore::pointer_key());
+    assert_eq!(cut["precondition"], "MatchesVersion");
     (pid, cut)
 }
 
@@ -359,8 +367,20 @@ async fn read_selected(dir: &Path, cut: &Value) -> (Captured, RunKeyReservation,
         .unwrap()
         .unwrap();
     // Process A died holding the lease that its pointer claim names.
-    let lock: LockInfo = serde_json::from_slice(&store.get(&lock_key()).await.unwrap()).unwrap();
+    let lock_bytes = store.get(&lock_key()).await.unwrap();
+    let lock: LockInfo = serde_json::from_slice(&lock_bytes).unwrap();
     assert_eq!(envelope["claim"]["lease_sequence"], lock.sequence_number);
+    // The lock record names the same acquisition as the pointer claim, not only its sequence.
+    let lock_record: Value = serde_json::from_slice(&lock_bytes).unwrap();
+    assert!(
+        lock_record["acquisitionId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert_eq!(
+        lock_record["acquisitionId"],
+        envelope["claim"]["acquisition_id"]
+    );
     assert!(
         !lock.is_expired(),
         "process A's lease ended before the reader"

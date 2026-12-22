@@ -157,7 +157,7 @@ fn retains(snapshots: &SharedCatalogSnapshots, key: &SnapshotKey) -> bool {
 
 fn assert_accounting(snapshots: &SharedCatalogSnapshots) {
     let directory = snapshots.directory();
-    let bytes = directory.retained.iter().map(|entry| entry.bytes).sum();
+    let bytes: usize = directory.retained.iter().map(|entry| entry.bytes).sum();
     assert_eq!(directory.retained_bytes, bytes);
     assert!(directory.retained_bytes <= snapshots.max_bytes);
     assert!(directory.retained.len() <= snapshots.max_snapshots);

@@ -1,6 +1,6 @@
 //! Request overlap, failure order and buffer accounting for loading one legacy
 //! catalog snapshot.
-
+#![cfg(feature = "test-utils")]
 #![allow(clippy::expect_used)]
 // Advisory lint scope for test code (#331): the pedantic/nursery lints below
 // conflict with test ergonomics here; production code keeps them active.
@@ -23,12 +23,15 @@ use arco_catalog::{
     CatalogWriter, ColumnDefinition, RegisterTableInSchemaRequest, Tier1Compactor, Tier1Writer,
     WriteOptions,
 };
+use arco_core::lock::LockInfo;
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
-use arco_core::{Error, Result, ScopedStorage};
+use arco_core::test_inputs::FixedInputs;
+use arco_core::{CatalogDomain, CatalogPaths, Error, Result, ScopedStorage};
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::Utc;
 use tokio::time::{Instant, sleep, timeout};
 
 const LATENCY: Duration = Duration::from_millis(10);
@@ -347,6 +350,15 @@ impl Fixture {
         format!("{error:?}")
     }
 
+    async fn lock_record(&self) -> LockInfo {
+        let record = self
+            .storage
+            .get_raw(&CatalogPaths::domain_lock(CatalogDomain::Catalog))
+            .await
+            .expect("lock record");
+        serde_json::from_slice(&record).expect("parse lock record")
+    }
+
     async fn file_sizes(&self) -> Vec<usize> {
         let mut sizes = Vec::new();
         for file in SNAPSHOT_FILES {
@@ -591,11 +603,15 @@ async fn first_failure_drops_a_stalled_read() {
     }
 }
 
-/// The failed load ends the write that holds the catalog lock, so the next
-/// writer gets the lock while the lease would still have been live.
+/// The failed load ends the write that holds the catalog lock, and the next
+/// writer gets the lock through its release. The lock clock is pinned, so no
+/// lease can expire during the test.
 #[tokio::test(start_paused = true)]
 async fn failed_table_create_releases_the_lock_despite_a_stalled_read() {
+    let pinned = Utc::now();
+    let _lock_clock = FixedInputs::at(pinned);
     let fixture = fixture().await;
+    let before = fixture.lock_record().await;
     fixture
         .backend
         .set_faults([("catalogs.parquet", Fault::Get)]);
@@ -615,6 +631,17 @@ async fn failed_table_create_releases_the_lock_despite_a_stalled_read() {
         .with_sync_compactor(Arc::new(Tier1Compactor::new(fixture.storage.clone())));
     create_table(&next, "accepted").await;
     assert!(start.elapsed() < LOCK_LEASE, "{:?}", start.elapsed());
+
+    let after = fixture.lock_record().await;
+    assert_eq!(
+        after.sequence_number,
+        before.sequence_number + 2,
+        "the refused writer and then the next writer each acquired once"
+    );
+    assert_eq!(
+        after.acquired_at, pinned,
+        "the next writer acquired at the instant the refused lease began"
+    );
 }
 
 /// A later file's failure is not reported until every earlier file has been

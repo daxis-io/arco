@@ -1,6 +1,7 @@
 //! Takeover of the physical workspace pointer while preserving its logical bytes.
 
 use std::num::NonZeroU64;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use arco_core::lock::LockGuard;
@@ -12,6 +13,8 @@ use arco_core::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use chrono::DateTime;
+use tokio::time::Instant;
+use uuid::Uuid;
 
 use super::{
     DecodedPointer, LogicalPointer, PointerClaim, PointerEnvelope, PointerObservation, ReadPointer,
@@ -97,35 +100,118 @@ fn lease_floor(pointer: &DecodedPointer) -> u64 {
     epoch.max(claim)
 }
 
+/// The lease period confirmed by the request's own renewals.
+///
+/// This is local evidence only. It is checked in addition to the stored lease record,
+/// and an ended period never revives, even if a late renewal reaches storage.
+#[derive(Debug)]
+pub(in crate::orchestration) struct ConfirmedPeriod(Mutex<Option<(Instant, LockInfo)>>);
+
+impl ConfirmedPeriod {
+    pub(in crate::orchestration) fn new(confirmed: LockInfo) -> Self {
+        Self(Mutex::new(Some(Self::bound(confirmed))))
+    }
+
+    // The monotonic bound covers a wall clock that steps back. The recorded expiry
+    // covers a monotonic clock that stops while the host is suspended.
+    fn bound(confirmed: LockInfo) -> (Instant, LockInfo) {
+        (Instant::now() + confirmed.remaining_ttl(), confirmed)
+    }
+
+    pub(in crate::orchestration) fn check(&self) -> Result<()> {
+        let live = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(until, confirmed)| Instant::now() < *until && !confirmed.is_expired());
+        if live {
+            Ok(())
+        } else {
+            Err(refused(
+                "orchestration lease has no live confirmed renewal period",
+            ))
+        }
+    }
+
+    pub(in crate::orchestration) fn renew(&self, confirmed: LockInfo) -> Result<()> {
+        self.check()?;
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Self::bound(confirmed));
+        Ok(())
+    }
+
+    pub(in crate::orchestration) fn end(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+/// The acquisition that authorizes a pointer claim, separate from the mutable guard.
+#[derive(Clone, Copy)]
+pub(in crate::orchestration) struct LeaseIdentity<'a> {
+    sequence: u64,
+    acquisition_id: Option<Uuid>,
+    renewal: Option<&'a ConfirmedPeriod>,
+}
+
+impl<'a> LeaseIdentity<'a> {
+    /// Binds every lease check to `period` as well, leaving the guard free to renew.
+    pub(in crate::orchestration) fn renewing(
+        guard: &LockGuard<dyn StorageBackend>,
+        period: &'a ConfirmedPeriod,
+    ) -> Self {
+        Self {
+            sequence: guard.fencing_token().sequence(),
+            acquisition_id: guard.acquisition_id(),
+            renewal: Some(period),
+        }
+    }
+
+    pub(in crate::orchestration) const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+}
+
+// A fixed lease stays borrowed for as long as its identity is in use.
+impl<'a> From<&'a LockGuard<dyn StorageBackend>> for LeaseIdentity<'a> {
+    fn from(guard: &'a LockGuard<dyn StorageBackend>) -> Self {
+        Self {
+            sequence: guard.fencing_token().sequence(),
+            acquisition_id: guard.acquisition_id(),
+            renewal: None,
+        }
+    }
+}
+
 pub(in crate::orchestration) struct ClaimedPointer<'a> {
     pub decoded: DecodedPointer,
     pub version: String,
     identity: PointerClaim,
-    guard: &'a LockGuard<dyn StorageBackend>,
+    lease: LeaseIdentity<'a>,
 }
 
 impl<'a> ClaimedPointer<'a> {
     pub(in crate::orchestration) async fn acquire(
         storage: &ScopedStorage,
-        guard: &'a LockGuard<dyn StorageBackend>,
+        lease: impl Into<LeaseIdentity<'a>>,
     ) -> Result<Self> {
         super::super::service::refuse_durable_push_journal(storage).await?;
-        Self::acquire_checked(storage, guard, async |_| Ok(())).await
+        Self::acquire_checked(storage, lease, async |_| Ok(())).await
     }
 
     pub(in crate::orchestration) async fn acquire_checked(
         storage: &ScopedStorage,
-        guard: &'a LockGuard<dyn StorageBackend>,
+        lease: impl Into<LeaseIdentity<'a>>,
         check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
     ) -> Result<Self> {
-        validate_lock(storage, guard).await?;
+        let lease = lease.into();
+        validate_lock(storage, lease).await?;
         let (decoded, version) = read(storage).await?;
-        Self::claim_observation(storage, guard, decoded, version, true, check).await
+        Self::claim_observation(storage, lease, decoded, version, true, check).await
     }
 
     pub(in crate::orchestration) async fn acquire_for_recovery(
         storage: &ScopedStorage,
-        guard: &'a LockGuard<dyn StorageBackend>,
+        lease: impl Into<LeaseIdentity<'a>>,
         observation: PointerObservation,
     ) -> Result<Self> {
         let version = observation
@@ -133,7 +219,7 @@ impl<'a> ClaimedPointer<'a> {
             .ok_or_else(|| refused("orchestration pointer claim has no CAS token"))?;
         Self::claim_observation(
             storage,
-            guard,
+            lease.into(),
             observation.decoded,
             version,
             false,
@@ -144,16 +230,16 @@ impl<'a> ClaimedPointer<'a> {
 
     async fn claim_observation(
         storage: &ScopedStorage,
-        guard: &'a LockGuard<dyn StorageBackend>,
+        lease: LeaseIdentity<'a>,
         decoded: DecodedPointer,
         version: String,
         reconcile_lost_reply: bool,
         check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
     ) -> Result<Self> {
-        let lease_sequence = NonZeroU64::new(guard.fencing_token().sequence())
+        let lease_sequence = NonZeroU64::new(lease.sequence)
             .ok_or_else(|| refused("missing orchestration lease sequence"))?;
-        let acquisition_id = guard
-            .acquisition_id()
+        let acquisition_id = lease
+            .acquisition_id
             .ok_or_else(|| refused("missing orchestration lease acquisition identity"))?;
         let identity = PointerClaim {
             lease_sequence,
@@ -174,7 +260,7 @@ impl<'a> ClaimedPointer<'a> {
             decoded,
             version,
             identity,
-            guard,
+            lease,
         };
         if !resume {
             let bytes = claimed.wrap(&claimed.decoded.logical_bytes)?;
@@ -222,7 +308,7 @@ impl<'a> ClaimedPointer<'a> {
         &self,
         storage: &ScopedStorage,
     ) -> Result<()> {
-        validate_lock(storage, self.guard).await
+        validate_lock(storage, self.lease).await
     }
 
     pub(in crate::orchestration) fn wrap(&self, logical: &[u8]) -> Result<Bytes> {
@@ -276,23 +362,24 @@ async fn read(storage: &ScopedStorage) -> Result<(DecodedPointer, String)> {
 
 pub(in crate::orchestration) async fn validate_lock(
     storage: &ScopedStorage,
-    guard: &LockGuard<dyn StorageBackend>,
+    lease: impl Into<LeaseIdentity<'_>>,
 ) -> Result<()> {
+    let lease = lease.into();
     let lock = DistributedLock::new(
         storage.backend().clone(),
         orchestration_compaction_lock_path(),
     );
-    let sequence = guard.fencing_token().sequence();
-    let acquisition_id = guard
-        .acquisition_id()
+    let acquisition_id = lease
+        .acquisition_id
         .ok_or_else(|| refused("missing orchestration lease acquisition identity"))?;
     if !lock
-        .is_current_acquisition(sequence, acquisition_id)
+        .is_current_acquisition(lease.sequence, acquisition_id)
         .await?
     {
         return Err(refused("orchestration lease acquisition is no longer live"));
     }
-    Ok(())
+    // Check the local period last. Callers start a pointer PUT with no await in between.
+    lease.renewal.map_or(Ok(()), ConfirmedPeriod::check)
 }
 
 fn refused(message: &str) -> Error {

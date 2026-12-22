@@ -372,16 +372,17 @@ Given a Ref with revision `r` and digest `d`:
 1. If `r` is in the range of `recent`, the page is in HEAD under `d`.
 2. Otherwise choose the one PackRef that covers `r`: from `packs` in HEAD, or by
    one descent through the checkpoint.
-3. If the pack has at most 163,840 bytes, read the whole object with one request and
-   check `digest`. The operation then has the index and all pages of this pack.
+3. If its index is not known and the pack has at most 327,680 bytes, read the whole
+   object with one request and check `digest`. The operation then has the index and all
+   pages of this pack. One operation does this for at most 16 packs.
 4. Otherwise read the pack index with one range read of `index_bytes`, and check it.
    Then read the page with one range read.
 5. Check the page against the Ref.
 
 A page missing from the chosen place is corruption. There is no fallback. A cold
-page costs at most 4 checkpoint reads, 1 index read and 1 page read. The limit in step 3
-is one longest index and one largest page, so it never reads more bytes than the two
-requests that it replaces. An old root
+page costs at most 4 checkpoint reads, 1 index read and 1 page read. The size in
+step 3 is a choice of the reader and not part of the stored format. Packs of single
+creates measured at most 302,371 bytes with 100,000 schemas. An old root
 is found in the same way: its revision chooses the pack, and the pack index
 contains the root.
 
@@ -768,7 +769,7 @@ Each kind of read has its own budget. HEAD reads are not included.
 | Large values: one command or request | 4 objects, 16,777,216 bytes. A replay needs at most one | Refused before the first read, because the sizes are in the references. A list does not read them |
 | Recovery: one unclear commit | 1 HEAD read, which also serves the receipt, and one read-back for each uploaded object, then a new point budget for each command | Outcome stays unclear |
 | Maintenance: one checkpoint | 4 reads, 128,742 bytes. Writes at most 8 pages, 257,484 bytes | - |
-| Maintenance: one consolidation of packs in HEAD | 18 reads, 6,815,744 bytes: up to 16 indexes, or whole small packs, to find the first pair that meets every pack limit, and 2 packs with together at most 4,194,304 bytes. Writes one pack | Refused as temporary if no pair fits |
+| Maintenance: one consolidation of packs in HEAD | 18 reads, 9,437,184 bytes: up to 16 indexes, or whole small packs, to find the first pair that meets every pack limit, and 2 packs with together at most 4,194,304 bytes. Writes one pack | Refused as temporary if no pair fits |
 | Maintenance: one consolidation in the checkpoint | 12 reads, 8,714,366 bytes: 2 packs and 10 checkpoint pages. Writes one pack and at most 10 pages, 325,758 bytes, in one checkpoint object | Pairs whose union passes a pack limit are left alone |
 
 The 10 checkpoint pages are the root and 3 on each of the 3 levels below it. The same
@@ -836,8 +837,9 @@ that does not fit has sent nothing.
 
 **Point reads.** 32 keys in two trees of 8 levels need at most 2 + 32 x 7 = 226
 pages. A removal needs a sibling on each level and counts as two keys. Each page may
-be in a different pack: 226 index reads. A small pack takes one read of at most the bytes
-that the table charges for its index and page. In the checkpoint, level 2 has at most 9
+be in a different pack: 226 index reads. A pack that is read whole takes one
+read, but up to 163,840 bytes more than the table charges for its index and page. For 16
+packs this adds 2,621,440 bytes, which gives 55,381,544 and stays within the budget. In the checkpoint, level 2 has at most 9
 pages, because each holds at least 64^3 packs. So the paths have at most
 1 + 9 + 226 = 236 branches and 226 leaves.
 
@@ -945,7 +947,7 @@ Scope `tenant=acme/metastore=main`, allocation
 
 12. A packed commit uploads up to 256 KiB of recent pages again.
 13. A read of a page in a cold pack also reads that pack's index, up to 96 KiB, or the
-    whole pack, up to 160 KiB.
+    whole pack, up to 320 KiB.
 14. The guard adds one cell to each create, and a table also has a format state row.
 15. A response that is stored whole can repeat columns that the table also has.
 16. The last superseded revision of an idle root stays readable longer than promised.

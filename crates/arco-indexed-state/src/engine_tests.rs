@@ -1833,3 +1833,31 @@ async fn create_work_is_bounded_by_catalog_size_and_after_a_restart() {
         std::fs::write(path, serde_json::to_string(&report).unwrap()).unwrap();
     }
 }
+
+#[tokio::test]
+async fn one_operation_reads_a_limited_number_of_packs_whole() {
+    let (backend, storage, _) = open().await;
+    let key = |at: usize| format!("kv/{at:05}");
+    let rows = (0..640).map(|at| (key(at), vec![1])).collect();
+    authority_with_rows(&storage, rows).await;
+    let authority = Authority::new(storage);
+    // Every leaf is changed in a revision and a pack of its own.
+    let changed: Vec<_> = (0..24).map(|at| key(at * 16)).collect();
+    let mut token = None;
+    for key in &changed {
+        token = Some(put(&authority, key, "new").await);
+        authority.pack_with_checkpoint().await.unwrap();
+    }
+    take_ranges(&backend);
+    let keys: Vec<_> = changed.iter().map(String::as_str).collect();
+    let cold = authority.cold();
+    let (values, _) = cold.get_many_at(&token.unwrap(), &keys).await.unwrap();
+    assert!(values.iter().all(|value| value.as_deref() == Some(b"new")));
+    let ranges = std::mem::take(&mut *backend.ranges.lock().unwrap());
+    let mut whole = 0;
+    for (path, range) in &ranges {
+        let size = backend.inner.head(path).await.unwrap().unwrap().size;
+        whole += usize::from(path.contains(PACK_NEEDLE) && (range.start, range.end) == (0, size));
+    }
+    assert_eq!(whole, format::MAX_WHOLE_PACKS);
+}

@@ -19,12 +19,27 @@ observed ID and format.
 
 | Operation | Storage and recovery |
 | --- | --- |
-| Create | CAS HEAD for a hidden name and keyed intent. Create-only PUT valid initial metadata and an open pointer at the reserved epoch. Reauthorize and CAS HEAD to activate the row with its exact metadata cut. On failure before activation the runner verifies or completes the frozen bootstrap. After activation the selected receipt answers retry. Cancel by settling issued creates and closing the pointer before releasing the name. |
-| Register | Claim the approved, exclusive placement and reserve the name in HEAD. GET and verify the pinned source metadata, UUID and referenced locations. Prove the former owner has stopped publishing before adoption. Freeze source identity, preserve the native Iceberg UUID and use Arco's UUID for catalog and pointer keys. Create-only PUT adopted metadata and pointer, then activate. Recovery resumes the same claim and source. Refuse overlap or unverifiable handoff. Defer overwrite. |
-| Commit and replay | Authorize, GET pointer and token coherently, evaluate REST requirements and freeze the expected metadata and token in a caller-bound attempt. Data and manifests precede metadata PUT. CAS the exact pointer token, selecting the new metadata and linking the retained attempt evidence. Before the CAS only staged files exist. After it the selected evidence survives subsequent commits and fences. The owner repairs receipts without further publication. A retry may repeat the frozen CAS only on the original live token. Reauthorize and prove the original outcome after a conflict. A changed request requires a new key, and old-generation keys only recover outcomes. |
+| Create | CAS HEAD for a hidden catalog row, name, path, keyed intent and `creating` guard. Create-only PUT valid initial metadata and an open pointer at the reserved epoch. Reauthorize and CAS HEAD to activate the guard and write the format-state row with its exact metadata cut. On failure before activation the runner verifies or completes the frozen bootstrap. After activation the selected receipt answers retry. Cancel by settling issued creates and closing the pointer before releasing the name. |
+| Register | Claim the approved, exclusive placement and reserve the name and `creating` guard in HEAD. GET and verify the pinned source metadata, UUID and referenced locations. Prove the former owner has stopped publishing before adoption. Freeze source identity, preserve the native Iceberg UUID and use Arco's UUID for catalog and pointer keys. Create-only PUT adopted metadata and pointer, then activate. Recovery resumes the same claim and source. Refuse overlap or unverifiable handoff. Defer overwrite. |
 | Fence | After the revoke selection, GET and CAS the pointer with a new revision and target floors, retaining selected metadata and evidence. For drop or restore also mark it closed and advance the lifecycle epoch. If a commit wins first, verify its selected evidence and fence the new pointer. On a lost reply, read the pointer and verify the barrier. A prior token can never match again. A stale decision also fails the floors on a renewed read. |
 | Drop | CAS HEAD with a keyed `closing` intent guarded by ID, format and placement. Close the pointer, then CAS HEAD to tombstone the bound ID and remove its name. Recover the same intent and pointer by ID, including after recreation. Retain the tombstoned pointer and dependencies for replay and pins. Purge is separate. |
 | Exact load | GET the recorded metadata object and exact snapshot's manifests and files by identity, with retention and final current authorization as in the shared spec. A newer pointer does not change a retained cut. |
+
+### Commit and replay
+
+1. Authorize and GET the pointer and token coherently. Verify the guard,
+   epoch, floors and REST requirements. Freeze the expected metadata and
+   token in the caller-bound attempt.
+2. Verify data and manifests are durable, then create-only PUT the metadata.
+   CAS the frozen pointer token to select that metadata and link the retained
+   attempt evidence. Before the CAS only staged files exist.
+3. Recover the receipt from selected evidence preserved across commits and
+   fences. Reauthorize before looking up or disclosing the outcome. Repeat a
+   frozen CAS only on its original live token. After conflict, prove the
+   original outcome before a fresh attempt. A changed request requires a new
+   key, and old-generation keys only recover outcomes.
+
+### Pending transaction recovery
 
 If a fence encounters `pending`, GET and verify its transaction record.
 For a nonterminal record, CAS its exact token to aborted. Clear pending

@@ -377,16 +377,22 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
-- Native Delta stage and commit return 409 before writing anything for a table
-  whose Delta log Arco does not own. They checked only the format, so an
-  `EXTERNAL` table accepted commits into a log in the workspace's own storage,
-  with versions unrelated to the table's real log. `MANAGED` tables are
-  unchanged. A table without a type is accepted when it has no location, a
-  workspace-relative location, or a location under this workspace's prefix of
-  the configured Arco bucket or Azure container. An Azure URI that names an
-  account must name the configured one. Any other location is refused. An
-  identical retry of a commit that was already finalized still returns its
-  original response, without writes.
+- A new native Delta stage or commit request returns 409 before writing
+  anything when, at admission, the table resolves to a root that Arco does not
+  own. The routes checked only the format, so an `EXTERNAL` table accepted
+  commits into a log in the workspace's own storage, with versions unrelated to
+  the table's real log. `MANAGED` tables are unchanged. A table without a type
+  is accepted when it has no location, a workspace-relative location, or a
+  location under this workspace's prefix of the configured Arco bucket or Azure
+  container. An Azure URI that names an account must name the configured one.
+  Any other location is refused.
+  - Ownership is checked at admission only. An operation that was already
+    admitted may finish at the Arco root it bound, even if the table is
+    relocated or dropped meanwhile.
+  - On a refused table, an identical retry returns its original response,
+    without writes, only from a finalized receipt that can be verified against
+    the request. After a table moves between two owned roots, a retry of an
+    earlier commit can still return 409.
 - Native table update and drop and UC table delete commit only against the table
   ID they authorized. A table dropped and recreated under the same name during
   the request is refused (412 native, 409 UC) and keeps its catalog state and

@@ -256,14 +256,16 @@ longest key before it is used.
 withdrawn, free storage that is still in use, or pair old columns with newer files.
 
 - An **object guard** is written when a catalog, schema or table is created. It
-  holds the current owner and, for a table, its placement, lifecycle state and
-  epoch, and release state. Authorization reads the owner from here. An owner in a
-  catalog row is information only. A drop marks the guard and does not remove it.
+  holds the current owner and, for a table, its placement, `format`, lifecycle state
+  (creating, active, closing or dropped), lifecycle epoch, operation ID and release
+  state. A table name resolves only when its guard is active. Authorization reads the
+  owner from here. An owner in a catalog row is information only. A drop marks the
+  guard and does not remove it.
 - The **table format state** holds what Arco derives from the settled state of the
   Delta or Iceberg table: the recorded cut, the columns and the partitioning. They
   are one value and always change together. The catalog row never repeats them.
 - An **intent** makes an operation of several steps resumable. It holds the target
-  and bounded progress. The live reservation of a table commit is not here. It stays
+  and its progress as a cursor, never as a list. The live reservation of a table commit is not here. It stays
   with the format owner, as do the lowest permission and identity positions that the
   owner accepts.
 - A **path** row stays until the table's data is released, also after a drop or a
@@ -537,7 +539,7 @@ now >= committed_at_ms(k+2) + retention_ms + 2 x D
 ```
 
 So `history.oldest` may become n only when this holds for n-1, **and** nothing still
-needs a revision below n: no durable pin, capture, receipt, undelivered audit row or
+needs a revision below n: no durable pin, capture, open intent, receipt, undelivered audit row or
 unresolved outcome. Without proof for one of them, `oldest` does not move.
 
 - *Audit rows and receipts.* An audit row stays as long as its receipt exists, also
@@ -546,6 +548,7 @@ unresolved outcome. Without proof for one of them, `oldest` does not move.
   depends on an even earlier revision, that one is protected separately, by a pin.
 - *Pins and captures.* A pin or capture is registered in the root before the
   protection of its source ends. A token alone protects only until it expires.
+- *Intents.* An open restore or revoke intent protects the revision that it pinned.
 - *Unresolved outcomes.* Item 3.6 builds trimming and must bring this proof.
 
 *Why no token breaks.* A token for k as the current revision was timed before its
@@ -580,16 +583,24 @@ separate commit in the table format.
 | Step | Effect |
 |---|---|
 | 1. Freeze | A commit writes the restore intent. It names the source revision, and new changes are refused from here on |
-| 2. Settle | The format owner of every affected table is fenced and its open commit settled, in bounded steps. Ordinary commits record the settled cuts and columns, the closed state and the progress |
-| 3. Verify | Every table in the source revision is checked: its guard, the current approval of its placement, and the data it needs. If one check fails, the restore is **rejected** and nothing is selected. The fenced owners are reopened under the current root |
+| 2. Check | The guard of every table in the source revision is checked, as described below. A restore that fails here is **rejected**: no owner was fenced and nothing is selected |
+| 3. Settle | The format owner of every affected table is fenced and its open commit settled, in bounded steps. Ordinary commits record the settled cuts and columns, the closed state and the progress |
 | 4. Select | One commit takes the **catalog** Ref from the source root and keeps the **records** Ref, plus its own changes: the intent, a receipt and an audit row. It gets a new, higher revision and commit ID, and raises `restore_generation` |
 | 5. Reopen | Every table that the restored catalog contains is reopened in bounded steps. Tables that it does not contain stay closed |
 
-Only step 4 has a fixed size. The others take work for every affected table. For
-example, the source revision can name a table whose data has been released since. Such
-a restore is rejected in step 3. Success is reported or replayed only after step 5 is
-done for every required owner. A crash resumes from the intent. The source
-root must still be readable, and the intent protects it like a pin. The reused pages
+After the freeze and before any owner is fenced, check the guard of every table in the
+source revision. If one is released, reject the restore, name the tables and reopen
+admission. A create that was still hidden in the source and later cancelled is treated
+as absent. The guard check on each access remains.
+
+Step 2 also checks the current approval of each placement and the data that each table
+needs, with the same result if one fails. The freeze keeps the answers valid until
+step 4.
+
+Only step 4 has a fixed size. The others take work for every affected table. Success is
+reported or replayed only after step 5 is done for every required owner. A crash
+resumes from the intent. The source root must still be readable, and the intent
+protects it like a pin. The reused pages
 keep their Refs, and coverage from revision 0 keeps them findable.
 
 - Every version that a client can send back in a precondition contains both
@@ -597,7 +608,7 @@ keep their Refs, and coverage from revision 0 keeps them findable.
   generation is refused.
 - An attempt records the restore generation it pinned. It must not pin a HEAD of a
   later generation and publish.
-- A restored table row is usable only if its guard has the same table ID, is open and
+- A restored table row is usable only if its guard has the same table ID, is active and
   is not released. Otherwise access is refused.
 - A table that the restore removes loses its name and stays closed. It keeps its
   guard, format state, path and data. Only a later command can release them.

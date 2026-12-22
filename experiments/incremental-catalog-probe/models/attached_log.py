@@ -8,6 +8,16 @@ Any actor may stop for ever at any step; a restarted one loses its memory.
 Breadth-first search visits every interleaving of each small scenario and
 prints the shortest trace to a broken property.
 
+Known limit, kept as a test: an answer whose last permission check passed before
+a revoke was confirmed may still be sent after it. Closing that gap would mean
+waiting for every server's answers, including those of a dead server. What must
+hold is that no check started after the confirmation passes on the old position,
+and that no write approved under it commits.
+
+History: the first version of this model found that gap, and found that a group
+could return an error that was true at no committed revision. The design now
+states the first as a limit and ends a group early to prevent the second.
+
 Not modelled: liveness, clocks, retry windows, real object-store behaviour,
 byte formats, size limits and content digests (identities are assumed unique).
 """
@@ -85,6 +95,7 @@ class Actor(NamedTuple):
     attempt: int = 0
     began: int = 0
     perm: int = 0
+    check: int = 0  # checker's note: revokes confirmed when the last check began
     looked: bool = False
     runs: int = 0  # restarts, folds or reads still allowed
     limit: int = 0  # raises the scenario's cap on ownership attempts
@@ -106,7 +117,7 @@ class State(NamedTuple):
 
 
 class Rules(NamedTuple):
-    """Defaults are draft 3 plus the two amendments listed last."""
+    """The defaults are the proposed design."""
     counter: bool = True
     seal: bool = True
     detach_seals: bool = True
@@ -127,15 +138,13 @@ class Rules(NamedTuple):
     fold_keeps_digest: bool = True
     fold_keeps_perm: bool = True
     takeover_reads_perm: bool = True
-    final_check: bool = True
+    final_check: str = "fresh"  # or "cached", or "none"
     staged_receipts: bool = True
     confirm: str = "any-refusal"  # or "all-refused", or "none"
     make_room: bool = True
     compact_packs: bool = True
     drop_empty: bool = True
-    # Amendments: draft 3 says neither, and the search breaks it without them.
-    revoke_waits: bool = True
-    cut_group: bool = True
+    end_group_early: bool = True
 
 
 class Scenario(NamedTuple):
@@ -252,13 +261,15 @@ def plan_group(hist, group, rules, looked):
         return results, staged
 
     size = len(group)
-    if rules.cut_group:
-        # Longest prefix whose refusals are true at its base or its result.
-        for size in range(len(group), 0, -1):
+    if rules.end_group_early:
+        # Stop before the first command that would leave an earlier refusal
+        # untrue at both the group's base and its result.
+        for size in range(1, len(group) + 1):
             results, staged = run(group[:size])
             after = hist + ((Commit(0, (), None, staged, 0),) if staged else ())
-            if all(not refused(out) or out in (judge(hist, cmd), judge(after, cmd))
-                   for cmd, out in results):
+            if not all(not refused(out) or out in (judge(hist, cmd), judge(after, cmd))
+                       for cmd, out in results):
+                size -= 1
                 break
     return run(group[:size]) + (size,)
 
@@ -394,7 +405,7 @@ def finish(a, cfg):
         return Actor(a.role, "done")
     phase = "own" if a.mine else "head"
     return a._replace(todo=todo, phase="idle" if cfg.errors else phase, req=None,
-                      results=(), then="", lhead=None, lhist=(), looked=False, perm=0)
+                      results=(), then="", lhead=None, lhist=(), looked=False, perm=0, check=0)
 
 
 def send(s, i, a, req, label):
@@ -477,7 +488,7 @@ def server(s, i, a, cfg, rules):
     elif phase == "saved":
         if kind == "revoke":
             yield "revoke is saved", swap(s, i, a._replace(phase="confirm-revoke"))
-        elif cfg.perms and rules.final_check:
+        elif cfg.perms and rules.final_check != "none":
             yield "check permission before answering", swap(
                 s, i, a._replace(phase="L-head", then="send"))
         else:
@@ -485,9 +496,7 @@ def server(s, i, a, cfg, rules):
     elif phase == "send":
         yield answer(s, i, a, cfg)
     elif phase == "confirm-revoke":
-        waiting_for = [b for b in s.actors if b.phase == "send" and b.perm < 1]
-        if not (rules.revoke_waits and waiting_for):
-            yield "revoke confirmed", swap(s, i, finish(a, cfg), confirmed=1)
+        yield "revoke confirmed", swap(s, i, finish(a, cfg), confirmed=1)
     elif phase.startswith("L-"):
         yield from latest(s, i, a, cfg, rules)
 
@@ -502,7 +511,8 @@ def enter(s, a):
 def answer(s, i, a, cfg):
     nxt = swap(s, i, finish(a, cfg))
     if cfg.perms and a.perm < s.confirmed:
-        nxt = fail(nxt, "P7 an answer was disclosed after a confirmed revoke")
+        nxt = fail(nxt, "LIMIT an answer checked before the revoke was sent after it"
+                   if a.phase == "send" else "P7 an answer was sent without a final check")
     return "answer the caller", acknowledge(nxt, a.results, a.began)
 
 
@@ -680,6 +690,10 @@ def latest(s, i, a, cfg, rules):
     """Latest read, used by readers and by every final check."""
     if a.phase == "L-head":
         h = s.head
+        a = a._replace(check=s.confirmed if a.then == "send" else 0)
+        if a.then == "send" and rules.final_check == "cached":
+            yield "final check: cached position", checked(s, i, a, a.perm, cfg)
+            return
         if a.role == "reader" and not rules.fresh_head:
             h = cfg.head
         b = a._replace(lhead=h, lhist=h.hist, saw=(None,) * cfg.parallel, phase="L-walk")
@@ -727,6 +741,16 @@ def stopped(s, i, a, value, cfg, rules):
     return "latest: end", found(s, i, a, cfg)
 
 
+def checked(s, i, a, perm, cfg):
+    """The final check ended with `perm` as the latest position it saw."""
+    if perm > a.perm:
+        return swap(s, i, finish(a, cfg))  # withheld; the caller learns nothing
+    nxt = swap(s, i, a._replace(phase="send"))
+    if a.perm < a.check:
+        nxt = fail(nxt, "P7 a check begun after the revoke passed on the old position")
+    return nxt
+
+
 def found(s, i, a, cfg):
     """A latest read finished with a.lhist."""
     perm = position(a.lhead, a.lhist)
@@ -736,9 +760,7 @@ def found(s, i, a, cfg):
         return swap(s, i, b._replace(phase="saved") if same else b._replace(
             phase="head", results=()))
     if a.then == "send":
-        if perm > a.perm:
-            return swap(s, i, finish(b, cfg))  # withheld; the caller learns nothing
-        return swap(s, i, b._replace(phase="send"))
+        return checked(s, i, b, perm, cfg)
     if len(a.lhist) < a.began or a.lhist != s.truth[:len(a.lhist)]:
         return fail(swap(s, i, b), "P4 a latest read missed an acknowledged write")
     if cfg.perms and perm == 0:
@@ -842,7 +864,10 @@ class Broken(AssertionError):
 
 
 def explore(cfg, rules=Rules(), only=None, head_writes=None):
-    """`only` keeps the search going past failures of other properties."""
+    """`only` keeps the search going past failures of other properties.
+
+    The known limit is ignored unless it is asked for by name.
+    """
     initial = State(cfg.head, cfg.slots, actors=cfg.actors, truth=cfg.truth,
                     acks=tuple((c[0], t.rev, t.root) for t in cfg.truth for c in t.cmds),
                     version=cfg.head.n, confirmed=cfg.confirmed)
@@ -865,8 +890,9 @@ def explore(cfg, rules=Rules(), only=None, head_writes=None):
         for label, nxt in successors(state, cfg, rules):
             edges += 1
             labels.add(label.split(": ", 1)[-1])
-            if nxt.bad and only:
-                nxt = nxt._replace(bad=tuple(m for m in nxt.bad if m.startswith(only)))
+            if nxt.bad:
+                nxt = nxt._replace(bad=tuple(m for m in nxt.bad if (
+                    m.startswith(only) if only else not m.startswith("LIMIT"))))
             if head_writes and nxt.version > head_writes:
                 continue
             nxt = prune(nxt, rules)
@@ -976,6 +1002,9 @@ SCENARIOS = {cfg.name: cfg for cfg in (
     # The revoke is a takeover; the old owner still has answers in memory.
     Scenario("revoke-takeover", (owner(X, Y), process(REVOKE), READER), log_head(), perms=True,
              must_see=("revoke confirmed",)),
+    # No reader: only the replaced owner, answering from memory, can fail here.
+    Scenario("revoke-old-owner", (owner(X), process(REVOKE)), log_head(), perms=True,
+             must_see=("revoke confirmed", "answer the caller")),
     Scenario("revoke-direct", (process(X), process(REVOKE), READER), Head(), perms=True,
              must_see=("revoke confirmed", "refuse: permission revoked")),
     Scenario("full-lists", (owner(X, head=full_head()["head"], hist=full_head()["truth"]),
@@ -1047,9 +1076,14 @@ BROKEN = (
     ("token-takeover", {"marker_restarts": False}, "P6"),
     ("revoke-slot", {"takeover_reads_perm": False}, "P7 a write"),
     ("revoke-slot", {"fold_keeps_perm": False}, "P7 a write"),
-    ("revoke-takeover", {"final_check": False}, "P7 an answer"),
+    ("revoke-takeover", {"final_check": "none"}, "P7 an answer was sent without"),
+    ("revoke-takeover", {"final_check": "cached"}, "P7 a check begun after"),
+    ("revoke-old-owner", {"final_check": "none"}, "P7 an answer was sent without"),
+    ("revoke-old-owner", {"final_check": "cached"}, "P7 a check begun after"),
+    ("revoke-direct", {"final_check": "cached"}, "P7 a check begun after"),
     ("groups", {"confirm": "none"}, "P8"),
     ("groups", {"confirm": "all-refused"}, "P8"),
+    ("groups", {"end_group_early": False}, "P8"),
     ("groups", {"staged_receipts": False}, "P1 one command took effect twice"),
     ("full-lists", {"make_room": False}, "P9 the revoke can no longer"),
     ("full-lists", {"compact_packs": False}, "P9 the revoke can no longer"),
@@ -1058,19 +1092,13 @@ BROKEN = (
     ("empty-epochs", {"drop_empty": False}, "P9 the revoke can no longer"),
 )
 
-# Draft 3 exactly as written. These are findings, not mutations.
-FINDINGS = (
-    ("revoke-takeover", {"revoke_waits": False}, "P7 an answer"),
-    ("groups", {"cut_group": False}, "P8"),
-)
-
 
 class Contract(unittest.TestCase):
     """Runs the search once per scenario, then once per broken rule."""
 
     reports: list = []
     caught: list = []
-    findings: list = []
+    limits: list = []
 
     def assert_broken(self, name, change, message):
         # Look only for this property, so a side effect cannot hide it.
@@ -1092,13 +1120,32 @@ class Contract(unittest.TestCase):
                                     "broken": change, "steps": trace.count("\n")})
 
     def test_every_rule_has_a_broken_variant(self):
-        used = {rule for _, change, _ in BROKEN + FINDINGS for rule in change}
+        used = {rule for _, change, _ in BROKEN for rule in change}
         self.assertEqual(used, set(Rules._fields))
 
-    def test_draft_3_as_written_breaks_two_properties(self):
-        for name, change, message in FINDINGS:
-            with self.subTest(scenario=name, draft=change):
-                self.findings.append(self.assert_broken(name, change, message))
+    def test_known_limit_a_checked_answer_may_follow_the_revoke(self):
+        # Not a rule failure: the check passed first, and nothing can recall an
+        # answer that has started. Direct mode has the same limit.
+        for name in ("revoke-takeover", "revoke-direct"):
+            with self.subTest(scenario=name):
+                with self.assertRaises(Broken) as caught:
+                    run(name, only="LIMIT")
+                trace = str(caught.exception)
+                steps = trace.splitlines()
+                confirmed = next(k for k, step in enumerate(steps) if "revoke confirmed" in step)
+                sender = steps[-1].split(". ", 1)[1].split(": ", 1)[0]
+                before = [step for step in steps[1:-1] if sender in step]
+                self.assertIn("answer the caller", steps[-1])
+                self.assertLess(steps.index(before[-1]), confirmed)
+                self.limits.append(trace)
+
+    def test_a_refusal_undone_by_the_next_command_ends_the_group(self):
+        # Table A exists. The second drop is "missing" only between the drops
+        # and the create, so the create must start the next group.
+        truth = (saved(1, "k0", "create", "A"),)
+        group = (("k1", "drop", "A"), ("k2", "drop", "A"), ("k3", "create", "A"))
+        self.assertEqual(plan_group(truth, group, Rules(), False)[2], 2)
+        self.assertEqual(plan_group(truth, group, Rules(end_group_early=False), False)[2], 3)
 
     def test_without_the_counter_the_seal_still_prevents_two_commits(self):
         # The counter stops a superseded HEAD request. It is not what stops two
@@ -1113,11 +1160,11 @@ if __name__ == "__main__":
     result = unittest.main(exit=False).result
     if not result.wasSuccessful():
         raise SystemExit(1)
-    for finding in Contract.findings:
-        print("FINDING, draft 3 as written:", finding, file=sys.stderr)
+    for trace in Contract.limits:
+        print("KNOWN LIMIT,", trace, file=sys.stderr)
     print(json.dumps({
-        "model": "attached-log-bounded-v1",
+        "model": "attached-log-bounded-v2",
         "scope": "abstract atomic store; no liveness, clocks, real storage or digests",
         "exploration": Contract.reports, "broken_variants_caught": Contract.caught,
-        "draft_findings": [f.splitlines()[0] for f in Contract.findings],
+        "known_limits": [trace.splitlines()[0] for trace in Contract.limits],
         "seconds": round(time.monotonic() - started, 1)}, indent=1))

@@ -79,6 +79,8 @@ The fence protocol, the claim semantics and the pointer envelope are unchanged. 
 - A new row, `selection proofs without the wake capability`, removes the entry's wake fields but keeps the map, so only the map guard can reject it. It expects 409 `selected worker-pull wake capability is absent`.
 - The cost bound below is corrected.
 
+**Round-2 re-review.** A different vendor's review APPROVED code `3d99b507` with evidence `a4af8d56`, with no blockers. Its one non-blocking item, the threat-model wording in limitation 2, is applied in a docs-only commit.
+
 ## Regression test
 
 The test is `durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_newer_claim` in `crates/arco-api/src/worker_pull_pilot_tests.rs`.
@@ -156,7 +158,7 @@ From the step `cargo test -p arco-flow --features "test-utils,legacy-scheduler" 
 ## Limitations
 
 1. **Key holder.** The MAC key is the operator-provisioned `host.claimKey`. The binding and selection MACs defend against storage-only writers and accidental corruption, not against a key holder, who can mint either proof.
-2. **Pointer rewrites.** A writer who rewrites the pointer object itself redefines selection. This change binds a stamp to what the pointer selects; it does not authenticate the pointer. That remains with the #642 fence.
+2. **Pointer rewrites.** A writer who rewrites the pointer object itself redefines selection. This change binds a stamp to what the pointer selects; it does not authenticate the pointer. The #642 fence orders cooperating writers through conditional writes. Direct pointer rewrites are outside this threat model.
 3. **Draft upgrade boundary.** Pre-MAC wakes deserialize with `binding_mac: None` and are rejected with 409 (`selected worker-pull wake revision is not bound to its acceptance`). Wakes stamped by #762 have no `wake_selections` entry and are rejected with 409 (`selected worker-pull wake revision was never selected`). Only opt-in draft workspaces are affected.
 4. **Draft rollback boundary.**
    - Readers built before the #762 MAC fix (`9b923636`) reject `binding_mac`, because `ImmediateWake` is `deny_unknown_fields`. This was checked on `9b923636^`.

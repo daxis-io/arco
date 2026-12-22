@@ -3,16 +3,17 @@
 Use this offline preflight for the opt-in [UC AWS S3 table READ
 binding](../guide/src/reference/credential-vending-security.md#uc-aws-s3-table-read).
 A passing preflight records that the supplied inputs agree with an existing
-operator authorization. The CLI has only the `preflight` command. Live
-qualification remains blocked until the reader adapter described below exists
-and the operator authorizes the run.
+operator authorization. The preflight CLI has only the offline `preflight`
+command. A separate direct S3 reader can exercise the approved fixture version
+when the operator authorizes a live run. The catalog-selected version gate
+remains unqualified.
 
 ## Preflight inputs
 
 Obtain an existing operator approval for this exact staging run through the
 operator's authorization process. The operator supplies the approval JSON and
-its SHA-256 through a trusted review channel. The preflight checks the pin and
-expiry. The trusted channel establishes who approved it and whether that
+its SHA-256 through a trusted review channel. The preflight checks the approval
+digest and expiry. The trusted channel establishes who approved it and whether that
 approval is still in force. A locally authored approval document or a digest
 calculated from an unreviewed file cannot establish authorization.
 
@@ -53,11 +54,63 @@ cargo shared run --locked --offline -p arco-uc --example catalog_sts_preflight -
 ```
 
 On success the CLI writes one JSON preflight receipt with the exact input
-digests, expected fixture result, and `not_run` for every live step. Failed
+digests, admitted READ inputs, expected fixture result, and `not_run` for every live step. Failed
 checks exit nonzero with a fixed error code and produce no receipt. The API and
 Flow Tests CI job runs the fixture tests offline on the exact PR head before
 starting its loopback S3 fixture. Run them independently with
 `cargo shared test --locked --offline -p arco-uc --example catalog_sts_preflight`.
+
+## Run the operator-selected direct S3 read
+
+Build both executables from the same reviewed checkout. Resolve their output
+paths using Cargo metadata for each manifest and build environment.
+
+```sh
+cargo shared build --locked -p arco-uc --example catalog_sts_preflight
+cargo shared build --locked --manifest-path experiments/governed-delta-datafusion/Cargo.toml \
+    --features direct-s3 --bin catalog-direct-s3
+```
+
+Run from the authorized operator environment with a synchronized UTC clock
+and core dumps disabled. The orchestrator opens a private stdin pipe, writes
+only the authorized Arco bearer token followed by EOF, and captures stdout
+and stderr. Supply only the following non-secret arguments.
+
+```sh
+"$DIRECT_READER_BIN" run "$PREFLIGHT_BIN" \
+    "$APPROVAL_JSON" "$APPROVED_SHA256" "$OBSERVED_TARGET_JSON" "$BINDING_JSON"
+```
+
+Use the independently received `APPROVED_SHA256`. The reader invokes that
+checkout's trusted preflight executable before reading stdin. It takes the UC
+origin, scope, table ID, canonical S3 URL, region and fixture expectation from
+the resulting admission. Keep both executables and the admission inputs in
+the operator's trusted environment.
+
+The reader sends one authenticated UC READ, requires the echoed request ID,
+`Cache-Control: no-store`, the exact admitted URL, and a complete, unexpired
+900-second-or-shorter STS session. It uses that static session through an
+explicit regional AWS S3 client with proxy, redirect, endpoint overrides,
+refresh and ambient credential lookup excluded. The reader stops at the
+earlier of approval and session expiry. It verifies the fixture aggregate,
+a `DeltaScanExec`, successful S3 log LIST and GET, and a successful Parquet
+GET initiated during physical execution. Use a synthetic Delta fixture with
+relative Parquet paths and a signed 64-bit integer `amount` column.
+Use a fixture with a valid `_delta_log/_last_checkpoint` hint if S3 returns
+403 for the missing hint under the scoped session. The reader preserves
+provider authorization failures.
+
+Success writes one JSON receipt with `outcome:
+operator_selected_direct_s3_read_passed` and
+`arco_authoritative_pin_gate: unqualified`. The version comes from the
+operator-approved fixture expectation. UC READ issues URL-scoped credentials
+and supplies no committed version. The STS policy scopes S3 keys and prefixes.
+Arco's current managed preview and configured-workspace coordinator provide
+no authoritative committed version for this external S3 URL. Failures return
+a nonzero exit and a fixed reason on stderr.
+
+The hosted proof job compiles the opt-in reader and runs synthetic fixtures
+with an in-process S3 HTTP service. It uses no staging or AWS credentials.
 
 ## Live evidence required for a subsequent authorized run
 
@@ -68,12 +121,11 @@ actual staging target across the serving replicas. Capture the exact effective
 state before and after each authorized transition. A passing preflight supplies
 none of that live evidence.
 
-The adapter prerequisite is an in-process handoff of the Arco-issued UC READ
-credentials to delta-rs, with ambient credentials and endpoint overrides
-excluded. The adapter must open the exact catalog-selected Delta version and
-register the delta-rs table provider in DataFusion. Track the reader proof in
-[#778](https://github.com/daxis-io/arco/pull/778). The governed HTTP loopback
-transport alone cannot qualify this direct S3 route.
+The direct reader covers the provider and execution portion for the
+operator-selected version. The table below retains the separate
+catalog-selected version requirement. The reader leaves sibling GET and LIST,
+write denial, provider rejection after expiry, renewal after revoke or rebind,
+and audit correlation to the authorized staging qualification.
 
 | Receipt step | Required observations |
 | --- | --- |

@@ -13,6 +13,8 @@ on:
       - 'crates/arco-uc/src/router.rs'
       - 'crates/arco-uc/src/state.rs'
       - 'crates/arco-uc/src/routes/table_reads/**'
+      - 'crates/arco-uc/examples/catalog_sts_preflight.rs'
+      - 'crates/arco-uc/examples/catalog_sts_preflight/**'
       - 'scripts/governed_delta_datafusion_read.py'
       - 'scripts/tests/test_governed_delta_datafusion_read.py'
       - 'experiments/governed-delta-datafusion/**'
@@ -171,6 +173,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
@@ -181,14 +184,21 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12.13'
-      - name: Build and lint the pinned Rust provider reader
+      - name: Build, lint, and test the pinned Rust provider readers offline
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/governed-delta-datafusion-target
+          PROOF_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
+          test "$(git rev-parse HEAD)" = "$PROOF_HEAD"
           manifest=experiments/governed-delta-datafusion/Cargo.toml
           cargo fmt --manifest-path "$manifest" --check
-          cargo clippy --locked --manifest-path "$manifest" -- -D warnings
-          cargo build --locked --manifest-path "$manifest"
+          cargo fetch --locked --manifest-path "$manifest"
+          cargo clippy --locked --offline --manifest-path "$manifest" \
+            --features direct-s3 --all-targets -- -D warnings
+          cargo build --locked --offline --manifest-path "$manifest" \
+            --features direct-s3 --bin governed-delta-datafusion
+          cargo test --locked --offline --manifest-path "$manifest" \
+            --features direct-s3 --bin catalog-direct-s3
       - name: Run external DataFusion reader unit tests
         run: python -m unittest discover -s scripts/tests -p 'test_governed_delta_datafusion_read.py' -v
       - name: Run external DataFusion loopback proof against real Arco router

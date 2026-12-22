@@ -342,6 +342,7 @@ pub struct Authority {
 
 struct Session {
     read_paths: Option<std::collections::BTreeSet<String>>,
+    immutable_reads: Option<ScopedAuthorityStore>,
     head: Head,
     version: String,
     pending: BTreeMap<String, Vec<u8>>,
@@ -762,6 +763,7 @@ impl Authority {
         self.validate_head(&head)?;
         Ok(Session {
             read_paths: None,
+            immutable_reads: None,
             head,
             version,
             pending: BTreeMap::new(),
@@ -786,7 +788,11 @@ impl Authority {
             return Err(Error::Backpressure("selected read budget"));
         }
         session.work.range_reads += 1;
-        let bytes = self.context.store.get_range(path, range).await?;
+        let store = session
+            .immutable_reads
+            .as_ref()
+            .unwrap_or(&self.context.store);
+        let bytes = store.get_range(path, range).await?;
         if let Some(paths) = &mut session.read_paths {
             paths.insert(path.to_owned());
         }

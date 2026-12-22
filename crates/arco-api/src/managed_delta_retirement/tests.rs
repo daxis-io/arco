@@ -22,6 +22,9 @@ use crate::config::{ControlV1CatalogRootConfig, ControlV1CursorKeyConfig};
 const BUCKET: &str = "s3://catalog";
 const ROOT: &str = "s3://analytics/managed";
 const SCOPE: &str = "tenant=tenant/workspace=workspace/";
+const ANALYTICAL_OBJECT: &str =
+    "managed/tenant=tenant/workspace=workspace/tables/retired/_delta_log/0.json";
+const SENTINEL: &str = "sentinel-9f2c";
 const OWNER: &str = "original-owner";
 
 /// Reads the fixture and fails the test on mutation, vending or analytical I/O.
@@ -112,16 +115,40 @@ impl StorageBackend for ReadOnly {
 
 struct Fixture {
     backend: Arc<MemoryBackend>,
+    analytics: Arc<MemoryBackend>,
     catalog: ScopedStorage,
     root: ManagedDeltaStorage,
     writer: CatalogWriter,
 }
 
 impl Fixture {
-    async fn new(prefix: Option<&str>) -> Self {
+    /// Deployment shape: the catalog and the managed root use different backends throughout.
+    async fn deployed(prefix: Option<&str>) -> Self {
+        let analytics = Arc::new(MemoryBackend::new());
+        analytics
+            .put(
+                ANALYTICAL_OBJECT,
+                Bytes::from_static(b"log"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        Self::new(Arc::new(MemoryBackend::new()), analytics, prefix).await
+    }
+
+    /// Embedder shape: one adapter holds both the catalog and the managed root.
+    async fn colocated(prefix: &str) -> Self {
         let backend = Arc::new(MemoryBackend::new());
+        Self::new(backend.clone(), backend, Some(prefix)).await
+    }
+
+    async fn new(
+        backend: Arc<MemoryBackend>,
+        analytics: Arc<MemoryBackend>,
+        prefix: Option<&str>,
+    ) -> Self {
         let catalog = scoped(backend.clone(), prefix);
-        let root = ManagedDeltaStorage::open(ROOT, |_| Ok(backend.clone())).unwrap();
+        let root = ManagedDeltaStorage::open(ROOT, |_| Ok(analytics.clone())).unwrap();
         let writer = CatalogWriter::new(catalog.clone())
             .with_sync_compactor(Arc::new(Tier1Compactor::new(catalog.clone())));
         writer.initialize().await.unwrap();
@@ -138,6 +165,7 @@ impl Fixture {
             .unwrap();
         Self {
             backend,
+            analytics,
             catalog,
             root,
             writer,
@@ -173,8 +201,16 @@ impl Fixture {
             .unwrap()
     }
 
-    /// Catalog and analytical storage sharing one adapter, as only an embedder can bind them.
-    fn colocated(&self, prefix: &str) -> Inputs {
+    /// Read-only views of the two deployed backends.
+    fn deployment(&self) -> Deployment {
+        Deployment {
+            catalog: ReadOnly::new(self.backend.clone()),
+            analytics: ReadOnly::new(self.analytics.clone()),
+        }
+    }
+
+    /// Inputs sharing one adapter, as only an embedder can bind them.
+    fn embedded_inputs(&self, prefix: &str) -> Inputs {
         let reads = ReadOnly::new(self.backend.clone());
         Inputs {
             bindings: CatalogAuthorityBindings::default(),
@@ -202,35 +238,47 @@ fn config() -> Config {
     config
 }
 
-/// Runs the configured path from storage initialization to the serialized report.
-async fn collect(
-    config: &Config,
-    catalog: &Arc<ReadOnly>,
-    analytics: &Arc<ReadOnly>,
-    event: EventId,
-) -> Result<Value> {
-    let inputs = open(config, "tenant", "workspace", |bucket| match bucket {
-        BUCKET => Ok(catalog.clone()),
-        "s3://analytics" => Ok(analytics.clone()),
-        other => Err(Error::InvalidInput(format!("unexpected bucket {other}"))),
-    })?;
-    Ok(serde_json::from_slice(
-        &report(&inputs, event, Utc::now()).await?,
-    )?)
+type Opener = dyn Fn(&str) -> arco_core::Result<Arc<dyn StorageBackend>>;
+
+struct Deployment {
+    catalog: Arc<ReadOnly>,
+    analytics: Arc<ReadOnly>,
+}
+
+impl Deployment {
+    /// Runs the configured path from storage initialization to the serialized report.
+    async fn collect(&self, config: &Config, event: EventId) -> Result<Value> {
+        let inputs = open(config, "tenant", "workspace", |bucket| match bucket {
+            BUCKET => Ok(self.catalog.clone()),
+            "s3://analytics" => Ok(self.analytics.clone()),
+            other => Err(Error::InvalidInput(format!("unexpected bucket {other}"))),
+        })?;
+        Ok(serde_json::from_slice(
+            &report(&inputs, event, Utc::now()).await?,
+        )?)
+    }
+
+    /// Requires catalog reads inside the workspace and no analytical I/O of any kind.
+    fn assert_only_catalog_reads(&self, scope: &str) {
+        let reads = self.catalog.reads();
+        assert!(!reads.is_empty());
+        assert!(
+            reads.iter().all(|path| path.starts_with(scope)),
+            "{reads:?}"
+        );
+        assert!(self.analytics.reads().is_empty());
+    }
 }
 
 #[tokio::test]
 async fn reports_the_exact_retired_table_after_same_name_recreation() {
-    let fixture = Fixture::new(None).await;
+    let fixture = Fixture::deployed(None).await;
     let retired = fixture.allocate().await;
     let event = fixture.drop_table().await;
     let replacement = fixture.allocate().await;
-    let catalog = ReadOnly::new(fixture.backend.clone());
-    let analytics = ReadOnly::new(Arc::new(MemoryBackend::new()));
+    let deployment = fixture.deployment();
 
-    let value = collect(&config(), &catalog, &analytics, event)
-        .await
-        .unwrap();
+    let value = deployment.collect(&config(), event).await.unwrap();
     assert_eq!(value["report"], "managed_delta_retirement_evidence");
     assert_eq!(value["report_version"], 1);
     assert_eq!(value["retirement_eligibility"], "not_assessed");
@@ -252,22 +300,15 @@ async fn reports_the_exact_retired_table_after_same_name_recreation() {
     );
     assert!(!value.to_string().contains(&replacement.to_string()));
 
-    let reads = catalog.reads();
-    assert!(!reads.is_empty());
-    assert!(
-        reads.iter().all(|path| path.starts_with(SCOPE)),
-        "{reads:?}"
-    );
-    assert!(analytics.reads().is_empty());
+    deployment.assert_only_catalog_reads(SCOPE);
 }
 
 #[tokio::test]
 async fn uses_the_pilot_storage_prefix_of_the_deployment() {
-    let fixture = Fixture::new(Some("pilot")).await;
+    let fixture = Fixture::deployed(Some("pilot")).await;
     let retired = fixture.allocate().await;
     let event = fixture.drop_table().await;
-    let catalog = ReadOnly::new(fixture.backend.clone());
-    let analytics = ReadOnly::new(Arc::new(MemoryBackend::new()));
+    let deployment = fixture.deployment();
     let mut file = tempfile::NamedTempFile::new().unwrap();
     write!(
         file,
@@ -285,23 +326,17 @@ async fn uses_the_pilot_storage_prefix_of_the_deployment() {
     let mut config = config();
     config.worker_pull_pilot_path = Some(file.path().to_path_buf());
 
-    let value = collect(&config, &catalog, &analytics, event).await.unwrap();
+    let value = deployment.collect(&config, event).await.unwrap();
     assert_eq!(value["recorded_placement"]["table_id"], retired.to_string());
-    let reads = catalog.reads();
-    assert!(
-        reads
-            .iter()
-            .all(|path| path.contains(SCOPE) && path.starts_with("pilot")),
-        "{reads:?}"
-    );
+    deployment.assert_only_catalog_reads(&format!("pilot/{SCOPE}"));
 }
 
 #[tokio::test]
 async fn distinguishes_incomplete_holds_from_an_empty_observation() {
-    let fixture = Fixture::new(Some("managed")).await;
+    let fixture = Fixture::colocated("managed").await;
     let table = fixture.allocate().await;
     let event = fixture.drop_table().await;
-    let inputs = fixture.colocated("managed");
+    let inputs = fixture.embedded_inputs("managed");
     let holds = async |at| -> Value {
         let bytes = report(&inputs, event, at).await.unwrap();
         serde_json::from_slice::<Value>(&bytes).unwrap()["holds"].clone()
@@ -367,16 +402,13 @@ async fn hold(storage: &ScopedStorage, table_id: Uuid) -> String {
 
 #[tokio::test]
 async fn refuses_missing_evidence_without_disclosing_storage_keys() {
-    let fixture = Fixture::new(None).await;
+    let fixture = Fixture::deployed(None).await;
     let table = fixture.allocate().await;
     let event = fixture.drop_table().await;
-    let catalog = ReadOnly::new(fixture.backend.clone());
-    let analytics = ReadOnly::new(Arc::new(MemoryBackend::new()));
+    let deployment = fixture.deployment();
 
     let unknown = EventId::generate();
-    let error = collect(&config(), &catalog, &analytics, unknown)
-        .await
-        .unwrap_err();
+    let error = deployment.collect(&config(), unknown).await.unwrap_err();
     let error = format!("{error:#}");
     assert!(
         error.contains("selected drop witness unavailable (not found)"),
@@ -392,19 +424,12 @@ async fn refuses_missing_evidence_without_disclosing_storage_keys() {
         .delete(&format!("delta/placements/{table}.json"))
         .await
         .unwrap();
-    let error = collect(&config(), &catalog, &analytics, event)
-        .await
-        .unwrap_err();
+    let error = deployment.collect(&config(), event).await.unwrap_err();
     assert!(
         error.to_string().contains("no immutable placement"),
         "{error}"
     );
-    let reads = catalog.reads();
-    assert!(
-        reads.iter().all(|path| path.starts_with(SCOPE)),
-        "{reads:?}"
-    );
-    assert!(analytics.reads().is_empty());
+    deployment.assert_only_catalog_reads(SCOPE);
 }
 
 #[test]
@@ -432,4 +457,78 @@ fn refuses_unsupported_deployments_before_opening_storage() {
     let mut missing = config();
     missing.storage.bucket = None;
     refuse(&missing, "ARCO_STORAGE_BUCKET");
+}
+
+#[tokio::test]
+async fn refuses_a_changed_root_prefix_in_the_same_analytical_bucket() {
+    let fixture = Fixture::deployed(None).await;
+    fixture.allocate().await;
+    let event = fixture.drop_table().await;
+    let deployment = fixture.deployment();
+    let mut moved = config();
+    moved.storage.managed_delta_root = Some("s3://analytics/other".into());
+
+    let error = deployment.collect(&moved, event).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("placement is corrupt, changed or out of scope"),
+        "{error}"
+    );
+    assert!(!error.contains("s3://"), "{error}");
+    deployment.assert_only_catalog_reads(SCOPE);
+}
+
+/// Every initialization failure names its stage and withholds the underlying error.
+#[test]
+fn withholds_initialization_errors_and_checks_references_before_opening() {
+    let refuse = |config: &Config, tenant: &str, stage: &str, opener: &Opener| {
+        let error = open(config, tenant, "workspace", opener).err().unwrap();
+        for output in [format!("{error:#}"), format!("{error:?}")] {
+            assert!(output.contains(stage), "{output}");
+            assert!(output.contains("details withheld"), "{output}");
+            assert!(!output.contains(SENTINEL), "{output}");
+        }
+    };
+    let unopened: &Opener = &|bucket| panic!("opened {bucket}");
+    let failing = |failed: &'static str| {
+        move |bucket: &str| -> arco_core::Result<Arc<dyn StorageBackend>> {
+            if bucket == failed {
+                return Err(Error::InvalidInput(format!("{SENTINEL} at {bucket}")));
+            }
+            Ok(Arc::new(MemoryBackend::new()))
+        }
+    };
+
+    let mut control = config();
+    control.catalog_control_v1_root = Some(ControlV1CatalogRootConfig {
+        tenant_id: format!("{SENTINEL}/../other"),
+        workspace_id: "workspace".into(),
+    });
+    control.catalog_control_v1_cursor_key =
+        Some(ControlV1CursorKeyConfig::new(STANDARD.encode([7_u8; 32])));
+    refuse(&control, "tenant", "catalog authority binding", unopened);
+    refuse(
+        &config(),
+        &format!("{SENTINEL}/../other"),
+        "TENANT and WORKSPACE scope",
+        unopened,
+    );
+
+    let mut bucket = config();
+    bucket.storage.bucket = Some(format!("{SENTINEL}://catalog"));
+    refuse(&bucket, "tenant", "ARCO_STORAGE_BUCKET", unopened);
+    let mut root = config();
+    root.storage.managed_delta_root = Some(format!("s3://{SENTINEL}"));
+    refuse(&root, "tenant", "ARCO_MANAGED_DELTA_ROOT", unopened);
+    refuse(
+        &config(),
+        "tenant",
+        "ARCO_MANAGED_DELTA_ROOT",
+        &failing("s3://analytics"),
+    );
+    refuse(&config(), "tenant", "ARCO_STORAGE_BUCKET", &failing(BUCKET));
+
+    let mut pilot = config();
+    pilot.worker_pull_pilot_path = Some(format!("/{SENTINEL}/pilot.json").into());
+    refuse(&pilot, "tenant", "worker-pull pilot", &failing("none"));
 }

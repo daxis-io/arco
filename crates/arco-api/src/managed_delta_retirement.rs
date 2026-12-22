@@ -108,26 +108,27 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
         .ok()
         .filter(|id| id.to_string() == *event)
         .context("DROP_EVENT_ID must be a canonical catalog event ULID")?;
-    let inputs = open(
-        &Config::from_env()?,
-        tenant,
-        workspace,
-        arco_storage::from_bucket,
-    )?;
+    let config = Config::from_env().map_err(|_| withheld("API environment configuration"))?;
+    let inputs = open(&config, tenant, workspace, arco_storage::from_bucket)?;
     let report = report(&inputs, event, Utc::now()).await?;
     io::stdout().lock().write_all(&report)?;
     Ok(ExitCode::SUCCESS)
 }
 
 /// Binds the same catalog and analytical storage the server binds, without starting it.
+///
+/// Scope, authority and both storage references are checked before an adapter opens.
 fn open(
     config: &Config,
     tenant: &str,
     workspace: &str,
     open_bucket: impl Fn(&str) -> arco_core::Result<Arc<dyn StorageBackend>>,
 ) -> Result<Inputs> {
-    let bindings = config.catalog_authority_bindings()?;
-    let scope = AuthorityScope::workspace(tenant, workspace)?;
+    let bindings = config
+        .catalog_authority_bindings()
+        .map_err(|_| withheld("catalog authority binding"))?;
+    let scope = AuthorityScope::workspace(tenant, workspace)
+        .map_err(|_| withheld("TENANT and WORKSPACE scope"))?;
     if bindings.resolve_root(tenant, scope.root()) != CatalogAuthorityKind::Legacy {
         return Err(refusal(RetirementEvidenceError::UnsupportedAuthority));
     }
@@ -142,19 +143,35 @@ fn open(
         .as_deref()
         .context("retirement evidence requires ARCO_MANAGED_DELTA_ROOT")?;
     if config.worker_pull_pilot_path.is_some() {
-        validate_api_config(config)?;
+        validate_api_config(config).map_err(|_| withheld("worker-pull pilot"))?;
     }
-    let backend = open_bucket(bucket)?;
+    arco_storage::provider_for_bucket(bucket).map_err(|_| withheld("ARCO_STORAGE_BUCKET"))?;
+    // Opening the managed root parses it first, so a malformed root opens neither adapter.
+    let root = ManagedDeltaStorage::open(root, &open_bucket)
+        .map_err(|_| withheld("ARCO_MANAGED_DELTA_ROOT"))?;
+    let backend = open_bucket(bucket).map_err(|_| withheld("ARCO_STORAGE_BUCKET"))?;
     let backend = match config.worker_pull_pilot_path.as_deref() {
         // The pilot file can place the whole catalog under a storage prefix.
-        Some(path) => WorkerPullPilot::load(path, backend, config)?.0,
+        Some(path) => {
+            WorkerPullPilot::load(path, backend, config)
+                .map_err(|_| withheld("worker-pull pilot"))?
+                .0
+        }
         None => backend,
     };
+    let catalog = ScopedStorage::new(backend, tenant, workspace)
+        .map_err(|_| withheld("TENANT and WORKSPACE scope"))?;
     Ok(Inputs {
         bindings,
-        catalog: ScopedStorage::new(backend, tenant, workspace)?,
-        root: ManagedDeltaStorage::open(root, open_bucket)?,
+        catalog,
+        root,
     })
+}
+
+/// Names the failed initialization stage. The dropped error can quote configuration values,
+/// file paths or storage locations.
+fn withheld(stage: &str) -> anyhow::Error {
+    anyhow!("retirement evidence refused: {stage} is invalid or unavailable (details withheld)")
 }
 
 /// Collects and fully serializes the report, so a refusal leaves no partial output.

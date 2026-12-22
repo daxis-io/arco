@@ -1,6 +1,7 @@
 //! Request-local lease renewal for a single claimed push publish.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use arco_core::lock::{DEFAULT_LOCK_TTL, LockGuard};
 use arco_core::{Error as CoreError, StorageBackend};
@@ -18,7 +19,7 @@ impl MicroCompactor {
     ///
     /// The lease and exclusive workspace requirements of
     /// [`Self::compact_events_claimed_requiring`] apply. The call renews once before any
-    /// work, then every third of the default lock TTL, keeping the same sequence and
+    /// work, then at least every third of the default lock TTL, keeping the same sequence and
     /// acquisition ID. No pointer write starts after renewal is lost or after the last
     /// confirmed period ends. The renewal loop shares the request's task, so work that
     /// does not yield for longer than the remaining period loses the lease.
@@ -81,11 +82,11 @@ impl MicroCompactor {
 
         // Joining the loop ends its request, not the PUT it sent. Leave none that could
         // land after this returns. The lease can also have been lost in the meantime.
-        let confirmed = lease
-            .settle_renewals(DEFAULT_LOCK_TTL)
-            .await
-            .map_err(Error::from)
-            .and_then(|_| period.check());
+        let confirmed = match period.check() {
+            Ok(()) => settle(lease, &period).await,
+            // Send no renewal for a lost lease. Release settles what is pending.
+            Err(cause) => Err(cause),
+        };
         match confirmed {
             Ok(()) => Ok(compaction),
             Err(source) => Err(Error::ClaimedPushPublish {
@@ -100,6 +101,19 @@ impl MicroCompactor {
     }
 }
 
+async fn settle(lease: &mut LockGuard<dyn StorageBackend>, period: &ConfirmedPeriod) -> Result<()> {
+    match lease.settle_renewals(DEFAULT_LOCK_TTL).await? {
+        Some(confirmed) => period.renew(confirmed),
+        None => period.check(),
+    }
+}
+
+/// Waits a third of a full period, or less when a failure or a late confirmation has
+/// left a shorter one.
+fn renewal_delay(period: &ConfirmedPeriod) -> Duration {
+    (period.remaining() / 2).clamp(Duration::from_secs(1), DEFAULT_LOCK_TTL / 3)
+}
+
 /// Renews until told to stop, always settling a renewal it has started.
 async fn renew_until_stopped(
     lease: &mut LockGuard<dyn StorageBackend>,
@@ -110,7 +124,11 @@ async fn renew_until_stopped(
         tokio::select! {
             biased;
             () = stop.notified() => return,
-            () = tokio::time::sleep(DEFAULT_LOCK_TTL / 3) => {}
+            () = tokio::time::sleep(renewal_delay(period)) => {}
+        }
+        if period.check().is_err() {
+            tracing::warn!("claimed push lease period ended before its next renewal");
+            return;
         }
         let renewed = match lease.renew_confirmed(DEFAULT_LOCK_TTL).await {
             Ok(confirmed) => period.renew(confirmed),

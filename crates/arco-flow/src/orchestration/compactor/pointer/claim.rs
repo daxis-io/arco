@@ -117,18 +117,26 @@ struct PeriodState {
 }
 
 impl PeriodState {
-    fn check(&self) -> Result<()> {
-        // The deadline holds if the wall clock steps back. The recorded expiry holds if
-        // the monotonic clock stops while the host is suspended.
-        if self.confirmed.as_ref().is_some_and(|confirmed| {
-            Instant::now() < confirmed.deadline && !confirmed.info.is_expired()
-        }) {
-            Ok(())
-        } else {
-            Err(refused(
+    // The deadline holds if the wall clock steps back. The recorded expiry holds if the
+    // monotonic clock stops while the host is suspended.
+    fn remaining(&self) -> Duration {
+        self.confirmed.as_ref().map_or(Duration::ZERO, |confirmed| {
+            confirmed
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .min(confirmed.info.remaining_ttl())
+        })
+    }
+
+    fn check(&mut self) -> Result<()> {
+        if self.remaining().is_zero() {
+            // Stay ended, even if the wall clock later steps back.
+            self.confirmed = None;
+            return Err(refused(
                 "orchestration lease has no live confirmed renewal period",
-            ))
+            ));
         }
+        Ok(())
     }
 }
 
@@ -149,8 +157,8 @@ impl ConfirmedPeriod {
     }
 
     pub(in crate::orchestration) fn renew(&self, confirmed: ConfirmedRenewal) -> Result<()> {
-        self.check()?;
         let mut state = self.state();
+        state.check()?;
         state.confirmed = Some(confirmed);
         state.renewals += 1;
         state.check()
@@ -158,6 +166,10 @@ impl ConfirmedPeriod {
 
     pub(in crate::orchestration) fn end(&self) {
         self.state().confirmed = None;
+    }
+
+    pub(in crate::orchestration) fn remaining(&self) -> Duration {
+        self.state().remaining()
     }
 
     fn renewals(&self) -> u64 {

@@ -49,6 +49,9 @@ def arm(executable, mode, count):
         if phase in ("pack", "checkpoint"):
             puts = [row for row in rows if row["method"] == "PUT"]
             assert len(puts) == 2 and all(row["applied"] for row in puts), rows
+            prefix = "packs" if phase == "pack" else "checkpoints"
+            assert f"/experiments/indexed-journal-v3/{prefix}/" in puts[0]["path"], puts
+            assert puts[1]["path"].endswith("/experiments/indexed-journal-v3/head.json"), puts
             assert puts[0]["if_none_match"] == "*" and puts[1]["if_match"], puts
         if phase == "foreground":
             puts = [row for row in rows if row["method"] == "PUT"]
@@ -61,6 +64,7 @@ def arm(executable, mode, count):
                     sum(row["method"] == "GET" and row["path"].endswith("/head.json") for row in rows)
                     == work["head_reads"]
                 ), rows
+    assert all(row["method"] in ("GET", "HEAD") for row in trace[previous:]), trace[previous:]
     assert len(acks) == len(phases["foreground"]) == count
     if mode == "repin":
         assert all(s["work"]["storage"]["head_reads"] == 1 for s in phases["foreground"])
@@ -90,6 +94,8 @@ def arm(executable, mode, count):
 
 
 def main():
+    if not __debug__:
+        raise SystemExit("qualification requires Python assertions enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--executable", required=True, type=Path)
     args = parser.parse_args()
@@ -108,7 +114,11 @@ def main():
         "actor_sha256": actor_sha,
         "workloads": workloads,
         "scope": "single-writer loopback with scheduled packs between renames",
-        "maintenance": "four or fewer packs followed by an explicit checkpoint",
+        "maintenance": {
+            "stock": "none",
+            "indexed": "four or fewer packs followed by an explicit checkpoint",
+            "comparison": "foreground comparison with indexed maintenance reported separately",
+        },
         "unmeasured": ["post-combined-pack-checkpoint rename", "Parquet", "reclamation"],
     }, indent=2))
 

@@ -87,7 +87,7 @@ pub fn freeze_schema_commit(
     };
     freeze_point_commit(
         "create_schema",
-        frozen_command,
+        &frozen_command,
         command.occurred_at_ms,
         options,
     )
@@ -107,7 +107,7 @@ pub fn freeze_rename_commit(
 ) -> Result<FrozenPointCommit> {
     freeze_point_commit(
         "rename_table",
-        FrozenCommand::RenameTable {
+        &FrozenCommand::RenameTable {
             catalog: catalog.into(),
             schema: schema.into(),
             name: name.into(),
@@ -120,7 +120,7 @@ pub fn freeze_rename_commit(
 
 fn freeze_point_commit(
     family: &'static str,
-    command: FrozenCommand,
+    command: &FrozenCommand,
     occurred_at_ms: i64,
     options: WriteOptions,
 ) -> Result<FrozenPointCommit> {
@@ -133,7 +133,7 @@ fn freeze_point_commit(
             message: "indexed class-B audit, decision sinks, snapshot preconditions and participant writes are not qualified".into(),
         });
     }
-    let mut frozen = freeze_mutation(family, &command, options)?;
+    let mut frozen = freeze_mutation(family, command, options)?;
     frozen.occurred_at_ms = occurred_at_ms;
     Ok(FrozenPointCommit(frozen))
 }

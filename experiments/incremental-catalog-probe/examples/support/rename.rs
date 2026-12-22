@@ -114,6 +114,9 @@ pub(super) async fn run(
             return Err("unexpected acknowledgment count".into());
         }
         let final_token = acks.last().and_then(|ack| ack.token.clone());
+        if indexed && Some(authority.capture_current().await?.token()) != final_token.as_ref() {
+            return Err("current indexed HEAD differs from the final acknowledged revision".into());
+        }
         for (index, ack) in acks.into_iter().enumerate() {
             let target = format!("tables-renamed-{index:04}");
             let request = rename(&caller, index, &target)?;

@@ -58,8 +58,8 @@ Lengths are unsigned big-endian 64-bit integers. Domains distinguish pages,
 pack indexes, packs and schema identities. Pages use compact serde JSON with
 ordered fields and keys. Independent canonical page vectors in `../../crates/arco-indexed-state/vectors/`
 cover live values, generations, tombstones, expiry and scope separation.
-Tombstones and expiry are committed by the codec; mutation/deletion and expiry
-policy are not implemented by this schema-only API.
+Point transactions stage exact-key tombstones and retain previous values in
+older revisions. The codec stores expiry hints. Expiry policy remains open.
 
 | Resource | Bound |
 | --- | --- |
@@ -874,3 +874,18 @@ the winner and receipt; replay-acknowledged lost ACKs with a single applied HEAD
 publication; unrelated outcomes not releasing an unresolved fold; every refusal, including
 omitted HEAD/page/pack listings and an unreadable selected payload; and zero PUT attempts
 and deletes around every plan. Output is advisory and makes no latency or provider claim.
+
+## Table rename continuation
+
+Run `python3 -B experiments/incremental-catalog-probe/scripts/rename.py --executable "$target/debug/examples/loopback"`
+with the source-matched loopback example. The fixture runs bursts of 6 and 12 table renames
+through one writer in each arm. It compares stock format-9, indexed
+transactions that reread HEAD, and indexed transactions that carry forward the
+previous commit. Both indexed arms pack every three renames and finish with an
+explicit checkpoint. A fresh process verifies retained reads, name removal,
+projection intents, and read-only receipt replay.
+
+The stock arm runs foreground commits without scheduled maintenance. Compare
+foreground work across arms and report indexed packing and checkpointing
+separately. The fixture does not cover a rename after a combined pack and
+checkpoint, Parquet delivery, or reclamation.

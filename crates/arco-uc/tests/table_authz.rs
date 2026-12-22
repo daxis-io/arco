@@ -280,7 +280,68 @@ async fn permission_refresh_waiter_observing_a_revoke_replays_again() {
         .compiled_permissions(TENANT, WORKSPACE)
         .await
         .expect("current cached view");
-    assert!(Arc::ptr_eq(&current, &cached));
+    assert_eq!(current, cached);
+}
+
+#[tokio::test]
+async fn permission_refresh_caches_a_restored_lower_sequence() {
+    let memory = Arc::new(MemoryBackend::new());
+    let storage = scoped(&memory, TENANT);
+    seed_principal(&storage, "alice").await;
+    seed_securable(&storage, "orders", "TABLE").await;
+    let mut snapshot = Vec::new();
+    for path in storage.list("ledger/").await.expect("list ledger snapshot") {
+        let bytes = storage
+            .get_raw(path.as_str())
+            .await
+            .expect("read snapshot object");
+        snapshot.push((path, bytes));
+    }
+
+    grant(&storage, "orders", "TABLE", "alice", "SELECT").await;
+    let backend = Arc::new(SpyBackend::new(memory));
+    let source = MetastorePermissionSource::new(backend.clone());
+    let higher = source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .await
+        .expect("compile higher cut");
+    assert_eq!(higher.ledger_watermark, "grant_alice_TABLE_orders_SELECT");
+    for path in storage.list("ledger/").await.expect("list current ledger") {
+        storage
+            .delete(path.as_str())
+            .await
+            .expect("remove current object");
+    }
+    for (path, bytes) in snapshot {
+        storage
+            .put_raw(
+                path.as_str(),
+                bytes,
+                arco_core::storage::WritePrecondition::None,
+            )
+            .await
+            .expect("restore snapshot object");
+    }
+    backend.clear_ops();
+
+    let restored = source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .await
+        .expect("compile restored cut");
+    assert_eq!(restored.ledger_watermark, "securable_TABLE_orders");
+    let cached = source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .await
+        .expect("reuse restored cut");
+    assert!(Arc::ptr_eq(&restored, &cached));
+    assert_eq!(
+        backend
+            .ops()
+            .iter()
+            .filter(|op| matches!(op, SpyOp::List { .. }))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -389,23 +450,18 @@ async fn permission_refresh_success_burst_across_watermarks() {
         "permission refresh across watermarks N={REQUESTS}: LIST={lists}, GET={gets}, HEAD={heads}, peak={peak}, older successes={successes}, elapsed={elapsed:?} (paused)"
     )
     .expect("write cost measurement");
-    assert_eq!(lists, 9);
-    assert_eq!(gets, 44);
+    assert_eq!(lists, 2);
+    assert_eq!(gets, 23);
     assert_eq!(heads, 27);
     assert_eq!(ops.len(), lists + gets + heads);
-    assert_eq!(peak, 21);
-    assert_eq!(elapsed, 11 * DELAY);
+    assert_eq!(peak, REQUESTS);
+    assert_eq!(elapsed, 9 * DELAY);
     assert_eq!(newer.ledger_watermark, "grant_alice_TABLE_orders_SELECT");
-    assert_eq!(successes, 1);
-    for result in results {
-        match result {
-            Ok(view) => assert_eq!(view.ledger_watermark, "securable_TABLE_orders"),
-            Err(error) => assert!(matches!(
-                error,
-                arco_catalog::CatalogError::CasFailed { .. }
-            )),
-        }
-    }
+    assert_eq!(successes, REQUESTS);
+    let mut older_views = results.into_iter().map(|result| result.expect("older cut"));
+    let first = older_views.next().expect("first older view");
+    assert_eq!(first.ledger_watermark, "securable_TABLE_orders");
+    assert!(older_views.all(|view| Arc::ptr_eq(&first, &view)));
 }
 
 #[tokio::test(start_paused = true)]

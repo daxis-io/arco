@@ -30,8 +30,11 @@
 //!
 //! Concurrent cache misses can share one refresh for the same tenant,
 //! workspace, and observed watermark. A request waits for at most one such
-//! refresh. If its exact-watermark view is still missing when the leader
-//! finishes or is cancelled, the request replays independently.
+//! refresh and receives its successful view directly, even if a different
+//! watermark now occupies the cache. If the leader exits without publishing
+//! a view, waiters can replay concurrently, each with up to 16 event GETs
+//! in flight. Cache hits require exact watermark equality, including after
+//! a ledger restore to a lower sequence.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -146,15 +149,16 @@ pub(crate) fn permission_view_failure_reason(error: &CatalogError) -> &'static s
 pub struct MetastorePermissionSource {
     storage: Arc<dyn StorageBackend>,
     cached: RwLock<BTreeMap<ScopeKey, CachedPermissionView>>,
-    refreshing: Mutex<BTreeMap<RefreshKey, Weak<watch::Sender<()>>>>,
+    refreshing: Mutex<BTreeMap<RefreshKey, Weak<watch::Sender<RefreshView>>>>,
 }
 
 type ScopeKey = (String, String);
 type RefreshKey = (ScopeKey, Option<(u64, String)>);
+type RefreshView = Option<Arc<CompiledPermissionSet>>;
 
 enum PermissionRefresh {
-    Leader(Arc<watch::Sender<()>>),
-    Waiter(watch::Receiver<()>),
+    Leader(Arc<watch::Sender<RefreshView>>),
+    Waiter(watch::Receiver<RefreshView>),
 }
 
 struct CachedPermissionView {
@@ -206,7 +210,7 @@ impl MetastorePermissionSource {
         }
         // Discard completed or cancelled refreshes when registering a new one.
         refreshing.retain(|_, leader| leader.strong_count() != 0);
-        let leader = Arc::new(watch::Sender::new(()));
+        let leader = Arc::new(watch::Sender::new(None));
         refreshing.insert(key, Arc::downgrade(&leader));
         drop(refreshing);
         Ok(PermissionRefresh::Leader(leader))
@@ -245,52 +249,49 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                 .as_ref()
                 .map(|watermark| (watermark.sequence, watermark.event_id.clone())),
         );
-        let _leader = match self.join_refresh(refresh_key)? {
+        let leader = match self.join_refresh(refresh_key)? {
             PermissionRefresh::Leader(leader) => Some(leader),
             PermissionRefresh::Waiter(mut completion) => {
-                // Dropping the leader closes the channel, even on cancellation.
-                let _ = completion.changed().await;
+                // The channel retains a published view after the leader exits.
+                let published = completion
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|view| view.clone());
+                if let Some(view) = published {
+                    return Ok(view);
+                }
                 None
             }
         };
-        // A waiter can reuse a refresh only at the watermark it read itself.
-        if let Some(cached) = self.cached_at_watermark(&key, latest.as_ref()) {
-            return Ok(cached);
-        }
-
-        let state = ledger.replay().await?;
-        let watermark = latest.as_ref().map(|watermark| watermark.event_id.as_str());
-        if state.ledger_watermark.as_deref() != watermark {
-            return Err(CatalogError::CasFailed {
-                message: "permission ledger changed during replay".into(),
-            });
-        }
-        // Compile against the watermark that was observed *before* the replay,
-        // so a view can only ever be reported as older than the ledger, never
-        // newer: staleness then fails the watermark comparison and denies.
-        let compiled = Arc::new(compile_scope_permissions(
-            &scope,
-            &state,
-            watermark.unwrap_or_default(),
-        )?);
-
-        let sequence = latest.as_ref().map(|watermark| watermark.sequence);
-        if let Ok(mut cached) = self.cached.write()
-            && cached.get(&key).is_none_or(|entry| {
-                entry
-                    .ledger_watermark
-                    .as_ref()
-                    .map(|watermark| watermark.sequence)
-                    <= sequence
-            })
-        {
-            cached.insert(
-                key,
-                CachedPermissionView {
-                    ledger_watermark: latest,
-                    permissions: Arc::clone(&compiled),
-                },
-            );
+        let compiled = if let Some(cached) = self.cached_at_watermark(&key, latest.as_ref()) {
+            cached
+        } else {
+            let state = ledger.replay().await?;
+            let watermark = latest.as_ref().map(|watermark| watermark.event_id.as_str());
+            if state.ledger_watermark.as_deref() != watermark {
+                return Err(CatalogError::CasFailed {
+                    message: "permission ledger changed during replay".into(),
+                });
+            }
+            let compiled = Arc::new(compile_scope_permissions(
+                &scope,
+                &state,
+                watermark.unwrap_or_default(),
+            )?);
+            if let Ok(mut cached) = self.cached.write() {
+                cached.insert(
+                    key,
+                    CachedPermissionView {
+                        ledger_watermark: latest,
+                        permissions: Arc::clone(&compiled),
+                    },
+                );
+            }
+            compiled
+        };
+        if let Some(leader) = leader {
+            leader.send_replace(Some(Arc::clone(&compiled)));
         }
         Ok(compiled)
     }

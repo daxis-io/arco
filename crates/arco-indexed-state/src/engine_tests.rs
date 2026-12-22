@@ -634,6 +634,12 @@ async fn reclamation_names_only_objects_that_no_attempt_can_select() {
     authority.checkpoint().await.unwrap();
     let after = authority.plan_retention().await;
     assert_eq!(after.unselected, plan.pending);
+    let record = format!("indexed/captures/{}", "a".repeat(64));
+    storage
+        .put_raw(&record, vec![1].into(), WritePrecondition::DoesNotExist)
+        .await
+        .unwrap();
+    assert_eq!(authority.plan_retention().await.refusal, None);
     // Unknown names and versions stop the report.
     let mut bytes = storage.get_raw(&plan.pending[0]).await.unwrap().to_vec();
     bytes[11] = 9;

@@ -56,9 +56,14 @@ impl Authority {
                 path.strip_prefix(&format!("{PREFIX}/{kind}/"))
                     .filter(|id| format::is_id(id))
             });
+            // Records of the capture owner, which protects and removes them itself.
+            let owned = ["captures", "protected"].iter().any(|kind| {
+                path.strip_prefix(&format!("{PREFIX}/{kind}/"))
+                    .is_some_and(format::is_digest)
+            });
             if object.is_some() {
                 objects.push(path);
-            } else if path != HEAD {
+            } else if path != HEAD && !owned {
                 return Err(Refusal::UnknownObject);
             }
         }

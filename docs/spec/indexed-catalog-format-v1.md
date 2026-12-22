@@ -85,7 +85,7 @@ All names are relative to the authenticated scope. `<id>` is an object ID.
 | Pack | `indexed/packs/<id>` | frame |
 | Checkpoint object | `indexed/checkpoints/<id>` | frame |
 | Large value (written from item 1.2) | `indexed/values/<id>` | frame, and `type` for the content |
-| Capture record (reserved, PR B) | `indexed/captures/<digest>` | record |
+| Capture record and its protection (records of the present capture owner) | `indexed/captures/<digest>`, `indexed/protected/<digest>` | record |
 | Page | none, it is always inside another object | tag, for example `leaf.v1` |
 | Read token | none, prefix `arcoread1.` | prefix |
 | List cursor (reserved, item 2.2) | none, prefix `arcolist1.` | prefix |

@@ -6,6 +6,7 @@ pub struct CapturedRevision {
     authority: Authority,
     session: Session,
     encoded: Bytes,
+    selected: Token,
 }
 
 /// In-process traversal of one frozen revision; no retention or deletion authority.
@@ -13,6 +14,7 @@ pub struct CapturedRevision {
 pub struct DependencyInventory {
     authority: Authority,
     encoded: Bytes,
+    selected: Token,
     pending: Vec<Ref>,
     seen: BTreeMap<String, Ref>,
     paths: std::collections::BTreeSet<String>,
@@ -34,7 +36,7 @@ impl DependencyInventory {
             self.authority.context.storage.clone(),
             self.authority.context.framed,
         );
-        let mut captured = cold.decode_capture(&self.encoded)?;
+        let mut captured = cold.decode_capture_at(&self.encoded, Some(&self.selected))?;
         captured.session.read_paths = Some(Default::default());
         let token = captured.token().clone();
         cold.token(&token, &mut captured.session).await?;
@@ -102,17 +104,47 @@ impl Authority {
     /// This does not publish a retained root or protect any dependency.
     pub async fn capture_current(&self) -> Result<CapturedRevision> {
         let session = self.pin().await?;
+        let selected = session.head.current.clone();
+        self.freeze(session, selected)
+    }
+
+    /// Freezes an exact selected revision, including a packed or archived revision.
+    /// This authenticates membership and the root page without protecting dependencies.
+    pub async fn capture_at(&self, token: &Token) -> Result<CapturedRevision> {
+        if token.scope != self.context.scope {
+            return Err(invalid("token scope"));
+        }
+        let mut session = self.pin().await?;
+        self.token(token, &mut session).await?;
+        self.node(&token.state, &mut session).await?;
+        self.freeze(session, token.clone())
+    }
+
+    fn freeze(&self, session: Session, selected: Token) -> Result<CapturedRevision> {
         let encoded = self.head_bytes(&session.head)?;
         Ok(CapturedRevision {
             authority: self.clone(),
             session,
             encoded,
+            selected,
         })
     }
 
     /// Decodes a frozen selection supplied by a trusted capture-record owner.
     /// The owner must validate provenance, deadline and protection independently.
     pub fn decode_capture(&self, bytes: &[u8]) -> Result<CapturedRevision> {
+        self.decode_capture_at(bytes, None)
+    }
+
+    /// Reopens a frozen selection with its optional explicit revision.
+    ///
+    /// The capture owner must bind the revision to the record. Membership is
+    /// checked by reads and inventories, or explicitly with `verify_selected_root`.
+    pub fn decode_capture_at(
+        &self,
+        bytes: &[u8],
+        token: Option<&Token>,
+    ) -> Result<CapturedRevision> {
         if bytes.len() > MAX_HEAD_BYTES {
             return Err(invalid("captured HEAD byte bound"));
         }
@@ -121,6 +153,10 @@ impl Authority {
         } else {
             serde_json::from_slice(bytes)?
         };
+        let selected = token.cloned().unwrap_or_else(|| head.current.clone());
+        if selected.scope != self.context.scope || selected.revision > head.current.revision {
+            return Err(invalid("captured token scope or sequence"));
+        }
         let encoded = self.head_bytes(&head)?;
         Ok(CapturedRevision {
             authority: self.clone(),
@@ -135,12 +171,13 @@ impl Authority {
                 work: Work::default(),
             },
             encoded,
+            selected,
         })
     }
 }
 
 impl CapturedRevision {
-    /// Inventories object paths needed to read this current revision under a frozen HEAD.
+    /// Inventories object paths needed to read this revision under a frozen HEAD.
     ///
     /// Traverses every current-state page using a fresh cache and the existing
     /// 32-range/512-KiB session budget and a 256-page traversal limit.
@@ -152,7 +189,7 @@ impl CapturedRevision {
             self.authority.context.storage.clone(),
             self.authority.context.framed,
         );
-        let mut captured = cold.decode_capture(&self.encoded)?;
+        let mut captured = cold.decode_capture_at(&self.encoded, Some(&self.selected))?;
         captured.session.read_paths = Some(Default::default());
         let token = captured.token().clone();
         cold.token(&token, &mut captured.session).await?;
@@ -193,6 +230,7 @@ impl CapturedRevision {
         DependencyInventory {
             authority: self.authority.clone(),
             encoded: self.encoded.clone(),
+            selected: self.selected.clone(),
             pending: vec![self.token().state.clone()],
             seen: BTreeMap::new(),
             paths: Default::default(),
@@ -206,7 +244,7 @@ impl CapturedRevision {
             self.authority.context.storage.clone(),
             self.authority.context.framed,
         );
-        let mut captured = cold.decode_capture(&self.encoded)?;
+        let mut captured = cold.decode_capture_at(&self.encoded, Some(&self.selected))?;
         captured.session.read_paths = Some(Default::default());
         let values = captured.get_many(keys).await?;
         Ok(ObservedRead {
@@ -222,9 +260,20 @@ impl CapturedRevision {
         })
     }
 
-    /// Returns the exact experimental revision; never a production StateToken.
+    /// Returns the selected token. A decoded capture must prove its membership before use.
     pub fn token(&self) -> &Token {
-        &self.session.head.current
+        &self.selected
+    }
+
+    /// Verifies exact membership and authenticates the selected root page.
+    pub async fn verify_selected_root(&mut self) -> Result<()> {
+        self.authority
+            .token(&self.selected, &mut self.session)
+            .await?;
+        self.authority
+            .node(&self.selected.state, &mut self.session)
+            .await?;
+        Ok(())
     }
 
     /// Returns bounded canonical HEAD bytes for the capture-record owner.
@@ -267,6 +316,28 @@ use crate::cache_test_support as support;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn historical_capture_checks_full_membership_without_writing() {
+        let backend = Arc::new(support::Backend::default());
+        let authority = Authority::new_framed(backend.storage("historical"));
+        let original = authority.initialize_empty().await.unwrap();
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put("key", b"new".to_vec()).await.unwrap();
+        txn.publish().await.unwrap();
+        backend.counts.reset();
+        let captured = authority.capture_at(&original).await.unwrap();
+        assert_eq!(captured.work().head_reads, 1);
+        assert_eq!(backend.counts.snapshot()[4], 0);
+        let mut different = original.clone();
+        different.logical_id = "0".repeat(64);
+        assert!(authority.capture_at(&different).await.is_err());
+        let mut mismatched = authority
+            .decode_capture_at(captured.encoded(), Some(&different))
+            .unwrap();
+        assert!(mismatched.get_many(&["key"]).await.is_err());
+        assert!(mismatched.dependency_paths().await.is_err());
+    }
 
     #[tokio::test]
     async fn resumable_large_inventory_is_cold_complete_and_bounded() {

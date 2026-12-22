@@ -40,6 +40,8 @@ use crate::tier1_events::LedgerPayloadFormat;
 use crate::tier1_state;
 use crate::write_options::CatalogTransactionIdentity;
 
+pub mod table_securable_delivery;
+
 /// Maximum CAS retries for manifest writes.
 const DEFAULT_MAX_CAS_RETRIES: u32 = 10;
 
@@ -3116,6 +3118,62 @@ mod tests {
         assert_eq!(recovered.event_id, intent.active_event_id);
         assert_eq!(recovered.manifest_id, compacted.manifest_id);
         assert_eq!(recovered.snapshot_version, compacted.snapshot_version);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn table_securable_maintenance_rejects_selected_history_without_event_witnesses()
+    -> Result<()> {
+        use super::table_securable_delivery::deliver_selected_table_securables;
+        use crate::authz::formats::{
+            FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+        };
+        use crate::catalog_authority::CatalogAuthorityBindings;
+        use crate::metastore::ledger::protocol::{
+            LedgerDrainAttestation, activate_ledger_protocol,
+        };
+
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "production")?;
+        activate_ledger_protocol(
+            &storage,
+            LedgerDrainAttestation {
+                attested_by: "operator".into(),
+                deployment_id: "d1".into(),
+                statement: "writers drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .await?;
+        let marker = FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )?;
+        publish_format_marker(&storage, &marker).await?;
+        let writer = CatalogWriter::new(storage.clone())
+            .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
+        writer.initialize().await?;
+        let identity = catalog_transaction_identity(CatalogTransactionRequest::CreateCatalog {
+            catalog: "sales".into(),
+            description: None,
+        })?;
+        let commit = writer
+            .create_catalog_transaction("sales", None, catalog_transaction_options(&identity))
+            .await?;
+        rewrite_catalog_commit_for_test(&storage, &commit.event_id, |row| {
+            row.event_witnesses_json = None;
+            Ok(())
+        })
+        .await?;
+
+        let bindings = CatalogAuthorityBindings::default();
+        assert!(matches!(
+            deliver_selected_table_securables(&storage, &bindings, 32).await,
+            Err(CatalogError::InvariantViolation { message }) if message.contains("lacks event witnesses")
+        ));
         Ok(())
     }
 

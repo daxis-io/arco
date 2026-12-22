@@ -44,6 +44,8 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/datafusion_delta_read.rs"]
+mod datafusion_delta_read;
 #[path = "support/delta_object_range.rs"]
 mod delta_object_range;
 

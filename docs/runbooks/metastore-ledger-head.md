@@ -470,6 +470,66 @@ governed table-location checks keep denying with
     projection before it validates the request, and an identical replay
     returns 200 without appending to the ledger.
 
+## Recovering witnessed legacy table drops
+
+Run this offline with the target deployment's authority-binding settings and
+operator storage credentials.
+
+```sh
+ARCO_STORAGE_BUCKET=<bucket> arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR --reconcile-table-securables 32
+```
+
+This mode requires the legacy workspace alias, an active owned-slot protocol,
+and the scope's format marker. It delivers a sticky UUID tombstone for each
+selected table drop, including when the explicit registration has yet to
+arrive, then publishes the storage-governance projection. A late explicit
+create cannot activate a retired UUID. A generic TABLE record for the same
+UUID stops this command at that witness even when the record is disabled or
+deleted. Resume only after an approved migration clears the collision. That
+migration remains a separate deliverable.
+
+The operator credential needs reads for selected manifests, snapshot history
+and event objects, access for owned-slot delivery and projection publication,
+and read, create and replace-by-version on
+`admin/table-securable-retirement/v3/cursor.json` in this workspace. Version 3
+replays from genesis because draft v1 and v2 cursors could have passed a drop
+without a tombstone. The older cursor objects remain available as evidence.
+Their presence also blocks a v3 bootstrap that would otherwise report an empty
+catalog when selected history is unavailable.
+Explicit reconciliation retains its original Parquet registration and
+sticky-drop contract. Maintenance reports witnessed registration candidates.
+
+Each invocation examines up to 32 witnesses from one selected snapshot.
+`examined` counts witnesses whose cursor advancement succeeded in that run.
+`retired` counts drops with completed publication, including a retry of an
+already durable tombstone. The remaining counters describe the selected
+registration or update envelope, grouped by its resulting format; they
+measure discovery rather than eligibility transitions. Rerun while `more`
+is true. It reports remaining witnesses in the scanned snapshot or a changed
+selected snapshot observed by the final read. A pointer-only publication for
+the same snapshot leaves `more` false. A later catalog publication requires
+another invocation.
+
+Tier-1 DDL v1 carries table registrations, updates, renames and drops. V2
+creates catalogs. V3 updates catalogs and deletes only empty catalogs. V4
+renames catalogs and schemas while preserving their IDs. A forced schema or
+catalog deletion selects one v1 drop per table before deleting the parents.
+The cursor resumes within the commit's canonical EventId-sorted witness list.
+Both schema and catalog drop producers allocate increasing EventIds, and the
+compactor admits each revision's events above its predecessor's watermark.
+Source-derived compaction fixtures cover v1 table records that omit
+`table_type`, `properties_json`, and `owner_principal_id`. Deployed history
+still needs verification. Replay requires complete, readable retained
+witnesses.
+
+The cursor stops at an unknown version, event kind, or non-null field,
+including fields inside nested objects and array items. A missing event or
+incomplete witness history also blocks advancement. Restore the original
+authoritative history or resolve the unsupported encoding before retrying.
+After a ledger, publication, or cursor write error, rerun the same command.
+An already retired UUID still goes through publication before the cursor
+advances.
+
 ## Blocked states that need escalation
 
 | Reason | Meaning | Action |

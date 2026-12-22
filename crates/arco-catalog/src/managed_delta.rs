@@ -1,5 +1,7 @@
 //! Allocation and physical placement of Arco-owned managed Delta tables.
 
+pub mod retirement;
+
 use std::sync::Arc;
 
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};

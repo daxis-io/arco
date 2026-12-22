@@ -377,6 +377,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- Native table update and drop and UC table delete commit only against the table
+  ID they authorized. A table dropped and recreated under the same name during
+  the request is refused (412 native, 409 UC) and keeps its catalog state and
+  Iceberg pointer. A keyed native drop retry on `control/v1` is authorized on the
+  table the original drop removed, so a table-scoped caller gets its 204 again.
+  This needs a receipt written after the scope's format-capability marker.
+  Earlier receipts name no table, and their replay needs `MANAGE` on the schema.
 - Flow backfill planning checks the published compaction epoch in place of the
   30-second watermark limit. A time-granularity change fails a pinned backfill
   before accepting a run under the new partitioning.

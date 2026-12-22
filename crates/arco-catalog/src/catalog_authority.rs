@@ -24,7 +24,7 @@ use crate::idempotency::validate_uuidv7;
 use crate::parquet_util::{
     CatalogAuditRow, CatalogRecord, ColumnRecord, NamespaceRecord, TableRecord, write_audit_records,
 };
-use crate::read_model::CatalogSnapshotIdentity;
+use crate::read_model::{CatalogReadModel, CatalogSnapshotIdentity};
 use crate::state::CatalogState;
 use crate::state_store::projection_outbox_acks::{
     PROJECTION_OUTBOX_ACK_DOMAIN, ProjectionMaterializationStatus, ProjectionOutboxAckWriter,
@@ -869,6 +869,10 @@ enum MutationResponseV1 {
     Schema(SchemaRecordV1),
     Table(TableRecordV1),
     Deleted,
+    /// A table drop that names the stable ID of the table it dropped, so a
+    /// keyed replay is authorized against that table and nothing else. It is a
+    /// new format: only a bound receipt persists it (see [`old_format_response`]).
+    TableDropped(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1237,6 +1241,7 @@ impl BoundedCatalogTestCommand {
                 catalog,
                 schema,
                 name,
+                expect: TableExpectation::Unchecked,
             },
         }
     }
@@ -1371,6 +1376,9 @@ enum FrozenCommand {
         schema: String,
         name: String,
         patch: TablePatch,
+        /// The identity the name must resolve to at commit. It is not part of
+        /// the request digest, so a keyed replay keeps its receipt.
+        expect: TableExpectation,
     },
     RenameTable {
         catalog: String,
@@ -1382,6 +1390,9 @@ enum FrozenCommand {
         catalog: String,
         schema: String,
         name: String,
+        /// The identity the name must resolve to at commit. It is not part of
+        /// the request digest, so a keyed replay keeps its receipt.
+        expect: TableExpectation,
     },
 }
 
@@ -2510,6 +2521,112 @@ impl ProjectionOutboxHandler for CatalogProjectionMaterializer {
     }
 }
 
+/// The table identity a guarded table mutation was authorized against.
+///
+/// The commit resolves the name under the same serialized state it writes
+/// from, and admits the mutation only when that resolution matches. A mismatch
+/// fails closed before any durable effect, so a table that was dropped and
+/// recreated under the same name between authorization and commit is never
+/// written by the authorization for its predecessor.
+///
+/// It also states which decision the caller holds, and so which stored receipt
+/// may answer the request. A receipt the decision did not cover is refused
+/// even when it matches the request, because it may have been committed after
+/// the caller looked for one. A new request finds it and authorizes for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableExpectation {
+    /// No identity check. This is the by-name contract of the unguarded
+    /// methods, which callers outside the authorized native and UC routes use.
+    Unchecked,
+    /// Authorized on this stable table ID. The name must resolve to it, and
+    /// only a receipt that records it replays.
+    Existing(String),
+    /// Authorized on the schema. The name must not resolve to any table, and
+    /// only a receipt that records no table replays.
+    Absent,
+}
+
+impl TableExpectation {
+    /// Admits a live resolution: `observed` is the ID the name resolves to, or
+    /// `None` when it does not resolve.
+    pub(crate) fn admit(&self, observed: Option<&str>) -> Result<()> {
+        let admitted = match self {
+            Self::Unchecked => true,
+            Self::Existing(expected) => observed == Some(expected.as_str()),
+            Self::Absent => observed.is_none(),
+        };
+        if admitted {
+            Ok(())
+        } else {
+            Err(table_identity_changed())
+        }
+    }
+
+    /// Admits a stored replay whose receipt recorded `recorded`, the table ID
+    /// the original mutation committed, or `None` for an unbound drop receipt.
+    /// The receipt must need exactly the decision the caller holds.
+    ///
+    /// The refusal is the one a changed live identity gets, so it does not
+    /// disclose that a receipt exists.
+    pub(crate) fn admit_replay(&self, recorded: Option<&str>) -> Result<()> {
+        let admitted = match self {
+            Self::Unchecked => true,
+            Self::Existing(authorized) => recorded == Some(authorized.as_str()),
+            Self::Absent => recorded.is_none(),
+        };
+        if admitted {
+            Ok(())
+        } else {
+            Err(table_identity_changed())
+        }
+    }
+}
+
+fn table_identity_changed() -> CatalogError {
+    CatalogError::PreconditionFailed {
+        message: "table identity changed after authorization".to_string(),
+    }
+}
+
+/// What a keyed replay probe found for one table mutation.
+///
+/// Returned only when a receipt for the operation's idempotency key exists and
+/// admits the probing caller. It names the table the original mutation
+/// committed, so the caller authorizes the replay on that table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyedTableReplay {
+    table_id: Option<String>,
+}
+
+impl KeyedTableReplay {
+    /// The stable table ID the original mutation committed. `None` for an
+    /// unbound drop receipt, whose format does not record one.
+    #[must_use]
+    pub fn table_id(&self) -> Option<&str> {
+        self.table_id.as_deref()
+    }
+}
+
+/// The table ID a stored table-mutation response names, if it names one.
+fn response_table_id(response: &MutationResponseV1) -> Option<&str> {
+    match response {
+        MutationResponseV1::Table(record) => Some(record.id.as_str()),
+        MutationResponseV1::TableDropped(id) => Some(id.as_str()),
+        MutationResponseV1::Catalog(_)
+        | MutationResponseV1::Schema(_)
+        | MutationResponseV1::Deleted => None,
+    }
+}
+
+/// The response as the formats before the scope's marker record it (ADR-045
+/// section 14.3): a drop names no table there.
+fn old_format_response(response: &MutationResponseV1) -> MutationResponseV1 {
+    match response {
+        MutationResponseV1::TableDropped(_) => MutationResponseV1::Deleted,
+        other => other.clone(),
+    }
+}
+
 /// One deep catalog interface selected before protocol route handling.
 ///
 /// Every native, UC, and Iceberg catalog-facing handler can use this type
@@ -3249,6 +3366,41 @@ pub enum CatalogTableReadCut {
     ControlV1(StateToken),
 }
 
+/// One selected legacy catalog snapshot for native table reads.
+///
+/// Every lookup answers from the same catalog version and issues no storage
+/// request.
+#[derive(Debug)]
+pub struct LegacyTableSnapshot {
+    model: Arc<CatalogReadModel>,
+}
+
+impl LegacyTableSnapshot {
+    /// Lists the tables in a native namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns a not-found error when the namespace is absent.
+    pub fn list_tables(&self, namespace: &str) -> Result<Vec<Table>> {
+        self.model.list_tables(namespace)
+    }
+
+    /// Gets a table by native namespace and name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a not-found error when the namespace is absent.
+    pub fn get_table(&self, namespace: &str, name: &str) -> Result<Option<Table>> {
+        self.model.get_table(namespace, name)
+    }
+
+    /// Lists the columns of a table by stable table ID, in ordinal order.
+    #[must_use]
+    pub fn get_columns(&self, table_id: &str) -> Vec<Column> {
+        self.model.get_columns(table_id)
+    }
+}
+
 impl CatalogAuthority {
     /// Constructs a legacy authority after the caller has proven it is initialized.
     ///
@@ -3674,6 +3826,24 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { reader, .. } => reader.get_namespace(name).await,
             Self::ControlV1(authority) => authority.get_schema("default", name).await,
+        }
+    }
+
+    /// Selects one legacy catalog snapshot, so a caller can read tables and
+    /// then their columns from the same version without more storage requests.
+    ///
+    /// Returns `None` for `control/v1`, which has no legacy snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the legacy snapshot cannot be read.
+    pub async fn legacy_table_snapshot(&self) -> Result<Option<LegacyTableSnapshot>> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                let model = reader.current_catalog_snapshot().await?;
+                Ok(Some(LegacyTableSnapshot { model }))
+            }
+            Self::ControlV1(_) => Ok(None),
         }
     }
 
@@ -4237,6 +4407,147 @@ impl CatalogAuthority {
             }
         }
     }
+
+    /// Updates a table through the native API's `default` catalog only if
+    /// `table` still resolves as `expect` admits, checked by the commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the selected authority's mutation errors.
+    pub async fn update_native_table_expecting(
+        &self,
+        namespace: &str,
+        table: &str,
+        patch: TablePatch,
+        expect: TableExpectation,
+        opts: WriteOptions,
+    ) -> Result<Table> {
+        match self {
+            Self::Legacy { writer, .. } => {
+                writer
+                    .update_table_expecting(namespace, table, patch, &expect, opts)
+                    .await
+            }
+            Self::ControlV1(authority) => {
+                authority
+                    .update_table_expecting("default", namespace, table, patch, expect, opts)
+                    .await
+            }
+        }
+    }
+
+    /// Drops a table through the native API's `default` catalog only if
+    /// `table` still resolves as `expect` admits, checked by the commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the selected authority's mutation errors.
+    pub async fn drop_native_table_expecting(
+        &self,
+        namespace: &str,
+        table: &str,
+        expect: TableExpectation,
+        opts: WriteOptions,
+    ) -> Result<()> {
+        match self {
+            Self::Legacy { writer, .. } => {
+                writer
+                    .drop_table_expecting(namespace, table, &expect, opts)
+                    .await
+            }
+            Self::ControlV1(authority) => authority
+                .drop_table_expecting("default", namespace, table, expect, opts)
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    /// Drops the table with the stable ID `table_id` in a catalog and schema,
+    /// and only it: the commit checks that `table` still resolves to that ID.
+    ///
+    /// Success means this request, or the replay of its own receipt, dropped
+    /// exactly `table_id`, so derived state keyed by that ID may be removed. A
+    /// replayed receipt that names another table, or no table, is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the selected authority's mutation errors.
+    pub async fn drop_table_by_id(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+        table_id: &str,
+        opts: WriteOptions,
+    ) -> Result<()> {
+        let expect = TableExpectation::Existing(table_id.to_string());
+        match self {
+            // The legacy authority keeps no receipt for a drop, so success is
+            // always this request's own checked drop.
+            Self::Legacy { writer, .. } => writer
+                .drop_table_in_schema_transaction_expecting(catalog, schema, table, &expect, opts)
+                .await
+                .map(|_| ()),
+            Self::ControlV1(authority) => {
+                let dropped = authority
+                    .drop_table_expecting(catalog, schema, table, expect, opts)
+                    .await?;
+                if dropped.as_deref() == Some(table_id) {
+                    Ok(())
+                } else {
+                    Err(table_identity_changed())
+                }
+            }
+        }
+    }
+
+    /// Looks up the keyed replay of a native table update. The legacy
+    /// authority keeps no receipt for an update, so it has nothing to replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns receipt decoding and replay admission errors.
+    pub async fn keyed_native_update_replay(
+        &self,
+        namespace: &str,
+        table: &str,
+        patch: TablePatch,
+        opts: WriteOptions,
+    ) -> Result<Option<KeyedTableReplay>> {
+        match self {
+            Self::Legacy { .. } => Ok(None),
+            Self::ControlV1(authority) => {
+                authority
+                    .keyed_update_replay("default", namespace, table, patch, opts)
+                    .await
+            }
+        }
+    }
+
+    /// Looks up the keyed replay of a native table drop. The legacy authority
+    /// keeps no receipt for a drop, so it has nothing to replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns receipt decoding and replay admission errors.
+    pub async fn keyed_native_drop_replay(
+        &self,
+        namespace: &str,
+        table: &str,
+        opts: WriteOptions,
+    ) -> Result<Option<KeyedTableReplay>> {
+        match self {
+            Self::Legacy { .. } => Ok(None),
+            Self::ControlV1(authority) => {
+                authority
+                    .keyed_drop_replay("default", namespace, table, opts)
+                    .await
+            }
+        }
+    }
 }
 
 fn validate_write_options_idempotency(opts: &WriteOptions) -> Result<()> {
@@ -4334,8 +4645,18 @@ fn response_table(response: MutationResponseV1) -> Result<Table> {
 
 fn response_deleted(response: &MutationResponseV1) -> Result<()> {
     match response {
-        MutationResponseV1::Deleted => Ok(()),
+        MutationResponseV1::Deleted | MutationResponseV1::TableDropped(_) => Ok(()),
         _ => Err(response_kind_mismatch("deleted")),
+    }
+}
+
+/// The table identity a table mutation carries into its commit, if it has one.
+fn table_expectation(command: &FrozenCommand) -> Option<&TableExpectation> {
+    match command {
+        FrozenCommand::UpdateTable { expect, .. } | FrozenCommand::DropTable { expect, .. } => {
+            Some(expect)
+        }
+        _ => None,
     }
 }
 
@@ -4488,6 +4809,7 @@ fn command_value(command: &FrozenCommand) -> serde_json::Value {
             schema,
             name,
             patch,
+            ..
         } => serde_json::json!({
             "type": "update_table",
             "catalog": catalog,
@@ -4513,6 +4835,7 @@ fn command_value(command: &FrozenCommand) -> serde_json::Value {
             catalog,
             schema,
             name,
+            ..
         } => serde_json::json!({
             "type": "drop_table",
             "catalog": catalog,
@@ -4563,7 +4886,7 @@ fn commit_record_bytes_v2(
         version: 2,
         operation_family: frozen.family.into(),
         request_digest: frozen.digest.clone(),
-        response: response.clone(),
+        response: old_format_response(response),
         logical_commit_id: logical_commit_id.into(),
         logical_sequence,
     };
@@ -4653,7 +4976,7 @@ fn commit_record_bytes(
                     version: RECORD_VERSION,
                     operation_family: frozen.family.to_string(),
                     request_digest: frozen.digest.clone(),
-                    response: response.clone(),
+                    response: old_format_response(response),
                     authority_manifest_id: predicted.authority_manifest_id().to_string(),
                     logical_sequence: predicted.logical_sequence(),
                 },
@@ -4809,6 +5132,7 @@ async fn apply_command(
             schema,
             name,
             patch,
+            expect,
         } => {
             update_table(
                 txn,
@@ -4818,6 +5142,7 @@ async fn apply_command(
                 patch.clone(),
                 occurred_at_ms,
                 owners_allowed,
+                expect,
             )
             .await
         }
@@ -4842,7 +5167,8 @@ async fn apply_command(
             catalog,
             schema,
             name,
-        } => drop_table(txn, catalog, schema, name).await,
+            expect,
+        } => drop_table(txn, catalog, schema, name, expect).await,
     }
 }
 
@@ -5141,6 +5467,7 @@ async fn register_table(
     Ok(MutationResponseV1::Table(record))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn update_table(
     txn: &mut ControlMvpTxn,
     catalog: &str,
@@ -5149,10 +5476,11 @@ async fn update_table(
     patch: TablePatch,
     occurred_at_ms: i64,
     owners_allowed: bool,
+    expect: &TableExpectation,
 ) -> Result<MutationResponseV1> {
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let (_, schema_record) = resolve_schema(txn, &catalog_record.id, schema).await?;
-    let (_, mut record) = resolve_table(txn, &schema_record.id, name).await?;
+    let (_, mut record) = resolve_table_expecting(txn, &schema_record.id, name, expect).await?;
     ensure_record_writable(&record, owners_allowed)?;
     if let Some(description) = patch.description {
         record.description = description;
@@ -5212,12 +5540,14 @@ async fn drop_table(
     catalog: &str,
     schema: &str,
     name: &str,
+    expect: &TableExpectation,
 ) -> Result<MutationResponseV1> {
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let (_, schema_record) = resolve_schema(txn, &catalog_record.id, schema).await?;
-    let (index_key, record) = resolve_table(txn, &schema_record.id, name).await?;
+    let (index_key, record) = resolve_table_expecting(txn, &schema_record.id, name, expect).await?;
+    let dropped_id = record.id.clone();
     delete_table_record(txn, index_key, record).await?;
-    Ok(MutationResponseV1::Deleted)
+    Ok(MutationResponseV1::TableDropped(dropped_id))
 }
 
 async fn delete_schema_record(
@@ -5290,6 +5620,30 @@ async fn resolve_table(
 ) -> Result<(Vec<u8>, TableRecordV1)> {
     let index_key = name_index_key(TABLE_KIND, Some(schema_id), name);
     let id = require_index(txn, &index_key, "table", name).await?;
+    let record = require_record(txn, &object_key(TABLE_KIND, &id), "table", name).await?;
+    Ok((index_key, record))
+}
+
+/// Resolves a table by name and admits the resolution against `expect` under
+/// the same transaction the mutation writes in. An unresolved name is
+/// `NotFound` only when the expectation allowed the name to be absent.
+async fn resolve_table_expecting(
+    txn: &mut ControlMvpTxn,
+    schema_id: &str,
+    name: &str,
+    expect: &TableExpectation,
+) -> Result<(Vec<u8>, TableRecordV1)> {
+    let index_key = name_index_key(TABLE_KIND, Some(schema_id), name);
+    let observed = txn
+        .point_get(&index_key)
+        .await?
+        .map(|value| decode_index_id(value.bytes()))
+        .transpose()?;
+    expect.admit(observed.as_deref())?;
+    let id = observed.ok_or_else(|| CatalogError::NotFound {
+        entity: "table".to_string(),
+        name: name.to_string(),
+    })?;
     let record = require_record(txn, &object_key(TABLE_KIND, &id), "table", name).await?;
     Ok((index_key, record))
 }
@@ -5861,7 +6215,7 @@ fn created_securable(response: &MutationResponseV1) -> Option<String> {
         MutationResponseV1::Catalog(record) => Some(format!("CATALOG:{}", record.id)),
         MutationResponseV1::Schema(record) => Some(format!("SCHEMA:{}", record.id)),
         MutationResponseV1::Table(record) => Some(format!("TABLE:{}", record.id)),
-        MutationResponseV1::Deleted => None,
+        MutationResponseV1::Deleted | MutationResponseV1::TableDropped(_) => None,
     }
 }
 
@@ -6162,16 +6516,70 @@ impl ControlCatalogAuthority {
         patch: TablePatch,
         opts: WriteOptions,
     ) -> Result<Table> {
+        self.update_table_expecting(
+            catalog,
+            schema,
+            name,
+            patch,
+            TableExpectation::Unchecked,
+            opts,
+        )
+        .await
+    }
+
+    /// Applies a table metadata patch only if `name` still resolves as
+    /// `expect` admits, checked in the commit's own transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same semantic conflict, validation, capacity,
+    /// or publication errors as [`Self::update_table_in_schema`].
+    pub async fn update_table_expecting(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+        patch: TablePatch,
+        expect: TableExpectation,
+        opts: WriteOptions,
+    ) -> Result<Table> {
         let command = FrozenCommand::UpdateTable {
             catalog: catalog.to_string(),
             schema: schema.to_string(),
             name: name.to_string(),
             patch,
+            expect,
         };
         let response = self
             .execute(freeze_mutation("update_table", &command, opts)?)
             .await?;
         response_table(response)
+    }
+
+    /// Looks up the keyed replay of an update, without writing anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns receipt decoding and replay admission errors. A receipt that
+    /// does not admit `opts` is the same `PreconditionFailed` a replay returns.
+    pub async fn keyed_update_replay(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+        patch: TablePatch,
+        opts: WriteOptions,
+    ) -> Result<Option<KeyedTableReplay>> {
+        let command = FrozenCommand::UpdateTable {
+            catalog: catalog.to_string(),
+            schema: schema.to_string(),
+            name: name.to_string(),
+            patch,
+            expect: TableExpectation::Unchecked,
+        };
+        self.keyed_table_replay("update_table", &command, opts)
+            .await
     }
 
     /// Renames a table atomically with its name index.
@@ -6211,15 +6619,101 @@ impl ControlCatalogAuthority {
         name: &str,
         opts: WriteOptions,
     ) -> Result<()> {
+        self.drop_table_expecting(catalog, schema, name, TableExpectation::Unchecked, opts)
+            .await
+            .map(|_| ())
+    }
+
+    /// Drops a table only if `name` still resolves as `expect` admits, checked
+    /// in the commit's own transaction. Returns the stable ID of the table this
+    /// request dropped, or `None` when an unbound receipt was replayed, which
+    /// does not say which table it dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same semantic conflict, validation, capacity,
+    /// or publication errors as [`Self::drop_table`].
+    pub async fn drop_table_expecting(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+        expect: TableExpectation,
+        opts: WriteOptions,
+    ) -> Result<Option<String>> {
         let command = FrozenCommand::DropTable {
             catalog: catalog.to_string(),
             schema: schema.to_string(),
             name: name.to_string(),
+            expect,
         };
         let response = self
             .execute(freeze_mutation("drop_table", &command, opts)?)
             .await?;
-        response_deleted(&response)
+        response_deleted(&response)?;
+        Ok(response_table_id(&response).map(str::to_string))
+    }
+
+    /// Looks up the keyed replay of a drop, without writing anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns receipt decoding and replay admission errors.
+    pub async fn keyed_drop_replay(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+        opts: WriteOptions,
+    ) -> Result<Option<KeyedTableReplay>> {
+        let command = FrozenCommand::DropTable {
+            catalog: catalog.to_string(),
+            schema: schema.to_string(),
+            name: name.to_string(),
+            expect: TableExpectation::Unchecked,
+        };
+        self.keyed_table_replay("drop_table", &command, opts).await
+    }
+
+    /// Probes the receipt for a keyed table mutation without writing. It runs
+    /// the same identity and replay admission the mutation runs first, so a
+    /// probe and a replayed mutation agree on the receipt they find.
+    async fn keyed_table_replay(
+        &self,
+        family: &'static str,
+        command: &FrozenCommand,
+        opts: WriteOptions,
+    ) -> Result<Option<KeyedTableReplay>> {
+        if opts.idempotency_key.is_none() {
+            return Ok(None);
+        }
+        if self.projection_notifier_v2.is_some() {
+            return Err(CatalogError::UnsupportedAuthorityFormat {
+                message:
+                    "keyed table replay probes are not supported on synthetic bounded authority"
+                        .into(),
+            });
+        }
+        let frozen = freeze_mutation(family, command, opts)?;
+        let gate = self.write_format_gate().await?;
+        let identity =
+            WriteIdentity::resolve_with(&self.authority_scope, frozen.caller.as_ref(), || {
+                std::future::ready(Ok(gate))
+            })
+            .await?;
+        let request_binding = identity.request_binding(frozen.family, &frozen.digest)?;
+        let Some(bytes) = self.store.get(&frozen.receipt_key).await? else {
+            return Ok(None);
+        };
+        let response = StoredReceipt::decode(&bytes)?.replay(
+            frozen.family,
+            &frozen.digest,
+            request_binding.as_ref(),
+        )?;
+        Ok(Some(KeyedTableReplay {
+            table_id: response_table_id(&response).map(str::to_string),
+        }))
     }
 
     fn execute(&self, frozen: FrozenMutation) -> impl Future<Output = Result<MutationResponseV1>> {
@@ -6348,7 +6842,12 @@ impl ControlCatalogAuthority {
                 Err(error) => return Err(error),
             };
             if let Some(receipt) = load_receipt(&mut txn, &frozen.receipt_key).await? {
-                return receipt.replay(frozen.family, &frozen.digest, request_binding.as_ref());
+                let response =
+                    receipt.replay(frozen.family, &frozen.digest, request_binding.as_ref())?;
+                if let Some(expect) = table_expectation(&frozen.command) {
+                    expect.admit_replay(response_table_id(&response))?;
+                }
+                return Ok(response);
             }
 
             #[cfg(feature = "test-utils")]
@@ -6478,6 +6977,9 @@ impl ControlCatalogAuthority {
                     || receipt.request_digest != frozen.digest
                 {
                     return Err(idempotency_conflict());
+                }
+                if let Some(expect) = table_expectation(&frozen.command) {
+                    expect.admit_replay(response_table_id(&receipt.response))?;
                 }
                 return Ok(receipt.response);
             }
@@ -8051,6 +8553,170 @@ mod adr045_writer_tests {
         let mut actors = audit_actors(&authority).await;
         actors.sort();
         assert_eq!(actors, ["alice", "alice", "bob"]);
+    }
+
+    /// A drop receipt names the table it dropped only in the bound format. The
+    /// format before the marker stays readable by every older binary.
+    #[tokio::test]
+    async fn only_a_bound_drop_receipt_records_the_dropped_table() {
+        for marker in [false, true] {
+            let storage = storage();
+            if marker {
+                publish_marker(&storage).await;
+            }
+            let authority = authority(&storage);
+            let options = WriteOptions::default;
+            authority
+                .create_catalog("sales", None, options())
+                .await
+                .unwrap();
+            authority
+                .create_schema("sales", "emea", None, options())
+                .await
+                .unwrap();
+            let table = authority
+                .register_table_in_schema(
+                    "sales",
+                    "emea",
+                    RegisterTableInSchemaRequest {
+                        name: "orders".into(),
+                        description: None,
+                        location: None,
+                        format: None,
+                        table_type: None,
+                        properties: None,
+                        columns: Vec::new(),
+                    },
+                    options(),
+                )
+                .await
+                .unwrap();
+            let expect = TableExpectation::Existing(table.id.clone());
+            let drop = || {
+                authority.drop_table_expecting(
+                    "sales",
+                    "emea",
+                    "orders",
+                    expect.clone(),
+                    as_("alice", KEY_A),
+                )
+            };
+            assert_eq!(drop().await.unwrap().as_deref(), Some(table.id.as_str()));
+
+            let recorded = marker.then(|| table.id.clone());
+            let receipts = values(&authority, vec![IDEMPOTENCY_KEY_TAG]).await;
+            let receipt = receipts
+                .iter()
+                .find(|receipt| receipt["operationFamily"] == "drop_table")
+                .unwrap();
+            let response = recorded.as_ref().map_or_else(
+                || serde_json::json!({"kind": "deleted"}),
+                |id| serde_json::json!({"kind": "tableDropped", "value": id}),
+            );
+            assert_eq!(receipt["response"], response);
+
+            let replay = authority
+                .keyed_drop_replay("sales", "emea", "orders", as_("alice", KEY_A))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(replay.table_id(), recorded.as_deref());
+        }
+    }
+
+    /// A receipt answers only the decision it needs, whenever it was
+    /// committed: its own table's ID, or the schema when it records no table.
+    /// Neither a replay nor a refusal writes.
+    #[tokio::test]
+    async fn a_receipt_replays_only_for_the_decision_that_covers_it() {
+        fn admitted<T: std::fmt::Debug>(result: Result<T>) -> bool {
+            match result {
+                Ok(_) => true,
+                Err(CatalogError::PreconditionFailed { message })
+                    if message == "table identity changed after authorization" =>
+                {
+                    false
+                }
+                other => panic!("unexpected outcome {other:?}"),
+            }
+        }
+
+        // The receipt is bound from the start, unbound, or unbound and then
+        // replayed after the scope's marker.
+        for (bound, upgraded) in [(true, false), (false, false), (false, true)] {
+            let storage = storage();
+            if bound {
+                publish_marker(&storage).await;
+            }
+            let authority = authority(&storage);
+            let options = WriteOptions::default;
+            authority
+                .create_catalog("sales", None, options())
+                .await
+                .unwrap();
+            authority
+                .create_schema("sales", "emea", None, options())
+                .await
+                .unwrap();
+            let register = || {
+                authority.register_table_in_schema(
+                    "sales",
+                    "emea",
+                    table_request("orders"),
+                    options(),
+                )
+            };
+            let patch = TablePatch {
+                description: Some(Some("changed".into())),
+                ..Default::default()
+            };
+            let update = |expect, opts| {
+                authority.update_table_expecting(
+                    "sales",
+                    "emea",
+                    "orders",
+                    patch.clone(),
+                    expect,
+                    opts,
+                )
+            };
+            let drop = |expect, opts| {
+                authority.drop_table_expecting("sales", "emea", "orders", expect, opts)
+            };
+
+            let original = TableExpectation::Existing(register().await.unwrap().id);
+            update(original.clone(), as_("alice", KEY_A)).await.unwrap();
+            drop(original.clone(), as_("alice", KEY_A)).await.unwrap();
+            let replacement = TableExpectation::Existing(register().await.unwrap().id);
+            if upgraded {
+                publish_marker(&storage).await;
+            }
+
+            let before = authority.store.current_state_token().await.unwrap();
+            for (expect, update_replays, drop_replays) in [
+                (original.clone(), true, bound),
+                (replacement, false, false),
+                (TableExpectation::Absent, false, !bound),
+                (TableExpectation::Unchecked, true, true),
+            ] {
+                let what = format!("bound={bound} upgraded={upgraded} {expect:?}");
+                let updated = update(expect.clone(), as_("alice", KEY_A)).await;
+                assert_eq!(admitted(updated), update_replays, "{what} update");
+                let dropped = drop(expect, as_("alice", KEY_A)).await;
+                assert_eq!(admitted(dropped), drop_replays, "{what} drop");
+            }
+            if bound {
+                // A receipt that does not admit the caller stays the key
+                // conflict, whatever the caller was authorized for.
+                let error = drop(original, as_("bob", KEY_A)).await.unwrap_err();
+                assert_eq!(error.to_string(), idempotency_conflict().to_string());
+            }
+            assert_eq!(
+                authority.store.current_state_token().await.unwrap(),
+                before,
+                "bound={bound} upgraded={upgraded}"
+            );
+        }
     }
 
     /// Contract item 2: a caller before the marker still writes only the old

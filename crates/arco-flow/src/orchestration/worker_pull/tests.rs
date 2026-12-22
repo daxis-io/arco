@@ -14,6 +14,7 @@ use crate::orchestration::events::{
 use arco_core::storage::MemoryBackend;
 use std::sync::Arc;
 
+pub(super) mod pending_admission;
 mod retry_recovery;
 mod selected_terminal;
 mod settled_history;

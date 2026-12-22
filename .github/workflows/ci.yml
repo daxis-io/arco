@@ -150,9 +150,9 @@ jobs:
         run: |
           sudo mkdir -p /mnt/target
           sudo chown -R "$(id -u):$(id -g)" /mnt/target
+      - name: Catalog enrollment, restore advance, and request trace
+        run: cargo test --locked -p arco-catalog --all-features --test storage_allocation_io -- --nocapture
       - run: cargo test --workspace --all-features --exclude arco-flow --exclude arco-api
-      - name: Catalog enrollment request trace (no latency thresholds)
-        run: cargo test --locked -p arco-catalog --all-features --test storage_allocation_io namespace_trace_separates_guard_reads_from_catalog_operations -- --nocapture
       - name: Control state operation-cost smoke (no latency thresholds)
         run: cargo test -p arco-catalog --test control_cost_smoke --locked
       - name: Authority-8 GC transport and process-restart rehearsal
@@ -198,9 +198,9 @@ jobs:
         run: |
           sudo mkdir -p /mnt/target
           sudo chown -R "$(id -u):$(id -g)" /mnt/target
-      - run: cargo test -p arco-api --all-features --tests -- --skip parity_m1_ --skip parity_m2_ --skip parity_m3_
-      - name: Trace enrollment backend calls through the namespace API
+      - name: Verify enrollment restore and trace backend calls through the namespace API
         run: cargo test --locked -p arco-api --all-features --test storage_allocation_http_io -- --nocapture
+      - run: cargo test -p arco-api --all-features --tests -- --skip parity_m1_ --skip parity_m2_ --skip parity_m3_
       - run: cargo test -p arco-api --all-features --lib
       - run: cargo test -p arco-api --all-features --test orchestration_parity_gates_m1
       - run: cargo test -p arco-flow --features test-utils --lib
@@ -217,6 +217,13 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           clean: false
+      - name: Validate the offline UC STS staging preflight
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          cargo test --locked --all-features -p arco-uc --example catalog_sts_preflight --no-run
+          cargo test --locked --offline --all-features -p arco-uc --example catalog_sts_preflight
       - name: Start the versioned loopback S3 fixture
         run: |
           docker compose up --detach --wait --wait-timeout 180 minio-init
@@ -242,6 +249,23 @@ jobs:
           python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
             "$binary" "$digest" "$actor" "$root" "conformance/s3/terminal-restart-${{ github.run_id }}-${{ github.run_attempt }}"
           printf 'binary=%s\ndigest=%s\nactor=%s\nactor_digest=%s\n' "$binary" "$digest" "$actor" "$actor_digest" >> "$GITHUB_OUTPUT"
+      - name: Keyed accepted wake across packaged API restart before any advance
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          CURRENT_BINARY: ${{ steps.terminal-restart.outputs.binary }}
+          CURRENT_DIGEST: ${{ steps.terminal-restart.outputs.digest }}
+          FIXTURE_ACTOR: ${{ steps.terminal-restart.outputs.actor }}
+          FIXTURE_ACTOR_SHA256: ${{ steps.terminal-restart.outputs.actor_digest }}
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+        run: |
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          root="$(mktemp -d "$RUNNER_TEMP/worker-pull-accepted-wake.XXXXXX")"
+          timeout 180s python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
+            "$CURRENT_BINARY" "$CURRENT_DIGEST" "$FIXTURE_ACTOR" "$root" \
+            "conformance/s3/terminal-accepted-wake-${{ github.run_id }}-${{ github.run_attempt }}" --accepted-wake
       - name: Rehearse catalog reconciliation against versioned loopback S3
         id: recovery-s3-proof
         env:

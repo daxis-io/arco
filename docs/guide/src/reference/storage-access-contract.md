@@ -133,7 +133,7 @@ it serves.
 |---|---|---|
 | `api` | `arco-api` | HTTP API: catalog, lineage, orchestration, control-plane transaction and native Delta routes, plus the optional Unity Catalog, Iceberg, event-stream and usage surfaces |
 | `metastore-bootstrap` | `arco-api bootstrap-metastore` | offline operator only: bootstrap and forward-only orphan recovery; never grant these permissions to the serving API |
-| `catalog-provisioner` | `arco-api provision-catalog` | offline allocation and enrollment in an independently retained registry; runtime receives read-only registry credentials |
+| `catalog-provisioner` | `arco-api provision-catalog / advance-catalog-authorization` | offline allocation, enrollment and restore authorization advance in an independently retained registry; runtime receives read-only registry credentials |
 | `control-store-worker` | `arco_control_store_worker` | scheduled maintenance job for the bound control/v1 root: projection drain and trim, durable maintenance, retention, garbage collection and catalog audit expiry |
 | `compactor` | `arco-compactor serve` | catalog compactor service: Tier-1 and executions compaction, sync compaction for the API, automatic anti-entropy and repair checks |
 | `anti-entropy` | `arco-compactor anti-entropy` | one-shot anti-entropy pass that finds ledger events compaction missed and asks the compactor to reprocess them |
@@ -209,7 +209,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `workspace-restore-journal` | `workspace` | `transactions/restores/{restore_id}/journal.json` | - | - | control-store GC lists restore journals and refuses to collect while one protects the workspace |
 | `control-state-kernel` | `workspace` | `control/{v1/domains/{domain}/...\|directory/v1/domains/{domain}/...\|v1/projections/...}` | if-absent | if-match | the state kernel publishes immutable objects and advances its head by version match; only the control-store worker deletes (garbage collection, audit expiry) and lists (maintenance inventory, GC planning) |
 | `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | if-absent | - | the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows |
-| `catalog-allocation-registry` | `allocation-registry` | `admin/catalog-storage-allocation.json` | if-absent | if-match | the offline provisioner reserves one operation create-only and marks it ready by version match; enrolled runtime only reads the independent record |
+| `catalog-allocation-registry` | `allocation-registry` | `admin/catalog-storage-allocation.json` | if-absent | if-match | the offline provisioner reserves an allocation create-only and uses version match to mark it ready or advance its authorization generation after a restore; enrolled runtime only reads the independent record |
 | `catalog-storage-identity` | `workspace` | `manifests/storage-identity.json` | if-absent | - | the offline provisioner creates the claim once; runtime checks it and cannot create, replace, or delete it |
 | `catalog-bootstrap-record` | `workspace` | `manifests/bootstrap.json` | if-absent | if-match | the legacy writer conditionally creates a provisioning record, completes it by version match, and validates initialized state without rewriting the record; validated legacy catalogs register completion with create-if-absent |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | unconditional | unconditional | provisioning and validated legacy migration publish the root manifest without a precondition under the domain lock; initialized catalogs validate it without rewriting it |
@@ -409,7 +409,7 @@ empty prefix covers the whole root.
 | `metastore-bootstrap-scope-evidence` | `metastore` | `admin/metastore-bootstrap-scope.json` | read | always |
 | `bootstrap-tenant-principals` | `tenant-identity` | `control/v1/domains/principals/` | read | always |
 
-### `catalog-provisioner` (`arco-api provision-catalog`)
+### `catalog-provisioner` (`arco-api provision-catalog / advance-catalog-authorization`)
 
 | Family | Root | Prefix | Operations | Enabled when |
 |---|---|---|---|---|

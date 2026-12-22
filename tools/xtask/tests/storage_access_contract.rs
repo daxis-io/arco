@@ -233,7 +233,9 @@ impl Component {
         match self {
             Self::Api => "arco-api",
             Self::Bootstrap => "arco-api bootstrap-metastore",
-            Self::CatalogProvisioner => "arco-api provision-catalog",
+            Self::CatalogProvisioner => {
+                "arco-api provision-catalog / advance-catalog-authorization"
+            }
             Self::ControlStoreWorker => "arco_control_store_worker",
             Self::Compactor => "arco-compactor serve",
             Self::AntiEntropy => "arco-compactor anti-entropy",
@@ -255,7 +257,7 @@ impl Component {
                 "offline operator only: bootstrap and forward-only orphan recovery; never grant these permissions to the serving API"
             }
             Self::CatalogProvisioner => {
-                "offline allocation and enrollment in an independently retained registry; runtime receives read-only registry credentials"
+                "offline allocation, enrollment and restore authorization advance in an independently retained registry; runtime receives read-only registry credentials"
             }
             Self::ControlStoreWorker => {
                 "scheduled maintenance job for the bound control/v1 root: projection drain and trim, durable maintenance, retention, garbage collection and catalog audit expiry"
@@ -2272,8 +2274,14 @@ fn manifest_families() -> Vec<Family> {
                     Item::Fn("provision"),
                     "WritePrecondition::MatchesVersion(version)",
                 ),
+                does(
+                    Overwrite,
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Fn("advance_authorization"),
+                    "WritePrecondition::MatchesVersion(version)",
+                ),
             ],
-            note: "the offline provisioner reserves one operation create-only and marks it ready by version match; enrolled runtime only reads the independent record",
+            note: "the offline provisioner reserves an allocation create-only and uses version match to mark it ready or advance its authorization generation after a restore; enrolled runtime only reads the independent record",
         },
         Family {
             id: "catalog-storage-identity",

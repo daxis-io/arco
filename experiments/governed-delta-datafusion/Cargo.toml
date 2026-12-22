@@ -1,0 +1,17 @@
+[package]
+name = "governed-delta-datafusion"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+datafusion = { version = "=53.1.0", default-features = false, features = ["parquet", "sql"] }
+deltalake = { version = "=0.32.4", features = ["datafusion"] }
+futures = "0.3"
+object_store = { version = "=0.13.2", default-features = false }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

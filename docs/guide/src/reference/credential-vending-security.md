@@ -190,6 +190,9 @@ writes are denied. The operator must verify the approved role and applicable AWS
 policies and coordinate binding rollout or removal across API replicas.
 [AWS SDK for Rust configuration](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/config-code.html)
 
+See the [offline staging qualification preflight](https://github.com/daxis-io/arco/blob/main/docs/runbooks/catalog-sts-staging-qualification.md)
+for the operator approval, provenance, and live evidence requirements.
+
 ## Provider Extensibility
 
 Provider capabilities are negotiated as named features such as

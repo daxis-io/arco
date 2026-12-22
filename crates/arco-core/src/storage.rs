@@ -160,6 +160,13 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
         false
     }
 
+    /// Whether a success reply to [`Self::put`] proves that the provider stored
+    /// exactly the given bytes, for example because it checked a signed hash of
+    /// the body. Wrappers must pass the answer on only if they do not change bodies.
+    fn verifies_put_body(&self) -> bool {
+        false
+    }
+
     /// Matches an effective signed, path-style R2 endpoint and bucket with bounded listing.
     /// This identifies adapter configuration only. It supplies no bucket policy evidence.
     fn matches_r2_authority(&self, _endpoint: &str, _bucket: &str) -> bool {
@@ -441,6 +448,10 @@ impl MemoryBackend {
 #[async_trait]
 impl StorageBackend for MemoryBackend {
     fn has_non_reusable_version_cas(&self) -> bool {
+        true
+    }
+
+    fn verifies_put_body(&self) -> bool {
         true
     }
 

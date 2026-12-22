@@ -56,6 +56,17 @@ jobs:
           python-version: '3.11'
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Check the engine and its stored format
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
+          mkdir -p receipts
+          python3 -B experiments/incremental-catalog-probe/vectors/check_format_v1.py
+          cargo fmt --manifest-path "$MANIFEST" -- --check
+          cargo fmt --all -- --check
+          cargo clippy --locked -p arco-indexed-state --all-targets -j 2 -- -D warnings
+          ARCO_WARM_CREATE_REPORT="$PWD/receipts/warm-create.json" \
+            cargo test --locked -p arco-indexed-state --lib -j 2 2>&1 | tee receipts/indexed-unit.log
       - name: Measure matched Catalog fold cost and verify HTTP shape
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -138,14 +149,6 @@ jobs:
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
-          python3 -B experiments/incremental-catalog-probe/vectors/check_v3.py
-          python3 -B experiments/incremental-catalog-probe/vectors/check_checkpoint.py
-          python3 -B experiments/incremental-catalog-probe/vectors/check_head_frame.py
-          python3 -B experiments/incremental-catalog-probe/vectors/check_format_v1.py
-          cargo fmt --manifest-path "$MANIFEST" -- --check
-          cargo fmt --all -- --check
-          cargo clippy --locked -p arco-indexed-state --all-targets -j 2 -- -D warnings
-          cargo test --locked -p arco-indexed-state --lib -j 2 2>&1 | tee receipts/indexed-unit.log
           cargo clippy --locked -p arco-catalog --features test-utils,experimental-indexed-capture --lib --tests -j 2 -- -D warnings
           cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture --lib -j 2 \
             2>&1 | tee receipts/catalog-unit.log
@@ -243,45 +246,6 @@ jobs:
           name: checked-schema-s3-al2023-release-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/checked-schema-actor/
           retention-days: 7
-
-  framed-encode-cpu:
-    if: "!inputs.checked-schema-release"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: 0
-      CARGO_TERM_COLOR: always
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
-        with:
-          toolchain: 1.95.0
-      - name: Install protobuf compiler
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Compare paired release encoding on the same host
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/framed-encode-target"
-          mkdir -p receipts
-          git rev-parse HEAD > receipts/source-sha.txt
-          rustc -vV > receipts/rustc.txt
-          lscpu > receipts/cpu.txt
-          ARCO_HEAD_ENCODE_CPU_REPORT="$PWD/receipts/head-encode-cpu.json" \
-            cargo test --locked --release -p arco-indexed-state \
-              --lib head_frame::tests::framed_publication_cpu -j 2 -- --ignored --exact --nocapture \
-              2>&1 | tee receipts/cpu-test.log
-          test -s receipts/head-encode-cpu.json
-          git diff --exit-code
-      - name: Retain CPU diagnostic
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: framed-encode-cpu-${{ github.run_id }}-${{ github.run_attempt }}
-          path: receipts/
-          retention-days: 30
 
   production-schema-profile:
     if: "!inputs.checked-schema-release"

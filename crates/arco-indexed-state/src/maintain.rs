@@ -1,0 +1,264 @@
+//! Packing, checkpoints and consolidation (section 6 of the format).
+//!
+//! None of them changes a page, reference, commit ID, revision or token.
+
+use super::*;
+use crate::format::{
+    CheckpointWriter, MAX_CHECKPOINT_ENTRIES, MAX_PACK, MAX_PACK_ROOTS, MAX_PACKS,
+};
+use crate::publish::HeadWrite;
+
+/// What proves that a maintenance write took effect.
+enum Proof {
+    Pack(PackRef),
+    Checkpoint(Pointer),
+}
+
+/// Immutable objects of one maintenance write, uploaded before HEAD.
+type Uploads = Vec<(String, Bytes)>;
+
+impl Authority {
+    /// Moves the recent roots and their pages from HEAD into one new pack.
+    ///
+    /// One of the 16 places in HEAD stays free for a commit that needs it. When
+    /// only that place is left, a checkpoint must run first.
+    pub async fn pack(&self) -> Result<Work> {
+        self.maintain(true, false).await.map(|(work, _)| work)
+    }
+
+    /// Moves every pack that HEAD lists into the checkpoint.
+    pub async fn checkpoint(&self) -> Result<Work> {
+        self.maintain(false, true).await.map(|(work, _)| work)
+    }
+
+    /// Packs the recent roots, and moves the older packs into the checkpoint when
+    /// HEAD has no place left. One HEAD write selects both.
+    pub async fn pack_with_checkpoint(&self) -> Result<Work> {
+        self.pack_with_checkpoint_successor()
+            .await
+            .map(|(work, _)| work)
+    }
+
+    /// [`Authority::pack_with_checkpoint`] with a continuation for the next command.
+    /// There is none after a no-op, a missing version or a recovered lost reply.
+    pub async fn pack_with_checkpoint_successor(&self) -> Result<(Work, Option<Successor>)> {
+        self.maintain(true, true).await
+    }
+
+    async fn maintain(&self, pack: bool, checkpoint: bool) -> Result<(Work, Option<Successor>)> {
+        let mut session = self.pin().await?;
+        let mut head = session.head.clone();
+        let full = head.metadata.packs.len() >= MAX_PACKS - 1;
+        // Together with a pack, a checkpoint runs only when HEAD has no place left.
+        let checkpoint = checkpoint && !head.metadata.packs.is_empty() && (full || !pack);
+        let pack = pack && !head.metadata.recent.is_empty();
+        if !pack && !checkpoint {
+            return Ok((session.work, None));
+        }
+        if pack && full && !checkpoint {
+            return Err(Error::Backpressure("checkpoint before the next pack"));
+        }
+        let base = session.head.metadata.write.sequence;
+        let mut uploads = Uploads::new();
+        let mut proof = None;
+        if pack {
+            self.reserve_pack(&mut session).await?;
+        }
+        if checkpoint {
+            let (pointer, object) = self.stage_checkpoint(&mut head, &mut session).await?;
+            uploads.push((format::checkpoint_path(&pointer.object), object));
+            proof = Some(Proof::Checkpoint(pointer));
+        }
+        let mut packed = None;
+        if pack {
+            let pages = head.pages().clone();
+            let (pack, index, object) = self.stage_pack(&mut head, &pages, base)?;
+            uploads.push((format::pack_path(&pack.object), object));
+            packed = Some((pack.clone(), index));
+            proof = Some(Proof::Pack(pack));
+        }
+        let proof = proof.ok_or_else(|| invalid("maintenance without work"))?;
+        let done = self.select(session, head, uploads, proof).await?;
+        if let Some((pack, index)) = packed {
+            self.remember_pack(&pack, index)?;
+        }
+        Ok(done)
+    }
+
+    /// Appends all packs of `head` to the checkpoint. Only its right edge changes.
+    async fn stage_checkpoint(
+        &self,
+        head: &mut Head,
+        session: &mut Session,
+    ) -> Result<(Pointer, Bytes)> {
+        let mut edge = Vec::new();
+        let mut next = head.metadata.checkpoint.clone();
+        while let Some(pointer) = next.take() {
+            let page = self.checkpoint_page(&pointer, session).await?;
+            if let CheckpointPage::Branch(children) = page.as_ref() {
+                next = children.last().cloned();
+            }
+            edge.push((pointer, page));
+        }
+        let object = new_id();
+        let base = session.head.metadata.write.sequence;
+        let mut writer = CheckpointWriter::new(self.scope(), &object, base);
+
+        let packs = std::mem::take(&mut head.metadata.packs);
+        let old = edge.pop();
+        let mut entries = match old.as_ref().map(|(_, page)| page.as_ref()) {
+            Some(CheckpointPage::Leaf(entries)) => entries.clone(),
+            None => Vec::new(),
+            Some(CheckpointPage::Branch(_)) => return Err(invalid("checkpoint level")),
+        };
+        entries.extend(packs);
+        let mut level = write_level(
+            &mut writer,
+            old.as_ref(),
+            entries
+                .chunks(MAX_CHECKPOINT_ENTRIES)
+                .map(|chunk| CheckpointPage::Leaf(chunk.to_vec())),
+        )?;
+        while let Some(old) = edge.pop() {
+            let CheckpointPage::Branch(entries) = old.1.as_ref() else {
+                return Err(invalid("checkpoint level"));
+            };
+            let mut entries = entries.clone();
+            entries.pop();
+            entries.extend(level);
+            level = write_level(
+                &mut writer,
+                Some(&old),
+                entries
+                    .chunks(MAX_CHECKPOINT_ENTRIES)
+                    .map(|chunk| CheckpointPage::Branch(chunk.to_vec())),
+            )?;
+        }
+        if level.len() > 1 {
+            level = vec![writer.push(&CheckpointPage::Branch(level))?];
+        }
+        let pointer = level
+            .pop()
+            .ok_or_else(|| invalid("checkpoint without packs"))?;
+        head.metadata.checkpoint = Some(pointer.clone());
+        Ok((pointer, writer.finish()?))
+    }
+
+    /// Replaces the first two neighbouring packs in HEAD that fit into one.
+    ///
+    /// The union keeps every root and page. Both old packs stay in storage.
+    pub async fn consolidate(&self) -> Result<Work> {
+        let mut session = self.pin().await?;
+        let mut head = session.head.clone();
+        let fits = |pair: &[PackRef]| {
+            let [left, right] = pair else { return false };
+            right.last - left.first < MAX_PACK_ROOTS as u64
+                && left.bytes + right.bytes <= MAX_PACK as u64
+        };
+        let at = head
+            .metadata
+            .packs
+            .windows(2)
+            .position(fits)
+            .ok_or(Error::Backpressure("no neighbouring packs fit together"))?;
+        let mut roots = Vec::new();
+        let mut pages = Pages::new();
+        let pair = head.metadata.packs[at..at + 2].to_vec();
+        for pack in &pair {
+            session.work.range_reads += 1;
+            let bytes = self
+                .context
+                .store
+                .get_range(&format::pack_path(&pack.object), 0..pack.bytes + 1)
+                .await?;
+            session.work.bytes_read += bytes.len() as u64;
+            let (index, held) = format::decode_pack(self.scope(), pack, &bytes)?;
+            roots.extend(index.roots);
+            pages.extend(held);
+        }
+        let covered = (pair[0].first, pair[1].last);
+        let base = session.head.metadata.write.sequence;
+        let (pack, index, object) =
+            format::encode_pack(self.scope(), &new_id(), base, covered, roots, &pages)?;
+        head.metadata.packs.splice(at..at + 2, [pack.clone()]);
+        let uploads = vec![(format::pack_path(&pack.object), object)];
+        let (work, _) = self
+            .select(session, head, uploads, Proof::Pack(pack.clone()))
+            .await?;
+        self.remember_pack(&pack, Arc::new(index))?;
+        Ok(work)
+    }
+
+    /// Uploads the new objects, writes HEAD once and settles the outcome.
+    async fn select(
+        &self,
+        mut session: Session,
+        mut head: Head,
+        uploads: Uploads,
+        proof: Proof,
+    ) -> Result<(Work, Option<Successor>)> {
+        let attempt = new_id();
+        head.begin_write(&attempt)?;
+        let bytes = head.encode()?;
+        for (path, object) in &uploads {
+            self.upload(path, object, &mut session.work).await?;
+        }
+        match self
+            .write_head(bytes, &session.version, &mut session.work)
+            .await
+        {
+            HeadWrite::Selected(version) => {
+                let successor = (!version.is_empty()).then(|| Successor {
+                    owner: self.context.clone(),
+                    head,
+                    version,
+                });
+                return Ok((session.work, successor));
+            }
+            HeadWrite::Refused => return Err(Error::Conflict),
+            HeadWrite::Unknown => {}
+        }
+        let mut now = self.pin().await.map_err(|_| Error::Ambiguous)?;
+        let write = now.head.metadata.write.clone();
+        let selected = write.attempt == attempt || self.selects(&proof, &mut now).await?;
+        session.work.add(&now.work);
+        if selected {
+            Ok((session.work, None))
+        } else if write.sequence == head.metadata.write.sequence {
+            Err(Error::Conflict)
+        } else {
+            // Harmless: catalog state is unchanged. Plan again from a fresh HEAD.
+            Err(Error::Ambiguous)
+        }
+    }
+
+    /// Whether current history selects the object that a maintenance write created.
+    async fn selects(&self, proof: &Proof, session: &mut Session) -> Result<bool> {
+        match proof {
+            Proof::Pack(pack) => {
+                let recent = session.head.metadata.recent.first();
+                if recent.is_some_and(|first| pack.last >= first.revision) {
+                    return Ok(false);
+                }
+                Ok(self.pack_for(pack.last, session).await? == *pack)
+            }
+            Proof::Checkpoint(pointer) => {
+                Ok(session.head.metadata.checkpoint.as_ref() == Some(pointer))
+            }
+        }
+    }
+}
+
+/// Writes the pages of one level. A full page that did not change keeps its place.
+fn write_level(
+    writer: &mut CheckpointWriter,
+    old: Option<&(Pointer, Arc<CheckpointPage>)>,
+    pages: impl Iterator<Item = CheckpointPage>,
+) -> Result<Vec<Pointer>> {
+    pages
+        .map(|page| match old {
+            Some((pointer, old)) if **old == page => Ok(pointer.clone()),
+            _ => writer.push(&page),
+        })
+        .collect()
+}

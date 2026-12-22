@@ -32,6 +32,7 @@ pub(crate) const MAX_PACK_ROOTS: usize = 64;
 pub(crate) const MAX_CHECKPOINT: usize = 1_048_576;
 pub(crate) const MAX_CHECKPOINT_ENTRIES: usize = 128;
 pub(crate) const MAX_CHECKPOINT_LEVEL: u8 = 3;
+pub(crate) const MAX_CHECKPOINT_PACKS: u64 = 2_097_152;
 const MAX_SCOPE: usize = 256;
 const MODE: &str = "direct_head";
 
@@ -48,12 +49,17 @@ type Lengths = BTreeMap<String, u64>;
 pub(crate) fn digest(scope: &str, domain: &str, bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"arco/indexed/v1");
-    for part in [domain.as_bytes(), scope.as_bytes(), bytes] {
-        hash.update((part.len() as u64).to_be_bytes());
-        hash.update(part);
-    }
+    digest_input(domain, scope, bytes, |part| hash.update(part));
     hex::encode(hash.finalize())
+}
+
+/// The exact bytes that a digest or a token tag covers.
+pub(crate) fn digest_input(domain: &str, scope: &str, bytes: &[u8], mut add: impl FnMut(&[u8])) {
+    add(b"arco/indexed/v1");
+    for part in [domain.as_bytes(), scope.as_bytes(), bytes] {
+        add(&(part.len() as u64).to_be_bytes());
+        add(part);
+    }
 }
 
 fn lower_hex(value: &str, length: usize) -> bool {
@@ -95,7 +101,7 @@ pub(crate) fn checkpoint_path(id: &str) -> String {
 
 /// Parses the one allowed encoding. Re-encoding also catches omitted fields,
 /// whitespace, escapes and another field or map order.
-fn canonical<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
+pub(crate) fn canonical<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
     let value = serde_json::from_slice(bytes)?;
     if encode(&value)? != bytes {
         return Err(invalid("encoding is not canonical"));
@@ -334,6 +340,21 @@ fn describe(scope: &str, node: &Node, bytes: &[u8], revision: u64) -> Result<Ref
     Ok(page)
 }
 
+/// Whether a page that was checked under `owner` also matches `page`. Two revisions
+/// can create the same bytes, so only the creating revision may differ.
+pub(crate) fn same_page(owner: &Ref, node: &Node, page: &Ref) -> bool {
+    let newest = match node {
+        Node::Leaf(cells) => cells.iter().map(|(_, cell)| cell.generation).max(),
+        Node::Branch(children) => children.iter().map(|child| child.revision).max(),
+    };
+    newest.is_none_or(|newest| newest <= page.revision)
+        && *owner
+            == Ref {
+                revision: owner.revision,
+                ..page.clone()
+            }
+}
+
 /// Encodes a page created by `revision`. Cutting pages is the tree's job.
 pub(crate) fn encode_page(scope: &str, node: &Node, revision: u64) -> Result<(Ref, Bytes)> {
     let bytes = encode(node)?;
@@ -488,6 +509,16 @@ pub(crate) struct Pointer {
 }
 
 impl Pointer {
+    /// Whether both describe the same page, wherever it is stored.
+    pub(crate) fn same_page(&self, other: &Self) -> bool {
+        *self
+            == Self {
+                object: self.object.clone(),
+                offset: self.offset,
+                ..other.clone()
+            }
+    }
+
     fn validate(&self) -> Result<()> {
         if !is_id(&self.object)
             || !is_digest(&self.digest)
@@ -968,6 +999,26 @@ pub(crate) fn decode_checkpoint_page(
         return Err(invalid("checkpoint page differs from its pointer"));
     }
     Ok(page)
+}
+
+/// Reads `base` from the start of a pack or checkpoint object that nothing selects.
+pub(crate) fn object_base(scope: &str, bytes: &[u8]) -> Result<u64> {
+    #[derive(Deserialize)]
+    struct Origin {
+        scope: String,
+        base: u64,
+    }
+    let magic = if bytes.starts_with(PACK_MAGIC) {
+        PACK_MAGIC
+    } else {
+        CHECKPOINT_MAGIC
+    };
+    let end = open_frame(magic, bytes)?;
+    let origin: Origin = serde_json::from_slice(&bytes[HEADER..end])?;
+    if origin.scope != scope {
+        return Err(invalid("object scope"));
+    }
+    Ok(origin.base)
 }
 
 #[cfg(test)]

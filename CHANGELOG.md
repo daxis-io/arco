@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `POST /api/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/managed-delta/ensure`
+  allocates a managed Delta table under a caller-named qualified target in a
+  legacy catalog authority. Arco selects the table UUID and location under the
+  approved managed root, and the owner is the authenticated principal. The
+  supported profile is the v1 fixed shape: non-null `id` and `amount` BIGINT
+  columns. Other fields and shapes are refused before any effect. The admission
+  matches native table create, and an identical retry replays the receipt. The
+  receipt is a catalog-visible allocation only. It does not publish an initial
+  Delta commit, register a securable, or grant the creator read or commit rights.
+  The owner-verification fixture route is unchanged.
+
 - ADR-045 P3a ships the slot-ownership ledger APIs and audited offline `arco-api metastore-ledger-repair` for an already active scope. New deployments stay on legacy settlement. P3d owns the offline cutover command for activation and pre-marker retirement. P3b owns bootstrap recovery for a pre-marker orphan. Neither administrative command ships in P3a. The API needs intent read access on every deployment and intent create access for governance writers. Runtime roles cannot write the activation record. See [metastore ledger head recovery](docs/runbooks/metastore-ledger-head.md).
 
 - Flow push workspaces with recorded replay inputs from genesis can export a

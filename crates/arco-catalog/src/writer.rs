@@ -5780,6 +5780,30 @@ impl CatalogWriter {
         ManagedDeltaPlacement::for_replay(&self.storage, root, &table, allocation).await
     }
 
+    /// Allocates a caller-named managed Delta table under a validated target.
+    ///
+    /// Governance is checked before [`Self::allocate_managed_delta_in_schema`]
+    /// claims the operation key, so a revoked or ungoverned root is refused with
+    /// no durable reservation. The owner-verification fixture keeps its existing
+    /// path, which is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns governance refusals, idempotency conflicts, and catalog write errors.
+    pub(crate) async fn allocate_named_managed_delta(
+        &self,
+        target: ManagedDeltaTarget<'_>,
+        root: &ManagedDeltaStorage,
+        allocation: &ManagedDeltaAllocation,
+        opts: WriteOptions,
+    ) -> Result<ManagedDeltaPlacement> {
+        opts.reject_legacy_decision()?;
+        allocation.validate()?;
+        managed_delta::require_governed_workspace_root(&self.storage, root).await?;
+        self.allocate_managed_delta_in_schema(target, root, allocation, opts)
+            .await
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn register_table_in_schema_impl(
         &self,

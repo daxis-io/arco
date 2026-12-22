@@ -21,6 +21,9 @@ use crate::authz::formats::{FormatAccess, FormatCapabilityMarkerV1, FormatGate, 
 use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
 use crate::error::{CatalogError, Result};
 use crate::idempotency::validate_uuidv7;
+use crate::managed_delta::{
+    ManagedDeltaAllocation, ManagedDeltaPlacement, ManagedDeltaStorage, ManagedDeltaTarget,
+};
 use crate::parquet_util::{
     CatalogAuditRow, CatalogRecord, ColumnRecord, NamespaceRecord, TableRecord, write_audit_records,
 };
@@ -3495,6 +3498,42 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { .. } => CatalogAuthorityKind::Legacy,
             Self::ControlV1(_) => CatalogAuthorityKind::ControlV1,
+        }
+    }
+
+    /// Allocates a managed Delta table under a caller-named `catalog.schema.table`
+    /// target in this workspace's catalog authority.
+    ///
+    /// Only the legacy authority admits named allocation. Arco selects the table
+    /// UUID and the location under `root`; the caller supplies the name, the
+    /// operation key, and the owner. The fixed `id`/`amount` BIGINT profile is the
+    /// only shape. A malformed target or intent is refused before the writer opens.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation errors, governance refusals (403), idempotency conflicts
+    /// (409), and 503 when the selected authority cannot allocate by name.
+    pub async fn allocate_named_managed_delta(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+        root: &ManagedDeltaStorage,
+        allocation: &ManagedDeltaAllocation,
+        opts: WriteOptions,
+    ) -> Result<ManagedDeltaPlacement> {
+        let target = ManagedDeltaTarget::new(catalog, schema, table)?;
+        allocation.validate()?;
+        match self {
+            Self::Legacy { writer, .. } => {
+                writer
+                    .allocate_named_managed_delta(target, root, allocation, opts)
+                    .await
+            }
+            Self::ControlV1(_) => Err(CatalogError::RequestFailed {
+                http_status: 503,
+                message: "managed_delta_named_allocation_unsupported_authority".to_string(),
+            }),
         }
     }
 

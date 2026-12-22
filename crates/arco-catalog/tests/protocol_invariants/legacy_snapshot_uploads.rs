@@ -2,6 +2,7 @@
 #![allow(clippy::default_trait_access)]
 
 use std::ops::Range;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use arco_catalog::parquet_util::write_commits;
@@ -28,6 +29,15 @@ struct DelayedBackend {
     inner: MemoryBackend,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    completed_snapshot_puts: AtomicUsize,
+    faults: Mutex<SnapshotFaults>,
+}
+
+#[derive(Default)]
+struct SnapshotFaults {
+    fail_put: &'static [&'static str],
+    slow_put: Option<&'static str>,
+    fail_get: Option<&'static str>,
 }
 
 struct InFlight<'a>(&'a AtomicUsize);
@@ -52,6 +62,12 @@ impl DelayedBackend {
 impl StorageBackend for DelayedBackend {
     async fn get(&self, path: &str) -> Result<Bytes> {
         let _request = self.delay().await;
+        let fail = self.faults.lock().expect("snapshot faults").fail_get;
+        if fail.is_some_and(|file| path.ends_with(file)) {
+            return Err(arco_core::Error::storage(
+                "injected verification GET failure",
+            ));
+        }
         self.inner.get(path).await
     }
 
@@ -66,8 +82,37 @@ impl StorageBackend for DelayedBackend {
         data: Bytes,
         condition: WritePrecondition,
     ) -> Result<WriteResult> {
+        if is_catalog_publication(path) {
+            assert_eq!(
+                self.in_flight.load(Relaxed),
+                0,
+                "catalog publication started with a storage request outstanding: {path}"
+            );
+        }
         let _request = self.delay().await;
-        self.inner.put(path, data, condition).await
+        if !is_catalog_snapshot_file(path) {
+            return self.inner.put(path, data, condition).await;
+        }
+
+        let (fail, slow) = {
+            let faults = self.faults.lock().expect("snapshot faults");
+            (
+                faults.fail_put.iter().any(|file| path.ends_with(file)),
+                faults.slow_put.is_some_and(|file| path.ends_with(file)),
+            )
+        };
+        if slow {
+            sleep(LATENCY).await;
+        }
+        let result = if fail {
+            Err(arco_core::Error::storage(format!(
+                "injected PUT failure: {path}"
+            )))
+        } else {
+            self.inner.put(path, data, condition).await
+        };
+        self.completed_snapshot_puts.fetch_add(1, Relaxed);
+        result
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
@@ -112,13 +157,21 @@ fn request_counts(ops: &[SpyOp]) -> BTreeMap<&'static str, usize> {
     counts
 }
 
+fn is_catalog_publication(path: &str) -> bool {
+    path.contains("/manifests/catalog/") || path.ends_with("/manifests/catalog.pointer.json")
+}
+
+fn is_catalog_snapshot_file(path: &str) -> bool {
+    path.contains("/snapshots/catalog/") && path.ends_with(".parquet")
+}
+
 fn snapshot_puts(ops: &[SpyOp]) -> Vec<(usize, &str)> {
     ops.iter()
         .enumerate()
         .filter_map(|(index, op)| match op {
             SpyOp::Put {
                 path, precondition, ..
-            } if path.contains("/snapshots/catalog/") && path.ends_with(".parquet") => {
+            } if is_catalog_snapshot_file(path) => {
                 assert!(matches!(precondition, WritePrecondition::DoesNotExist));
                 Some((index, path.as_str()))
             }
@@ -171,8 +224,8 @@ async fn legacy_snapshot_upload_latency() {
     let peak = delayed.max_in_flight.load(Relaxed);
     eprintln!("legacy snapshot helper: {counts:?}, max_in_flight={peak}, elapsed={elapsed:?}");
     assert_eq!(counts, BTreeMap::from([("create", 5)]));
-    assert_eq!(peak, 1);
-    assert_eq!(elapsed, LATENCY * 5);
+    assert_eq!(peak, 5);
+    assert_eq!(elapsed, LATENCY);
 
     assert_eq!(snapshot.version, 7);
     assert_eq!(snapshot.path, dir.as_ref());
@@ -240,8 +293,8 @@ async fn legacy_table_create_snapshot_upload_latency() {
         counts,
         BTreeMap::from([("get", 33), ("head", 4), ("create", 8), ("cas", 3)])
     );
-    assert_eq!(peak, 1);
-    assert_eq!(elapsed, LATENCY * 48);
+    assert_eq!(peak, 5);
+    assert_eq!(elapsed, LATENCY * 44);
 
     let (pointer, manifest, _) = current_catalog_pointer(&storage).await;
     let snapshot = manifest.snapshot.expect("published snapshot");
@@ -258,4 +311,147 @@ async fn legacy_table_create_snapshot_upload_latency() {
         .expect("read selected snapshot")
         .expect("table is visible");
     assert_eq!(visible.id, table.id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_legacy_table_create_drains_uploads_and_keeps_selected_snapshot() {
+    let delayed = Arc::new(DelayedBackend::default());
+    let spy = Arc::new(SpyBackend::new(delayed.clone()));
+    let storage = scoped_storage(spy.clone());
+    let writer = legacy_fixture(storage.clone()).await;
+    let retained = writer
+        .register_table_in_schema(
+            "default",
+            "analytics",
+            table_request("retained"),
+            WriteOptions::default(),
+        )
+        .await
+        .expect("publish a table before injecting faults");
+    let (before, _, version) = current_catalog_pointer(&storage).await;
+
+    for (failures, expected_error) in [
+        (&["tables.parquet"][..], "tables.parquet"),
+        (
+            &["catalogs.parquet", "tables.parquet", "columns.parquet"][..],
+            "catalogs.parquet",
+        ),
+    ] {
+        *delayed.faults.lock().expect("snapshot faults") = SnapshotFaults {
+            fail_put: failures,
+            slow_put: Some("catalogs.parquet"),
+            ..SnapshotFaults::default()
+        };
+        delayed.completed_snapshot_puts.store(0, Relaxed);
+        spy.clear_ops();
+        let error = writer
+            .register_table_in_schema(
+                "default",
+                "analytics",
+                table_request("refused"),
+                WriteOptions::default(),
+            )
+            .await
+            .expect_err("failed snapshot uploads must refuse publication");
+        assert!(error.to_string().contains(expected_error), "{error}");
+        assert_eq!(
+            delayed.completed_snapshot_puts.load(Relaxed),
+            SNAPSHOT_FILES.len()
+        );
+        assert_eq!(delayed.in_flight.load(Relaxed), 0);
+        let ops = spy.ops();
+        assert_eq!(snapshot_puts(&ops).len(), SNAPSHOT_FILES.len());
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op, SpyOp::Put { path, .. } if is_catalog_publication(path)))
+        );
+
+        let (after, _, after_version) = current_catalog_pointer(&storage).await;
+        assert_eq!(after.manifest_path, before.manifest_path);
+        assert_eq!(after_version, version);
+        let reader = CatalogReader::new(storage.clone());
+        let old_table = reader
+            .get_table_in_schema("default", "analytics", "retained")
+            .await
+            .expect("read selected snapshot after failed write")
+            .expect("previous table remains visible");
+        assert_eq!(old_table.id, retained.id);
+        assert!(
+            reader
+                .get_table_in_schema("default", "analytics", "refused")
+                .await
+                .expect("read selected snapshot after failed write")
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_snapshot_retry_reconciles_only_verifiable_identical_files() {
+    let delayed = Arc::new(DelayedBackend::default());
+    let spy = Arc::new(SpyBackend::new(delayed.clone()));
+    let storage = scoped_storage(spy.clone());
+    let dir = StateKey::snapshot_dir(CatalogDomain::Catalog, 7);
+    let state = Default::default();
+
+    delayed.faults.lock().expect("snapshot faults").fail_put = &["namespaces.parquet"];
+    let error = write_catalog_snapshot_in_dir(&storage, 7, dir.as_ref(), &state, None)
+        .await
+        .expect_err("one upload failed");
+    assert!(error.to_string().contains("namespaces.parquet"), "{error}");
+    delayed.faults.lock().expect("snapshot faults").fail_put = &[];
+
+    spy.clear_ops();
+    let snapshot = write_catalog_snapshot_in_dir(&storage, 7, dir.as_ref(), &state, None)
+        .await
+        .expect("retry accepts the four identical files and uploads the missing file");
+    assert_eq!(snapshot.file_paths(), SNAPSHOT_FILES);
+    assert_eq!(
+        request_counts(&spy.ops()),
+        BTreeMap::from([("create", 5), ("get", 4)])
+    );
+
+    delayed.faults.lock().expect("snapshot faults").fail_get = Some("commits.parquet");
+    let error = write_catalog_snapshot_in_dir(&storage, 7, dir.as_ref(), &state, None)
+        .await
+        .expect_err("an existing file could not be verified");
+    assert!(
+        matches!(
+            &error,
+            arco_catalog::CatalogError::PreconditionFailed { message }
+                if message.contains("commits.parquet") && message.contains("could not be verified")
+        ),
+        "{error}"
+    );
+    delayed.faults.lock().expect("snapshot faults").fail_get = None;
+
+    let dir = StateKey::snapshot_dir(CatalogDomain::Catalog, 8);
+    let key = StateKey::snapshot_file_in_dir(dir.as_ref(), "tables.parquet");
+    let different = Bytes::from_static(b"existing different bytes");
+    assert!(matches!(
+        storage
+            .put_raw(
+                key.as_ref(),
+                different.clone(),
+                WritePrecondition::DoesNotExist
+            )
+            .await
+            .expect("seed different bytes"),
+        WriteResult::Success { .. }
+    ));
+    let error = write_catalog_snapshot_in_dir(&storage, 8, dir.as_ref(), &state, None)
+        .await
+        .expect_err("an existing file differs");
+    assert!(
+        matches!(
+            &error,
+            arco_catalog::CatalogError::PreconditionFailed { message }
+                if message.contains("tables.parquet") && message.contains("different content")
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        storage.get_raw(key.as_ref()).await.expect("existing file"),
+        different
+    );
 }

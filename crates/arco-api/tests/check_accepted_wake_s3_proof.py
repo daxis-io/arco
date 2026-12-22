@@ -78,11 +78,27 @@ class SessionTests(unittest.TestCase):
         runner, observer = proof.sessions(document, NOW, REHEARSAL)
         hosted_runner, hosted_observer = proof.sessions(pair(), NOW)
         self.assertEqual({**hosted_runner, "AWS_ACCESS_KEY_ID": "R" * 20,
-                          "AWS_ENDPOINT": REHEARSAL, "AWS_ALLOW_HTTP": "true"}, runner)
+                          "AWS_ENDPOINT": REHEARSAL, "AWS_ENDPOINT_URL": REHEARSAL,
+                          "AWS_ALLOW_HTTP": "true"}, runner)
         self.assertEqual({**hosted_observer, "AWS_ACCESS_KEY_ID": "B" * 20,
                           "AWS_ENDPOINT_URL": REHEARSAL}, observer)
         with self.assertRaises(ValueError):
             proof.sessions({**document, "runner": sts("runner", 60, "R" * 20)}, NOW, REHEARSAL)
+
+    def test_every_rehearsal_cli_call_uses_the_loopback_endpoint(self):
+        document = pair(runner=sts("runner", key="R" * 20), observer=sts("observer", key="B" * 20))
+        runner, observer = proof.sessions(document, NOW, REHEARSAL)
+        calls = []
+
+        def refuse(command, **options):
+            calls.append(options["env"].get("AWS_ENDPOINT_URL"))
+            code = "404" if "head-object" in command else "AccessDenied"
+            return subprocess.CompletedProcess(command, 254, "", f"An error occurred ({code})")
+
+        with (patch.object(proof.Inventory, "verify_provisioned"), patch("builtins.print"),
+              patch.object(proof.subprocess, "run", side_effect=refuse)):
+            proof.preflight("aws", runner, observer, PREFIX, Path("."), REHEARSAL)
+        self.assertEqual(calls, [REHEARSAL] * 6)
 
     def test_policies_stay_under_the_prefix_and_the_observer_cannot_write(self):
         policies = proof.session_policies(PREFIX)

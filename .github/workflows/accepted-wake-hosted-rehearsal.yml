@@ -3,8 +3,9 @@ name: Accepted Wake Hosted Rehearsal
 # Builds the Linux arco-api and arco_flow_compactor from the merge that added
 # accepted wake delivery, then runs the hosted S3 proof path with those exact
 # executables against loopback MinIO. The bundle artifact is the input for an
-# operator's hosted run. No cloud credential is used here, and nothing here
-# contacts AWS.
+# operator's hosted run. No cloud credential is used here. The rehearsal job
+# also resolves the S3 and STS hosts to loopback, so a call that misses the
+# MinIO endpoint fails instead of reaching AWS.
 
 on:
   pull_request:
@@ -137,6 +138,13 @@ jobs:
           docker compose exec -T minio-init mc mb --with-versioning "emulator/$bucket"
           printf 'RUN=%s\nBUCKET=%s\nPREFIX=%s\n' "$run" "$bucket" \
             "$(jq -er .prefix "$RUNNER_TEMP/policies.json")" >> "$GITHUB_ENV"
+      - name: Block the AWS endpoints
+        run: |
+          for host in "$BUCKET.s3.us-east-2.amazonaws.com" s3.us-east-2.amazonaws.com \
+            "$BUCKET.s3.amazonaws.com" s3.amazonaws.com sts.us-east-2.amazonaws.com sts.amazonaws.com; do
+            echo "127.0.0.1 $host" | sudo tee -a /etc/hosts > /dev/null
+            test "$(getent ahosts "$host" | cut -d ' ' -f 1 | sort -u)" = 127.0.0.1
+          done
       - name: Provision the scope as the operator
         run: |
           env -i PATH="$PATH" AWS_ENDPOINT="$ENDPOINT" AWS_ALLOW_HTTP=true AWS_REGION=us-east-2 \

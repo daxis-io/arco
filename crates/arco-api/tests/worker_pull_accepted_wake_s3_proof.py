@@ -95,8 +95,10 @@ def sessions(document, now, rehearsal=None):
     # The observer only reads, so the CLI may retry it.
     observer["AWS_MAX_ATTEMPTS"] = "3"
     if rehearsal:
+        # Arco reads AWS_ENDPOINT. The CLI reads only AWS_ENDPOINT_URL and otherwise calls AWS.
         runner.update(AWS_ENDPOINT=rehearsal, AWS_ALLOW_HTTP="true")
-        observer["AWS_ENDPOINT_URL"] = rehearsal
+        for env in (runner, observer):
+            env["AWS_ENDPOINT_URL"] = rehearsal
     return runner, observer
 
 

@@ -777,7 +777,13 @@ impl CheckedCatalogBackend {
             return Err(refusal());
         }
         if self.owner.layout.is_some() {
-            let (claim, _) = read(&self.owner.catalog, IDENTITY_CLAIM).await?;
+            // The claim and legacy markers are independent reads of the same root.
+            // Check both before using or publishing the indexed HEAD.
+            let (claim, layout) = tokio::join!(
+                read(&self.owner.catalog, IDENTITY_CLAIM),
+                self.owner.verify_indexed_layout(),
+            );
+            let (claim, _) = claim?;
             if claim
                 != (Record {
                     ready: false,
@@ -791,7 +797,7 @@ impl CheckedCatalogBackend {
             } else {
                 None
             };
-            self.owner.verify_indexed_layout().await?;
+            layout?;
             let inline_head_cas =
                 relative == INDEXED_HEAD && self.matches_inline_head(precondition);
             if inline_head_cas {

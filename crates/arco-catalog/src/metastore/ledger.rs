@@ -32,6 +32,7 @@ use std::time::Duration;
 use arco_core::AuthorityRoot;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 
 use arco_core::Error;
@@ -58,6 +59,9 @@ const METASTORE_LEDGER_LATEST_WATERMARK: &str = "ledger/metastore-latest/waterma
 const METASTORE_LEDGER_PENDING_WATERMARK: &str = "ledger/metastore-latest/pending.json";
 
 const WATERMARK_PENDING: &str = "metastore latest watermark update is pending";
+
+// Overlap event GET latency while bounding outstanding reads per replay.
+const EVENT_READ_CONCURRENCY: usize = 16;
 
 /// How long a slot that the pending watermark covers may lack its event
 /// before settlement presumes the append abandoned.
@@ -409,17 +413,22 @@ impl MetastoreLedger {
         paths.sort();
 
         let mut events = Vec::with_capacity(paths.len());
-        for path in paths {
-            let bytes = self
-                .storage
-                .get_raw(&path)
-                .await
-                .map_err(CatalogError::from)?;
-            let event = serde_json::from_slice::<MetastoreEvent>(&bytes).map_err(|err| {
-                CatalogError::Serialization {
-                    message: format!("failed to deserialize metastore event '{path}': {err}"),
-                }
-            })?;
+        let mut reads = stream::iter(paths)
+            .map(|path| async move {
+                let bytes = self
+                    .storage
+                    .get_raw(&path)
+                    .await
+                    .map_err(CatalogError::from)?;
+                serde_json::from_slice::<MetastoreEvent>(&bytes).map_err(|err| {
+                    CatalogError::Serialization {
+                        message: format!("failed to deserialize metastore event '{path}': {err}"),
+                    }
+                })
+            })
+            // Yield events and errors in the order of the sorted paths.
+            .buffered(EVENT_READ_CONCURRENCY);
+        while let Some(event) = reads.try_next().await? {
             events.push(event);
         }
         Ok(events)

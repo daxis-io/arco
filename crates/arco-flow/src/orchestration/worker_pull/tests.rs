@@ -18,6 +18,7 @@ pub(super) mod pending_admission;
 mod retry_recovery;
 mod selected_terminal;
 mod settled_history;
+mod wake_delivery;
 
 #[test]
 fn worker_pull_credentials_are_redacted_in_diagnostics() {
@@ -509,6 +510,7 @@ enum Fault {
     PausePreparedSnapshot,
     ArmPausePublication,
     PausePublication,
+    ArmPublicationReadBack,
     ArmPausePublicationAck,
     PausePublicationAck,
     PauseLostClaimReply,
@@ -608,6 +610,11 @@ impl StorageBackend for FaultBackend {
                 operation: "get_bounded_with_meta",
             });
         }
+        if Self::pointer(path) && self.move_fault(Fault::Read, Fault::None) {
+            return Err(arco_core::Error::storage(
+                "fixture: selected pointer read failed",
+            ));
+        }
         let (body, mut meta) = self.inner.get_bounded_with_meta(path, max_bytes).await?;
         if self.blank_pointer_token {
             meta.version.clear();
@@ -680,6 +687,7 @@ impl StorageBackend for FaultBackend {
     ) -> arco_core::Result<WriteResult> {
         if path.contains("/state/orchestration/manifests/") {
             self.move_fault(Fault::ArmPausePublication, Fault::PausePublication);
+            self.move_fault(Fault::ArmPublicationReadBack, Fault::ReadBack);
             self.move_fault(Fault::ArmPausePublicationAck, Fault::PausePublicationAck);
             if self.move_fault(Fault::PausePreparedSnapshot, Fault::None) {
                 self.arrived.notify_one();
@@ -709,6 +717,7 @@ impl StorageBackend for FaultBackend {
         let armed = self.armed.load(Ordering::SeqCst);
         let fault = if Self::pointer(path)
             && armed != Fault::ArmPausePublication as u8
+            && armed != Fault::ArmPublicationReadBack as u8
             && armed != Fault::ArmPausePublicationAck as u8
             && armed != Fault::PausePreparedSnapshot as u8
         {

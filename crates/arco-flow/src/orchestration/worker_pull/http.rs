@@ -1,4 +1,7 @@
-use super::{AdvanceReply, ClaimReply, PullError, PullResult, WorkerPull, hmac};
+use super::{
+    AcceptedWake, AdvanceReply, ClaimReply, PullError, PullResult, WakeActivation, WakeDelivery,
+    WorkerPull, hmac,
+};
 use arco_worker_contract::{
     HeartbeatRequest, HeartbeatResponse, TaskCompletedRequest, TaskCompletedResponse,
     TaskStartedRequest, TaskStartedResponse,
@@ -8,7 +11,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use hmac::Mac;
 use serde::Deserialize;
@@ -22,18 +25,28 @@ struct ClaimRequest {
 impl WorkerPull {
     /// Serves the pull, worker callback, and manual control routes.
     pub fn router(&self) -> Router {
-        Self::execution_routes()
+        self.execution_routes()
             .route("/run", post(advance))
             .with_state(self.clone())
     }
 
     /// Serves execution routes for a host that handles owner recovery before advancing.
     pub fn execution_router(&self) -> Router {
-        Self::execution_routes().with_state(self.clone())
+        self.execution_routes().with_state(self.clone())
     }
 
-    fn execution_routes() -> Router<Self> {
-        Router::new()
+    fn execution_routes(&self) -> Router<Self> {
+        let routes = Router::new();
+        // Only the wake draft serves its delivery routes.
+        let routes = if self.durable_wake_draft {
+            routes
+                .route("/wakes", get(pending_wakes))
+                .route("/wakes/activate", post(activate_wake_delivery))
+                .route("/wakes/deliver", post(deliver_wake))
+        } else {
+            routes
+        };
+        routes
             .route("/api/v1/tasks/claim", post(claim))
             .route("/api/v1/tasks/:task_id/started", post(started))
             .route("/api/v1/tasks/:task_id/heartbeat", post(heartbeat))
@@ -106,6 +119,31 @@ async fn advance(
 ) -> PullResult<Json<AdvanceReply>> {
     host.authorize_control(bearer(&headers)?)?;
     host.advance().await.map(Json)
+}
+
+async fn pending_wakes(
+    State(host): State<WorkerPull>,
+    headers: HeaderMap,
+) -> PullResult<Json<Vec<AcceptedWake>>> {
+    host.authorize_control(bearer(&headers)?)?;
+    host.pending_wakes().await.map(Json)
+}
+
+async fn activate_wake_delivery(
+    State(host): State<WorkerPull>,
+    headers: HeaderMap,
+) -> PullResult<Json<WakeActivation>> {
+    host.authorize_control(bearer(&headers)?)?;
+    host.activate_wake_delivery().await.map(Json)
+}
+
+async fn deliver_wake(
+    State(host): State<WorkerPull>,
+    headers: HeaderMap,
+    Json(delivery): Json<AcceptedWake>,
+) -> PullResult<Json<WakeDelivery>> {
+    host.authorize_control(bearer(&headers)?)?;
+    host.deliver_wake(&delivery).await.map(Json)
 }
 
 async fn claim(

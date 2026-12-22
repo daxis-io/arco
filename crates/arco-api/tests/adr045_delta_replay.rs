@@ -17,6 +17,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -1374,23 +1375,26 @@ impl Fixture {
 
     /// Runs `request` up to its first write to a path containing `text`, then
     /// `change`, then the rest of `request`.
-    async fn interleave<T>(
-        &self,
+    fn interleave<'a, T: 'a>(
+        &'a self,
         text: &'static str,
-        request: impl Future<Output = T>,
-        change: impl Future<Output = ()>,
-    ) -> T {
-        *self.faults.hold_write.lock().expect("hold") = Some(text);
-        let changed = async {
-            self.faults.write_reached.notified().await;
-            change.await;
-            self.faults.write_release.notify_one();
-        };
-        let both = async { tokio::join!(request, changed) };
-        tokio::time::timeout(Duration::from_secs(30), both)
-            .await
-            .expect("the held write is reached")
-            .0
+        request: impl Future<Output = T> + 'a,
+        change: impl Future<Output = ()> + 'a,
+    ) -> Pin<Box<dyn Future<Output = T> + 'a>> {
+        let (request, change) = (Box::pin(request), Box::pin(change));
+        Box::pin(async move {
+            *self.faults.hold_write.lock().expect("hold") = Some(text);
+            let changed = async {
+                self.faults.write_reached.notified().await;
+                change.await;
+                self.faults.write_release.notify_one();
+            };
+            let both = async { tokio::join!(request, changed) };
+            tokio::time::timeout(Duration::from_secs(30), both)
+                .await
+                .expect("the held write is reached")
+                .0
+        })
     }
 
     async fn delta_logs(&self) -> Vec<String> {

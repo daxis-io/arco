@@ -29,13 +29,21 @@ Call operator-authenticated `POST /run` on the pull router for one control invoc
 
 ### Accepted wake delivery (draft)
 
-A pilot file with `durableWakeDraft: true` records one pending wake for each keyed acceptance. `GET /wakes` on the pull router lists the pending wakes in the selected revision. `POST /wakes/deliver` takes one listed wake unchanged. Both routes need the operator credential, and neither is served without the draft.
+A pilot file with `durableWakeDraft: true` records one pending wake for each keyed acceptance. `GET /wakes` on the pull router lists the pending wakes in the selected revision. `POST /wakes/deliver` takes one listed wake unchanged. These routes need the operator credential, and none is served without the draft.
+
+Delivery is off by default. To turn it on for a new or existing draft workspace:
+
+1. Upgrade every process that reads or writes the workspace to a build that supports `worker_pull.wake_acknowledgement.v1`. Flow cannot detect an older process, so confirm this yourself.
+2. Set `durableWakeDeliveryReady: true` in the pilot file and restart the API. The setting is not part of the configuration identity, so existing pending wakes stay valid. An earlier build refuses to start with a pilot file that contains it.
+3. Send `POST /wakes/activate`. It publishes that fold capability alone, with no dispatch or acknowledgement, and returns the capability and the selected revision. Repeating it writes nothing.
+
+Without readiness, or before activation, `POST /wakes/deliver` returns `409` and writes nothing. Pending wakes stay listed, and `POST /run` still dispatches their runs.
 
 Flow checks the tenant, workspace, run, plan, delivery ID, generation and acceptance revision against the selected wake. Any difference returns `409` and publishes nothing. An unknown run returns `404`. A match selects the run's first dispatches and the acknowledgement in one revision. Repeating the same delivery returns the recorded result and dispatches nothing. If an earlier `POST /run` already dispatched the run, the delivery records an empty `dispatched` list.
 
-Run `deliver_accepted_wakes.py` from the example directory on the operator's own schedule, with the control credential in `ARCO_PULL_BEARER`. It discovers pending wakes, delivers each one and repeats the same delivery after a `503` or a lost reply. It keeps no state, so start it again after a crash. A wake covers first attempts only. Retry deadlines and lease expiry still need the recurring `POST /run`.
+Run `deliver_accepted_wakes.py` from the example directory on the operator's own schedule, with the control credential in `ARCO_PULL_BEARER`. It discovers pending wakes, delivers each one and repeats the same delivery after a `503` or a lost reply. It never activates delivery. It keeps no state, so start it again after a crash. A wake covers first attempts only. Retry deadlines and lease expiry still need the recurring `POST /run`.
 
-The first acknowledgement is a one-way step for the whole workspace. An earlier build with the wake draft reads pending wakes, but it cannot decode a manifest that holds an acknowledged one. Every operation there that loads Flow state then fails, for all runs. The pull routes return `503` with `worker-pull authority needs retry`, and retrying does not help. The earlier build changes no selected state, and a build with this support reads the workspace again. Upgrade every process that reads or writes the workspace before the first delivery. Until then, use `POST /run`, which leaves wakes pending. Builds from before the wake draft already refuse to publish to a workspace after its first draft acceptance. Turning `durableWakeDraft` off is not a rollback, because the workspace refuses a changed configuration.
+Activation is a one-way step for the whole workspace. From that revision on, a build from #548 or later without the capability refuses to load Flow state there, for every run, and retrying does not help. It changes no selected state, and a build with the capability reads the workspace again. Activating while older processes still serve the workspace stops them at once; the gate moves that failure ahead of the first acknowledgement but does not make a mixed rollout safe. Clearing `durableWakeDeliveryReady` stops further deliveries and does not restore compatibility.
 
 ### Packaged worker
 

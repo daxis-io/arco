@@ -1,5 +1,6 @@
 use super::{
-    AcceptedWake, AdvanceReply, ClaimReply, PullError, PullResult, WakeDelivery, WorkerPull, hmac,
+    AcceptedWake, AdvanceReply, ClaimReply, PullError, PullResult, WakeActivation, WakeDelivery,
+    WorkerPull, hmac,
 };
 use arco_worker_contract::{
     HeartbeatRequest, HeartbeatResponse, TaskCompletedRequest, TaskCompletedResponse,
@@ -40,6 +41,7 @@ impl WorkerPull {
         let routes = if self.durable_wake_draft {
             routes
                 .route("/wakes", get(pending_wakes))
+                .route("/wakes/activate", post(activate_wake_delivery))
                 .route("/wakes/deliver", post(deliver_wake))
         } else {
             routes
@@ -125,6 +127,14 @@ async fn pending_wakes(
 ) -> PullResult<Json<Vec<AcceptedWake>>> {
     host.authorize_control(bearer(&headers)?)?;
     host.pending_wakes().await.map(Json)
+}
+
+async fn activate_wake_delivery(
+    State(host): State<WorkerPull>,
+    headers: HeaderMap,
+) -> PullResult<Json<WakeActivation>> {
+    host.authorize_control(bearer(&headers)?)?;
+    host.activate_wake_delivery().await.map(Json)
 }
 
 async fn deliver_wake(

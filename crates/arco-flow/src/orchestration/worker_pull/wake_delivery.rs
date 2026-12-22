@@ -1,15 +1,22 @@
 //! Identity-fenced delivery of an accepted immediate wake.
 //!
 //! One selected revision carries the run's first dispatches and the acknowledgement, so
-//! no durable state holds one without the other.
+//! no durable state holds one without the other. The manifest must already carry the
+//! acknowledgement capability, which a separate activation publishes.
 
 use super::{
     AcceptedIdentity, Decision, FoldState, ImmediateWake, PullError, PullResult, PullState,
     WakeAcknowledgement, WorkerPull,
 };
-use crate::orchestration::events::OrchestrationEventData;
+use crate::orchestration::{
+    compactor::{OrchestrationManifest, manifest_supports},
+    events::OrchestrationEventData,
+    fold_capabilities::WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1 as CAPABILITY,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+const INACTIVE: &str = "wake acknowledgement capability is not active";
 
 /// One accepted immediate wake, named by its scope, acceptance and generation.
 ///
@@ -47,6 +54,34 @@ pub struct WakeDelivery {
     pub acknowledged_at: DateTime<Utc>,
 }
 
+/// The selected manifest that lets a ready host acknowledge wakes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeActivation {
+    /// Fold capability that the manifest carries.
+    pub capability: String,
+    /// Revision read back from the visible orchestration pointer.
+    pub observed_revision: String,
+}
+
+impl PullState {
+    /// Refuses an acknowledgement, stored or proposed, on a manifest without its capability.
+    pub(super) fn require_acknowledgement_capability(
+        &self,
+        manifest: &OrchestrationManifest,
+    ) -> PullResult<()> {
+        let acknowledged = self
+            .accepted_runs
+            .values()
+            .filter_map(|identity| identity.wake.as_ref())
+            .any(|wake| wake.acknowledgement.is_some());
+        if acknowledged && !manifest_supports(manifest, CAPABILITY) {
+            return Err(PullError::Conflict(INACTIVE));
+        }
+        Ok(())
+    }
+}
+
 impl ImmediateWake {
     /// A wake is pending until it carries an acknowledgement of its own generation and
     /// acceptance.
@@ -60,6 +95,48 @@ impl ImmediateWake {
 }
 
 impl WorkerPull {
+    /// Marks this host ready to activate and perform wake delivery. Off by default.
+    ///
+    /// Set it only after every reader and writer of the workspace supports wake
+    /// acknowledgements. Flow cannot detect an older process. The setting is not part of the
+    /// configuration identity, so an existing draft workspace can opt in.
+    #[must_use]
+    pub fn with_wake_delivery_ready(mut self) -> Self {
+        self.compactor = self.compactor.with_wake_acknowledgement_ready();
+        self
+    }
+
+    /// Publishes the acknowledgement capability alone, without a dispatch or an
+    /// acknowledgement. Earlier builds refuse the workspace from this revision on. A repeated
+    /// activation writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict on a host without the wake draft or readiness, and a retryable error
+    /// when the selected manifest is uncertain.
+    pub async fn activate_wake_delivery(&self) -> PullResult<WakeActivation> {
+        self.require_wake_delivery_ready()?;
+        let deadline = Self::invocation_deadline();
+        let mut manifest =
+            Self::before(deadline, self.compactor.load_current_manifest_only()).await??;
+        if !manifest_supports(&manifest, CAPABILITY) {
+            manifest = Box::pin(self.transact(deadline, true, None, |_, _, _, _| {
+                Ok(Decision::changed((), Vec::new(), None).with_capability(CAPABILITY))
+            }))
+            .await?
+            .manifest;
+        }
+        if !manifest_supports(&manifest, CAPABILITY) {
+            return Err(PullError::Retryable(
+                "wake acknowledgement capability did not become visible",
+            ));
+        }
+        Ok(WakeActivation {
+            capability: CAPABILITY.into(),
+            observed_revision: manifest.revision_ulid,
+        })
+    }
+
     /// Lists the pending immediate wakes in the selected revision.
     ///
     /// This applies the same validation as a transaction. It takes no lock or pointer
@@ -79,6 +156,7 @@ impl WorkerPull {
                     return Ok::<_, PullError>(Vec::new());
                 };
                 self.validate_authority(&fold, state)?;
+                state.require_acknowledgement_capability(&manifest)?;
                 state
                     .validate_wakes(&self.storage, &manifest, self.config.claim_key.expose())
                     .await?;
@@ -99,18 +177,25 @@ impl WorkerPull {
     /// # Errors
     ///
     /// Rejects a delivery whose scope, run, plan, generation or acceptance differs from the
-    /// selected wake. Returns a retryable error when the selected result is uncertain. The
+    /// selected wake. Refuses a host that is not ready and a manifest without the
+    /// acknowledgement capability, before any write. Returns a retryable error when the selected result is uncertain. The
     /// caller retries with the same delivery.
     pub async fn deliver_wake(&self, delivery: &AcceptedWake) -> PullResult<WakeDelivery> {
-        self.require_wake_draft()?;
-        let ((expected, fresh), selected, fold) = Box::pin(self.transact(
-            Self::invocation_deadline(),
-            true,
-            None,
-            |fold, state, now, _| self.prepare_wake_delivery(fold, state, now, delivery),
-        ))
-        .await?
-        .into_projection()?;
+        self.require_wake_delivery_ready()?;
+        let deadline = Self::invocation_deadline();
+        // A manifest never loses a capability, so this read is enough to refuse early. The
+        // transaction checks again under the fence before it publishes.
+        let manifest =
+            Self::before(deadline, self.compactor.load_current_manifest_only()).await??;
+        if !manifest_supports(&manifest, CAPABILITY) {
+            return Err(PullError::Conflict(INACTIVE));
+        }
+        let ((expected, fresh), selected, fold) =
+            Box::pin(self.transact(deadline, true, None, |fold, state, now, _| {
+                self.prepare_wake_delivery(fold, state, now, delivery)
+            }))
+            .await?
+            .into_projection()?;
         // Reply only from the selected manifest that the transaction read back.
         let recorded = selected
             .worker_pull
@@ -207,6 +292,17 @@ impl WorkerPull {
             Ok(())
         } else {
             Err(PullError::Conflict("durable wake draft is not enabled"))
+        }
+    }
+
+    fn require_wake_delivery_ready(&self) -> PullResult<()> {
+        self.require_wake_draft()?;
+        if self.compactor.wake_acknowledgement_ready() {
+            Ok(())
+        } else {
+            Err(PullError::Conflict(
+                "wake delivery is not ready on this host",
+            ))
         }
     }
 

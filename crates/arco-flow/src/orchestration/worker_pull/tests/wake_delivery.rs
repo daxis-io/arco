@@ -2,6 +2,7 @@
 
 use super::pointer_takeover::{current, lock};
 use super::*;
+use crate::orchestration::fold_capabilities::WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1 as CAPABILITY;
 
 fn backend() -> Arc<FaultBackend> {
     Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())).with_bound_pointer_reads())
@@ -11,6 +12,10 @@ fn open(backend: &Arc<FaultBackend>) -> WorkerPull {
     WorkerPull::new(backend.scope(), config())
         .unwrap()
         .with_durable_wake_draft()
+}
+
+fn ready(backend: &Arc<FaultBackend>) -> WorkerPull {
+    open(backend).with_wake_delivery_ready()
 }
 
 async fn logical(host: &WorkerPull) -> Vec<u8> {
@@ -68,7 +73,8 @@ fn stale_deliveries(a: &AcceptedWake, b: &AcceptedWake) -> [AcceptedWake; 7] {
 #[tokio::test]
 async fn wake_delivery_is_fenced_to_one_acceptance_and_replays_its_record() {
     let backend = backend();
-    let host = open(&backend);
+    let host = ready(&backend);
+    host.activate_wake_delivery().await.unwrap();
     assert!(host.pending_wakes().await.unwrap().is_empty());
     // More roots than one advance dispatches, so the delivery must cover the whole run.
     host.accept_plan(&plan("a", MAX_ADVANCE_ITEMS + 1))
@@ -123,7 +129,7 @@ async fn wake_delivery_is_fenced_to_one_acceptance_and_replays_its_record() {
 
     let after = logical(&host).await;
     drop(host);
-    let host = open(&backend);
+    let host = ready(&backend);
     assert_eq!(host.deliver_wake(a).await.unwrap(), delivered);
     assert_eq!(logical(&host).await, after);
 
@@ -145,8 +151,9 @@ async fn wake_delivery_recovers_from_each_cut_around_its_publication() {
         (Fault::ArmPausePublicationAck, true),
     ] {
         let backend = backend();
-        let host = open(&backend);
+        let host = ready(&backend);
         host.accept_plan(&plan("run", 1)).await.unwrap();
+        host.activate_wake_delivery().await.unwrap();
         let [wake] = <[_; 1]>::try_from(host.pending_wakes().await.unwrap()).unwrap();
         let before = logical(&host).await;
 
@@ -160,7 +167,7 @@ async fn wake_delivery_recovers_from_each_cut_around_its_publication() {
         }
         drop(host);
         assert_eq!(backend.armed.load(Ordering::SeqCst), Fault::None as u8);
-        let host = open(&backend);
+        let host = ready(&backend);
         lock(&host.storage).force_break().await.unwrap();
 
         let cut = logical(&host).await;
@@ -192,8 +199,9 @@ async fn wake_delivery_recovers_from_each_cut_around_its_publication() {
 
 #[tokio::test]
 async fn wake_acknowledgement_must_match_its_entry_and_pending_bytes_are_unchanged() {
-    let host = open(&backend());
+    let host = ready(&backend());
     host.accept_plan(&plan("run", 1)).await.unwrap();
+    host.activate_wake_delivery().await.unwrap();
     let (state, _) = selected(&host).await;
     let pending = state.accepted_runs["run"].wake.clone().unwrap();
     assert!(pending.acknowledgement_matches());
@@ -253,8 +261,14 @@ async fn wake_routes_need_the_draft_and_the_control_credential() {
         StatusCode::NOT_FOUND
     );
 
-    let host = open(&backend());
+    let host = ready(&backend());
     host.accept_plan(&plan("run", 1)).await.unwrap();
+    let activate = "/wakes/activate";
+    let (status, _) = post(&host.router(), activate, &session, &Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = post(&host.router(), activate, &control, &Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["capability"], CAPABILITY);
     for router in [host.router(), host.execution_router()] {
         assert_eq!(
             get(router, session.clone()).await.status(),
@@ -282,7 +296,8 @@ async fn wake_routes_need_the_draft_and_the_control_credential() {
     assert_eq!((status, replay), (StatusCode::OK, first));
 }
 
-/// The wake entry as builds from #762 through `66836074` declare it. Do not update this copy.
+/// The wake entry and capability list of builds from #762 through `66836074`. Do not update
+/// these copies.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)] // Only the decoding result matters.
@@ -297,28 +312,133 @@ struct WakeBeforeDelivery {
     pending: bool,
 }
 
+const CAPABILITIES_BEFORE_DELIVERY: [&str; 4] = [
+    "dependency_release.verified_output.v1",
+    "lease_expiry.v1",
+    "partition_status.materialization_order.v1",
+    "worker_pull.immediate_wake.v1",
+];
+
 #[tokio::test]
-async fn earlier_draft_builds_read_a_pending_wake_and_refuse_an_acknowledged_one() {
-    let host = open(&backend());
+async fn earlier_draft_builds_are_refused_at_activation_before_any_acknowledgement() {
+    let backend = backend();
+    let host = open(&backend);
     host.accept_plan(&plan("run", 1)).await.unwrap();
-    let stored = |state: &PullState| {
-        serde_json::to_value(state.accepted_runs["run"].wake.as_ref().unwrap()).unwrap()
+    let unsupported = |manifest: &OrchestrationManifest| -> Vec<String> {
+        manifest
+            .fold_capabilities
+            .iter()
+            .filter(|name| !CAPABILITIES_BEFORE_DELIVERY.contains(&name.as_str()))
+            .cloned()
+            .collect()
     };
-    let pending = stored(&selected(&host).await.0);
+    let decode = |manifest: &OrchestrationManifest| {
+        let state = manifest.worker_pull.as_ref().unwrap();
+        let wake = serde_json::to_value(state.accepted_runs["run"].wake.as_ref().unwrap());
+        serde_json::from_value::<WakeBeforeDelivery>(wake.unwrap())
+    };
+    let (pending, _) = host.compactor.load_state().await.unwrap();
+    assert!(unsupported(&pending).is_empty());
+    assert!(decode(&pending).unwrap().pending);
+
+    // Activation is the boundary: the entry still decodes, and only the capability refuses.
+    let host = ready(&backend);
+    host.activate_wake_delivery().await.unwrap();
+    let (active, _) = host.compactor.load_state().await.unwrap();
+    assert!(decode(&active).unwrap().pending);
+    assert_eq!(unsupported(&active), [CAPABILITY]);
+    // The validation that such a build runs, with a name that this build lacks.
+    let mut unknown = active.clone();
+    unknown.fold_capabilities.remove(CAPABILITY);
+    unknown
+        .fold_capabilities
+        .insert("worker_pull.unknown.v1".into());
+    let refusal = unknown.validate_delete_channel().unwrap_err();
     assert!(
-        serde_json::from_value::<WakeBeforeDelivery>(pending)
-            .unwrap()
-            .pending
+        refusal.contains("unsupported fold capability 'worker_pull.unknown.v1'"),
+        "{refusal}"
     );
 
     let [wake] = <[_; 1]>::try_from(host.pending_wakes().await.unwrap()).unwrap();
     host.deliver_wake(&wake).await.unwrap();
-    let acknowledged = stored(&selected(&host).await.0);
-    let error = serde_json::from_value::<WakeBeforeDelivery>(acknowledged).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("unknown field `acknowledgement`"),
-        "{error}"
-    );
+    let (mut acknowledged, _) = host.compactor.load_state().await.unwrap();
+    let error = decode(&acknowledged).unwrap_err().to_string();
+    assert!(error.contains("unknown field `acknowledgement`"), "{error}");
+
+    // An acknowledgement without its capability is invalid evidence for this build too.
+    let state = acknowledged.worker_pull.clone().unwrap();
+    state
+        .require_acknowledgement_capability(&acknowledged)
+        .unwrap();
+    acknowledged.fold_capabilities.remove(CAPABILITY);
+    assert!(matches!(
+        state.require_acknowledgement_capability(&acknowledged),
+        Err(PullError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn pending_wake_becomes_deliverable_only_after_readiness_and_activation() {
+    let backend = backend();
+    let gated = open(&backend);
+    gated.accept_plan(&plan("run", 1)).await.unwrap();
+    let pending = gated.pending_wakes().await.unwrap();
+    let wake = &pending[0];
+    let accepted = current(&gated.storage).await.1;
+    assert!(matches!(
+        gated.deliver_wake(wake).await,
+        Err(PullError::Conflict(
+            "wake delivery is not ready on this host"
+        ))
+    ));
+    assert!(matches!(
+        gated.activate_wake_delivery().await,
+        Err(PullError::Conflict(
+            "wake delivery is not ready on this host"
+        ))
+    ));
+    let host = ready(&backend);
+    assert!(matches!(
+        host.deliver_wake(wake).await,
+        Err(PullError::Conflict(
+            "wake acknowledgement capability is not active"
+        ))
+    ));
+    assert_eq!(host.pending_wakes().await.unwrap(), pending);
+    // Not even a pointer claim was written.
+    assert_eq!(current(&host.storage).await.1, accepted);
+
+    // The compactor also refuses to enable the capability without readiness.
+    let before = logical(&gated).await;
+    let forced = Box::pin(gated.transact(
+        WorkerPull::invocation_deadline(),
+        true,
+        None,
+        |_, _, _, _| Ok(Decision::changed((), Vec::new(), None).with_capability(CAPABILITY)),
+    ))
+    .await
+    .err()
+    .unwrap();
+    assert!(format!("{forced:?}").contains("is not ready on this compactor"));
+    assert_eq!(logical(&gated).await, before);
+
+    let active = host.activate_wake_delivery().await.unwrap();
+    assert_eq!(active.capability, CAPABILITY);
+    let (state, fold) = selected(&host).await;
+    assert!(state.events.is_empty() && attempts(&fold, "run").is_empty());
+    assert_eq!(host.pending_wakes().await.unwrap(), pending);
+    let activated = current(&host.storage).await.1;
+    assert_eq!(host.activate_wake_delivery().await.unwrap(), active);
+    assert_eq!(current(&host.storage).await.1, activated);
+
+    // Activation does not make a host ready. A gated host keeps its other behavior.
+    assert!(gated.deliver_wake(wake).await.is_err());
+    gated.accept_plan(&plan("later", 1)).await.unwrap();
+    assert_eq!(gated.pending_wakes().await.unwrap().len(), 2);
+
+    let delivered = host.deliver_wake(wake).await.unwrap();
+    assert_eq!(delivered.dispatched.len(), 1);
+    let (_, fold) = selected(&host).await;
+    assert_eq!(attempts(&fold, "run"), [1]);
+    assert!(attempts(&fold, "later").is_empty());
 }

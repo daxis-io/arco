@@ -25,7 +25,7 @@ pub use native_delta::{
 
 pub use snapshot_read::{ManagedSnapshotRead, SnapshotReadRequest};
 
-pub use wake_delivery::{AcceptedWake, WakeDelivery};
+pub use wake_delivery::{AcceptedWake, WakeActivation, WakeDelivery};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -763,6 +763,8 @@ pub(crate) struct PullUpdate<'a> {
     // Keys the acceptance-revision binding that the publication stamps.
     pub(crate) binding_key: Redacted<[u8; 32]>,
     pub(crate) selected_terminal_replay: bool,
+    // Fold capability that this publication enables with its facts.
+    pub(crate) capability: Option<&'static str>,
 }
 
 impl PullUpdate<'_> {
@@ -803,6 +805,7 @@ struct Decision<T> {
     changed: bool,
     valid_before: Option<DateTime<Utc>>,
     readback: Readback,
+    capability: Option<&'static str>,
     #[cfg(test)]
     fixture_terminal_cut: Option<terminal_replay::TerminalRef>,
 }
@@ -815,6 +818,7 @@ impl<T> Decision<T> {
             changed: false,
             valid_before: None,
             readback: Readback::Projection,
+            capability: None,
             #[cfg(test)]
             fixture_terminal_cut: None,
         }
@@ -831,6 +835,7 @@ impl<T> Decision<T> {
             changed: true,
             valid_before,
             readback: Readback::Projection,
+            capability: None,
             #[cfg(test)]
             fixture_terminal_cut: None,
         }
@@ -843,6 +848,7 @@ impl<T> Decision<T> {
             changed: self.changed,
             valid_before: self.valid_before,
             readback: self.readback,
+            capability: self.capability,
             #[cfg(test)]
             fixture_terminal_cut: self.fixture_terminal_cut,
         }
@@ -850,6 +856,11 @@ impl<T> Decision<T> {
 
     fn with_callback_receipt(mut self, request: String) -> Self {
         self.readback = Readback::CallbackReceipt(request);
+        self
+    }
+
+    fn with_capability(mut self, capability: &'static str) -> Self {
+        self.capability = Some(capability);
         self
     }
 
@@ -1786,6 +1797,7 @@ impl WorkerPull {
             .await?;
         let now = (self.clock)();
         let mut decision = decide(&fold, &mut authority, now, fence)?;
+        authority.require_acknowledgement_capability(&manifest)?;
         #[cfg(test)]
         self.check_fixture_update(&manifest, &fold, &mut authority, &mut decision)
             .await?;
@@ -1817,6 +1829,7 @@ impl WorkerPull {
             pointer_claim: claim,
             binding_key: self.config.claim_key.clone(),
             selected_terminal_replay: self.selected_terminal_replay,
+            capability: decision.capability,
         };
         let (published, compacted_projection) = self
             .compactor

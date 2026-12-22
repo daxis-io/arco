@@ -31,6 +31,8 @@ WAKE_KEY = "keyed-accepted-wake"
 WAKE_CAPABILITY = "worker_pull.immediate_wake.v1"
 WAKES = pilot.PULL + "/wakes"
 DELIVER = WAKES + "/deliver"
+ACTIVATE = WAKES + "/activate"
+ACKNOWLEDGEMENT_CAPABILITY = "worker_pull.wake_acknowledgement.v1"
 DRIVER = (Path(__file__).resolve().parents[2]
           / "arco-flow/examples/operator_owned_worker_pull/deliver_accepted_wakes.py")
 
@@ -382,11 +384,25 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
                     frozenEvents=[{key: event["data"][key] for key in ("type", "run_id", "plan_id")}
                                   for event in frozen_events], provisioner=expiry_producer,
                     stagedKeys=staged, inventoryEntries=len(barrier), store=store, **details)
+            if deliver_wake:
+                expected_wake = {
+                    "tenant": pilot.TENANT, "workspace": pilot.WORKSPACE, "runId": run_id,
+                    "planId": plan_id, "deliveryId": wake["delivery_id"], "generation": 1,
+                    "acceptanceRevision": accepted["revision_ulid"],
+                }
+                # The draft alone lists the wake but may neither activate nor deliver.
+                assert call(initial_pid, WAKES, host["controlToken"]) == [expected_wake]
+                for path, body in ((ACTIVATE, {}), (DELIVER, expected_wake)):
+                    refused = call(initial_pid, path, host["controlToken"], body, 409)
+                    assert refused == {"error": "wake delivery is not ready on this host"}
 
         assert not Path(f"/proc/{initial_pid}").exists(), "accepted API was not reaped"
         assert versions(include_lock=True) == barrier, "shutdown changed the accepted authority"
         receipt("accepted-api-reaped", pid=initial_pid, at=pilot.utc(), requests=len(trace))
 
+        if deliver_wake:
+            # The operator opts the existing draft workspace in for the replacement process.
+            config.write_text(json.dumps({**pilot.read(config), "durableWakeDeliveryReady": True}))
         with api_process(root, binary, digest, origin, env, "accepted-replacement") as replacement_pid:
             assert replacement_pid != initial_pid
             assert versions(include_lock=True) == barrier, "replacement startup changed the fixture"
@@ -423,17 +439,33 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
                     assert process.returncode == 0, output + errors
                     return process.pid, [json.loads(line) for line in output.splitlines()]
 
+                refused = call(replacement_pid, DELIVER, host["controlToken"], expected_wake, 409)
+                assert refused == {"error": "wake acknowledgement capability is not active"}
+                assert versions(include_lock=True) == barrier, "a refused delivery changed durable state"
+                activation = call(replacement_pid, ACTIVATE, host["controlToken"], {})
+                activated = versions(include_lock=True)
+                active_logical, active_claim, active_chosen, active, details = selected(
+                    "activated", activated)
+                assert active_claim["lease_sequence"] == claim["lease_sequence"] + 1
+                published = assert_transaction("activation", barrier, activated, logical, active_claim, True)
+                assert published == [workspace + active_chosen["manifest_path"]], published
+                assert activation == {"capability": ACKNOWLEDGEMENT_CAPABILITY,
+                                      "observedRevision": active["revision_ulid"]}
+                assert set(active["fold_capabilities"]) == {
+                    *accepted["fold_capabilities"], ACKNOWLEDGEMENT_CAPABILITY}
+                assert ACKNOWLEDGEMENT_CAPABILITY not in accepted["fold_capabilities"]
+                assert active["worker_pull"]["accepted_runs"] == {run_id: identity}
+                assert active["worker_pull"]["events"] == []
+                receipt("wake-delivery-activated", apiPid=replacement_pid, activation=activation,
+                        gatedDeliveryRefused=True, inactiveDeliveryRefused=True,
+                        acceptedIdentityUnchanged=True, publishedKeys=published, **details)
+
                 # Captured after the API's complete 200 and before the driver can retry.
                 cuts = []
                 with drop_first_delivery_reply(
                         origin, lambda: cuts.append(versions(include_lock=True))) as (relay, exchanges):
                     driver_pid, log = drive(relay)
                 assert driver_pid not in (initial_pid, replacement_pid)
-                expected_wake = {
-                    "tenant": pilot.TENANT, "workspace": pilot.WORKSPACE, "runId": run_id,
-                    "planId": plan_id, "deliveryId": wake["delivery_id"], "generation": 1,
-                    "acceptanceRevision": accepted["revision_ulid"],
-                }
                 assert [(entry["method"], entry["path"], entry["httpStatus"], entry["dropped"])
                         for entry in exchanges] == [
                     ("GET", WAKES, 200, False), ("POST", DELIVER, 200, True),
@@ -454,11 +486,15 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
                 [delivered] = cuts
                 next_logical, next_claim, next_chosen, successor, details = selected(
                     "delivered", delivered)
-                assert next_claim["lease_sequence"] == next_chosen["epoch"] == claim["lease_sequence"] + 1
-                published = assert_transaction("delivery", barrier, delivered, logical, next_claim, True)
+                assert (next_claim["lease_sequence"] == next_chosen["epoch"]
+                        == active_claim["lease_sequence"] + 1)
+                published = assert_transaction(
+                    "delivery", activated, delivered, active_logical, next_claim, True)
                 assert workspace + next_chosen["manifest_path"] in published
-                assert successor["previous_manifest_path"] == chosen["manifest_path"]
-                assert next_chosen["parent_pointer_hash"] == "sha256:" + sha256(logical).hexdigest()
+                assert successor["previous_manifest_path"] == active_chosen["manifest_path"]
+                assert next_chosen["parent_pointer_hash"] == (
+                    "sha256:" + sha256(active_logical).hexdigest())
+                assert successor["fold_capabilities"] == active["fold_capabilities"]
                 updated = successor["worker_pull"]
                 # The one successor revision holds the only dispatch and the acknowledgement.
                 [event] = updated["events"]
@@ -520,7 +556,10 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
                 assert [(entry["pid"], entry["method"], entry["path"], entry["httpStatus"])
                         for entry in trace] == [
                     (initial_pid, "POST", pilot.BASE + "/manifests", 201),
-                    (initial_pid, "POST", RUNS, 201), (replacement_pid, "GET", run_path, 200),
+                    (initial_pid, "POST", RUNS, 201), (initial_pid, "GET", WAKES, 200),
+                    (initial_pid, "POST", ACTIVATE, 409), (initial_pid, "POST", DELIVER, 409),
+                    (replacement_pid, "GET", run_path, 200), (replacement_pid, "POST", DELIVER, 409),
+                    (replacement_pid, "POST", ACTIVATE, 200),
                     *[(replacement_pid, "POST", DELIVER, 409)] * len(stale),
                     (replacement_pid, "POST", DELIVER, 401), (replacement_pid, "GET", run_path, 200),
                 ]

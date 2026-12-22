@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use arco_core::LockInfo;
-use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::worker_pull::{PullError, WorkerPull};
 use tokio::process::Command;
 
@@ -281,7 +280,7 @@ async fn actor(dir: &Path, phase: &str) -> Value {
     receipt
 }
 
-async fn seed(dir: &Path) {
+fn seed(dir: &Path) {
     let mut config: Value =
         serde_json::from_slice(&std::fs::read(pilot_config_file().path()).unwrap()).unwrap();
     config["durableWakeDraft"] = json!(true);
@@ -290,9 +289,8 @@ async fn seed(dir: &Path) {
     // the binding MAC and the selection proof.
     config["host"]["claimKey"] = json!(vec![11_u8; 32]);
     std::fs::write(dir.join("pilot-rekeyed.json"), config.to_string()).unwrap();
-    let storage = scoped(DiskStore::open(dir, None));
-    Box::pin(MicroCompactor::provision_workspace(&storage))
-        .await
+    // The API-owned provisioning helper, as the in-memory fixture uses.
+    crate::orchestration_compaction::provision_test_workspace(&scoped(DiskStore::open(dir, None)))
         .unwrap();
 }
 
@@ -588,7 +586,7 @@ async fn assert_fail_closed(dir: &Path, captured: &Captured) -> [u32; 2] {
 async fn durable_wake_pending_obligation_survives_process_restart() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    seed(dir).await;
+    seed(dir);
     let (killed, cut) = interrupted_acceptance(dir).await;
     report(
         "accept-killed",

@@ -489,7 +489,7 @@ async fn one_schema_commit_can_exceed_empty_head_byte_limit() {
     let fixture = Fixture::new().await;
     let id = "00000000-0000-7000-8000-000000000000";
     let name = format!("{}000000", "x".repeat(249));
-    let command = self.frozen(id, &name, None);
+    let command = fixture.frozen(id, &name, None);
     let mut rows: FixtureRows = schema_fixture_rows(0)
         .unwrap()
         .into_iter()

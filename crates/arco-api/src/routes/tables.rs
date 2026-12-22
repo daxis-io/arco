@@ -484,14 +484,7 @@ pub(crate) async fn update_table(
         "Updating table"
     );
 
-    let access = catalog_authz::table_access(
-        &catalog_authority::resolve_read(&state, &ctx).await?,
-        catalog_authz::NATIVE_CATALOG,
-        &namespace,
-        &name,
-    )
-    .await?;
-    catalog_authz::require(&state, &ctx, &access, "update_table_denied").await?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
@@ -508,9 +501,20 @@ pub(crate) async fn update_table(
         ..Default::default()
     };
 
+    let expect = catalog_authz::authorize_table_mutation(
+        &state,
+        &ctx,
+        &reader,
+        reader.keyed_native_update_replay(&namespace, &name, patch.clone(), options.clone()),
+        &namespace,
+        &name,
+        "update_table_denied",
+    )
+    .await?;
+
     let authority = catalog_authority::resolve(&state, &ctx).await?;
     let table = authority
-        .update_native_table(&namespace, &name, patch, options)
+        .update_native_table_expecting(&namespace, &name, patch, expect, options)
         .await
         .map_err(ApiError::from)?;
 
@@ -577,14 +581,7 @@ pub(crate) async fn drop_table(
         "Dropping table"
     );
 
-    let access = catalog_authz::table_access(
-        &catalog_authority::resolve_read(&state, &ctx).await?,
-        catalog_authz::NATIVE_CATALOG,
-        &namespace,
-        &name,
-    )
-    .await?;
-    catalog_authz::require(&state, &ctx, &access, "drop_table_denied").await?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
@@ -596,9 +593,20 @@ pub(crate) async fn drop_table(
         options
     };
 
+    let expect = catalog_authz::authorize_table_mutation(
+        &state,
+        &ctx,
+        &reader,
+        reader.keyed_native_drop_replay(&namespace, &name, options.clone()),
+        &namespace,
+        &name,
+        "drop_table_denied",
+    )
+    .await?;
+
     catalog_authority::resolve(&state, &ctx)
         .await?
-        .drop_native_table(&namespace, &name, options)
+        .drop_native_table_expecting(&namespace, &name, expect, options)
         .await
         .map_err(ApiError::from)?;
 

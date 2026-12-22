@@ -1,7 +1,7 @@
 //! Enrollment request budget and fail-closed checks against a snapshot-capable backend.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,7 +16,10 @@ use arco_core::storage::{
 use arco_core::{Error, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Barrier, Mutex, Semaphore};
+
+#[path = "support/restore_advance.rs"]
+mod restore_advance;
 
 const ROOT: &str = "tenant=acme/workspace=production/manifests/root.manifest.json";
 const OUTPUT: &str = "tenant=acme/workspace=production/ledger/catalog/probe.json";
@@ -29,6 +32,13 @@ struct ReadGate {
     release: Semaphore,
     started: AtomicUsize,
     waiting: AtomicUsize,
+}
+
+enum WriteFault {
+    Drop,
+    Conflict,
+    Delay,
+    ApplyThenReadUnavailable,
 }
 
 struct WaitingRead<'a>(&'a AtomicUsize);
@@ -59,6 +69,9 @@ struct ObservedBackend {
     unsupported: AtomicBool,
     calls: StdMutex<BTreeMap<(String, String), usize>>,
     lost_response_path: StdMutex<Option<String>>,
+    restore_writes: StdMutex<VecDeque<WriteFault>>,
+    restore_gate: StdMutex<Option<Arc<Barrier>>>,
+    delayed_restore: StdMutex<Option<(Bytes, WritePrecondition)>>,
 }
 
 impl ObservedBackend {
@@ -156,6 +169,37 @@ impl StorageBackend for ObservedBackend {
     ) -> Result<WriteResult> {
         self.record("put", path);
         self.writes.fetch_add(1, Ordering::SeqCst);
+        if path == REGISTRY
+            && let WritePrecondition::MatchesVersion(version) = &condition
+        {
+            let gate = self.restore_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+            let fault = self.restore_writes.lock().unwrap().pop_front();
+            match fault {
+                Some(WriteFault::Drop) => {
+                    return Err(Error::storage("timed out before apply"));
+                }
+                Some(WriteFault::Conflict) => {
+                    return Ok(WriteResult::PreconditionFailed {
+                        current_version: version.clone(),
+                    });
+                }
+                Some(WriteFault::Delay) => {
+                    *self.delayed_restore.lock().unwrap() = Some((bytes, condition));
+                    return Err(Error::storage("timed out with write still in flight"));
+                }
+                Some(WriteFault::ApplyThenReadUnavailable) => {
+                    let result = self.inner.lock().await.put(path, bytes, condition).await?;
+                    if matches!(result, WriteResult::Success { .. }) {
+                        self.unavailable.store(true, Ordering::SeqCst);
+                    }
+                    return Ok(result);
+                }
+                None => {}
+            }
+        }
         let result = self.inner.lock().await.put(path, bytes, condition).await?;
         let lose = {
             let mut selected = self.lost_response_path.lock().unwrap();
@@ -718,6 +762,7 @@ async fn metastore_pending_retry_and_workspace_record_compatibility() {
 #[cfg(feature = "experimental-indexed-capture")]
 mod indexed {
     use super::*;
+    use arco_catalog::state_store::indexed_capture::IndexedCaptureStore;
     use arco_catalog::storage_allocation::{ALLOCATION_RECORD, IDENTITY_CLAIM};
     use arco_core::{CatalogPaths, ControlPlaneScope, ScopedStorage};
     use arco_indexed_state::{Authority, HEAD};
@@ -758,6 +803,68 @@ mod indexed {
             };
             ScopedStorage::new_metastore_scoped(backend, &self.scope).unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn allocated_metastore_protects_an_archived_revision_across_reopen() {
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let storage = ScopedStorage::new_metastore_scoped(
+            fixture.owner().open().await.unwrap(),
+            &fixture.scope,
+        )
+        .unwrap();
+        let authority = Authority::new_framed(storage.clone());
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put("schema", b"before".to_vec()).await.unwrap();
+        let (before, _) = txn.publish().await.unwrap();
+        authority.pack().await.unwrap();
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put("schema", b"after".to_vec()).await.unwrap();
+        txn.put("new", b"later".to_vec()).await.unwrap();
+        let (after, _) = txn.publish().await.unwrap();
+        authority.checkpoint().await.unwrap();
+
+        let store = IndexedCaptureStore::new(storage, authority).unwrap();
+        let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+        let capture = store
+            .capture_at("earlier", &before, deadline)
+            .await
+            .unwrap();
+        assert_eq!(capture.token(), &before);
+        assert!(store.capture_at("earlier", &after, deadline).await.is_err());
+        assert!(store.capture("earlier", deadline).await.is_err());
+        let saved = store
+            .capture_at("earlier", &before, deadline)
+            .await
+            .unwrap();
+        assert_eq!(saved.encoded(), capture.encoded());
+        let pin = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        store.protect("earlier", pin).await.unwrap();
+        let (dependencies, _) = store.dependency_paths("earlier").await.unwrap();
+        let checkpoint = dependencies
+            .iter()
+            .find(|p| p.contains("/checkpoints/"))
+            .unwrap();
+        assert!(dependencies.iter().any(|p| p.contains("/packs/")));
+        drop(store);
+
+        let reopened = ScopedStorage::new_metastore_scoped(
+            fixture.owner().open().await.unwrap(),
+            &fixture.scope,
+        )
+        .unwrap();
+        let store =
+            IndexedCaptureStore::new(reopened.clone(), Authority::new_framed(reopened)).unwrap();
+        assert_eq!(
+            store
+                .get_many_protected(pin, &["schema", "new"])
+                .await
+                .unwrap(),
+            vec![Some(b"before".to_vec()), None]
+        );
+        fixture.storage(false).delete(checkpoint).await.unwrap();
+        assert!(store.get_many_protected(pin, &["schema"]).await.is_err());
     }
 
     #[tokio::test]

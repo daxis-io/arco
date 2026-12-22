@@ -1399,6 +1399,27 @@ async fn selected_manifest_key(fixture: &Fixture) -> String {
     format!("{scope}/{}", pointer["manifest_path"].as_str().unwrap())
 }
 
+/// Returns every stored manifest snapshot whose entry for `run_id` carries a stamped wake.
+async fn stamped_candidates(fixture: &Fixture, run_id: &str) -> Vec<Value> {
+    let scope = format!("{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}");
+    let backend = &fixture.backend.inner;
+    let mut stamped = Vec::new();
+    for object in backend
+        .list(&format!("{scope}/state/orchestration/manifests/"))
+        .await
+        .unwrap()
+    {
+        let snapshot: Value =
+            serde_json::from_slice(&backend.get(&object.path).await.unwrap()).unwrap();
+        if snapshot["worker_pull"]["accepted_runs"][run_id]["wake"]["acceptance_revision"]
+            .is_string()
+        {
+            stamped.push(snapshot);
+        }
+    }
+    stamped
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_newer_claim() {
@@ -1454,6 +1475,12 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     assert_eq!(logical_pointer(&staged_bytes), pending);
     assert!(!has_selected_manifest(fixture.storage()).await.unwrap());
     assert!(!fixture.backend.pointer_reply_dropped.load(Ordering::SeqCst));
+    // The failed selection write left its candidate snapshot behind, stamped with its own
+    // revision and a valid binding, though the pointer never selected it.
+    let abandoned = stamped_candidates(&fixture, &reservation.run_id).await;
+    let [abandoned] = abandoned.as_slice() else {
+        panic!("expected exactly one abandoned stamped candidate, got {abandoned:?}");
+    };
 
     // Publication selects the proposal, and the reply is lost with the existing retryable failure.
     fixture.backend.fault.store(2, Ordering::SeqCst);
@@ -1496,6 +1523,30 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     assert_eq!(wake["acceptance_revision"], selected["revision_ulid"]);
     // The stamp is bound to the entry by a MAC, so a stamp the publication did not mint fails.
     assert!(wake["binding_mac"].is_string());
+    // The abandoned candidate accepted the same entry under another revision, with its own
+    // valid binding and its own candidate proof.
+    let abandoned_entry = &abandoned["worker_pull"]["accepted_runs"][run_id.as_str()];
+    let abandoned_wake = abandoned_entry["wake"].clone();
+    assert_ne!(abandoned["manifest_id"], selected["manifest_id"]);
+    assert_ne!(abandoned["revision_ulid"], selected["revision_ulid"]);
+    assert_eq!(
+        abandoned_wake["acceptance_revision"],
+        abandoned["revision_ulid"]
+    );
+    assert_ne!(abandoned_wake["binding_mac"], wake["binding_mac"]);
+    let mut unstamped = abandoned_entry.clone();
+    let mut selected_unstamped = identity.clone();
+    for entry in [&mut unstamped, &mut selected_unstamped] {
+        let wake = entry["wake"].as_object_mut().unwrap();
+        wake.remove("acceptance_revision");
+        wake.remove("binding_mac");
+    }
+    assert_eq!(unstamped, selected_unstamped);
+    let abandoned_proof = abandoned["worker_pull"]["wake_selections"][run_id.as_str()].clone();
+    let selected_proof = &selected["worker_pull"]["wake_selections"][run_id.as_str()];
+    assert!(abandoned_proof.is_string());
+    assert!(selected_proof.is_string());
+    assert_ne!(abandoned_proof, *selected_proof);
     assert_eq!(
         selected["worker_pull"]["accepted_runs"]
             .as_object()
@@ -1566,6 +1617,11 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
         selected["revision_ulid"]
     );
     assert_eq!(successor_entry["wake"], wake);
+    // The successor read the selecting candidate through the pointer, so it replaces the
+    // candidate proof with a selected proof for the same stamp.
+    let successor_proof = &successor["worker_pull"]["wake_selections"][run_id.as_str()];
+    assert!(successor_proof.is_string());
+    assert_ne!(*successor_proof, *selected_proof);
 
     let (status, reply) = call(
         &restarted,
@@ -1607,7 +1663,7 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     let manifest_key = selected_manifest_key(&fixture).await;
     let original_manifest = fixture.backend.inner.get(&manifest_key).await.unwrap();
     // (label, corruption, expected status, expected message, undecodable at the reader)
-    let cases: [Corruption; 12] = [
+    let cases: [Corruption; 13] = [
         (
             "both wake fields removed",
             |manifest: &mut Value, run: &str| {
@@ -1645,6 +1701,28 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
             "unselected wake capability",
             |manifest: &mut Value, _: &str| {
                 manifest["fold_capabilities"] = json!(["lease_expiry.v1"]);
+                // Without the proof map, so the entry's own wake fields meet the capability
+                // guard rather than the map guard.
+                manifest["worker_pull"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("wake_selections");
+            },
+            StatusCode::CONFLICT,
+            "selected worker-pull wake capability is absent",
+            false,
+        ),
+        (
+            "selection proofs without the wake capability",
+            |manifest: &mut Value, run: &str| {
+                // The entry has no wake fields, so only the proof map meets the capability guard.
+                manifest["fold_capabilities"] = json!(["lease_expiry.v1"]);
+                let entry = manifest["worker_pull"]["accepted_runs"][run]
+                    .as_object_mut()
+                    .unwrap();
+                entry.remove("wake_marked");
+                entry.remove("wake");
+                assert!(manifest["worker_pull"]["wake_selections"][run].is_string());
             },
             StatusCode::CONFLICT,
             "selected worker-pull wake capability is absent",
@@ -1766,6 +1844,61 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
         .await;
         assert_eq!(status, expected_status, "{label}: {body}");
         assert_eq!(body["message"], expected_message, "{label}");
+        assert_eq!(
+            logical_pointer(&fixture.storage().get_raw(pointer_path).await.unwrap()),
+            successor_pointer,
+            "{label} moved the pointer"
+        );
+        fixture
+            .backend
+            .inner
+            .put(
+                &manifest_key,
+                original_manifest.clone(),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // The abandoned candidate's binding has a valid MAC for a revision that never crossed the
+    // pointer CAS. Spliced into the selected manifest, alone or with that candidate's own
+    // proof, it fails closed and the pointer stays put.
+    for (label, with_proof) in [
+        ("abandoned candidate binding", false),
+        ("abandoned candidate binding and proof", true),
+    ] {
+        let mut mutated: Value = serde_json::from_slice(&original_manifest).unwrap();
+        let spliced = &mut mutated["worker_pull"]["accepted_runs"][run_id.as_str()]["wake"];
+        spliced["acceptance_revision"] = abandoned_wake["acceptance_revision"].clone();
+        spliced["binding_mac"] = abandoned_wake["binding_mac"].clone();
+        if with_proof {
+            mutated["worker_pull"]["wake_selections"][run_id.as_str()] = abandoned_proof.clone();
+        }
+        fixture
+            .backend
+            .inner
+            .put(
+                &manifest_key,
+                Bytes::from(serde_json::to_vec(&mutated).unwrap()),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let (status, body) = call(
+            &restarted,
+            Method::POST,
+            RUNS,
+            &user,
+            Some(key),
+            submission.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label}: {body}");
+        assert_eq!(
+            body["message"], "selected worker-pull wake revision was never selected",
+            "{label}"
+        );
         assert_eq!(
             logical_pointer(&fixture.storage().get_raw(pointer_path).await.unwrap()),
             successor_pointer,

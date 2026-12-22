@@ -14,7 +14,7 @@ use super::*;
 
 // A real adapter over an in-memory object store, with analytical I/O counting
 // and hooks on either side of the adapter's conditional GET.
-struct RangeProbe {
+pub struct RangeProbe {
     inner: ObjectStoreBackend,
     reads: AtomicUsize,
     replace_before_get: AtomicBool,
@@ -24,6 +24,14 @@ struct RangeProbe {
 }
 
 impl RangeProbe {
+    pub(super) fn read_count(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn reset_reads(&self) {
+        self.reads.store(0, Ordering::Relaxed);
+    }
+
     fn count_read(&self, path: &str) {
         if path.contains("/tables/")
             && (path.contains("/_delta_log/") || path.ends_with(".parquet"))
@@ -295,7 +303,7 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
     assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
 }
 
-fn range_probe() -> Arc<RangeProbe> {
+pub fn range_probe() -> Arc<RangeProbe> {
     let store = Arc::new(InMemory::new());
     Arc::new(RangeProbe {
         inner: ObjectStoreBackend::new_with_ordered_listing_and_conditional_write_store(
@@ -597,7 +605,7 @@ async fn governed_delta_preview_accepts_exactly_one_mib_with_exclusive_end() {
     assert_eq!(probe.reads.load(Ordering::Relaxed), 1);
 }
 
-fn preview_config(tables: &[&str], preview: &[&str]) -> Config {
+pub fn preview_config(tables: &[&str], preview: &[&str]) -> Config {
     let mut config = production_rs256_config(STORAGE_ROOT);
     config.governed_catalog_read = Some(
         serde_json::from_value(json!({
@@ -611,7 +619,7 @@ fn preview_config(tables: &[&str], preview: &[&str]) -> Config {
     config
 }
 
-fn preview_router(backend: Arc<RangeProbe>, config: Config) -> Router {
+pub fn preview_router(backend: Arc<RangeProbe>, config: Config) -> Router {
     ServerBuilder::new()
         .config(config)
         .storage_backend(backend)

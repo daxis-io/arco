@@ -47,6 +47,7 @@ use arco_core::{
 };
 
 use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
+use crate::catalog_authority::TableExpectation;
 use crate::error::{CatalogError, Result};
 use crate::event_writer::EventWriter;
 use crate::idempotency::{
@@ -1702,19 +1703,48 @@ impl CatalogWriter {
                 });
             }
         };
+        self.deliver_witnessed_table_securable(TableSecurableRecord {
+            table_id,
+            catalog_event_id: event_id,
+            catalog_snapshot_version: revision,
+            retired,
+        })
+        .await
+    }
+
+    /// Delivers a sticky tombstone for a selected drop even when registration
+    /// has not been delivered. The caller verifies the selected drop witness.
+    pub(crate) async fn recover_witnessed_table_drop(
+        &self,
+        table_id: String,
+        event_id: EventId,
+        revision: u64,
+    ) -> Result<()> {
+        self.deliver_witnessed_table_securable(TableSecurableRecord {
+            table_id,
+            catalog_event_id: event_id,
+            catalog_snapshot_version: revision,
+            retired: true,
+        })
+        .await
+    }
+
+    async fn deliver_witnessed_table_securable(&self, record: TableSecurableRecord) -> Result<()> {
         let ledger = MetastoreLedger::new(self.storage.clone())?;
         let (state, sequence) = ledger.governance_mutation_view().await?;
         if state
             .catalog_objects
-            .get(&table_id)
+            .get(&record.table_id)
             .is_some_and(|object| object.object_type.eq_ignore_ascii_case("TABLE"))
         {
             return Err(CatalogError::PreconditionFailed {
                 message: "existing table securable requires migration".into(),
             });
         }
-        if let Some(current) = state.table_securables.get(&table_id)
-            && (current.retired || !retired)
+        if state
+            .table_securables
+            .get(&record.table_id)
+            .is_some_and(|current| current.retired || !record.retired)
         {
             return Ok(());
         }
@@ -1722,14 +1752,9 @@ impl CatalogWriter {
         ledger
             .append_owned(&MetastoreEvent::new_scoped(
                 &self.scope,
-                format!("catalog-table-{event_id}"),
+                format!("catalog-table-{}", record.catalog_event_id),
                 sequence,
-                MetastoreMutation::TableSecurableChanged(TableSecurableRecord {
-                    table_id,
-                    catalog_event_id: event_id,
-                    catalog_snapshot_version: revision,
-                    retired,
-                }),
+                MetastoreMutation::TableSecurableChanged(record),
             ))
             .await
     }
@@ -6334,16 +6359,35 @@ impl CatalogWriter {
     /// - Table doesn't exist
     /// - `opts.if_match` doesn't match current version
     /// - Lock acquisition or storage operations fail
-    #[allow(
-        clippy::manual_let_else,
-        clippy::single_match_else,
-        clippy::too_many_lines
-    )]
     pub async fn update_table(
         &self,
         namespace: &str,
         name: &str,
         patch: TablePatch,
+        opts: WriteOptions,
+    ) -> Result<Table> {
+        self.update_table_expecting(namespace, name, patch, &TableExpectation::Unchecked, opts)
+            .await
+    }
+
+    /// Updates a table only if `name` still resolves as `expect` admits. The
+    /// check runs under the Tier-1 lock, before any default-catalog write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same errors as [`Self::update_table`].
+    #[allow(
+        clippy::manual_let_else,
+        clippy::single_match_else,
+        clippy::too_many_lines
+    )]
+    pub async fn update_table_expecting(
+        &self,
+        namespace: &str,
+        name: &str,
+        patch: TablePatch,
+        expect: &TableExpectation,
         opts: WriteOptions,
     ) -> Result<Table> {
         opts.reject_legacy_decision()?;
@@ -6396,11 +6440,16 @@ impl CatalogWriter {
         };
         let namespace_id = ns.id.clone();
 
-        if !state
+        let observed = state
             .tables
             .iter()
-            .any(|table| table.namespace_id == namespace_id && table.name == name)
-        {
+            .find(|table| table.namespace_id == namespace_id && table.name == name)
+            .map(|table| table.id.clone());
+        if let Err(error) = expect.admit(observed.as_deref()) {
+            guard.release().await?;
+            return Err(error);
+        }
+        if observed.is_none() {
             guard.release().await?;
             return Err(CatalogError::NotFound {
                 entity: "table".into(),
@@ -6880,8 +6929,26 @@ impl CatalogWriter {
     /// Returns an error if:
     /// - Table doesn't exist
     /// - Lock acquisition or storage operations fail
-    #[allow(clippy::manual_let_else, clippy::single_match_else)]
     pub async fn drop_table(&self, namespace: &str, name: &str, opts: WriteOptions) -> Result<()> {
+        self.drop_table_expecting(namespace, name, &TableExpectation::Unchecked, opts)
+            .await
+    }
+
+    /// Drops a table only if `name` still resolves as `expect` admits. The
+    /// check runs under the Tier-1 lock, before any default-catalog write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same errors as [`Self::drop_table`].
+    #[allow(clippy::manual_let_else, clippy::single_match_else)]
+    pub async fn drop_table_expecting(
+        &self,
+        namespace: &str,
+        name: &str,
+        expect: &TableExpectation,
+        opts: WriteOptions,
+    ) -> Result<()> {
         opts.reject_legacy_decision()?;
         // Fast optimistic locking check. Revalidated under the Tier-1 lock before writing.
         if let Some(expected) = &opts.if_match {
@@ -6932,12 +6999,17 @@ impl CatalogWriter {
         };
         let namespace_id = ns.id.clone();
 
-        let table_id = match state
+        let observed = state
             .tables
             .iter()
             .find(|table| table.namespace_id == namespace_id && table.name == name)
-        {
-            Some(table) => table.id.clone(),
+            .map(|table| table.id.clone());
+        if let Err(error) = expect.admit(observed.as_deref()) {
+            guard.release().await?;
+            return Err(error);
+        }
+        let table_id = match observed {
+            Some(table_id) => table_id,
             None => {
                 guard.release().await?;
                 return Err(CatalogError::NotFound {
@@ -7121,16 +7193,43 @@ impl CatalogWriter {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::drop_table`].
-    #[allow(
-        clippy::manual_let_else,
-        clippy::single_match_else,
-        clippy::too_many_lines
-    )]
     pub async fn drop_table_in_schema_transaction(
         &self,
         catalog: &str,
         schema: &str,
         name: &str,
+        opts: WriteOptions,
+    ) -> Result<CatalogTransactionCommit> {
+        self.drop_table_in_schema_transaction_expecting(
+            catalog,
+            schema,
+            name,
+            &TableExpectation::Unchecked,
+            opts,
+        )
+        .await
+    }
+
+    /// Drops a table in a catalog and schema only if `name` still resolves as
+    /// `expect` admits. The check runs under the Tier-1 lock, before any
+    /// default-catalog write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same errors as
+    /// [`Self::drop_table_in_schema_transaction`].
+    #[allow(
+        clippy::manual_let_else,
+        clippy::single_match_else,
+        clippy::too_many_lines
+    )]
+    pub async fn drop_table_in_schema_transaction_expecting(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+        expect: &TableExpectation,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
         opts.reject_legacy_decision()?;
@@ -7190,6 +7289,15 @@ impl CatalogWriter {
                 }
             };
             let namespace_id = namespace.id.clone();
+            let observed = state
+                .tables
+                .iter()
+                .find(|table| table.namespace_id == namespace_id && table.name == name)
+                .map(|table| table.id.as_str());
+            if let Err(error) = expect.admit(observed) {
+                guard.release().await?;
+                return Err(error);
+            }
             let table = match state
                 .tables
                 .iter()
@@ -7246,6 +7354,15 @@ impl CatalogWriter {
             };
             let namespace_id = namespace.id.clone();
 
+            let observed = state
+                .tables
+                .iter()
+                .find(|table| table.namespace_id == namespace_id && table.name == name)
+                .map(|table| table.id.as_str());
+            if let Err(error) = expect.admit(observed) {
+                guard.release().await?;
+                return Err(error);
+            }
             let table = match state
                 .tables
                 .iter()

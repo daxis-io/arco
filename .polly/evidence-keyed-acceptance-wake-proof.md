@@ -1,13 +1,16 @@
 # Evidence: draft durable immediate wake for one keyed worker-pull acceptance
 
-Status: **verified by hosted CI on code head `0ef4dea4`, and approved in the round-5 review.** No cargo, clippy or test command ran locally. Standalone `rustfmt --edition 2024` was used for formatting only; it is not a gate. Every Rust gate ran in hosted GitHub Actions. All identifiers are synthetic. No tokens, account IDs or bucket names appear here.
+Status (corrected after merge): **the merged code head is `9b923636`, verified by run 50913252358 attempt 2.** This file was last updated at round 5 (`0ef4dea4`, approved in the round-5 review). Round 7 and its MAC fix were not recorded here before the squash merge (#762, `42aeb319`); see "Round 7" below. A post-merge review then found a selection gap, which follow-up PR #814 closes (see `.polly/evidence-wake-stamp-selection.md`).
+
+Original status at round 5: **verified by hosted CI on code head `0ef4dea4`, and approved in the round-5 review.** No cargo, clippy or test command ran locally. Standalone `rustfmt --edition 2024` was used for formatting only; it is not a gate. Every Rust gate ran in hosted GitHub Actions. All identifiers are synthetic. No tokens, account IDs or bucket names appear here.
 
 ## Pinned revisions
 
 | Item | Value |
 | --- | --- |
-| Current verified code head | `0ef4dea4e34260ef7559958fc324c311dc22d7b6` (tree `60ba3cefebe785e17ad87258b5abaf371ee5258d`) |
-| Verifying run for the current head | [50897028638](https://github.com/daxis-io/arco/actions/runs/50897028638), `workflow_dispatch`, success |
+| Merged code head (round 7) | `9b9236363a33edd073153a7678d8fc6d6c2554b2` (tree `055c6b4f553f9c7d8d2ff31e8d76e42ebcbe7f5f`), verified by [50913252358](https://github.com/daxis-io/arco/actions/runs/50913252358) attempt 2, `pull_request`, success. Squash-merged as #762 (`42aeb319`). |
+| Round-5 verified code head | `0ef4dea4e34260ef7559958fc324c311dc22d7b6` (tree `60ba3cefebe785e17ad87258b5abaf371ee5258d`) |
+| Verifying run for the round-5 head | [50897028638](https://github.com/daxis-io/arco/actions/runs/50897028638), `workflow_dispatch`, success |
 | Round-5 reviewed head | `b16e1467f475b5a9e1f385cc920d8855420e6781`. The review read its diffs and returned APPROVE with no blockers. |
 | Previous verified code head | `4decb49dc37ab37c01de7c55f595be685ebc48d1` (tree `576da1f077b64f9d636bbd6c4dc1a0b60fcc877e`), verified by run 50887171457 |
 | Historical verified code commit | `31bd568654d80c9390c1e2b6ca124667e3ffce03` (tree `d9cd6a2a123ac5f2bf2a00e56dff686914663875`), verified by run 50709582381 |
@@ -39,6 +42,16 @@ The round-5 review, run by a different vendor, read the diffs from `6d4ddad6` to
 4. **Status-read fallback not changed.** It is recorded as limitation 11 below.
 
 Two hardening commits were needed. `bcd19af6` added the rows and the precondition. Run `50893512369` on `bcd19af6` failed the API and Flow Tests job on the new unbound-wake row. That row expected `selected worker-pull acceptance lacks its wake binding`, but `validate_wakes` returns `marked worker-pull acceptance lacks its wake binding`. The test stopped at that row. `0ef4dea4` fixes only the expected text, after every expected message was checked against its source string.
+
+### Round 7 (acceptance_revision blocker; recorded after merge)
+
+Round 6, run by a different vendor, APPROVED code `0ef4dea4` with evidence `a48688aa`. It found that the four new corruption rows reached their intended `validate_wakes` branches with exact messages, and that the bootstrap-pointer precondition made `assert_claim` non-vacuous. The round made no production change.
+
+Round 7 found a blocker. `validate_wakes` checked only that `acceptance_revision` was non-empty, not that it was the revision that first selected the acceptance. After a successor was selected, a stamp replaced with the successor's own revision passed, and same-key replay returned `created:false` with a wrong binding.
+
+- **Fix:** `9b923636` ("Bind the stamped acceptance revision to its entry with a MAC"). The publication that stamps an acceptance also writes `binding_mac`. This is an HMAC under the host claim key, with its own label, over the run, plan, plan digest, trigger event ID, delivery ID, generation and stamped revision. `validate_wakes` recomputes it after the plan check. Two corruption rows were added: the successor's own revision, and a well-formed ULID that never published. Each expects `selected worker-pull wake revision is not bound to its acceptance`, with the pointer unchanged.
+- **Gate:** run [50913252358](https://github.com/daxis-io/arco/actions/runs/50913252358) attempt 2, `pull_request` on `9b923636`, success. Every job succeeded except Release Tag Discipline, which was skipped. Its `cargo test -p arco-api --all-features --lib` step printed `test result: ok. 414 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out` and showed both proof tests `... ok`.
+- **What it does not prove:** that the stamped revision was ever selected. The MAC is minted before the pointer CAS, and the candidate snapshot is persisted before that CAS. An abandoned candidate from a failed selection write therefore carries a valid MAC for a revision that was never selected. A post-merge review found this gap. Follow-up PR #814 closes it with a selection proof bound to the pointer-selected manifest ID.
 
 ## Merge state and commits in this branch
 
@@ -267,7 +280,7 @@ Against the older base `808c3e86`, the production change is two lines removed, b
 
 1. **Turning `durableWakeDraft` off after use is one-way.** The configuration identity changes, and a workspace that has accepted a wake has its capability in the selected revision. The draft's shared validator then fails closed on every transaction. There is no escape hatch in this draft.
 2. **Cost.** `validate_wakes` runs on every `transact_locked`. It is O(accepted_runs) under the pointer lock, and each marked entry reads its persisted accepted plan. This is bounded by the existing `MAX_TASKS` budget, but it has not been measured.
-3. **Acceptance revision.** `acceptance_revision` is checked only for non-empty. It is not re-verified against the pointer history.
+3. **Acceptance revision.** At round 5, `acceptance_revision` was checked only for non-empty. Round 7 (`9b923636`) bound it to its entry with a MAC. That MAC does not prove that the revision was selected; follow-up PR #814 adds that proof.
 4. **Hard-coded values.** `generation == 1` and `pending == true` are hard-coded and must be relaxed before arming or acknowledgement is added.
 5. **Read paths.** Reads that do not go through a transaction, such as `GET /runs` through the legacy projection, do not validate the wake marker. Only the arming or delivery gate must validate the wake before acting. This proof adds no arming.
 6. **Barrier.** The new fold capability is a one-way barrier for older compactors. It needs Flow and fence owner sign-off.

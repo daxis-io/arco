@@ -24,6 +24,7 @@ struct DelayedPointerBackend {
     resume: Notify,
     delayed: Mutex<Option<(String, Bytes, WritePrecondition)>>,
     outcome: Mutex<Option<WriteResult>>,
+    lock_acquisitions: AtomicUsize,
 }
 
 #[async_trait]
@@ -50,6 +51,14 @@ impl StorageBackend for DelayedPointerBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        if path == orchestration_compaction_lock_path() {
+            let lease: LockInfo = serde_json::from_slice(&data).unwrap();
+            let result = self.inner.put(path, data, precondition).await?;
+            if matches!(result, WriteResult::Success { .. }) && !lease.is_expired() {
+                self.lock_acquisitions.fetch_add(1, Ordering::SeqCst);
+            }
+            return Ok(result);
+        }
         if path.contains("/state/orchestration/manifests/")
             && matches!(precondition, WritePrecondition::DoesNotExist)
         {
@@ -703,6 +712,84 @@ async fn push_pointer_takeover_refuses_live_low_floor_and_recovers_missing_lease
     let after = pointer::read(&storage, ReadPointer::Claim).await?;
     assert_eq!(after.decoded.logical_bytes, prior.decoded.logical_bytes);
     assert_ne!(after.physical_version, prior.physical_version);
+    recovered.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_pointer_takeover_recovers_expired_lease_below_claim_floor() -> Result<()> {
+    let backend = Arc::new(DelayedPointerBackend::default());
+    let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
+    let selected = compactor.compact_events(vec![]).await?;
+    let pointer_path = orchestration_manifest_pointer_path();
+    let raw = storage.get_raw(pointer_path).await?;
+    let logical_bytes = Bytes::from([b" \n".as_slice(), &raw, b"\t"].concat());
+    assert!(matches!(
+        storage
+            .put_raw(
+                pointer_path,
+                logical_bytes.clone(),
+                WritePrecondition::MatchesVersion(selected.pointer_version),
+            )
+            .await?,
+        WriteResult::Success { .. }
+    ));
+
+    let lock_path = orchestration_compaction_lock_path();
+    let mut expired = LockInfo::new("fixture", Duration::ZERO, 41_000);
+    expired.expires_at = DateTime::<Utc>::UNIX_EPOCH;
+    assert!(matches!(
+        backend
+            .put(
+                lock_path,
+                serde_json::to_vec(&expired).unwrap().into(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?,
+        WriteResult::Success { .. }
+    ));
+    let high = compactor.acquire_push_compaction_lease().await?;
+    let capabilities = BTreeSet::new();
+    compactor
+        .compact_events_claimed_requiring(vec![], &capabilities, &high)
+        .await?;
+    high.release().await?;
+    let prior = pointer::read(&storage, ReadPointer::Claim).await?;
+    let floor = prior.decoded.claim().unwrap().0.get();
+    assert_eq!(floor, 41_001);
+    assert!(prior.decoded.selected()?.epoch < floor);
+    let retained = compactor.export_selected_cut().await?;
+
+    expired.sequence_number = 1;
+    let lock_version = backend.head(lock_path).await?.unwrap().version;
+    assert!(matches!(
+        backend
+            .put(
+                lock_path,
+                serde_json::to_vec(&expired).unwrap().into(),
+                WritePrecondition::MatchesVersion(lock_version),
+            )
+            .await?,
+        WriteResult::Success { .. }
+    ));
+    backend.lock_acquisitions.store(0, Ordering::SeqCst);
+    let recovered = compactor.acquire_push_compaction_lease().await?;
+    assert_eq!(recovered.fencing_token().sequence(), floor + 1);
+    let acknowledged = compactor
+        .compact_events_claimed_requiring(vec![], &capabilities, &recovered)
+        .await?;
+    let after = pointer::read(&storage, ReadPointer::Claim).await?;
+    let acquisition_id = recovered.acquisition_id().unwrap().to_string();
+    assert_eq!(
+        after.decoded.claim().map(|(seq, id)| (seq.get(), id)),
+        Some((floor + 1, acquisition_id.as_str()))
+    );
+    assert_ne!(after.physical_version, prior.physical_version);
+    assert_eq!(after.physical_version, Some(acknowledged.pointer_version));
+    assert_eq!(after.decoded.logical_bytes, logical_bytes);
+    assert_eq!(compactor.export_selected_cut().await?, retained);
+    assert_eq!(backend.lock_acquisitions.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.publication_puts.load(Ordering::SeqCst), 0);
     recovered.release().await?;
     Ok(())
 }

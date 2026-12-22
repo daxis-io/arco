@@ -131,8 +131,8 @@ pub use catalog_authority::{
     CATALOG_PARQUET_PROJECTION_CONSUMER_ID, CATALOG_RECEIPT_RETENTION_MS, CatalogAuthority,
     CatalogAuthorityBinding, CatalogAuthorityBindings, CatalogAuthorityKind, CatalogListPage,
     CatalogListRequest, CatalogProjectionMaterializer, CatalogProjectionNotifier,
-    ControlCatalogAuthority, catalog_audit_artifact_path, catalog_audit_partition,
-    catalog_restore_key_policy, catalog_restore_participant,
+    ControlCatalogAuthority, KeyedTableReplay, TableExpectation, catalog_audit_artifact_path,
+    catalog_audit_partition, catalog_restore_key_policy, catalog_restore_participant,
 };
 pub use compactor::{CompactionResult, Compactor, MaterializationRecord};
 pub use error::{CatalogError, Result};

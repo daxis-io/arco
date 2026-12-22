@@ -14,6 +14,7 @@ use crate::orchestration::events::{
 use arco_core::storage::MemoryBackend;
 use std::sync::Arc;
 
+pub(super) mod pending_admission;
 mod retry_recovery;
 mod selected_terminal;
 mod settled_history;
@@ -3096,7 +3097,7 @@ async fn snapshot_initial_pickup_after_reader_ttl_cancels_and_releases() {
         host.claim("left", "initial").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&host, "initial", 1).await;
+    Box::pin(assert_snapshot_cancelled(&host, "initial", 1)).await;
 }
 
 #[tokio::test]
@@ -3134,7 +3135,7 @@ async fn snapshot_retry_after_reader_ttl_cancels_the_replacement_attempt() {
         host.claim("left", "retry-attempt").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&host, "retry-attempt", 2).await;
+    Box::pin(assert_snapshot_cancelled(&host, "retry-attempt", 2)).await;
 }
 
 #[tokio::test]
@@ -3162,7 +3163,7 @@ async fn snapshot_lost_claim_reply_after_reader_ttl_is_durably_expired() {
         reopened.claim("left", "lost").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&reopened, "lost", 1).await;
+    Box::pin(assert_snapshot_cancelled(&reopened, "lost", 1)).await;
     let callback = TaskStartedRequest {
         attempt: receipt.dispatch.attempt,
         attempt_id: receipt.dispatch.attempt_id,
@@ -3220,7 +3221,7 @@ async fn snapshot_running_claim_replay_after_reader_ttl_fences_callbacks() {
         host.claim("left", "running").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&host, "running", 1).await;
+    Box::pin(assert_snapshot_cancelled(&host, "running", 1)).await;
     assert!(matches!(
         host.heartbeat(
             &first.envelope.task_id,

@@ -787,6 +787,76 @@ async fn a_revoke_after_the_last_indexed_read_hides_the_result() {
     }
 }
 
+/// The same, for a result that is recovered after a lost answer.
+#[tokio::test]
+async fn a_revoke_after_the_last_recovery_read_leaves_the_outcome_unknown() {
+    let mut reads = 0;
+    for revoke in [false, true] {
+        let metastore = Metastore::ready().await;
+        metastore.creator("bob").await;
+        let server = metastore.server().await;
+        metastore.data.take_root_reads();
+        // The first round only counts the reads.
+        let pause = revoke.then(|| metastore.data.pause_after_root_read(reads));
+        metastore.data.arm(Fault::LostAnswer);
+        let task = tokio::spawn(async move { create(&server, "bob", "k1", "sales").await });
+        if let Some((reached, resume)) = pause {
+            reached.await.unwrap();
+            metastore.principal("bob", LifecycleState::Disabled).await;
+            resume.send(()).unwrap();
+            let unknown = task.await.unwrap();
+            assert_eq!(unknown.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(unknown.body["code"], "CATALOG_AUTHORITY_UNKNOWN_OUTCOME");
+            assert_eq!(metastore.data.take_root_reads(), reads);
+        } else {
+            assert_eq!(task.await.unwrap().status, StatusCode::CREATED);
+            reads = metastore.data.take_root_reads();
+        }
+        // The create was published in both rounds.
+        assert_eq!(metastore.selected().await.0.len(), 1);
+    }
+}
+
+/// A refused create never reads the indexed root, so neither the answer nor
+/// the work shows whether a receipt or a name exists.
+#[tokio::test]
+async fn a_refused_create_does_the_same_work_whatever_is_stored() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    let created = create(&server, "bob", "k1", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    metastore
+        .create_catalog_grant("bob", LifecycleState::Deleted)
+        .await;
+    // Load the new permissions once, so that each measured request is warm.
+    get(&server, ADMIN, "sales").await;
+
+    let mut seen = Vec::new();
+    for packed in [false, true] {
+        if packed {
+            Authority::new_framed(metastore.indexed.clone())
+                .pack()
+                .await
+                .unwrap();
+        }
+        for (label, name) in [("k1", "sales"), ("k2", "sales"), ("k3", "new")] {
+            metastore.data.take_counts();
+            metastore.registry.take_counts();
+            metastore.data.take_root_reads();
+            let answer = create(&server, "bob", label, name).await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN);
+            assert_eq!(metastore.data.take_root_reads(), 0, "{label} {name}");
+            seen.push((
+                answer,
+                metastore.data.take_counts(),
+                metastore.registry.take_counts(),
+            ));
+        }
+    }
+    assert!(seen.iter().all(|one| *one == seen[0]), "{seen:?}");
+}
+
 #[tokio::test]
 async fn one_key_sent_to_two_servers_at_once_creates_one_catalog() {
     let metastore = Metastore::ready().await;
@@ -871,6 +941,8 @@ async fn readiness_does_not_return_the_storage_error() {
 fn the_server_does_not_start_with_an_unusable_binding_value() {
     for value in [&b""[..], b" \n", b"{}", b"\xff"] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_arco-api"))
+            .env("ARCO_ENVIRONMENT", "prod")
+            .env("ARCO_API_PUBLIC", "false")
             .env("ARCO_INDEXED_CATALOG", std::ffi::OsStr::from_bytes(value))
             .output()
             .unwrap();
@@ -1347,18 +1419,24 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         calls();
         let replayed = create(&for_replay, ADMIN, case, case).await;
         assert_eq!(replayed.body, created.body);
-        // A replay reads what a get reads.
-        assert_eq!(calls(), get_calls, "{case} replay");
+        let replay_calls = calls();
         println!("{case} create (data, registry): {create_calls:?}");
         println!("{case} get (data, registry): {get_calls:?}");
+        println!("{case} replay (data, registry): {replay_calls:?}");
         // (get, get_with_meta, head, put), then the registry's get_with_meta.
         let expected = if case == "warm" {
-            [((3, 3, 10, 1), 2), ((3, 2, 7, 0), 1)]
+            [((6, 3, 14, 1), 2), ((3, 2, 7, 0), 1), ((6, 2, 11, 0), 1)]
         } else {
-            [((32, 7, 27, 1), 4), ((32, 6, 24, 0), 3)]
+            [
+                ((35, 7, 31, 1), 4),
+                ((32, 6, 24, 0), 3),
+                ((35, 6, 28, 0), 3),
+            ]
         };
         for ((data, registry), ((get, get_with_meta, head, put), registry_reads)) in
-            [create_calls, get_calls].into_iter().zip(expected)
+            [create_calls, get_calls, replay_calls]
+                .into_iter()
+                .zip(expected)
         {
             let data_calls = Counts {
                 get,

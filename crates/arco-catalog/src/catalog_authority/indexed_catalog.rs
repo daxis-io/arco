@@ -2,7 +2,9 @@
 //!
 //! Every attempt pins the current HEAD and reads what it needs from it. It then
 //! loads a fresh enforcing decision, and only after that uses or reports a
-//! receipt, a name or an error. A caller who is not authorized gets
+//! receipt, a name or an error. A create also checks permissions before it
+//! reads anything. A get cannot, because visibility depends on the catalog. A
+//! caller who is not authorized gets
 //! one fixed refusal, whatever state the metastore is in; the reason goes to
 //! the server log. A create publishes the catalog, its unique name, the
 //! caller-bound receipt and the allow intent in one HEAD write. Engine and
@@ -74,8 +76,8 @@ impl IndexedCatalog {
     /// key whose receipt may be gone can never run a second time.
     ///
     /// `load` must return the latest enforcing authorizer for the caller's
-    /// scope. It runs once for each attempt, after the last read of the
-    /// indexed root and before any result is reported. Only a
+    /// scope. It runs twice for each attempt: before the first read of the
+    /// indexed root, and after the last one before any result is used. Only a
     /// [`CatalogError::Storage`] from it is reported to the caller; other
     /// evidence errors refuse.
     ///
@@ -263,7 +265,10 @@ impl IndexedCatalog {
         Ok(identity)
     }
 
-    /// Prepares one attempt, then checks current permissions. This check is
+    /// Checks current permissions, prepares one attempt and checks them again.
+    ///
+    /// The first check keeps a refused caller away from the indexed root, so
+    /// the work done for them does not depend on what is stored. The second is
     /// the last step before a stored result or a new write, so an attempt
     /// never uses permissions that are older than what it read.
     async fn admit_create<Load, LoadFuture>(
@@ -276,15 +281,30 @@ impl IndexedCatalog {
         Load: Fn(ControlPlaneScope) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
+        self.authorize_create(caller, load, "unpinned").await?;
         let prepared = self.prepare(frozen, caller).await;
         let revision = prepared
             .as_ref()
             .map_or("unpinned", |attempt| attempt.txn.base_token().logical_id());
-        let audit = latest_permissions(load, caller)
+        let audit = self.authorize_create(caller, load, revision).await?;
+        Ok((prepared?, audit))
+    }
+
+    /// Loads current permissions and returns the allow record, or refuses.
+    async fn authorize_create<Load, LoadFuture>(
+        &self,
+        caller: &CatalogCaller,
+        load: &Load,
+        revision: &str,
+    ) -> Result<DecisionAuditRecord>
+    where
+        Load: Fn(ControlPlaneScope) -> LoadFuture + Send + Sync,
+        LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
+    {
+        latest_permissions(load, caller)
             .await?
             .and_then(|authorizer| self.allows_create(&authorizer, caller, revision))
-            .ok_or_else(catalog_create_forbidden)?;
-        Ok((prepared?, audit))
+            .ok_or_else(catalog_create_forbidden)
     }
 
     /// The allow record of a metastore-level create decision, if allowed.

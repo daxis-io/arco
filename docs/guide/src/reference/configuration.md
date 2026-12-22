@@ -337,8 +337,9 @@ malformed also stops the server; it does not select the default catalog.
 This server mounts only `POST /api/v1/catalogs`, `GET /api/v1/catalogs/{name}`
 and the health checks. Every other path returns 501, and no gRPC listener
 starts. The create body accepts only `name`. A caller who may not create
-catalogs always gets the same 403, even when the metastore is not set up; the
-server log has the reason. Do not run a server without this setting for the same workspace: it would serve the separate
+catalogs gets the same 403 whatever is stored, even when the metastore is not
+set up; the server log has the reason. If the permission storage cannot be read,
+every caller gets a 503 instead. Do not run a server without this setting for the same workspace: it would serve the separate
 legacy catalog.
 
 Create requires an `Idempotency-Key` header with a canonical lowercase UUIDv7.
@@ -376,8 +377,14 @@ Know these limits:
   and sends the same key gets the 412, so they learn that it was used.
 - A running server does not notice that the format marker of the indexed root,
   or a ledger event it already checked, was removed or replaced in storage.
-  Permissions it already proved do not widen. A new permission change makes it
-  check the whole ledger again, and a restart makes it check both.
+  A new permission change makes it check the whole ledger again, and a restart
+  makes it check both.
+- **Never restore permission ledger objects under a live root.** The server
+  accepts the position that the watermark objects name. If they are put back to
+  a time before a revoke, the revoked access returns, also after a restart.
+- A GET must find a catalog before it can decide who may see it. If storage
+  fails while it reads a hidden catalog, the caller gets a 503 where an absent
+  name gives a 404.
 
 ## Experimental indexed capture (Rust library only)
 

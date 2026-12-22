@@ -5,6 +5,7 @@ Status: **verified by hosted CI (`pull_request` event) on code head `81dc6953`.*
 - Its four non-blocking items are applied: two test assertions in `f3062d8a`, and two wording fixes in this note.
 - `658c1a8a` merges `origin/main` `dc519e64` into the branch. #817 and #832 are both on `main`, so the branch has the scripts that `main`'s newer workflow steps run.
 - `81dc6953` switches discovery to the production `WorkerPull::pending_wakes` (#832) and removes the test-only `pending_immediate_wakes` and `PendingImmediateWake`. This PR no longer changes `crates/arco-flow`.
+- A different vendor's round-2 review APPROVED code `81dc6953` / evidence `d8acb33e` with no blockers. Its two non-blocking wording fixes are applied in this note.
 
 This is draft PR [#830](https://github.com/daxis-io/arco/pull/830) against `main`. It is a follow-up to #762 (squash `42aeb319`) and #814 (`0aa4d121`).
 
@@ -24,7 +25,7 @@ This is draft PR [#830](https://github.com/daxis-io/arco/pull/830) against `main
 | Merge of `main` | `658c1a8aa9ce2534007b1a965b8043e5083c21d1` (tree `ebfe1329526cbaf60d06eea11572d1c61fd4cd4d`), the merge of `origin/main` `dc519e64` into the branch. Run [51143516774](https://github.com/daxis-io/arco/actions/runs/51143516774), `pull_request`, success |
 | Verified code head | `81dc6953489d835d465f3bc98bc02b2afd4e40f8` (tree `592734a80fa7298c088ac086e620351f5f25f332`), discovery through `pending_wakes` |
 | Verifying run | [51154056395](https://github.com/daxis-io/arco/actions/runs/51154056395), `pull_request`, attempt 2, success. Attempt 1 failed in an unrelated catalog test (see "Earlier runs"). |
-| Evidence commit | The docs-only commit that adds this file. Its SHA is reported with the PR, not inside this file. |
+| Evidence commits | Docs-only commits that update this file; the latest SHA is reported with the PR, not inside this file. The evidence head `d8acb33e` passed run [51162957527](https://github.com/daxis-io/arco/actions/runs/51162957527), `pull_request`, success, alongside code-head run [51154056395](https://github.com/daxis-io/arco/actions/runs/51154056395). |
 
 ## Checkpoint proven (acceptance row 3, without provider delivery)
 
@@ -73,7 +74,7 @@ There is no cloud storage and no provider.
 
 ### Read-only discovery (no arm intent is written)
 
-Discovery uses the production `WorkerPull::pending_wakes` (#832, `crates/arco-flow/src/orchestration/worker_pull/wake_delivery.rs`), the same function that wake delivery uses. It is not feature-gated. This PR adds no discovery function of its own.
+Discovery uses the production `WorkerPull::pending_wakes` (#832, `crates/arco-flow/src/orchestration/worker_pull/wake_delivery.rs`), the production discovery method behind `GET /wakes`. The `GET /wakes` handler calls `pending_wakes`, and the driver passes each returned `AcceptedWake` to delivery. It is not feature-gated. This PR adds no discovery function of its own.
 
 - It requires the wake draft. It then loads the selected state through the claim-aware reader (`MicroCompactor::load_state`), which checks the manifest ID against the pointer. The deadline is bounded.
 - It applies the existing `validate_authority`, the acknowledgement-capability check (a no-op for an unacknowledged wake) and `validate_wakes`. That includes the binding MAC and the #814 selection proof, so it uses the same guards and messages as a transaction.
@@ -201,4 +202,4 @@ Also still deferred:
 3. **Lease wait.** Recovery waits out the dead holder's 30 s lease. Takeover before the lease expires is not exercised.
 4. **Key change.** The rekeyed case fails at the configuration-identity guard, before the wake MAC is checked. The MAC and selection-proof checks against another key are covered only because that guard runs first; they are not exercised independently here.
 5. **Discovery surface.** Discovery is the production `pending_wakes`. This test does not issue an arm, a delivery (`deliver_wake`) or an acknowledgement. The plan digest, acceptance event and selected revision come from the selected manifest, read around the call, because `AcceptedWake` does not carry them.
-6. **Review.** A different vendor's review approved `aea4b69c` with no blockers. Its non-blocking items are applied in `f3062d8a` and in this note. `f3062d8a`, the merge `658c1a8a` and the discovery switch `81dc6953` have passed hosted CI but have not been re-reviewed.
+6. **Review.** A different vendor's review approved `aea4b69c` with no blockers. Its non-blocking items are applied in `f3062d8a` and in this note. `f3062d8a`, the merge `658c1a8a` and the discovery switch `81dc6953` passed hosted CI. A different vendor's round-2 review then approved code `81dc6953` / evidence `d8acb33e` with no blockers; its two non-blocking wording fixes are applied in this note.

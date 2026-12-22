@@ -903,10 +903,12 @@ async fn an_unauthorized_caller_gets_one_refusal_whatever_the_state() {
     assert!(answer.status.is_client_error(), "{}", answer.status);
 }
 
+type ConfigChange = fn(&mut Config);
+
 #[tokio::test]
 async fn an_unsafe_or_different_binding_does_not_start() {
     let metastore = Metastore::ready().await;
-    let changes: [(&str, fn(&mut Config)); 8] = [
+    let changes: [(&str, ConfigChange); 8] = [
         ("another allocation", |c| {
             c.indexed_catalog.as_mut().unwrap().operation_id = Uuid::new_v4();
         }),

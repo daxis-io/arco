@@ -1663,7 +1663,7 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     let manifest_key = selected_manifest_key(&fixture).await;
     let original_manifest = fixture.backend.inner.get(&manifest_key).await.unwrap();
     // (label, corruption, expected status, expected message, undecodable at the reader)
-    let cases: [Corruption; 12] = [
+    let cases: [Corruption; 13] = [
         (
             "both wake fields removed",
             |manifest: &mut Value, run: &str| {
@@ -1701,6 +1701,28 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
             "unselected wake capability",
             |manifest: &mut Value, _: &str| {
                 manifest["fold_capabilities"] = json!(["lease_expiry.v1"]);
+                // Without the proof map, so the entry's own wake fields meet the capability
+                // guard rather than the map guard.
+                manifest["worker_pull"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("wake_selections");
+            },
+            StatusCode::CONFLICT,
+            "selected worker-pull wake capability is absent",
+            false,
+        ),
+        (
+            "selection proofs without the wake capability",
+            |manifest: &mut Value, run: &str| {
+                // The entry has no wake fields, so only the proof map meets the capability guard.
+                manifest["fold_capabilities"] = json!(["lease_expiry.v1"]);
+                let entry = manifest["worker_pull"]["accepted_runs"][run]
+                    .as_object_mut()
+                    .unwrap();
+                entry.remove("wake_marked");
+                entry.remove("wake");
+                assert!(manifest["worker_pull"]["wake_selections"][run].is_string());
             },
             StatusCode::CONFLICT,
             "selected worker-pull wake capability is absent",

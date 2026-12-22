@@ -119,6 +119,59 @@ async fn pointer_takeover_floor_seed_cannot_replace_a_concurrent_live_lease() {
     assert_ne!(changed_version, version);
 }
 
+#[tokio::test]
+async fn durable_wake_draft_takes_pointer_claims_across_lock_record_loss() {
+    let backend =
+        Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())).with_bound_pointer_reads());
+    // A direct Flow caller enables durable wakes without asking for the takeover fence.
+    let host = WorkerPull::new(backend.scope(), config())
+        .unwrap()
+        .with_durable_wake_draft();
+    assert!(host.pointer_claims_enabled());
+
+    let path = orchestration_compaction_lock_path();
+    let high = LockInfo::new("prior-holder", Duration::ZERO, 41_000);
+    backend
+        .put(
+            path,
+            serde_json::to_vec(&high).unwrap().into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    host.accept_plan(&plan("first", 1)).await.unwrap();
+    let (first, _) = current(&host.storage).await;
+    let first_fence = first.claim().unwrap().0.get();
+    assert_eq!(first_fence, 41_001);
+    let first_id = first.selected().unwrap().manifest_id.clone();
+
+    // A lost lock record would restart the fence, and with it the manifest ID. The claim
+    // floor keeps the next proposal above every claimed one, so no ID is reissued.
+    backend.delete(path).await.unwrap();
+    host.accept_plan(&plan("second", 1)).await.unwrap();
+    let (second, _) = current(&host.storage).await;
+    assert!(second.claim().unwrap().0.get() > first_fence);
+    let second_id = second.selected().unwrap().manifest_id.clone();
+    assert!(second_id > first_id, "{second_id} must follow {first_id}");
+
+    // Both acceptances carry their wake and a selection proof under the claimed fences.
+    let selected = host
+        .compactor
+        .selected_worker_pull_manifest()
+        .await
+        .unwrap()
+        .unwrap();
+    let authority = selected.worker_pull.unwrap();
+    assert_eq!(authority.accepted_runs.len(), 2);
+    assert!(
+        authority
+            .accepted_runs
+            .values()
+            .all(|identity| identity.wake_marked && identity.wake.is_some())
+    );
+    assert_eq!(authority.wake_selections.len(), 2);
+}
+
 async fn assert_delayed_put_loses(delete_lock: bool) {
     let (backend, first, second) = fixture();
     if delete_lock {

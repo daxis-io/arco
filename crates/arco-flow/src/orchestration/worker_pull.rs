@@ -931,6 +931,12 @@ impl WorkerPull {
 
     /// Opts this workspace into the draft immediate-wake binding on keyed acceptance.
     /// The mode is part of the configuration identity, so a restart without it fails closed.
+    ///
+    /// The draft also enables [`Self::with_pointer_takeover_fence`], with the same backend
+    /// and writer requirements, and no builder turns it off. A wake's candidate proof names
+    /// the candidate's manifest ID, which comes from the lock fence. Without the pointer
+    /// claim floor, a lost or rolled-back lock record can reissue the fence of an abandoned
+    /// candidate, and its proof would then verify under the reused ID.
     #[must_use]
     pub fn with_durable_wake_draft(mut self) -> Self {
         let mut mac = hmac(self.config.claim_key.expose());
@@ -938,7 +944,7 @@ impl WorkerPull {
         mac.update(self.config_id.as_bytes());
         self.config_id = hex::encode(mac.finalize().into_bytes());
         self.durable_wake_draft = true;
-        self
+        self.with_pointer_takeover_fence()
     }
 
     /// Enables native publication to one operator-configured table in a fresh workspace.

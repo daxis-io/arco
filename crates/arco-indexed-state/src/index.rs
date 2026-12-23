@@ -191,6 +191,14 @@ pub(crate) fn bulk(
     scope: &str,
     rows: BTreeMap<String, Cell>,
 ) -> Result<(Ref, BTreeMap<String, Vec<u8>>)> {
+    bulk_with_fill(scope, rows, WIDTH)
+}
+
+pub(crate) fn bulk_with_fill(
+    scope: &str,
+    rows: BTreeMap<String, Cell>,
+    fill: usize,
+) -> Result<(Ref, BTreeMap<String, Vec<u8>>)> {
     let rows: Vec<_> = rows.into_iter().collect();
     let mut nodes = BTreeMap::new();
     let mut work = Work::default();
@@ -203,7 +211,7 @@ pub(crate) fn bulk(
             &mut work,
         )?);
     } else {
-        for chunk in rows.chunks(WIDTH) {
+        for chunk in rows.chunks(fill) {
             level.push(store_node(
                 scope,
                 Node::Leaf(chunk.to_vec()),
@@ -214,7 +222,7 @@ pub(crate) fn bulk(
     }
     while level.len() > 1 {
         level = level
-            .chunks(WIDTH)
+            .chunks(fill)
             .map(|chunk| store_node(scope, Node::Branch(chunk.to_vec()), &mut nodes, &mut work))
             .collect::<Result<_>>()?;
     }

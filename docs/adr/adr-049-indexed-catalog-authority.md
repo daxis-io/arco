@@ -60,8 +60,9 @@ no reader for earlier formats and no dual write.
   conditional write is the only publication point.
 - Version 1 writes one command per revision, but its records must be able to
   hold several commands in one revision.
-- Every command has its own caller-bound receipt, frozen result and audit
-  identity, also when it shares a revision.
+- Every published command has its own audit identity, also when it shares a
+  revision. A command with an idempotency key also has its own caller-bound
+  receipt with the frozen result. A command without a key gets no receipt.
 - In a group, preconditions are checked in order against the staged state, not
   only against the base revision. A command that fails contributes no staged
   change and does not fail the others.
@@ -99,8 +100,9 @@ no reader for earlier formats and no dual write.
 
 ### 3. Values and commit size
 
-- Small values are stored inline. Larger metadata and results are stored in an
-  immutable object with an authenticated reference in the row.
+- Small values are stored inline. Only table columns and responses may be stored
+  in an immutable object with an authenticated reference in the row. Any other
+  row above the inline limit is refused as permanent before anything is written.
 - The reference records scope, type, length, digest and the unique physical
   object name.
 - The object is uploaded and verified before HEAD selects the reference. It is
@@ -110,10 +112,11 @@ no reader for earlier formats and no dual write.
 - A delete removes the cell from the new root at once. Retained roots keep the
   earlier value. An emptiness check before a drop is one lower-bound lookup in
   the pinned tree, including the changes staged before it.
-- One cell is written by at most one command of a revision. A cell's version is
-  its revision, so a second writer would give the first command's receipt a
+- One cell is written by at most one command of a revision. Deleting it counts as
+  writing it. A cell's version is its revision, so a second writer would give the first command's receipt a
   version that also names the second command's state. A later command that needs
-  the same cell moves to the next revision.
+  the same cell moves to the next revision. A version that a client sends back
+  must match both the cell's revision and the restore generation.
 - Every command within the declared limits for live catalog size, retained
   state and encoded command size can be published after bounded maintenance.
   HEAD and maintenance keep space in reserve for the largest command and its
@@ -186,8 +189,9 @@ no reader for earlier formats and no dual write.
   ordinary commit, so that they do not add to every later one. A receipt leaves
   only after its retry obligation has ended and no attempt for it is unresolved.
   An audit record leaves only after delivery of its exact identity is confirmed,
-  and not before the receipt it names. Both then leave in one commit. Retained
-  roots keep what they need.
+  and not before the receipt it names. Both then leave in one commit. An audit
+  record that names no receipt leaves alone after its confirmed delivery.
+  Retained roots keep what they need.
 - Packing starts on bytes as well as on the number of roots and packs.
 - Packing and checkpointing are both required, because HEAD has a fixed number
   of recent roots and packs. They run before a limit is reached and resume
@@ -213,8 +217,9 @@ no reader for earlier formats and no dual write.
   placement, table state, receipts and audit records, and never goes back.
 - A restore keeps each table's latest settled data, with the columns that belong
   to it. Rolling data back is a separate operation of the table format.
-- A restore is rejected before any table is fenced if a table named in the
-  source revision has been released.
+- After the freeze and before any table is fenced, a restore is rejected if a
+  table named in the source revision has been released. A create that was still
+  hidden in the source and was cancelled later is treated as absent.
 - HEAD carries a restore generation. An admitted attempt keeps the generation
   it started under. It cannot pin a later root and publish.
 - A client retry is authorized first. It then resolves any retained outcome or
@@ -268,7 +273,10 @@ no reader for earlier formats and no dual write.
   read again on conflict and never move the prefix back.
 - A grant or revoke is acknowledged only after HEAD is verified to cover it. A
   revoke that removes data-write authority also waits until the fence of every
-  affected table format is verified (section 9).
+  affected table format is verified (section 9). Its durable intent is selected
+  no later than the HEAD write that crosses the revoke. The new policy applies
+  to reads and new admissions at once. The completion is selected in HEAD after
+  every affected fence is verified, and before the acknowledgment.
 - Once the tenant identity authority selects a disable, every new admission
   and final disclosure check uses it, including retained reads. Stale or
   missing identity evidence is a denial. The disable is reported as in
@@ -281,9 +289,11 @@ no reader for earlier formats and no dual write.
 - A successful HEAD write proves that its base was still current, for the
   commands of its revision and for refusals checked against that base. It is not
   the last check before their answers. After the outcome of the write is known,
-  HEAD and tenant identity are both read again. The two reads may overlap, and
-  the commands of one revision may share them. If the permission position has
-  moved, permissions are checked again.
+  current HEAD is pinned again and tenant identity is read after that pin, in
+  this order. The same holds for a plain read and for a group that publishes
+  nothing. Requests may share the two reads if both start after the last of them
+  arrived. Permissions, the guard and identity are then evaluated for each
+  caller. If either read fails, the outcome is reported as unknown.
 - A retry is authorized again before it is replayed. An old decision never
   authorizes a retry, a later disclosure or a newly selected change.
 - The allow decision is stored with the change it allowed. Privileged
@@ -327,8 +337,9 @@ its setup proves that the storage supports the conditional writes it needs.
 
 ### 11. Room for a write-ahead log
 
-Version 1 is a journal: each commit writes immutable objects and then selects
-them with one HEAD conditional write. It has no write-ahead log.
+Version 1 publishes each commit with one HEAD conditional write, after any
+immutable uploads that the commit needs. A small commit fits in HEAD and needs
+none. Version 1 has no write-ahead log.
 
 A sealed write-ahead log is designed separately and is not part of version 1.
 In that design one attached writer owns a
@@ -386,7 +397,7 @@ and outcomes are protected. The decision that adds the log must define this.
   after shared code has moved. Lineage, executions, search, tenant identity,
   storage path records and saved revisions need an owner first.
 - Published catalog Parquet files are no longer an output.
-- Every write in a metastore competes for one HEAD. With one command per
+- Every catalog write in a metastore competes for one HEAD. With one command per
   revision, throughput is limited by the time of one conditional write.
   Groups that fit the limits of one commit need no later format change. They
   share one HEAD write and store a page that several of them change only once.

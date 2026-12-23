@@ -19,6 +19,10 @@ use object_store::path::Path;
 use object_store::signer::Signer as ObjectStoreSigner;
 use object_store::{ClientConfigKey, DynObjectStore};
 
+/// Name suffixes of S3 directory buckets and their access points. These list
+/// objects in no fixed order.
+const DIRECTORY_BUCKET_SUFFIXES: [&str; 2] = ["--x-s3", "--xa-s3"];
+
 /// Exact data version observed by a bounded read of one key on one S3 adapter.
 #[derive(Debug)]
 pub struct S3ObjectIncarnation {
@@ -308,16 +312,10 @@ fn reaches_regional_s3(bucket: &str, builder: &AmazonS3Builder) -> bool {
                     .bytes()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
         })
-        && ![
-            "-s3alias",
-            "--ol-s3",
-            ".mrap",
-            "--x-s3",
-            "--xa-s3",
-            "--table-s3",
-        ]
-        .iter()
-        .any(|suffix| bucket.ends_with(suffix))
+        && !["-s3alias", "--ol-s3", ".mrap", "--table-s3"]
+            .iter()
+            .chain(&DIRECTORY_BUCKET_SUFFIXES)
+            .any(|suffix| bucket.ends_with(suffix))
 }
 
 /// S3 rejects a body that differs from its signed hash. Other responders may not
@@ -406,7 +404,9 @@ fn normalize_bucket(raw: &str) -> Result<String> {
 }
 
 fn supports_ordered_listing(bucket: &str) -> bool {
-    !bucket.ends_with("--x-s3")
+    !DIRECTORY_BUCKET_SUFFIXES
+        .iter()
+        .any(|suffix| bucket.ends_with(suffix))
 }
 
 #[async_trait]
@@ -793,6 +793,7 @@ mod tests {
     fn directory_buckets_disable_ordered_listing() {
         assert!(supports_ordered_listing("ordinary-bucket"));
         assert!(!supports_ordered_listing("events--usw2-az1--x-s3"));
+        assert!(!supports_ordered_listing("events--usw2-az1--xa-s3"));
     }
 
     #[test]

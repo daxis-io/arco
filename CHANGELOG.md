@@ -407,7 +407,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   R2 configured that way. It also refuses exact deletes, and reads uploads back,
   when a proxy CA certificate is configured or when the region or bucket name
   could change the request host. A trailing slash, letter case or the default
-  port in an R2 endpoint no longer changes how it is handled.
+  port in an R2 endpoint no longer changes how it is handled. Buckets with the
+  `--xa-s3` suffix are no longer taken to list objects in order.
   **Breaking for R2 set only by `AWS_ENDPOINT_URL_S3`:** version tokens now hold
   only the ETag, as for R2 set by `AWS_ENDPOINT`. References stored with the old
   tokens no longer match, so reads that depend on them fail. There is no

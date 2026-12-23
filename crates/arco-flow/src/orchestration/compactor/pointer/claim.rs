@@ -1,9 +1,10 @@
 //! Takeover of the physical workspace pointer while preserving its logical bytes.
 
 use std::num::NonZeroU64;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use arco_core::lock::LockGuard;
+use arco_core::lock::{ConfirmedRenewal, LockGuard};
 use arco_core::{
     DistributedLock, Error as CoreError, LockInfo, ScopedStorage, StorageBackend,
     WritePrecondition, WriteResult,
@@ -12,6 +13,8 @@ use arco_core::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use chrono::DateTime;
+use tokio::time::Instant;
+use uuid::Uuid;
 
 use super::{
     DecodedPointer, LogicalPointer, PointerClaim, PointerEnvelope, PointerObservation, ReadPointer,
@@ -20,6 +23,8 @@ use crate::error::{Error, Result};
 use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 
 const LOCK_RECORD_LIMIT: usize = 64 * 1024;
+/// Lock reads allowed per check when renewals keep overtaking them.
+const LEASE_READS: usize = 3;
 
 pub(in crate::orchestration) async fn prepare_lock_floor(
     storage: &ScopedStorage,
@@ -97,35 +102,152 @@ fn lease_floor(pointer: &DecodedPointer) -> u64 {
     epoch.max(claim)
 }
 
+/// The lease period confirmed by the request's own renewals.
+///
+/// This is local evidence only. It is checked in addition to the stored lease record,
+/// and an ended period never revives, even if a late renewal reaches storage. Every
+/// reader that finds the period over ends it before releasing the mutex, so a clock that
+/// steps back cannot undo what was observed, and a newer period is never ended by mistake.
+#[derive(Debug)]
+pub(in crate::orchestration) struct ConfirmedPeriod(Mutex<PeriodState>);
+
+#[derive(Debug)]
+struct PeriodState {
+    confirmed: Option<ConfirmedRenewal>,
+    /// Counts confirmed renewals, so a check can tell that one completed while it read.
+    renewals: u64,
+}
+
+impl PeriodState {
+    // The deadline holds if the wall clock steps back. The recorded expiry holds if the
+    // monotonic clock stops while the host is suspended.
+    fn remaining(&mut self) -> Duration {
+        let remaining = self.confirmed.as_ref().map_or(Duration::ZERO, |confirmed| {
+            confirmed
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .min(confirmed.info.remaining_ttl())
+        });
+        if remaining.is_zero() {
+            self.confirmed = None;
+        }
+        remaining
+    }
+
+    fn check(&mut self) -> Result<()> {
+        if self.remaining().is_zero() {
+            return Err(refused(
+                "orchestration lease has no live confirmed renewal period",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ConfirmedPeriod {
+    pub(in crate::orchestration) fn new(confirmed: ConfirmedRenewal) -> Self {
+        Self(Mutex::new(PeriodState {
+            confirmed: Some(confirmed),
+            renewals: 0,
+        }))
+    }
+
+    fn state(&self) -> MutexGuard<'_, PeriodState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(in crate::orchestration) fn check(&self) -> Result<()> {
+        self.state().check()
+    }
+
+    pub(in crate::orchestration) fn renew(&self, confirmed: ConfirmedRenewal) -> Result<()> {
+        let mut state = self.state();
+        state.check()?;
+        state.confirmed = Some(confirmed);
+        state.renewals += 1;
+        state.check()
+    }
+
+    pub(in crate::orchestration) fn end(&self) {
+        self.state().confirmed = None;
+    }
+
+    pub(in crate::orchestration) fn remaining(&self) -> Duration {
+        self.state().remaining()
+    }
+
+    fn renewals(&self) -> u64 {
+        self.state().renewals
+    }
+}
+
+/// The acquisition that authorizes a pointer claim, separate from the mutable guard.
+#[derive(Clone, Copy)]
+pub(in crate::orchestration) struct LeaseIdentity<'a> {
+    sequence: u64,
+    acquisition_id: Option<Uuid>,
+    renewal: Option<&'a ConfirmedPeriod>,
+}
+
+impl<'a> LeaseIdentity<'a> {
+    /// Binds every lease check to `period` as well, leaving the guard free to renew.
+    pub(in crate::orchestration) fn renewing(
+        guard: &LockGuard<dyn StorageBackend>,
+        period: &'a ConfirmedPeriod,
+    ) -> Self {
+        Self {
+            sequence: guard.fencing_token().sequence(),
+            acquisition_id: guard.acquisition_id(),
+            renewal: Some(period),
+        }
+    }
+
+    pub(in crate::orchestration) const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+}
+
+// A fixed lease stays borrowed for as long as its identity is in use.
+impl<'a> From<&'a LockGuard<dyn StorageBackend>> for LeaseIdentity<'a> {
+    fn from(guard: &'a LockGuard<dyn StorageBackend>) -> Self {
+        Self {
+            sequence: guard.fencing_token().sequence(),
+            acquisition_id: guard.acquisition_id(),
+            renewal: None,
+        }
+    }
+}
+
 pub(in crate::orchestration) struct ClaimedPointer<'a> {
     pub decoded: DecodedPointer,
     pub version: String,
     identity: PointerClaim,
-    guard: &'a LockGuard<dyn StorageBackend>,
+    lease: LeaseIdentity<'a>,
 }
 
 impl<'a> ClaimedPointer<'a> {
     pub(in crate::orchestration) async fn acquire(
         storage: &ScopedStorage,
-        guard: &'a LockGuard<dyn StorageBackend>,
+        lease: impl Into<LeaseIdentity<'a>>,
     ) -> Result<Self> {
         super::super::service::refuse_durable_push_journal(storage).await?;
-        Self::acquire_checked(storage, guard, async |_| Ok(())).await
+        Self::acquire_checked(storage, lease, async |_| Ok(())).await
     }
 
     pub(in crate::orchestration) async fn acquire_checked(
         storage: &ScopedStorage,
-        guard: &'a LockGuard<dyn StorageBackend>,
+        lease: impl Into<LeaseIdentity<'a>>,
         check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
     ) -> Result<Self> {
-        validate_lock(storage, guard).await?;
+        let lease = lease.into();
+        validate_lock(storage, lease).await?;
         let (decoded, version) = read(storage).await?;
-        Self::claim_observation(storage, guard, decoded, version, true, check).await
+        Self::claim_observation(storage, lease, decoded, version, true, check).await
     }
 
     pub(in crate::orchestration) async fn acquire_for_recovery(
         storage: &ScopedStorage,
-        guard: &'a LockGuard<dyn StorageBackend>,
+        lease: impl Into<LeaseIdentity<'a>>,
         observation: PointerObservation,
     ) -> Result<Self> {
         let version = observation
@@ -133,7 +255,7 @@ impl<'a> ClaimedPointer<'a> {
             .ok_or_else(|| refused("orchestration pointer claim has no CAS token"))?;
         Self::claim_observation(
             storage,
-            guard,
+            lease.into(),
             observation.decoded,
             version,
             false,
@@ -144,16 +266,16 @@ impl<'a> ClaimedPointer<'a> {
 
     async fn claim_observation(
         storage: &ScopedStorage,
-        guard: &'a LockGuard<dyn StorageBackend>,
+        lease: LeaseIdentity<'a>,
         decoded: DecodedPointer,
         version: String,
         reconcile_lost_reply: bool,
         check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
     ) -> Result<Self> {
-        let lease_sequence = NonZeroU64::new(guard.fencing_token().sequence())
+        let lease_sequence = NonZeroU64::new(lease.sequence)
             .ok_or_else(|| refused("missing orchestration lease sequence"))?;
-        let acquisition_id = guard
-            .acquisition_id()
+        let acquisition_id = lease
+            .acquisition_id
             .ok_or_else(|| refused("missing orchestration lease acquisition identity"))?;
         let identity = PointerClaim {
             lease_sequence,
@@ -174,7 +296,7 @@ impl<'a> ClaimedPointer<'a> {
             decoded,
             version,
             identity,
-            guard,
+            lease,
         };
         if !resume {
             let bytes = claimed.wrap(&claimed.decoded.logical_bytes)?;
@@ -222,7 +344,7 @@ impl<'a> ClaimedPointer<'a> {
         &self,
         storage: &ScopedStorage,
     ) -> Result<()> {
-        validate_lock(storage, self.guard).await
+        validate_lock(storage, self.lease).await
     }
 
     pub(in crate::orchestration) fn wrap(&self, logical: &[u8]) -> Result<Bytes> {
@@ -276,23 +398,37 @@ async fn read(storage: &ScopedStorage) -> Result<(DecodedPointer, String)> {
 
 pub(in crate::orchestration) async fn validate_lock(
     storage: &ScopedStorage,
-    guard: &LockGuard<dyn StorageBackend>,
+    lease: impl Into<LeaseIdentity<'_>>,
 ) -> Result<()> {
+    let lease = lease.into();
     let lock = DistributedLock::new(
         storage.backend().clone(),
         orchestration_compaction_lock_path(),
     );
-    let sequence = guard.fencing_token().sequence();
-    let acquisition_id = guard
-        .acquisition_id()
+    let acquisition_id = lease
+        .acquisition_id
         .ok_or_else(|| refused("missing orchestration lease acquisition identity"))?;
-    if !lock
-        .is_current_acquisition(sequence, acquisition_id)
-        .await?
-    {
-        return Err(refused("orchestration lease acquisition is no longer live"));
+    for _ in 0..LEASE_READS {
+        let renewals = lease.renewal.map(ConfirmedPeriod::renewals);
+        let Some(observed) = lock
+            .observe_acquisition(lease.sequence, acquisition_id)
+            .await?
+        else {
+            break;
+        };
+        if !observed.is_expired() {
+            // Check the local period last. Callers start a pointer PUT with no await in between.
+            return lease.renewal.map_or(Ok(()), ConfirmedPeriod::check);
+        }
+        // The clock that expired this record can also have ended the current period.
+        lease.renewal.map_or(Ok(()), ConfirmedPeriod::check)?;
+        // A slow read can return this acquisition's record from before a renewal that has
+        // since been confirmed. Read again only then. The stored record still decides.
+        if lease.renewal.map(ConfirmedPeriod::renewals) == renewals {
+            break;
+        }
     }
-    Ok(())
+    Err(refused("orchestration lease acquisition is no longer live"))
 }
 
 fn refused(message: &str) -> Error {

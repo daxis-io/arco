@@ -322,7 +322,7 @@ impl<'a> Seed<'a> {
                 if at < full {
                     self.full(&child, level, 2)
                 } else if at < full + 2 * case.removals {
-                    self.thin(&child, level, (at - full) % 2 == 0)
+                    self.thin(&child, level, (at - full).is_multiple_of(2))
                 } else {
                     self.distant(&child, level)
                 }

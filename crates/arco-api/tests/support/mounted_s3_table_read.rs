@@ -403,12 +403,13 @@ async fn mounted_r2_startup_refuses_disabled_production_or_partial_configuration
             .config(config)
             .storage_backend(Arc::new(MemoryBackend::new()))
             .build();
-        let error = server
+        let Err(error) = server
             .bind(Lifecycle::new(LifecycleConfig::default()))
             .await
-            .err()
-            .expect("invalid R2 startup must fail before binding")
-            .to_string();
+        else {
+            panic!("invalid R2 startup must fail before binding");
+        };
+        let error = error.to_string();
         assert!(error.contains(reason), "{error}");
         assert!(!error.contains(R2_SECRET));
         assert!(!error.contains(R2_KEY_ID));

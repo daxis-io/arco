@@ -64,7 +64,7 @@ jobs:
           path: receipts/
           retention-days: 30
 
-  sustained:
+  lookups:
     if: "!inputs.checked-schema-release"
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -86,13 +86,13 @@ jobs:
           set -euo pipefail
           mkdir -p receipts
           cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture \
-            --lib -j 2 catalog_authority::indexed_schema::tests::commit_sizes::sustained \
-            -- --ignored --nocapture --test-threads=1 2>&1 | tee receipts/indexed-commit-sizes.log
+            --lib -j 2 catalog_authority::indexed_schema::tests::each_lookup \
+            -- --nocapture --test-threads=1 2>&1 | tee receipts/indexed-commit-sizes.log
       - name: Retain commit size receipts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sustained-${{ github.run_id }}-${{ github.run_attempt }}
+          name: lookups-${{ github.run_id }}-${{ github.run_attempt }}
           path: receipts/
           retention-days: 30
 

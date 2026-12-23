@@ -1,7 +1,7 @@
 #![allow(clippy::print_stdout)]
 
 use super::*;
-use crate::catalog_authority::indexed_records::{CatalogBody, Decision, Permissions};
+use crate::catalog_authority::indexed_records::CatalogBody;
 use crate::catalog_authority::{CatalogRecordV1, SchemaRecordV1, resolve_catalog};
 use arco_core::storage::StorageBackend as _;
 use arco_indexed_state::{FIXTURE_ALLOCATION, HEAD};
@@ -236,23 +236,6 @@ fn key_at(ms: i64) -> Uuid {
     uuid::Builder::from_unix_timestamp_millis(ms.unsigned_abs(), &random).into_uuid()
 }
 
-fn allow(securable: &str, privilege: &str) -> Allow {
-    Allow {
-        permissions: Permissions {
-            sequence: 1_000,
-            event_id: "00000000-0000-4000-8000-000000000000".into(),
-        },
-        decision: Decision {
-            id: "01HF7YAT000000000000000000".into(),
-            at_ms: NOW,
-            securable: securable.into(),
-            privilege: privilege.into(),
-            allow_via: "v2".into(),
-            reason: "requirements_satisfied".into(),
-        },
-    }
-}
-
 async fn publish(txn: PointTxn) -> Work {
     let (result, work) = txn.publish_tracked_at(NOW).await;
     result.unwrap();
@@ -401,7 +384,37 @@ async fn measure_window(fixture: &Fixture, packed: &Bytes, case: &str, names: Na
     panic!("HEAD holds at most eight recent roots");
 }
 
-/// Publishes one revision of several creates, and returns the most that need one
+/// Publishes one revision of so many creates. Returns whether it needed one PUT.
+async fn group_fits(
+    fixture: &Fixture,
+    packed: &Bytes,
+    case: &str,
+    names: Names,
+    commands: usize,
+) -> bool {
+    fixture.restore(packed).await;
+    let mut txn = fixture.authority.begin_points().await.unwrap();
+    if fixture.stage(&mut txn, 0, commands, names).await < commands {
+        return false;
+    }
+    let work = publish(txn).await;
+    let after = fixture.head().await;
+    if work.put_attempts == 2 {
+        report(&format!(
+            "{case} group {commands} packs uploaded={} HEAD={}",
+            work.put_bytes,
+            after.len()
+        ));
+        return false;
+    }
+    let sent = usize::try_from(work.put_bytes).unwrap();
+    report(&sample(
+        fixture, case, "group", commands, packed, &after, sent,
+    ));
+    true
+}
+
+/// Publishes revisions of several creates, and returns the most that need one
 /// PUT and the most that one revision admits.
 async fn measure_groups(
     fixture: &Fixture,
@@ -409,26 +422,22 @@ async fn measure_groups(
     case: &str,
     names: Names,
 ) -> (usize, usize) {
-    let mut one_put = 0;
-    for commands in 1..=64 {
-        fixture.restore(packed).await;
-        let mut txn = fixture.authority.begin_points().await.unwrap();
-        assert_eq!(fixture.stage(&mut txn, 0, commands, names).await, commands);
-        let work = publish(txn).await;
-        let after = fixture.head().await;
-        if work.put_attempts == 2 {
-            report(&format!(
-                "{case} group {commands} packs uploaded={} HEAD={}",
-                work.put_bytes,
-                after.len()
-            ));
+    // Staging every size would cost the square of the largest one.
+    let (mut one_put, mut too_many) = (0, 65);
+    for commands in [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64] {
+        if !group_fits(fixture, packed, case, names, commands).await {
+            too_many = commands;
             break;
         }
         one_put = commands;
-        let sent = usize::try_from(work.put_bytes).unwrap();
-        report(&sample(
-            fixture, case, "group", commands, packed, &after, sent,
-        ));
+    }
+    while too_many - one_put > 1 {
+        let commands = usize::midpoint(one_put, too_many);
+        if group_fits(fixture, packed, case, names, commands).await {
+            one_put = commands;
+        } else {
+            too_many = commands;
+        }
     }
     fixture.restore(packed).await;
     let mut txn = fixture.authority.begin_points().await.unwrap();
@@ -589,9 +598,9 @@ async fn restart(fixture: &Fixture, case: &str, names: Names, first: usize) {
         let (result, _) = txn.publish_tracked_at(NOW).await;
         let mut requests = Requests::default();
         requests.add(&fixture.backend).await;
-        let outcome = result.map_or_else(|error| error.to_string(), |_| "published".into());
+        result.unwrap();
         report(&format!(
-            "restart {case} {label} {outcome} {}",
+            "restart {case} {label} published {}",
             requests.per_create(1)
         ));
     }

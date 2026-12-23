@@ -38,6 +38,8 @@ struct Journal {
     original: Option<PreparedPut>,
     replacement: Option<PreparedPut>,
     receipt_version: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    abandoned: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -93,12 +95,20 @@ pub(super) enum DurableAdmission<'a> {
     Replacement(&'a StoredJournal),
 }
 
+#[derive(Clone, Copy)]
+enum JournalWrite {
+    Reserve,
+    Confirm,
+    Abandon,
+}
+
 impl MicroCompactor {
     /// Starts a new crash-recoverable push operation in an explicitly dedicated test workspace.
     ///
     /// Keep the operation ID outside the compactor and call
     /// [`Self::recover_durable_claimed_push`] with it after interruption or an uncertain reply.
-    /// Start new work with an increasing ULID after the prior operation has returned its receipt.
+    /// Start new work with an increasing ULID after obtaining the prior operation's receipt
+    /// or confirming its abandonment with [`Self::abandon_durable_claimed_push`].
     /// Keep the workspace exclusive to this API, including in-flight effects and handles
     /// that wrap the same backend. Retain the journal, ledger, snapshots and projection
     /// artifacts for the life of the workspace. Replay follows selected ancestry. The fixed
@@ -106,9 +116,10 @@ impl MicroCompactor {
     ///
     /// # Errors
     ///
-    /// Refuses unsupported storage, an unresolved workspace journal, and batches without a
-    /// bounded freshness proof. Returns an indeterminate outcome when publication cannot be
-    /// verified. The API currently admits only workspace-scoped memory storage.
+    /// [`Error::DurablePushNotStarted`] confirms that this request did not reserve an attempt.
+    /// It does not resolve an earlier request with a lost reply. An unresolved incumbent,
+    /// unavailable evidence, or an uncertain reservation or publication yields
+    /// [`Error::DurablePushIndeterminate`]. The API admits only workspace-scoped memory storage.
     pub async fn start_durable_claimed_push(
         &self,
         operation: Ulid,
@@ -116,11 +127,6 @@ impl MicroCompactor {
         capabilities: &BTreeSet<String>,
     ) -> Result<CompactionResult> {
         self.validate_durable_push_mode()?;
-        if event_paths.len() > MAX_PREDECESSOR_EVENTS {
-            return Err(indeterminate(refused(
-                "push batch exceeds the recovery budget",
-            )));
-        }
         let lease = self
             .acquire_durable_push_lease()
             .await
@@ -135,7 +141,8 @@ impl MicroCompactor {
     ///
     /// Returns the exact pointer CAS version and logical receipt while the candidate is still
     /// selected. One replacement is permitted after a claim seals the original CAS. A staged
-    /// snapshot without recorded admission, an occupied replacement snapshot key, or a spent
+    /// snapshot without recorded original admission can be handled by
+    /// [`Self::abandon_durable_claimed_push`]. An occupied replacement snapshot key or a spent
     /// replacement without exact selection may require the workspace to stop.
     ///
     /// # Errors
@@ -150,6 +157,62 @@ impl MicroCompactor {
             .map_err(indeterminate)?;
         let result = self.recover_durable_with_lease(operation, &lease).await;
         finish(lease, result).await
+    }
+
+    /// Abandons an exact, retained pre-admission reservation under a fresh workspace lease.
+    ///
+    /// Success confirms a terminal journal record for this operation. Repeating the call while
+    /// that record is retained also succeeds. The selected pointer and staged artifacts stay
+    /// in place. A later start must use a strictly greater operation ULID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurablePushIndeterminate`] if abandonment cannot be confirmed, including
+    /// for an absent or displaced reservation. If original admission wins, use
+    /// [`Self::recover_durable_claimed_push`] with the same operation ID.
+    pub async fn abandon_durable_claimed_push(&self, operation: Ulid) -> Result<()> {
+        self.validate_durable_push_mode()?;
+        let lease = self
+            .acquire_durable_push_lease()
+            .await
+            .map_err(indeterminate)?;
+        let result = self.abandon_durable_with_lease(operation, &lease).await;
+        finish(lease, result).await
+    }
+
+    async fn abandon_durable_with_lease(
+        &self,
+        operation: Ulid,
+        lease: &LockGuard<dyn StorageBackend>,
+    ) -> Result<()> {
+        let StoredJournal {
+            mut record,
+            version,
+        } = read_operation(&self.storage, &operation.to_string()).await?;
+        let identity = lease_identity(lease)?;
+        if identity.0 <= record.owner.0 || identity.1 == record.owner.1 {
+            return Err(refused(
+                "abandonment lease did not advance the journal owner",
+            ));
+        }
+        claim::validate_lock(&self.storage, lease).await?;
+        if record.original.is_some() {
+            return Err(refused("original PUT was admitted; recover the operation"));
+        }
+        if !record.abandoned {
+            // Original admission and abandonment compete for this same journal version.
+            record.owner = identity;
+            record.abandoned = true;
+            write_journal(
+                &self.storage,
+                record,
+                WritePrecondition::MatchesVersion(version),
+                JournalWrite::Abandon,
+            )
+            .await?;
+            claim::validate_lock(&self.storage, lease).await?;
+        }
+        Ok(())
     }
 
     fn validate_durable_push_mode(&self) -> Result<()> {
@@ -195,7 +258,9 @@ impl MicroCompactor {
         let identity = lease_identity(lease)?;
         let observed = pointer::read(&self.storage, ReadPointer::DurableClaim).await?;
         if let Some(prior) = &prior {
-            if prior.record.receipt_version.is_none() || identity.0 <= prior.record.owner.0 {
+            if (!prior.record.abandoned && prior.record.receipt_version.is_none())
+                || identity.0 <= prior.record.owner.0
+            {
                 return Err(refused(
                     "workspace journal requires recovery of its current operation",
                 ));
@@ -206,21 +271,29 @@ impl MicroCompactor {
         } else if observed.decoded.claim().is_some() {
             return Err(refused("claimed workspace has no durable push journal"));
         }
+        if event_paths.len() > MAX_PREDECESSOR_EVENTS {
+            return Err(not_started(refused(
+                "push batch exceeds the recovery budget",
+            )));
+        }
         if event_paths.is_empty() && matches!(observed.decoded.logical, LogicalPointer::Selected(_))
         {
-            return Err(refused(
+            return Err(not_started(refused(
                 "durable push on a selected workspace requires events",
-            ));
+            )));
         }
+        super::validate_requested_compaction_capabilities(capabilities).map_err(not_started)?;
         let events = self
             .load_compaction_events_with_limit(&event_paths, None, Some(MAX_EVENT_BYTES))
-            .await?;
+            .await
+            .map_err(not_started)?;
         self.check_durable_predecessor(&observed.decoded.logical, &events)
             .await?;
         let manifest = self
             .validate_push_predecessor(&observed.decoded.logical)
             .await?;
-        self.compaction_requirements(&manifest, &events, capabilities)?;
+        self.compaction_requirements(&manifest, &events, capabilities)
+            .map_err(not_started)?;
         let record = Journal {
             format: 1,
             tenant: self.storage.tenant_id().into(),
@@ -231,12 +304,16 @@ impl MicroCompactor {
             original: None,
             replacement: None,
             receipt_version: None,
+            abandoned: false,
         };
-        claim::validate_lock(&self.storage, lease).await?;
+        claim::validate_lock(&self.storage, lease)
+            .await
+            .map_err(not_started)?;
         let condition = prior.map_or(WritePrecondition::DoesNotExist, |j| {
             WritePrecondition::MatchesVersion(j.version)
         });
-        let reserved = write_journal(&self.storage, record, condition).await?;
+        let reserved =
+            write_journal(&self.storage, record, condition, JournalWrite::Reserve).await?;
         let result = self
             .compact_claimed(
                 event_paths,
@@ -307,7 +384,7 @@ impl MicroCompactor {
                 journal.record.clone()
             }
         };
-        if record.owner != put.acquisition || record.receipt_version.is_some() {
+        if record.owner != put.acquisition || record.receipt_version.is_some() || record.abandoned {
             return Err(refused("durable admission does not own the journal"));
         }
         let reserved = match admission {
@@ -327,6 +404,7 @@ impl MicroCompactor {
             &self.storage,
             record,
             WritePrecondition::MatchesVersion(reserved.version.clone()),
+            JournalWrite::Confirm,
         )
         .await?;
         Ok(())
@@ -422,6 +500,7 @@ impl MicroCompactor {
             &self.storage,
             record,
             WritePrecondition::MatchesVersion(journal.version),
+            JournalWrite::Confirm,
         )
         .await?;
         let claim = ClaimedPointer::acquire_for_recovery(&self.storage, lease, observed).await?;
@@ -580,6 +659,7 @@ impl MicroCompactor {
                 &self.storage,
                 record,
                 WritePrecondition::MatchesVersion(journal.version),
+                JournalWrite::Confirm,
             )
             .await?;
             claim::validate_lock(&self.storage, lease).await?;
@@ -656,8 +736,11 @@ async fn read_journal(storage: &ScopedStorage) -> Result<Option<StoredJournal>> 
             .seal_claims
             .windows(2)
             .any(|pair| matches!(pair, [a, b] if a.0 >= b.0))
+        || record.abandoned && record.original.is_some()
         || record.original.is_none()
-            && (record.replacement.is_some() || record.receipt_version.is_some())
+            && (record.replacement.is_some()
+                || record.receipt_version.is_some()
+                || !record.seal_claims.is_empty())
     {
         return Err(refused(
             "incompatible durable push journal identity or phase",
@@ -673,6 +756,7 @@ async fn write_journal(
     storage: &ScopedStorage,
     record: Journal,
     condition: WritePrecondition,
+    transition: JournalWrite,
 ) -> Result<StoredJournal> {
     let body =
         serde_json::to_string(&record).map_err(|error| Error::serialization(error.to_string()))?;
@@ -683,28 +767,48 @@ async fn write_journal(
     if body.len() > JOURNAL_LIMIT {
         return Err(refused("durable push journal exceeds its evidence limit"));
     }
-    let WriteResult::Success { version } = storage
+    let prior = match &condition {
+        WritePrecondition::MatchesVersion(version) => Some(version.as_str()),
+        _ => None,
+    };
+    let version = match storage
         .put_raw(JOURNAL_PATH, body.clone(), condition.clone())
-        .await?
-    else {
-        return Err(refused(
-            "durable push journal changed before its transition",
-        ));
+        .await
+    {
+        Ok(WriteResult::Success { version }) => Some(version),
+        Ok(WriteResult::PreconditionFailed { .. }) => {
+            let error = refused("durable push journal changed before its transition");
+            if matches!(transition, JournalWrite::Reserve)
+                && read_journal(storage)
+                    .await?
+                    .as_ref()
+                    .map(|j| j.version.as_str())
+                    == prior
+            {
+                return Err(not_started(error));
+            }
+            return Err(error);
+        }
+        Err(_) if matches!(transition, JournalWrite::Abandon) => None,
+        Err(error) => return Err(error.into()),
     };
     let (current, meta) = storage
         .get_bounded_with_meta(JOURNAL_PATH, JOURNAL_LIMIT)
         .await?;
     if current != body
         || meta.size != body.len() as u64
-        || meta.version != version
-        || matches!(version.trim(), "" | "*")
-        || matches!(condition, WritePrecondition::MatchesVersion(prior) if prior == version)
+        || version.is_some_and(|version| meta.version != version)
+        || matches!(meta.version.trim(), "" | "*")
+        || prior == Some(meta.version.as_str())
     {
         return Err(refused(
             "durable push journal transition has no exact body-bound confirmation",
         ));
     }
-    Ok(StoredJournal { record, version })
+    Ok(StoredJournal {
+        record,
+        version: meta.version,
+    })
 }
 
 fn acquisition_ref(acquisition: &(u64, String)) -> (u64, &str) {
@@ -747,10 +851,7 @@ fn receipt(
     })
 }
 
-async fn finish(
-    lease: LockGuard<dyn StorageBackend>,
-    result: Result<CompactionResult>,
-) -> Result<CompactionResult> {
+async fn finish<T>(lease: LockGuard<dyn StorageBackend>, result: Result<T>) -> Result<T> {
     match result {
         Ok(result) => {
             lease
@@ -758,6 +859,9 @@ async fn finish(
                 .await
                 .map_err(|error| indeterminate(error.into()))?;
             Ok(result)
+        }
+        Err(error @ Error::DurablePushNotStarted { .. }) => {
+            Err(release_failed_push(lease, error).await)
         }
         Err(error) => Err(release_failed_push(lease, indeterminate(error)).await),
     }
@@ -778,6 +882,12 @@ fn refused(message: &str) -> Error {
 
 fn indeterminate(source: Error) -> Error {
     Error::DurablePushIndeterminate {
+        source: Box::new(source),
+    }
+}
+
+fn not_started(source: Error) -> Error {
+    Error::DurablePushNotStarted {
         source: Box::new(source),
     }
 }

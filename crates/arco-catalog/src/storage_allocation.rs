@@ -403,7 +403,9 @@ impl CatalogStorageProvisioner {
 
     #[cfg(feature = "experimental-indexed-capture")]
     fn check_proposed_indexed_head(&self, bytes: &Bytes) -> Result<()> {
-        self.indexed_authority().check_proposed_head(bytes)
+        self.indexed_authority()
+            .check_proposed_head(bytes)
+            .map_err(|e| Error::storage(e.to_string()))
     }
 
     #[cfg(not(feature = "experimental-indexed-capture"))]

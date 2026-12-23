@@ -1381,14 +1381,21 @@ mod indexed {
         assert_eq!(value, Some(b"value".to_vec()));
     }
 
-    /// Reads one root and sends its HEAD writes to the checked handle of another.
-    struct MisdirectedHead {
+    enum HeadRefusal {
+        /// By the checked handle of another allocation, which sends nothing.
+        BeforeWrite(Arc<dyn StorageBackend>),
+        /// By the check of another allocation, after the write landed.
+        AfterWrite(Authority),
+    }
+
+    /// One root whose HEAD writes are answered with a refusal.
+    struct RefusedHead {
         root: Arc<ObservedBackend>,
-        checked: Arc<dyn StorageBackend>,
+        refusal: HeadRefusal,
     }
 
     #[async_trait]
-    impl StorageBackend for MisdirectedHead {
+    impl StorageBackend for RefusedHead {
         async fn get(&self, path: &str) -> Result<Bytes> {
             self.root.get(path).await
         }
@@ -1408,10 +1415,17 @@ mod indexed {
             bytes: Bytes,
             condition: WritePrecondition,
         ) -> Result<WriteResult> {
-            if path.ends_with(HEAD) {
-                self.checked.put(path, bytes, condition).await
-            } else {
-                self.root.put(path, bytes, condition).await
+            if !path.ends_with(HEAD) {
+                return self.root.put(path, bytes, condition).await;
+            }
+            match &self.refusal {
+                HeadRefusal::BeforeWrite(checked) => checked.put(path, bytes, condition).await,
+                HeadRefusal::AfterWrite(other) => {
+                    let refusal = other.check_proposed_head(&bytes).unwrap_err();
+                    let landed = self.root.put(path, bytes, condition).await?;
+                    assert!(matches!(landed, WriteResult::Success { .. }));
+                    Err(Error::storage_with_source("refused", refusal))
+                }
             }
         }
         async fn delete(&self, path: &str) -> Result<()> {
@@ -1428,9 +1442,17 @@ mod indexed {
         }
     }
 
-    /// The writer learns that its HEAD was refused before anything was sent.
+    fn assert_unknown<T>(result: &std::result::Result<T, arco_indexed_state::Error>) {
+        let error = result.as_ref().err();
+        assert!(
+            matches!(error, Some(arco_indexed_state::Error::Ambiguous)),
+            "{error:?}"
+        );
+    }
+
+    /// The error comes back from a write call, so it cannot prove that nothing was sent.
     #[tokio::test]
-    async fn a_refused_head_proposal_is_a_known_outcome() {
+    async fn a_refused_head_proposal_writes_nothing_and_stays_unknown() {
         let fixture = Fixture::new();
         fixture.owner().provision().await.unwrap();
         let checked = fixture.owner().open().await.unwrap();
@@ -1441,32 +1463,56 @@ mod indexed {
             let elsewhere = Fixture::new();
             let root = Authority::new(elsewhere.storage(false), other);
             root.initialize_empty().await.unwrap();
-            let backend = Arc::new(MisdirectedHead {
+            let backend = Arc::new(RefusedHead {
                 root: elsewhere.data.clone(),
-                checked: checked.clone(),
+                refusal: HeadRefusal::BeforeWrite(checked.clone()),
             });
             let storage = ScopedStorage::new_metastore_scoped(backend, &fixture.scope).unwrap();
             let writer = Authority::new(storage, other);
-            let refused = |error: Option<arco_indexed_state::Error>| {
-                assert!(
-                    matches!(error, Some(arco_indexed_state::Error::OtherAllocation)),
-                    "{error:?}"
-                );
-            };
             fixture.data.take_calls();
 
-            refused(writer.initialize_empty().await.err());
+            assert_unknown(&writer.initialize_empty().await);
             let mut txn = writer.begin_points().await.unwrap();
             txn.put("key", b"value".to_vec()).await.unwrap();
-            refused(txn.publish().await.err());
-            elsewhere.data.take_calls();
-            refused(writer.pack().await.err());
+            assert_unknown(&txn.publish().await);
+            assert_unknown(&writer.pack().await);
 
-            // Maintenance pinned HEAD once and did not look for an outcome.
-            let reads = elsewhere.data.take_calls();
-            assert_eq!(reads.get(&("snapshot".into(), "indexed".into())), Some(&1));
             let calls = fixture.data.take_calls();
             assert!(calls.keys().all(|(verb, _)| verb != "put"), "{calls:?}");
+        }
+    }
+
+    /// A genuine refusal by another allocation can also hide a write that landed.
+    #[tokio::test]
+    async fn a_refusal_after_the_head_write_landed_is_never_definite() {
+        let fixture = Fixture::new();
+        let raw = fixture.storage(false);
+        for other in [
+            Allocation::new(uuid::Uuid::new_v4(), FIRST_INCARNATION),
+            Allocation::new(fixture.operation, FIRST_INCARNATION + 1),
+        ] {
+            let backend = Arc::new(RefusedHead {
+                root: fixture.data.clone(),
+                refusal: HeadRefusal::AfterWrite(Authority::new(raw.clone(), other)),
+            });
+            let storage = ScopedStorage::new_metastore_scoped(backend, &fixture.scope).unwrap();
+            let writer = Authority::new(storage, fixture.allocation());
+
+            assert_unknown(&writer.initialize_empty().await);
+            assert!(raw.head_raw(HEAD).await.unwrap().is_some());
+            let mut txn = writer.begin_points().await.unwrap();
+            txn.put("key", b"value".to_vec()).await.unwrap();
+            let attempt = txn.attempt();
+            assert_unknown(&txn.publish().await);
+            let (found, _) = writer.resolve(&attempt).await.unwrap();
+            assert!(matches!(
+                found,
+                arco_indexed_state::Resolution::Published(_)
+            ));
+            // Maintenance looks for its own write and finds it.
+            writer.pack().await.unwrap();
+            assert_eq!(writer.selected_pack_paths().await.unwrap().1.len(), 1);
+            raw.delete(HEAD).await.unwrap();
         }
     }
 

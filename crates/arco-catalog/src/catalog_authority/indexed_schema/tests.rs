@@ -15,7 +15,7 @@ use crate::authz::compiler::{
 use crate::authz::decision::IdentityBinding;
 use crate::authz::enforce::{DecisionMode, PermissionView};
 use crate::authz::formats::{MarkerAttestation, publish_format_marker};
-use crate::catalog_authority::indexed_records::new_guard;
+use crate::catalog_authority::indexed_records::{Decision, Permissions, new_guard};
 use crate::catalog_authority::schema_point_txn::schema_fixture_rows;
 use crate::catalog_authority::{OBJECT_KEY_TAG, object_key};
 use crate::identity::memberships::IdentitySnapshot;
@@ -58,6 +58,24 @@ fn key_of(label: &str) -> String {
 
 fn options(principal: &str, label: &str) -> WriteOptions {
     WriteOptions::with_idempotency(key_of(label)).with_caller(caller(principal))
+}
+
+/// The evidence of one allow decision.
+fn allow(securable: &str, privilege: &str) -> Allow {
+    Allow {
+        permissions: Permissions {
+            sequence: 1_000,
+            event_id: "00000000-0000-4000-8000-000000000000".into(),
+        },
+        decision: Decision {
+            id: "01HF7YAT000000000000000000".into(),
+            at_ms: 1_700_000_000_000,
+            securable: securable.into(),
+            privilege: privilege.into(),
+            allow_via: "v2".into(),
+            reason: "requirements_satisfied".into(),
+        },
+    }
 }
 
 fn schema(created: &IndexedSchemaCommit) -> SchemaBody {
@@ -826,6 +844,64 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
             "samples": report,
         }),
     );
+}
+
+/// Which lookup of a create causes which reads when every page is in a pack.
+/// A range read has one page, one pack index or one small pack. A page that an
+/// earlier lookup of the same create needed is not read again.
+#[tokio::test]
+async fn each_lookup_of_a_cold_create_reads_only_pages_that_no_other_one_read() {
+    let (_, writer) = seeded_writer(100_000).await;
+    let id = Uuid::new_v4().to_string();
+    let command = NewSchema {
+        id: id.clone(),
+        catalog: "parent",
+        description: None,
+        name: "new",
+    };
+    let request = Request::freeze(
+        &writer.authority,
+        "create_schema",
+        &command,
+        &caller("alice"),
+        Some(&key_of("reads")),
+    )
+    .unwrap();
+    for server in ["cold", "warm"] {
+        let mut txn = writer.authority.begin_points().await.unwrap();
+        let mut before = (0, 0);
+        let mut reads = Vec::new();
+        let mut step = |lookup: &'static str, txn: &PointTxn| {
+            let after = (txn.work().range_reads, txn.work().nodes_authenticated);
+            reads.push((lookup, after.0 - before.0, after.1 - before.1));
+            before = after;
+        };
+        assert!(request.original(&mut txn).await.unwrap().is_none());
+        step("receipt", &txn);
+        let parent = find_catalog(&mut txn, "parent").await.unwrap().unwrap();
+        step("name of the parent", &txn);
+        let owner = current_owner(&mut txn, CATALOG_KIND, &parent).await;
+        assert!(owner.unwrap().is_some());
+        step("guard of the parent", &txn);
+        for (lookup, key) in [
+            ("schema", key(&object_key(SCHEMA_KIND, &id))),
+            (
+                "name",
+                key(&name_index_key(SCHEMA_KIND, Some(&parent), "new")),
+            ),
+            ("guard", format!("guard/2/{id}")),
+            ("audit row", format!("audit/{:020}/00", txn.revision())),
+        ] {
+            assert!(txn.get(&key).await.unwrap().is_none());
+            step(lookup, &txn);
+        }
+        let allow = allow("CATALOG:parent-id", "CREATE_SCHEMA");
+        stage(&mut txn, &request, &command, &parent, &allow)
+            .await
+            .unwrap();
+        step("writes", &txn);
+        println!("{server} create, (lookup, range reads, pages): {reads:?}");
+    }
 }
 
 /// The keys of the cells that one create writes.

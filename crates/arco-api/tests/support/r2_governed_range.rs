@@ -47,11 +47,13 @@ fn variable(name: &str) -> String {
 /// One storage request as the emulated R2 origin saw it.
 #[derive(Debug, serde::Deserialize)]
 struct StorageRequest {
+    id: usize,
     operation: String,
     key: String,
     range: Option<String>,
     if_match: Option<String>,
-    status: u16,
+    /// `None` when the request arrived but got no response.
+    status: Option<u16>,
     etag: Option<String>,
 }
 
@@ -79,11 +81,12 @@ fn every_request_outside_the_exact_allowlist_is_unexplained() {
     ]);
     let find = |operation: &str, key: &str| {
         let request = StorageRequest {
+            id: 0,
             operation: operation.into(),
             key: key.into(),
             range: None,
             if_match: None,
-            status: 200,
+            status: None,
             etag: None,
         };
         unexplained(vec![request], &allowed).len()
@@ -204,15 +207,20 @@ impl Lab {
             .unwrap();
     }
 
-    /// Requests that reached storage since the previous call.
+    /// Requests that reached storage since the previous call, in completion order.
+    /// The origin logs each one on arrival and again with its response.
     fn new_requests(&self) -> Vec<StorageRequest> {
         let log = std::fs::read_to_string(&self.storage_log).unwrap();
-        let requests: Vec<StorageRequest> = log
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        let seen = self.logged.swap(requests.len(), Ordering::Relaxed);
-        requests.into_iter().skip(seen).collect()
+        let seen = self.logged.swap(log.lines().count(), Ordering::Relaxed);
+        let mut requests: Vec<StorageRequest> = Vec::new();
+        for line in log.lines().skip(seen) {
+            let entry: StorageRequest = serde_json::from_str(line).unwrap();
+            if entry.status.is_some() {
+                requests.retain(|request| request.id != entry.id);
+            }
+            requests.push(entry);
+        }
+        requests
     }
 
     async fn document(&self, path: &str) -> Value {
@@ -676,7 +684,7 @@ async fn delta_rs_and_datafusion_read_the_authorized_version_through_arco_ranges
         .collect();
     assert_eq!(v0["range_request_count"], ranges.len());
     for read in &ranges {
-        assert_eq!(read.status, 206);
+        assert_eq!(read.status, Some(206));
         assert!(read.range.is_some());
         assert!(!read.key.ends_with(LOG_V1) && !read.key.ends_with(DATA_V1));
     }
@@ -808,7 +816,7 @@ async fn replaced_objects_and_paths_outside_the_snapshot_are_denied() {
             let reads = unexplained(lab.new_requests(), &control);
             assert_eq!(reads.len(), 1, "{reads:?}");
             assert_eq!(reads[0].if_match.as_ref(), Some(&prepared_etag));
-            assert_eq!(reads[0].status, lab.stale_range_status());
+            assert_eq!(reads[0].status, Some(lab.stale_range_status()));
         }
         lab.overwrite(path, flipped(&original)).await;
         assert_denied(
@@ -892,7 +900,7 @@ async fn version_id_on_only_one_get_kind_denies_every_range() {
         // The object is unchanged and the origin served it. Only the header differs.
         let reads = unexplained(lab.new_requests(), &control);
         assert_eq!(reads.len(), 1, "{reads:?}");
-        assert_eq!(reads[0].status, 206);
+        assert_eq!(reads[0].status, Some(206));
         assert_eq!(reads[0].if_match.as_ref(), Some(&etag));
         assert_eq!(reads[0].etag.as_ref(), Some(&etag));
     }
@@ -940,10 +948,10 @@ async fn object_replaced_while_a_range_is_in_flight_is_denied() {
         assert_eq!(order, ["PUT", "GET"], "the write lands before the read");
         let (write, read) = (&requests[0], &requests[1]);
         assert_eq!(read.if_match.as_ref(), Some(&prepared_etag));
-        assert_eq!(read.status, lab.stale_range_status());
+        assert_eq!(read.status, Some(lab.stale_range_status()));
         let replacement_etag = write.etag.as_ref().expect("the write returns an ETag");
         assert_ne!(replacement_etag, &prepared_etag);
-        if read.status == 206 {
+        if read.status == Some(206) {
             assert_eq!(
                 read.etag.as_ref(),
                 Some(replacement_etag),

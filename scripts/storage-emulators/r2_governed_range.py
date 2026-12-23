@@ -27,6 +27,7 @@ import hashlib
 import hmac
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -90,15 +91,32 @@ class R2Emulation:
     def __init__(self, upstream, profile, log, credentials, hold):
         self.upstream, self.profile, self.log, self.credentials = upstream, profile, log, credentials
         self.hold = hold
-        self.lock = threading.Lock()
+        self.lock, self.log_lock = threading.Lock(), threading.Lock()
         self.uploads = {}
+        self.ids = count()
 
-    def exchange(self, method, target, headers, body):
+    def attempt(self, method, target, headers):
+        """Log a request as soon as it arrives, so that a later fault cannot hide it."""
         parts = urlsplit(target)
         query = parse_qs(parts.query, keep_blank_values=True)
         lower = {name.lower(): value for name, value in headers.items()}
         listing = method == "GET" and "list-type" in query
-        key = query.get("prefix", [""])[0] if listing else unquote(parts.path).split("/", 2)[-1]
+        # Keys, ETags and outcomes only. Other headers and queries can carry signatures.
+        entry = {"id": next(self.ids), "operation": "LIST" if listing else method,
+                 "key": query.get("prefix", [""])[0] if listing else unquote(parts.path).split("/", 2)[-1],
+                 "range": lower.get("range"), "if_match": lower.get("if-match"), "status": None, "etag": None}
+        self.write(entry)
+        return entry
+
+    def write(self, entry):
+        with self.log_lock, self.log.open("a") as stream:
+            stream.write(json.dumps(entry) + "\n")
+
+    def exchange(self, entry, method, target, headers, body):
+        parts = urlsplit(target)
+        query = parse_qs(parts.query, keep_blank_values=True)
+        lower = {name.lower(): value for name, value in headers.items()}
+        listing, key = entry["operation"] == "LIST", entry["key"]
         conditional_range = method == "GET" and "range" in lower and "if-match" in lower
         if conditional_range:
             # Before the lock, so that a write can land while the read is in flight.
@@ -121,12 +139,8 @@ class R2Emulation:
                     status == 200 and self.profile.full_get_returns_version
                     or status == 206 and self.profile.range_get_returns_version):
                 response.append((VERSION_HEADER, self.uploads[key]))
-            # Keys, ETags and outcomes only. Other headers and queries can carry signatures.
-            entry = {"operation": "LIST" if listing else method, "key": key,
-                     "range": lower.get("range"), "if_match": lower.get("if-match"), "status": status,
-                     "etag": next((value for name, value in response if name.lower() == "etag"), None)}
-            with self.log.open("a") as stream:
-                stream.write(json.dumps(entry) + "\n")
+            self.write({**entry, "status": status,
+                        "etag": next((value for name, value in response if name.lower() == "etag"), None)})
         return status, response, data
 
     def forward(self, method, target, headers, body):
@@ -167,13 +181,14 @@ class Origin(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def handle_request(self):
+        entry = self.server.emulation.attempt(self.command, self.path, dict(self.headers.items()))
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
             self.close_connection = True
             self.send_error(411)
             return
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         status, headers, data = self.server.emulation.exchange(
-            self.command, self.path, dict(self.headers.items()), body)
+            entry, self.command, self.path, dict(self.headers.items()), body)
         self.send_response_only(status)
         for name, value in headers:
             if name.lower() != "content-length" or self.command == "HEAD":
@@ -248,6 +263,8 @@ AUDIT_FIELDS = ("eventId", "timestamp", "requestId", "actor", "tenantId", "works
 READ_FIELDS = ("full_name", "table_id", "delta_version", "input_identity", "renewal_count",
                "range_request_count", "log_files_read", "scan_files_read", "rows", "row_digest_sha256",
                "physical_plan")
+IDENTITY_FIELDS = ("bundle_version", "byte_size", "delta_table_id", "delta_version", "format",
+                   "manifest_sha256", "snapshot_id", "table_fingerprint", "table_id", "tenant", "workspace")
 PROOF_FIELDS = ("log_range_requests", "parquet_range_requests", "engine_environment_names")
 REQUIRED_EVIDENCE = {
     "r2_governed_range::denied_principal_is_audited_and_reads_no_table_object": "audit.json",
@@ -260,6 +277,17 @@ PANIC = re.compile(r"^thread '(r2_governed_range::[a-z0-9_]+)' .*panicked at "
 
 def pick(value, fields):
     return {field: value[field] for field in fields if field in value}
+
+
+def requests(log):
+    """Return one entry per request, in completion order. A request without a response keeps status null."""
+    entries = []
+    for line in log.read_text().splitlines():
+        entry = json.loads(line)
+        if entry["status"] is not None:
+            entries = [other for other in entries if other["id"] != entry["id"]]
+        entries.append(entry)
+    return entries
 
 
 def findings(text, canaries):
@@ -319,10 +347,9 @@ def receipt(raw, name, profile, child_code):
     """Build the only published record of a case, from named fields."""
     outcome = load(raw / "outcome.json") or {"phase": "start", "exit_code": None}
     log = raw / "storage-requests.jsonl"
-    requests = [pick(json.loads(line), REQUEST_FIELDS)
-                for line in (log.read_text().splitlines() if log.is_file() else ())]
+    storage_requests = [pick(entry, REQUEST_FIELDS) for entry in (requests(log) if log.is_file() else ())]
     record = {"case": name, "profile": profile, "storage": "emulated R2 on loopback MinIO, not R2",
-              "phase": outcome["phase"], "exit_code": outcome["exit_code"], "storage_requests": requests}
+              "phase": outcome["phase"], "exit_code": outcome["exit_code"], "storage_requests": storage_requests}
     test_log = raw / "test.log"
     if panic := test_log.is_file() and PANIC.search(test_log.read_text(errors="replace")):
         record["failed_test"], record["failed_at"] = panic[1], panic[2]
@@ -335,11 +362,13 @@ def receipt(raw, name, profile, child_code):
     if proof := load(raw / "governed-read.json"):
         record["governed_read"] = {**pick(proof["evidence"], PROOF_FIELDS),
                                    **pick(proof["evidence"]["read"], READ_FIELDS)}
+        if identity := record["governed_read"].get("input_identity"):
+            record["governed_read"]["input_identity"] = pick(identity, IDENTITY_FIELDS)
     passed = child_code == 0 and outcome["phase"] == "complete"
     required = REQUIRED_EVIDENCE.get(name)
     if passed and required and not load(raw / required):
         passed, record["missing_evidence"] = False, required
-    if passed and not requests:
+    if passed and not storage_requests:
         passed, record["missing_evidence"] = False, log.name
     return {"result": "PASS" if passed else "FAILED", **record}
 
@@ -392,6 +421,10 @@ def main(messages, engine, output):
     except FileExistsError:
         print("refusing to use an existing output directory", file=sys.stderr)
         return 1
+    # Only a directory that this run created is offered for upload.
+    if path := os.environ.get("GITHUB_OUTPUT"):
+        with Path(path).open("a") as stream:
+            stream.write(f"receipts={output}\n")
     try:
         binary, engine, service = prepare(messages, engine)
     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
@@ -418,7 +451,6 @@ def main(messages, engine, output):
         *(f"| `{profile}` | `{name}` | {result} |" for profile, name, result in results),
         "", f"**Ran {len(results)}, passed {len(results) - failed}, failed {failed}**", ""])
     print(summary, flush=True)
-    (output / "summary.md").write_text(summary)
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(path).open("a") as stream:
             stream.write(summary)

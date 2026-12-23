@@ -98,7 +98,8 @@ on the provider's ETag.
 
 **Denials.** While a denied or revoked principal calls the routes, the test
 compares every storage request with an exact list of control-plane reads that
-the authorization decision needs. Any other request fails the case and is
+the authorization decision needs. The origin logs a request when it arrives, so
+a transport fault cannot hide one. Any other request fails the case and is
 reported by method and key.
 
 **Published evidence.** The job prints and uploads one JSON receipt per case,

@@ -121,9 +121,9 @@ jobs:
             "$RUNNER_TEMP/governed-delta-datafusion-target/debug/governed-delta-datafusion" \
             "$RUNNER_TEMP/governed-range-r2-emulation"
       - name: Retain the JSON case receipts
-        if: always() && (steps.proofs.outcome == 'success' || steps.proofs.outcome == 'failure')
+        if: always() && steps.proofs.outputs.receipts != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: governed-range-r2-emulation
-          path: ${{ runner.temp }}/governed-range-r2-emulation
+          path: ${{ steps.proofs.outputs.receipts }}/**/*.json
           if-no-files-found: error

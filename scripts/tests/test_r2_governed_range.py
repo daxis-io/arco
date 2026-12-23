@@ -5,11 +5,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "storage-emulators"))
 
@@ -76,7 +78,8 @@ class R2EmulationTest(unittest.TestCase):
 
         def exchange(method, target=TARGET, headers=None, body=b""):
             headers = {**(headers or {}), "Content-Length": str(len(body))}
-            status, response, data = emulation.exchange(method, target, headers, body)
+            entry = emulation.attempt(method, target, headers)
+            status, response, data = emulation.exchange(entry, method, target, headers, body)
             return status, {name.lower(): value for name, value in response}, data
 
         return exchange
@@ -139,6 +142,24 @@ class R2EmulationTest(unittest.TestCase):
             self.assertEqual(exchange("GET", f"{TARGET}?{query}")[0], 501)
         self.assertEqual(self.upstream.requests, [])
 
+    def test_a_request_that_gets_no_response_is_still_logged(self):
+        exchange = self.emulation("get-omits-version")
+        exchange("PUT", body=b"abcd")
+        self.upstream.shutdown()
+        self.upstream.server_close()
+        with self.assertRaises(OSError):
+            exchange("GET", headers=RANGE)
+        last = r2.requests(self.log)[-1]
+        self.assertEqual((last["operation"], last["key"], last["status"]), ("GET", KEY, None))
+
+    def test_a_request_is_logged_before_it_is_forwarded(self):
+        exchange = self.emulation("get-omits-version")
+        logged = []
+        with patch.object(r2.R2Emulation, "forward", lambda *_: logged.extend(r2.requests(self.log)) or (200, [], b"")):
+            exchange("HEAD")
+        self.assertEqual([(entry["key"], entry["status"]) for entry in logged], [(KEY, None)])
+        self.assertEqual([entry["status"] for entry in r2.requests(self.log)], [200])
+
     def test_request_log_has_decoded_keys_and_no_headers_or_query(self):
         exchange = self.emulation("get-omits-version")
         exchange("PUT", body=b"abcd")
@@ -147,7 +168,7 @@ class R2EmulationTest(unittest.TestCase):
         text = self.log.read_text()
         self.assertNotIn("synthetic-signature", text)
         self.assertNotIn("hidden", text)
-        self.assertEqual([json.loads(line) for line in text.splitlines()], [
+        self.assertEqual([r2.pick(entry, r2.REQUEST_FIELDS) for entry in r2.requests(self.log)], [
             {"operation": "PUT", "key": KEY, "range": None, "if_match": None, "status": 200, "etag": '"0"'},
             {"operation": "GET", "key": KEY, "range": "bytes=1-2", "if_match": '"0"', "status": 206, "etag": '"0"'},
             {"operation": "LIST", "key": "tenant=t/", "range": None, "if_match": None, "status": 200, "etag": '"0"'},
@@ -194,7 +215,7 @@ mode = Path(__file__).with_name("mode").read_text()
 name = sys.argv[sys.argv.index("--exact") + 1]
 raw = Path(os.environ["ARCO_R2_RANGE_EVIDENCE"])
 Path(os.environ["ARCO_R2_RANGE_STORAGE_LOG"]).write_text(json.dumps(
-    {{"operation": "GET", "key": "k", "range": None, "if_match": None, "status": 200, "etag": None,
+    {{"id": 0, "operation": "GET", "key": "k", "range": None, "if_match": None, "status": 200, "etag": None,
       "authorization": noise}}))
 print(noise)
 print("running 1 test")
@@ -208,7 +229,8 @@ event = {{"action": "AUTH_ALLOW", "resource": noise if mode == "marked" else "ta
 if mode != "no-evidence":
     (raw / "audit.json").write_text(json.dumps({{"evidence": {{"allow": [event], "deny": []}}}}))
     (raw / "governed-read.json").write_text(json.dumps(
-        {{"evidence": {{"log_range_requests": 1, "read": {{"rows": [1], "preparation_ids": noise}}}}}}))
+        {{"evidence": {{"log_range_requests": 1, "read": {{"rows": [1], "preparation_ids": noise,
+            "input_identity": {{"tenant": "t", "note": noise}}}}}}}}))
 print(f"test {{name}} ... ok")
 print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
 """
@@ -232,6 +254,7 @@ class PublicationTest(unittest.TestCase):
     def setUpClass(cls):
         temporary = TemporaryDirectory()
         cls.addClassCleanup(temporary.cleanup)
+        cls.outputs = {}
         with ThreadPoolExecutor(2) as pool:
             runs = pool.map(lambda name: cls.run_driver(Path(temporary.name) / name, name), cls.SCENARIOS)
             cls.runs = dict(zip(cls.SCENARIOS, runs))
@@ -250,11 +273,14 @@ class PublicationTest(unittest.TestCase):
         if scenario == "existing directory":
             output.mkdir()
             (output / "test.log").write_text(NOISE)
+        step_output = root / "github-output"
+        step_output.touch()
         environment = {name: value for name, value in os.environ.items() if name != "GITHUB_STEP_SUMMARY"}
         result = subprocess.run(
             (sys.executable, r2.__file__, root / "build.jsonl", root / "engine", output),
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env={**environment, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"})
+            env={**environment, "GITHUB_OUTPUT": str(step_output), "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"})
+        cls.outputs[scenario] = (step_output.read_text(), output.resolve())
         return result.returncode, result.stdout, {path.name: path.read_text() for path in output.iterdir()}
 
     def receipts(self, scenario):
@@ -268,12 +294,12 @@ class PublicationTest(unittest.TestCase):
                 with self.subTest(scenario=scenario, where=where):
                     self.assertEqual(r2.findings(text, (CANARY_ID, CANARY)), [])
             with self.subTest(scenario=scenario):
-                self.assertEqual({name for name in files if not name.endswith(".json")} - {"summary.md"}, set())
+                self.assertEqual([name for name in files if not name.endswith(".json")], [])
 
     def test_success_publishes_one_receipt_and_one_line_per_case(self):
         code, console, files = self.runs["success"]
         self.assertEqual(code, 0, console)
-        self.assertEqual(len(files), TOTAL + 1)
+        self.assertEqual(len(files), TOTAL)
         for profile, settings in r2.PROFILES.items():
             for name in settings.cases:
                 self.assertIn(f"PASS profile={profile} case={name} phase=complete exit=0 storage_requests=1",
@@ -282,7 +308,8 @@ class PublicationTest(unittest.TestCase):
             self.assertEqual((record["result"], record["exit_code"]), ("PASS", 0))
             self.assertEqual(set(record["storage_requests"][0]), set(r2.REQUEST_FIELDS))
             self.assertEqual(record["audit"]["allow"], [{"action": "AUTH_ALLOW", "resource": "table"}])
-            self.assertEqual(record["governed_read"], {"log_range_requests": 1, "rows": [1]})
+            self.assertEqual(record["governed_read"], {
+                "log_range_requests": 1, "rows": [1], "input_identity": {"tenant": "t"}})
 
     def test_a_failing_case_reports_its_location_and_unexplained_requests(self):
         code, console, _ = self.runs["test failure"]
@@ -306,7 +333,7 @@ class PublicationTest(unittest.TestCase):
 
     def test_a_marked_receipt_is_withheld_by_rule_name(self):
         code, console, files = self.runs["marked receipt"]
-        self.assertEqual((code, set(files)), (1, {"summary.md"}))
+        self.assertEqual((code, files), (1, {}))
         self.assertIn(f"receipt=withheld rules={list(MARKED)}", console)
 
     def test_cases_that_must_leave_evidence_fail_without_it(self):
@@ -319,6 +346,24 @@ class PublicationTest(unittest.TestCase):
         code, console, files = self.runs["existing directory"]
         self.assertEqual((code, console), (1, "refusing to use an existing output directory\n"))
         self.assertEqual(files, {"test.log": NOISE})
+
+    def test_only_a_directory_this_run_created_is_offered_for_upload(self):
+        for scenario, (text, directory) in self.outputs.items():
+            with self.subTest(scenario=scenario):
+                self.assertEqual(text, "" if scenario == "existing directory" else f"receipts={directory}\n")
+
+    def test_the_workflow_uploads_only_json_from_that_directory(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/minio-acceptance.yml").read_text()
+        job = workflow.split("\n  governed-range-r2-emulation:\n")[1]
+        job = re.split(r"\n  [a-z][\w-]*:\n", job)[0]
+        steps = job.split("\n      - ")
+        self.assertEqual([step for step in steps if "r2_governed_range.py \\" in step and "id: proofs\n" in step],
+                         [step for step in steps if "r2_governed_range.py \\" in step])
+        upload, = (step for step in steps if "actions/upload-artifact@" in step)
+        self.assertEqual(re.findall(r"^ +if: (.*)$", upload, re.MULTILINE),
+                         ["always() && steps.proofs.outputs.receipts != ''"])
+        self.assertEqual(re.findall(r"^ +path: (.*)$", upload, re.MULTILINE),
+                         ["${{ steps.proofs.outputs.receipts }}/**/*.json"])
 
     def test_each_rule_is_reported_by_name(self):
         self.assertEqual(r2.findings("ordinary output", (CANARY_ID, CANARY)), [])

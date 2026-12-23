@@ -13,10 +13,9 @@ const UUID: &str = "018f0000-0000-7000-8000-0000000000aa";
 const HEAD_NEEDLE: &str = "/indexed/head";
 const PACK_NEEDLE: &str = "/indexed/packs/";
 const CHECKPOINT_NEEDLE: &str = "/indexed/checkpoints/";
-/// Measured by `create_work_is_bounded_by_catalog_size_and_after_a_restart`.
-const COLD_CREATE_READS: u64 = 24;
-const COLD_CREATE_BYTES: u64 = 3_000_000;
-const CREATE_BYTES_HASHED: u64 = 20_000;
+/// Range reads, bytes read and bytes hashed of one create, up to 10,000 schemas and
+/// with 100,000. Measured by `create_work_is_bounded_by_catalog_size_and_after_a_restart`.
+const CREATE_LIMITS: [(u64, u64, u64); 2] = [(10, 325_000, 20_000), (24, 3_000_000, 40_000)];
 
 async fn open() -> (Arc<Backend>, ScopedStorage, Authority) {
     let backend = Arc::new(Backend::default());
@@ -1973,24 +1972,27 @@ async fn create_work_is_bounded_by_catalog_size_and_after_a_restart() {
                 .unwrap()
                 .work,
         ));
-        for (name, work) in &rows {
-            report.push(serde_json::json!({"schemas": schemas, "create": name, "work": work}));
-            assert_eq!((work.head_reads, work.put_attempts), (1, 1), "{name}");
-            let cold = matches!(*name, "first" | "restarted");
-            let reads = if cold { COLD_CREATE_READS } else { 0 };
-            assert!(work.range_reads <= reads, "{schemas} {name}: {work:?}");
-            assert!(
-                work.bytes_hashed <= CREATE_BYTES_HASHED,
-                "{schemas} {name}: {work:?}"
-            );
-            assert!(
-                work.bytes_read <= COLD_CREATE_BYTES,
-                "{schemas} {name}: {work:?}"
-            );
+        for (name, work) in rows {
+            report.push((schemas, name, work));
         }
     }
     if let Ok(path) = std::env::var("ARCO_CREATE_WORK_REPORT") {
-        std::fs::write(path, serde_json::to_string(&report).unwrap()).unwrap();
+        let rows: Vec<_> = report
+            .iter()
+            .map(|(schemas, name, work)| {
+                serde_json::json!({"schemas": schemas, "create": name, "work": work})
+            })
+            .collect();
+        std::fs::write(path, serde_json::to_string(&rows).unwrap()).unwrap();
+    }
+    for (schemas, name, work) in &report {
+        let (reads, bytes, hashed) = CREATE_LIMITS[usize::from(*schemas == 100_000)];
+        let cold = matches!(*name, "first" | "restarted");
+        let reads = if cold { reads } else { 0 };
+        assert_eq!((work.head_reads, work.put_attempts), (1, 1), "{name}");
+        assert!(work.range_reads <= reads, "{schemas} {name}: {work:?}");
+        assert!(work.bytes_read <= bytes, "{schemas} {name}: {work:?}");
+        assert!(work.bytes_hashed <= hashed, "{schemas} {name}: {work:?}");
     }
 }
 

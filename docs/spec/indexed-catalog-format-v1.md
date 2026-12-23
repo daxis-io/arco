@@ -279,13 +279,13 @@ of that revision, including the format state of that time. It is authorized with
 the *current* guard, permissions and tenant identity. A missing guard, or one
 that says the object is released, is a refusal, also for old revisions.
 
-**Final HEAD check.** Before an answer is sent, HEAD is checked once more. A successful
-HEAD write counts as this check for every command in its revision, and for refusals that
-were checked against the same base, because it proves that the base was still current. A
-group that saved nothing, and any plain read, needs a HEAD read made after its last
-command arrived. This is a rule of the HEAD publisher and not of the shared checks. It
-never replaces the final check of the tenant identity, which happens after the outcome of
-the write is known.
+**Final check before an answer.** A successful HEAD write proves that the base was still
+current, for every command in its revision and for refusals that were checked against the
+same base. It is not the last check before the answer, because a revoke can be confirmed
+after it. Once the outcome of the write is known, current HEAD is pinned again and tenant
+identity is read after that pin, in this order. A group that saved nothing, and any plain
+read, needs the same check, started after its last command arrived. ADR-049 section 8 has
+the complete rule. It belongs to the HEAD publisher and not to the shared checks.
 
 **Governed paths.** The path is the canonical URI with a final `/`, as path
 normalization returns it. Normalization runs once, before this encoding, and decides
@@ -881,7 +881,7 @@ not encodings.
 | `mode`, `write` | Final | - |
 | `restore_generation` | Writes 0, carries any value | Restore (3.7) raises it |
 | `permissions` | Writes `null`, carries any value | PR B writes the settled prefix. From then on catalog routes refuse `null`. Until then only test code writes catalog commands |
-| Tenant identity check at admission and before the answer (section 5) | Not implemented. The server has no loader for the tenant authority | 1.3 and 1.5 add both checks, before the indexed path becomes the default |
+| Tenant identity check at admission, and again before the answer after a new HEAD pin (section 5) | Not implemented. The server has no loader for the tenant authority | 1.3 and 1.5 add both checks, before the indexed path becomes the default |
 | Two trees in each root | Final. The engine writes both and can select an earlier catalog tree | PR B puts each family in its tree. 3.0 and 3.7 build the other restore steps |
 | `history.oldest` | Writes 0, refuses reads of older revisions, carries any value | 1.1b raises it |
 | `history.retention_ms` | Writes the default | 1.1b |

@@ -1539,7 +1539,11 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
             metastore.registry.take_counts(),
         )
     };
-    for case in ["warm", "cold"] {
+    for case in ["warm", "cold", "packed"] {
+        let engine = Authority::new(metastore.indexed.clone(), metastore.allocation());
+        if case == "packed" {
+            engine.pack().await.unwrap();
+        }
         // Opening a server is not part of its first request.
         let (for_create, for_get) = if case == "warm" {
             (warm.clone(), warm.clone())
@@ -1550,6 +1554,10 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         let created = create(&for_create, ADMIN, case, case).await;
         let create_calls = calls();
         assert_eq!(created.status, StatusCode::CREATED);
+        if case == "packed" {
+            engine.pack().await.unwrap();
+            calls();
+        }
         assert_eq!(get(&for_get, ADMIN, case).await.status, StatusCode::OK);
         let get_calls = calls();
         let for_replay = if case == "warm" {
@@ -1564,6 +1572,9 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         println!("{case} create (data, registry): {create_calls:?}");
         println!("{case} get (data, registry): {get_calls:?}");
         println!("{case} replay (data, registry): {replay_calls:?}");
+        if case == "packed" {
+            continue;
+        }
         // (get, get_with_meta, head, put), then the registry's get_with_meta.
         let expected = if case == "warm" {
             [((6, 3, 14, 1), 2), ((3, 2, 7, 0), 1), ((6, 2, 11, 0), 1)]

@@ -656,6 +656,27 @@ async fn restart(
             requests.per_create(1)
         ));
     }
+    fixture.authority.pack_with_checkpoint().await.unwrap();
+    for label in ["get", "replay"] {
+        let server = Authority::new(fixture.storage.clone(), FIXTURE_ALLOCATION);
+        reset(fixture);
+        let mut txn = server.begin_points().await.unwrap();
+        resolve_catalog(&mut txn, "parent").await.unwrap();
+        if label == "replay" {
+            let id = format!("00000000-0000-7000-8000-{first:012x}");
+            let command = fixture.frozen(&id, &names.name(first), None);
+            let receipt = load_receipt(&mut txn, &command.receipt_key).await.unwrap();
+            let Some(StoredReceipt::Bound(bound)) = receipt else {
+                panic!("no receipt")
+            };
+            txn.source_token(&bound.authority_manifest_id, bound.logical_sequence)
+                .await
+                .unwrap();
+        }
+        let mut requests = Requests::default();
+        requests.add(&fixture.backend).await;
+        output.push(format!("restart {case} {label} {}", requests.per_create(1)));
+    }
 }
 
 #[tokio::test]

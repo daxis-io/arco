@@ -1,4 +1,8 @@
-"""Exercise keyed replay and accepted wakes across packaged API restarts on loopback S3."""
+"""Exercise keyed replay and accepted wakes across packaged API restarts on versioned S3.
+
+This entry point runs on loopback S3. worker_pull_accepted_wake_s3_proof.py runs the accepted
+wake delivery case with separate runner and observer sessions on the hosted fixture bucket.
+"""
 
 import base64
 from contextlib import contextmanager
@@ -15,6 +19,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
@@ -37,8 +42,18 @@ DRIVER = (Path(__file__).resolve().parents[2]
           / "arco-flow/examples/operator_owned_worker_pull/deliver_accepted_wakes.py")
 
 
+def child_environment(pid):
+    """Return the environment a live child was started with."""
+    limit = time.monotonic() + 5
+    while time.monotonic() < limit:
+        if raw := Path(f"/proc/{pid}/environ").read_bytes():
+            return dict(entry.split("=", 1) for entry in raw.decode().rstrip("\0").split("\0"))
+        time.sleep(0.01)
+    raise AssertionError(f"process {pid} has no readable environment")
+
+
 @contextmanager
-def api_process(root, binary, digest, origin, env, phase):
+def api_process(root, binary, digest, origin, env, phase, hosted=None):
     with (root / f"api-{phase}.log").open("xb") as log:
         process = subprocess.Popen([str(binary)], env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -46,6 +61,10 @@ def api_process(root, binary, digest, origin, env, phase):
             executable = Path(f"/proc/{process.pid}/exe")
             assert executable.resolve(strict=True) == binary
             assert pilot.sha256(executable) == digest
+            if hosted:
+                observed = child_environment(process.pid)
+                assert observed == env, "the API started with another environment"
+                assert not hosted.observer_secrets & set(observed.values())
             yield process.pid
             assert process.poll() is None, f"API {phase} exited unexpectedly"
         finally:
@@ -155,29 +174,39 @@ def assert_base_rewrite(before_path, before, after_path, after):
 
 def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, root, prefix,
                                                        rollback=None, direct_base=False,
-                                                       accepted_wake=False, deliver_wake=False):
+                                                       accepted_wake=False, deliver_wake=False,
+                                                       hosted=None):
     expiry_producer = {"kind": "rust-test-executable", "test": ACTOR}
-    if direct_base or accepted_wake:
+    if hosted:
+        assert deliver_wake and actor is None
+        expiry_producer = hosted.provisioner
+    elif direct_base or accepted_wake:
         expected_actor_digest = os.environ["FIXTURE_ACTOR_SHA256"]
         actor_digest = pilot.sha256(actor)
         assert actor_digest == expected_actor_digest, (actor, expected_actor_digest, actor_digest)
         expiry_producer.update(sourceHead=os.environ["SOURCE_HEAD"], sha256=actor_digest)
-    endpoint = os.environ["AWS_ENDPOINT"]
-    assert endpoint == "http://127.0.0.1:9000"
     aws = shutil.which("aws")
     assert aws
-    aws_config = root / "aws-config"
-    aws_config.write_text("[default]\ns3 =\n    addressing_style = path\n")
-    storage_env = {
-        "PATH": os.defpath, "AWS_ENDPOINT": endpoint, "AWS_REGION": "us-east-1",
-        "AWS_ACCESS_KEY_ID": os.environ["AWS_ACCESS_KEY_ID"],
-        "AWS_SECRET_ACCESS_KEY": os.environ["AWS_SECRET_ACCESS_KEY"],
-        "AWS_ALLOW_HTTP": "true", "AWS_EC2_METADATA_DISABLED": "true",
-        "AWS_CONFIG_FILE": str(aws_config), "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
-    }
+    if hosted:
+        # The API gets the runner session. Every harness read uses the observer session.
+        bucket, location = hosted.bucket, f"s3://{hosted.bucket}"
+        storage_env, observer_env = hosted.runner_env, hosted.observer_env
+    else:
+        endpoint = os.environ["AWS_ENDPOINT"]
+        assert endpoint == "http://127.0.0.1:9000"
+        bucket, location = BUCKET, f"{endpoint}/{BUCKET}"
+        aws_config = root / "aws-config"
+        aws_config.write_text("[default]\ns3 =\n    addressing_style = path\n")
+        storage_env = observer_env = {
+            "PATH": os.defpath, "AWS_ENDPOINT": endpoint, "AWS_REGION": "us-east-1",
+            "AWS_ACCESS_KEY_ID": os.environ["AWS_ACCESS_KEY_ID"],
+            "AWS_SECRET_ACCESS_KEY": os.environ["AWS_SECRET_ACCESS_KEY"],
+            "AWS_ALLOW_HTTP": "true", "AWS_EC2_METADATA_DISABLED": "true",
+            "AWS_CONFIG_FILE": str(aws_config), "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+        }
 
     def s3(action, *args):
-        return pilot.s3_call(aws, storage_env, BUCKET, False, action, *args)
+        return pilot.s3_call(aws, observer_env, bucket, bool(hosted), action, *args)
 
     lock_key = prefix + "/locks/orchestration.compaction.lock.json"
     workspace = f"{prefix}/tenant={pilot.TENANT}/workspace={pilot.WORKSPACE}/"
@@ -223,7 +252,10 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         return sorted(entries)
 
     assert s3("get-bucket-versioning")["Status"] == "Enabled"
-    assert versions() == [], "fixture prefix already in use"
+    if hosted:
+        hosted.assert_only_provisioned(versions(include_lock=True), workspace)
+    else:
+        assert versions() == [], "fixture prefix already in use"
     with socket.socket() as http, socket.socket() as grpc:
         http.bind(("127.0.0.1", 0))
         grpc.bind(("127.0.0.1", 0))
@@ -245,7 +277,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
     env = {
         **storage_env, "ARCO_FLOW_WORKER_PULL_PILOT_PATH": str(config),
         "ARCO_BIND_IP": "127.0.0.1", "ARCO_ENVIRONMENT": "staging",
-        "ARCO_API_PUBLIC": "false", "ARCO_DEBUG": "false", "ARCO_STORAGE_BUCKET": f"s3://{BUCKET}",
+        "ARCO_API_PUBLIC": "false", "ARCO_DEBUG": "false", "ARCO_STORAGE_BUCKET": f"s3://{bucket}",
         "ARCO_HTTP_PORT": str(http_port), "ARCO_GRPC_PORT": str(grpc_port),
         "ARCO_JWT_SECRET": secret, "ARCO_JWT_ISSUER": "api-pilot", "ARCO_JWT_AUDIENCE": "arco-api",
         "ARCO_TASK_TOKEN_SECRET": secrets.token_hex(32), "ARCO_TASK_TOKEN_ISSUER": "api-pilot",
@@ -277,7 +309,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         return publications
 
     def accepted_wake_restart():
-        store = f"{endpoint}/{BUCKET}/{prefix}"
+        store = f"{location}/{prefix}"
         trace = []
 
         def call(pid, path, token, body=None, expected=200, **options):
@@ -331,7 +363,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
                     == [entry for entry in before if entry[1] not in unchanged])
             return sorted(added)
 
-        with api_process(root, binary, digest, origin, env, "accepted") as initial_pid:
+        with api_process(root, binary, digest, origin, env, "accepted", hosted) as initial_pid:
             call(initial_pid, pilot.BASE + "/manifests", user, pilot.manifest(), 201)
             deployed = versions(include_lock=True)
             path, _ = fetch_version("deployed", deployed, "pointer", pointer)
@@ -403,7 +435,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         if deliver_wake:
             # The operator opts the existing draft workspace in for the replacement process.
             config.write_text(json.dumps({**pilot.read(config), "durableWakeDeliveryReady": True}))
-        with api_process(root, binary, digest, origin, env, "accepted-replacement") as replacement_pid:
+        with api_process(root, binary, digest, origin, env, "accepted-replacement", hosted) as replacement_pid:
             assert replacement_pid != initial_pid
             assert versions(include_lock=True) == barrier, "replacement startup changed the fixture"
             receipt("replacement-started", pid=replacement_pid, binarySha256=digest,
@@ -426,12 +458,15 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             if deliver_wake:
                 def drive(endpoint):
                     """Run the operator driver in its own process with only its bearer."""
+                    driver_env = {"PATH": os.defpath, "ARCO_PULL_BEARER": host["controlToken"]}
                     process = subprocess.Popen(
                         [sys.executable, "-B", str(DRIVER), "--endpoint", endpoint,
                          "--retry-delay-seconds", "0.5"],
-                        env={"PATH": os.defpath, "ARCO_PULL_BEARER": host["controlToken"]},
+                        env=driver_env,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     try:
+                        if hosted:
+                            assert child_environment(process.pid) == driver_env
                         output, errors = process.communicate(timeout=60)
                     finally:
                         process.kill()
@@ -570,7 +605,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
                       f"(pids={initial_pid},{replacement_pid}, driver_pid={driver_pid}, "
                       f"binary_sha256={digest}, store={store}, delivery_id={wake['delivery_id']})",
                       flush=True)
-                return
+                return after
 
             reply = call(replacement_pid, pilot.WAKE, host["controlToken"], {})
             assert (reply["advanced"], reply["immediateWork"], reply["nextDeadline"]) == (1, False, None)
@@ -618,9 +653,15 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
               f"claims={claim['lease_sequence']},{next_claim['lease_sequence']},"
               f"{final_claim['lease_sequence']})", flush=True)
 
-    fixture()
+    if not hosted:
+        fixture()
     if accepted_wake:
-        accepted_wake_restart()
+        settled = accepted_wake_restart()
+        if hosted:
+            assert versions(include_lock=True) == settled, "shutdown changed the acknowledged authority"
+            pilot.save(root / "inventory-final.json", settled)
+            receipt("hosted-final-inventory", inventoryEntries=len(settled), unchangedByShutdown=True,
+                    sha256=pilot.sha256(root / "inventory-final.json"))
         return
     with api_process(root, binary, digest, origin, env, "initial") as initial_pid:
         pilot.request(origin, pilot.BASE + "/manifests", user, pilot.manifest(), 201)
@@ -677,7 +718,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         assert authority["permits"] == [None, None]
         receipt("current-settled", pid=initial_pid, accept=created, replay=expired_replay,
                 httpStatus=200, projectionStatus=404, selectedTerminal=identity["terminal"],
-                attemptId=envelope["attemptId"], store=f"{endpoint}/{BUCKET}/{prefix}",
+                attemptId=envelope["attemptId"], store=f"{location}/{prefix}",
                 binarySha256=digest, apiRole="settlement-and-replay",
                 fillCount=len(current_fill) if direct_base else 0)
 
@@ -783,7 +824,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
 
     print(f"keyed_terminal_replay_survives_packaged_api_restart passed "
           f"(pids={initial_pid},{replacement_pid}, binary_sha256={digest}, "
-          f"store={endpoint}/{BUCKET}/{prefix}, pointer_version={head['VersionId']})", flush=True)
+          f"store={location}/{prefix}, pointer_version={head['VersionId']})", flush=True)
 
 
 if __name__ == "__main__":

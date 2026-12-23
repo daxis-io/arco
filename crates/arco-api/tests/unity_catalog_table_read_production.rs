@@ -56,6 +56,9 @@ mod governed_catalog_read;
 #[cfg(all(feature = "aws", unix))]
 #[path = "support/local_governed_delta_preview.rs"]
 mod local_governed_delta_preview;
+#[cfg(feature = "test-utils")]
+#[path = "support/mounted_s3_table_read.rs"]
+mod mounted_s3_table_read;
 #[path = "support/table_securable_lifecycle.rs"]
 mod table_securable_lifecycle;
 #[path = "support/table_select_admin.rs"]

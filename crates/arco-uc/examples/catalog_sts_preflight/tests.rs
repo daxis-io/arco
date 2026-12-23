@@ -70,11 +70,20 @@ fn passing_preflight_only_emits_unrun_evidence() {
             "schema_version": 1,
             "preflight": "passed",
             "qualification": "not_run",
-            "live_blocker": "catalog_sts_delta_rs_datafusion_adapter_required",
+            "live_blocker": "arco_authoritative_delta_pin_required",
             "approval_sha256": sha256(approval.to_string().as_bytes()),
             "observed_target_sha256": sha256(observed.to_string().as_bytes()),
             "binding_sha256": sha256(binding.to_string().as_bytes()),
             "expected_read": {"delta_version": 3, "row_count": 2, "total_amount": 42},
+            "admitted_read": {
+                "origin": observed["origin"],
+                "authorization_expires_at": approval["expires_at"],
+                "tenant": binding["tenant"],
+                "workspace": binding["workspace"],
+                "table_id": binding["table_id"],
+                "url": binding["url"],
+                "region": binding["region"],
+            },
             "steps": {
                 "catalog_selected_delta_datafusion_read": "not_run",
                 "sibling_get_denied": "not_run",
@@ -162,6 +171,45 @@ fn rejects_wrong_environment_and_target_or_config_drift() {
         ),
         Err("binding_digest_mismatch"),
     );
+}
+
+#[test]
+fn requires_a_canonical_https_origin_and_exact_observed_match() {
+    let (mut approval, mut observed, binding) = fixture();
+    for origin in [
+        "http://staging.example.invalid",
+        "https://user@staging.example.invalid",
+        "https://staging.example.invalid/api",
+        "https://staging.example.invalid/?target=other",
+        "https://staging.example.invalid/#fragment",
+        "https://staging.example.invalid/./",
+        "https://STAGING.example.invalid",
+        "https://staging.example.invalid:443",
+        "https://staging.example.invalid\\",
+    ] {
+        observed["origin"] = json!(origin);
+        approval["target"] = observed.clone();
+        assert_eq!(
+            check(&approval, &observed, &binding),
+            Err("invalid_target_origin"),
+            "{origin}"
+        );
+    }
+    for origin in [
+        "https://staging.example.invalid",
+        "https://staging.example.invalid/",
+        "https://staging.example.invalid:8443",
+    ] {
+        observed["origin"] = json!(origin);
+        approval["target"] = observed.clone();
+        let receipt = check(&approval, &observed, &binding).unwrap();
+        assert_eq!(receipt["admitted_read"]["origin"], origin);
+        observed["origin"] = json!("https://other.example.invalid");
+        assert_eq!(
+            check(&approval, &observed, &binding),
+            Err("target_provenance_mismatch")
+        );
+    }
 }
 
 #[test]

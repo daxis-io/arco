@@ -1,0 +1,230 @@
+name: Accepted Wake Hosted Rehearsal
+
+# Builds the Linux arco-api and arco_flow_compactor from the merge that added
+# accepted wake delivery, then runs the hosted S3 proof path with those exact
+# executables against loopback MinIO. The bundle artifact is the input for an
+# operator's hosted run. No cloud credential is used here. The rehearsal job
+# also resolves the S3 and STS hosts to loopback, so a call that misses the
+# MinIO endpoint fails instead of reaching AWS.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/accepted-wake-hosted-rehearsal.yml'
+      - 'docker-compose.yml'
+      - 'crates/arco-api/tests/check_accepted_wake_s3_proof.py'
+      - 'crates/arco-api/tests/check_hosted_flow_provisioning.py'
+      - 'crates/arco-api/tests/worker_pull_accepted_wake_s3_proof.py'
+      - 'crates/arco-api/tests/worker_pull_pilot_proof.py'
+      - 'crates/arco-api/tests/worker_pull_terminal_restart_proof.py'
+      - 'crates/arco-flow/examples/operator_owned_worker_pull/*.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  # Must equal SOURCE_REVISION in worker_pull_accepted_wake_s3_proof.py.
+  SOURCE_REVISION: dc519e646c71fee527c509042c2ec35d120d6ecf
+
+jobs:
+  bundle:
+    name: Pinned Linux bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    outputs:
+      build-sha256: ${{ steps.seal.outputs.build-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_REVISION }}
+          persist-credentials: false
+      - name: Require the pinned source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          test -z "$(git status --porcelain --untracked-files=all)"
+      # Only the sealed bundle is cached. The image layers are several gigabytes
+      # and would evict other workflows' caches. Change the key to force a build.
+      - name: Reuse the sealed bundle
+        id: sealed
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bundle
+          key: accepted-wake-sealed-v1-linux-amd64-${{ env.SOURCE_REVISION }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.sealed.outputs.cache-hit != 'true'
+      # The release Dockerfile at the pinned commit, with its default binary set.
+      - name: Build the pinned image (no push)
+        if: steps.sealed.outputs.cache-hit != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: arco:accepted-wake
+          build-args: |
+            ARCO_VERSION=accepted-wake-proof
+            ARCO_REVISION=${{ env.SOURCE_REVISION }}
+      - name: Seal the bundle
+        if: steps.sealed.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/bundle"
+          mkdir "$bundle"
+          container="$(docker create arco:accepted-wake)"
+          for binary in arco-api arco_flow_compactor; do
+            docker cp "$container:/usr/local/bin/$binary" "$bundle/$binary"
+          done
+          docker rm "$container" > /dev/null
+          file "$bundle"/arco*
+          jq -n --arg revision "$SOURCE_REVISION" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
+            --arg lock "$(sha256sum Cargo.lock | cut -d ' ' -f 1)" \
+            --arg image "$(docker image inspect --format '{{.Id}}' arco:accepted-wake)" \
+            --arg run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --arg api "$(sha256sum "$bundle/arco-api" | cut -d ' ' -f 1)" \
+            --arg compactor "$(sha256sum "$bundle/arco_flow_compactor" | cut -d ' ' -f 1)" \
+            '{sourceRevision: $revision, sourceTree: $tree, cargoLockSha256: $lock,
+              platform: "linux/amd64", imageId: $image, workflowRun: $run,
+              binaries: {"arco-api": $api, "arco_flow_compactor": $compactor}}' > "$bundle/build.json"
+      - name: Verify and report the bundle
+        id: seal
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/bundle"
+          jq -e --arg revision "$SOURCE_REVISION" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
+            '.sourceRevision == $revision and .sourceTree == $tree' "$bundle/build.json" > /dev/null
+          jq -r '.binaries | to_entries[] | "\(.value)  \(.key)"' "$bundle/build.json" |
+            (cd "$bundle" && sha256sum --check --strict)
+          digest="$(sha256sum "$bundle/build.json" | cut -d ' ' -f 1)"
+          echo "build-sha256=$digest" >> "$GITHUB_OUTPUT"
+          { echo "### Pinned bundle"; echo; echo "\`build.json\` SHA-256: \`$digest\`"; echo
+            echo '```json'; cat "$bundle/build.json"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: accepted-wake-linux-amd64
+          path: ${{ runner.temp }}/bundle
+          if-no-files-found: error
+          retention-days: 90
+
+  rehearsal:
+    name: Hosted path on loopback MinIO
+    needs: bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      PROOF: crates/arco-api/tests/worker_pull_accepted_wake_s3_proof.py
+      BUILD_SHA256: ${{ needs.bundle.outputs.build-sha256 }}
+      ENDPOINT: http://127.0.0.1:9000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_HEAD }}
+          persist-credentials: false
+      - name: Require the exact head
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+      - name: Offline checks
+        run: |
+          python3 --version
+          python3 -B crates/arco-api/tests/check_accepted_wake_s3_proof.py -v
+          python3 -B crates/arco-api/tests/check_hosted_flow_provisioning.py -v
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: accepted-wake-linux-amd64
+          path: ${{ runner.temp }}/bundle
+      - name: Verify the bundle
+        run: |
+          echo "$BUILD_SHA256  $RUNNER_TEMP/bundle/build.json" | sha256sum --check --strict
+          chmod 500 "$RUNNER_TEMP/bundle/arco-api" "$RUNNER_TEMP/bundle/arco_flow_compactor"
+      - name: Start versioned MinIO with the hosted bucket name
+        run: |
+          run="$(date -u +%Y%m%dt%H%M%Sz)-$(openssl rand -hex 4)"
+          python3 -B "$PROOF" policies --run "$run" > "$RUNNER_TEMP/policies.json"
+          bucket="$(jq -er .bucket "$RUNNER_TEMP/policies.json")"
+          docker compose up --detach --wait --wait-timeout 180 minio-init
+          docker compose exec -T minio-init mc mb --with-versioning "emulator/$bucket"
+          printf 'RUN=%s\nBUCKET=%s\nPREFIX=%s\n' "$run" "$bucket" \
+            "$(jq -er .prefix "$RUNNER_TEMP/policies.json")" >> "$GITHUB_ENV"
+      - name: Block the AWS endpoints
+        run: |
+          for host in "$BUCKET.s3.us-east-2.amazonaws.com" s3.us-east-2.amazonaws.com \
+            "$BUCKET.s3.amazonaws.com" s3.amazonaws.com sts.us-east-2.amazonaws.com sts.amazonaws.com; do
+            echo "127.0.0.1 $host" | sudo tee -a /etc/hosts > /dev/null
+            test "$(getent ahosts "$host" | cut -d ' ' -f 1 | sort -u)" = 127.0.0.1
+          done
+      - name: Provision the scope as the operator
+        run: |
+          env -i PATH="$PATH" AWS_ENDPOINT="$ENDPOINT" AWS_ALLOW_HTTP=true AWS_REGION=us-east-2 \
+            AWS_ACCESS_KEY_ID=arco-emulator AWS_SECRET_ACCESS_KEY=arco-emulator-password \
+            ARCO_STORAGE_BUCKET="s3://$BUCKET" ARCO_TENANT_ID=proof ARCO_WORKSPACE_ID=wake \
+            "$RUNNER_TEMP/bundle/arco_flow_compactor" provision-workspace "$PREFIX"
+      - name: Issue the runner and observer sessions
+        run: |
+          set -euo pipefail
+          umask 077
+          for role in runner observer; do
+            secret="$(openssl rand -hex 20)"
+            docker compose exec -T minio-init mc admin user add emulator "arco-$role" "$secret" > /dev/null
+            # The parent user is broad, so only the session policy limits the session.
+            docker compose exec -T minio-init mc admin policy attach emulator readwrite --user "arco-$role" > /dev/null
+            jq -c ".$role" "$RUNNER_TEMP/policies.json" > "$RUNNER_TEMP/$role-policy.json"
+            AWS_ACCESS_KEY_ID="arco-$role" AWS_SECRET_ACCESS_KEY="$secret" \
+              aws --endpoint-url "$ENDPOINT" --region us-east-2 --output json sts assume-role \
+              --role-arn arn:aws:iam::000000000000:role/rehearsal --role-session-name "$role" \
+              --duration-seconds 900 --policy "file://$RUNNER_TEMP/$role-policy.json" \
+              > "$RUNNER_TEMP/$role-session.json"
+          done
+          jq -n --slurpfile runner "$RUNNER_TEMP/runner-session.json" \
+            --slurpfile observer "$RUNNER_TEMP/observer-session.json" \
+            '{runner: $runner[0], observer: $observer[0]}' > "$RUNNER_TEMP/sessions.json"
+      - name: Swapped sessions are refused before any write
+        run: |
+          status=0
+          jq '{runner: .observer, observer: .runner}' "$RUNNER_TEMP/sessions.json" |
+            python3 -B "$PROOF" run "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/swapped" --run "$RUN" \
+              --build-sha256 "$BUILD_SHA256" --rehearsal-endpoint "$ENDPOINT" || status=$?
+          test "$status" = 1
+          grep -F 'AssertionError: put-object' "$RUNNER_TEMP/swapped/proof.log"
+          test ! -e "$RUNNER_TEMP/swapped/api-accepted.log"
+      # The scenario requires the untouched provisioning versions, so it also
+      # proves that the refused run above wrote nothing.
+      - name: Run the hosted proof path
+        run: |
+          timeout --kill-after=60s 600s python3 -B "$PROOF" run "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/proof" \
+            --run "$RUN" --build-sha256 "$BUILD_SHA256" --rehearsal-endpoint "$ENDPOINT" \
+            < "$RUNNER_TEMP/sessions.json"
+      - name: Show the verdict
+        if: always()
+        run: |
+          for root in swapped proof; do
+            for file in proof.log receipt.json; do
+              if [ -f "$RUNNER_TEMP/$root/$file" ]; then echo "== $root/$file"; cat "$RUNNER_TEMP/$root/$file"; fi
+            done
+          done
+      - name: No credential reached the evidence
+        id: scan
+        if: always()
+        run: |
+          set -euo pipefail
+          jq -er '.[].Credentials | .AccessKeyId, .SecretAccessKey, .SessionToken' \
+            "$RUNNER_TEMP/sessions.json" > "$RUNNER_TEMP/patterns"
+          test "$(wc -l < "$RUNNER_TEMP/patterns")" = 6
+          test -d "$RUNNER_TEMP/proof"
+          if grep -rlFf "$RUNNER_TEMP/patterns" "$RUNNER_TEMP/proof" "$RUNNER_TEMP/swapped"; then exit 1; fi
+          test ! -e "$RUNNER_TEMP/proof/pilot.json"
+      - name: Retain the loopback evidence
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: accepted-wake-rehearsal-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof
+          if-no-files-found: error
+          retention-days: 14

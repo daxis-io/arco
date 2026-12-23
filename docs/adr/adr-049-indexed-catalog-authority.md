@@ -278,10 +278,12 @@ no reader for earlier formats and no dual write.
   result or a receipt status is disclosed. A read makes its last check after
   resolving the data and directly before its response starts. A response that
   has already started may finish.
-- A successful HEAD write counts as the final HEAD check for the commands of its
-  revision, and for refusals checked against the same base. It never replaces
-  the final check of tenant identity, which comes after the outcome of the write
-  is known.
+- A successful HEAD write proves that its base was still current, for the
+  commands of its revision and for refusals checked against that base. It is not
+  the last check before their answers. After the outcome of the write is known,
+  HEAD and tenant identity are both read again. The two reads may overlap, and
+  the commands of one revision may share them. If the permission position has
+  moved, permissions are checked again.
 - A retry is authorized again before it is replayed. An old decision never
   authorizes a retry, a later disclosure or a newly selected change.
 - The allow decision is stored with the change it allowed. Privileged

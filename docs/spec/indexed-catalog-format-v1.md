@@ -275,8 +275,15 @@ withdrawn, free storage that is still in use, or pair old columns with newer fil
 one pinned HEAD. A read of an older revision finds the data by object ID in the trees
 of that revision, including the format state of that time. It is authorized with
 the *current* guard, permissions and tenant identity. A missing guard, or one
-that says the object is released, is a refusal, also for old revisions. The final
-check before the answer is sent pins HEAD again.
+that says the object is released, is a refusal, also for old revisions.
+
+**Final HEAD check.** Before an answer is sent, HEAD is checked once more. A successful
+HEAD write counts as this check for every command in its revision, and for refusals that
+were checked against the same base, because it proves that the base was still current. A
+group that saved nothing, and any plain read, needs a HEAD read made after its last
+command arrived. This is a rule of the HEAD publisher and not of the shared checks. It
+never replaces the final check of the tenant identity, which happens after the outcome of
+the write is known.
 
 **Governed paths.** The path is the canonical URI with a final `/`, as path
 normalization returns it. Normalization runs once, before this encoding, and decides
@@ -374,12 +381,16 @@ Given a Ref with revision `r` and digest `d`:
    one descent through the checkpoint.
 3. If its index is not known and the pack has at most 327,680 bytes, read the whole
    object with one request and check `digest`. The operation then has the index and all
-   pages of this pack. One operation does this for at most 16 packs.
+   pages of this pack. One operation reads at most 3,145,728 bytes in this way. A
+   lookup that needs only a root, and no page, never does it.
 4. Otherwise read the pack index with one range read of `index_bytes`, and check it.
    Then read the page with one range read.
 5. Check the page against the Ref.
 
-A page missing from the chosen place is corruption. There is no fallback. A cold
+A page missing from the chosen place is corruption. So is a missing pack, checkpoint
+or large value that history selects: a reader reports damage, and never an absent
+record, an empty list or a free name. There is no fallback. A checked index or pack
+serves only the complete PackRef it was checked for. A cold
 page costs at most 4 checkpoint reads, 1 index read and 1 page read. The size in
 step 3 is a choice of the reader and not part of the stored format. Packs of single
 creates measured at most 302,371 bytes with 100,000 schemas. An old root
@@ -769,7 +780,7 @@ Each kind of read has its own budget. HEAD reads are not included.
 | Large values: one command or request | 4 objects, 16,777,216 bytes. A replay needs at most one | Refused before the first read, because the sizes are in the references. A list does not read them |
 | Recovery: one unclear commit | 1 HEAD read, which also serves the receipt, and one read-back for each uploaded object, then a new point budget for each command | Outcome stays unclear |
 | Maintenance: one checkpoint | 4 reads, 128,742 bytes. Writes at most 8 pages, 257,484 bytes | - |
-| Maintenance: one consolidation of packs in HEAD | 18 reads, 9,437,184 bytes: up to 16 indexes, or whole small packs, to find the first pair that meets every pack limit, and 2 packs with together at most 4,194,304 bytes. Writes one pack | Refused as temporary if no pair fits |
+| Maintenance: one consolidation of packs in HEAD | 16 reads, 4,718,592 bytes, to find the first pair whose union meets every pack limit: indexes, or whole small packs. Then 2 reads, 8,388,608 bytes, for the two packs, which can share pages. Writes one pack | Refused as temporary if no pair fits |
 | Maintenance: one consolidation in the checkpoint | 12 reads, 8,714,366 bytes: 2 packs and 10 checkpoint pages. Writes one pack and at most 10 pages, 325,758 bytes, in one checkpoint object | Pairs whose union passes a pack limit are left alone |
 
 The 10 checkpoint pages are the root and 3 on each of the 3 levels below it. The same
@@ -838,8 +849,8 @@ that does not fit has sent nothing.
 **Point reads.** 32 keys in two trees of 8 levels need at most 2 + 32 x 7 = 226
 pages. A removal needs a sibling on each level and counts as two keys. Each page may
 be in a different pack: 226 index reads. A pack that is read whole takes one
-read, but up to 163,840 bytes more than the table charges for its index and page. For 16
-packs this adds 2,621,440 bytes, which gives 55,381,544 and stays within the budget. In the checkpoint, level 2 has at most 9
+read, and all whole packs of an operation together at most 3,145,728 bytes. Added in full
+to the table, this gives 55,905,832 and stays within the budget. In the checkpoint, level 2 has at most 9
 pages, because each holds at least 64^3 packs. So the paths have at most
 1 + 9 + 226 = 236 branches and 226 leaves.
 

@@ -36,8 +36,9 @@ pub(crate) const MAX_CHECKPOINT_PACKS: u64 = 2_097_152;
 /// A pack up to this size is read whole if its index is not known. Packs of single
 /// creates measured at most 302,371 bytes.
 pub(crate) const SMALL_PACK: u64 = 327_680;
-/// The most packs that one operation reads whole, which keeps it in its budget.
-pub(crate) const MAX_WHOLE_PACKS: usize = 16;
+/// The most bytes that one operation reads as whole packs before it knows that it
+/// needs them. The largest measured create after a restart read 2.8 MB in all.
+pub(crate) const MAX_WHOLE_BYTES: u64 = 3_145_728;
 const MAX_SCOPE: usize = 256;
 const MODE: &str = "direct_head";
 
@@ -477,7 +478,7 @@ pub(crate) fn commit_id(
     ))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PackRef {
     pub object: String,

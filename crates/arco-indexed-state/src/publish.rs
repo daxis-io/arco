@@ -43,7 +43,7 @@ impl Authority {
             self.scope(),
             Allocation {
                 id: allocation.to_owned(),
-                incarnation: 1,
+                incarnation: FIRST_INCARNATION,
             },
             &new_id(),
             RETENTION_MS,
@@ -192,7 +192,7 @@ impl Authority {
             // Another write consumed the only condition this attempt could match.
             return Ok(Resolution::NotPublished);
         }
-        let root = self.root_at(attempt.revision, session).await?;
+        let root = self.root_at(attempt.revision, Need::Root, session).await?;
         Ok(if root.commit_id == attempt.commit_id {
             Resolution::Published(Box::new(self.token(root)))
         } else {

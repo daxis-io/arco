@@ -304,7 +304,10 @@ impl PointTxn {
 
     /// Resolves a retained source identity in this pinned history.
     pub async fn source_token(&mut self, id: &str, revision: u64) -> Result<Token> {
-        let root = self.authority.root_at(revision, &mut self.session).await;
+        let root = self
+            .authority
+            .root_at(revision, Need::Root, &mut self.session)
+            .await;
         let result = root.and_then(|root| {
             if root.commit_id == id {
                 Ok(self.authority.token(root))

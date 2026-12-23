@@ -462,12 +462,6 @@ impl Authority {
         ))
     }
 
-    /// Checks the format, scope and allocation of HEAD bytes that are not stored yet.
-    /// This makes no storage request.
-    pub fn check_proposed_head(&self, bytes: &Bytes) -> Result<()> {
-        self.open_head(bytes).map(|_| ())
-    }
-
     /// Pins a fresh selection and returns its version and the packs that HEAD lists.
     /// Older packs are in the checkpoint. Pack bytes are checked when they are read.
     pub async fn selected_pack_paths(&self) -> Result<(String, Vec<String>)> {

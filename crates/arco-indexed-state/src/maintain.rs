@@ -239,7 +239,7 @@ impl Authority {
                 });
                 return Ok((session.work, successor));
             }
-            HeadWrite::Refused => return Err(Error::Conflict),
+            HeadWrite::Refused(error) => return Err(error),
             HeadWrite::Unknown => {}
         }
         // From here on only a proof gives another answer than `Ambiguous`.

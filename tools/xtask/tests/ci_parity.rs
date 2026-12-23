@@ -76,16 +76,51 @@ fn ci_runs_deterministic_user_acceptance_uat_after_merge() {
     let ci = workflow_yaml("ci.yml");
 
     let acceptance = workflow_job(&ci, "test-user-acceptance");
+    assert_eq!(yaml_str(acceptance, "name"), "User Acceptance Tests");
     assert_eq!(
         yaml_str(acceptance, "if"),
         "github.event_name == 'push'",
         "CI should run deterministic local UAT on main and release pushes"
     );
-    let step = step_running(
-        acceptance,
-        "scripts/run_user_acceptance_pipeline_uat.sh --deterministic",
-    )
-    .expect("the acceptance job should run the deterministic local UAT");
+
+    let runs: Vec<&str> = ci
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("CI workflow should define jobs")
+        .values()
+        .flat_map(job_steps)
+        .map(|step| step_run(step).trim())
+        .filter(|run| run.contains("run_user_acceptance_pipeline_uat.sh"))
+        .collect();
+    assert_eq!(
+        runs,
+        ["scripts/run_user_acceptance_pipeline_uat.sh --deterministic"],
+        "exactly one CI step should run the UAT, and run nothing else"
+    );
+    let (step, setup) = job_steps(acceptance)
+        .split_last()
+        .expect("the acceptance job should have steps");
+    assert_eq!(
+        step_run(step).trim(),
+        runs[0],
+        "the acceptance job should run the UAT after its setup"
+    );
+
+    // Pull requests exercise the API job's setup, but not the acceptance job's.
+    let api = workflow_job(&ci, "test-api-flow");
+    for key in ["runs-on", "env"] {
+        assert_eq!(acceptance.get(key), api.get(key), "acceptance job `{key}`");
+    }
+    let api_setup: Vec<_> = job_steps(api)
+        .iter()
+        .take_while(|step| !step_run(step).contains("cargo test"))
+        .collect();
+    assert_eq!(
+        setup.iter().collect::<Vec<_>>(),
+        api_setup,
+        "the acceptance job should have the API job's setup steps, in order"
+    );
+
     for value in [acceptance, step] {
         assert!(
             value.get("continue-on-error").is_none(),
@@ -116,6 +151,16 @@ fn ci_test_summary_requires_user_acceptance_on_push() {
     );
     let step = step_running(summary, "USER_ACCEPTANCE_RESULT")
         .expect("the summary should check the acceptance result");
+    for value in [summary, step] {
+        assert!(
+            value.get("continue-on-error").is_none(),
+            "a failed summary must fail the Test job"
+        );
+    }
+    assert!(
+        step.get("if").is_none(),
+        "the Test job must not skip its summary step"
+    );
     for (name, expression) in [
         ("CORE_RESULT", "${{ needs.test-core.result }}"),
         ("API_FLOW_RESULT", "${{ needs.test-api-flow.result }}"),
@@ -150,9 +195,9 @@ fn ci_test_summary_requires_user_acceptance_on_push() {
             .expect("run the summary script")
             .success()
     };
-    for event in ["push", "pull_request"] {
+    for event in ["push", "pull_request", "workflow_dispatch"] {
         for result in ["success", "failure", "cancelled", "skipped"] {
-            let skip_allowed = event == "pull_request" && result == "skipped";
+            let skip_allowed = event != "push" && result == "skipped";
             assert_eq!(
                 passes(event, "USER_ACCEPTANCE_RESULT", result),
                 result == "success" || skip_allowed,

@@ -13,7 +13,7 @@ use crate::authz::compiler::{
     compile_typed_index,
 };
 use crate::authz::decision::IdentityBinding;
-use crate::authz::enforce::PermissionView;
+use crate::authz::enforce::{DecisionMode, PermissionView};
 use crate::authz::formats::{MarkerAttestation, publish_format_marker};
 use crate::catalog_authority::indexed_records::new_guard;
 use crate::catalog_authority::schema_point_txn::schema_fixture_rows;

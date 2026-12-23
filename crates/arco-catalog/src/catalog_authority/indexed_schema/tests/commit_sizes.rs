@@ -212,7 +212,7 @@ impl Fixture {
             assert!(owner.is_some());
             let source = Source::open(txn);
             let allow = allow(target, "CREATE_SCHEMA");
-            let answer = super::super::stage(txn, &request, &command, &parent, &allow)
+            let answer = stage(txn, &request, &command, &parent, &allow)
                 .await
                 .unwrap();
             if limits {

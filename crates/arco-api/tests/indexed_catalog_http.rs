@@ -1218,15 +1218,22 @@ async fn only_later_entries_are_read_after_a_change() {
         let mut loads = Vec::new();
         for load in ["cold", "same position", "one more entry"] {
             if load == "one more entry" {
+                metastore.data.take_counts();
+                metastore.data.steps.take();
                 metastore
                     .append_only(grant("one", LifecycleState::Active))
                     .await;
-                metastore.data.take_counts();
-                metastore.data.steps.take();
+                println!(
+                    "{entries} entries, append one: {:?} in {} steps",
+                    metastore.data.take_counts(),
+                    metastore.data.steps.take()
+                );
+                metastore.registry.take_counts();
                 metastore.publish().await.unwrap();
                 println!(
-                    "{entries} entries, publish one: {:?} in {} steps",
+                    "{entries} entries, publish one (data, registry): {:?} {:?} in {} steps",
                     metastore.data.take_counts(),
+                    metastore.registry.take_counts(),
                     metastore.data.steps.take()
                 );
             }

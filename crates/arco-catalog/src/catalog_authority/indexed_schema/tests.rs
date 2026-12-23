@@ -786,6 +786,8 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
             }
         }
     };
+    // A new position keeps the revision, so this stays the selected one.
+    let selected = writer.authority.capture_current().await.unwrap();
     backend.counts.reset();
     let task = tokio::spawn(async move {
         caller
@@ -802,7 +804,6 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
         sequence: 2,
     };
     publish_position(&writer.authority, revoked).await;
-    let winner = writer.authority.capture_current().await.unwrap();
     resume.add_permits(1);
     let denied = task.await.unwrap();
     assert!(
@@ -824,7 +825,7 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
     );
     assert_eq!(
         writer.authority.capture_current().await.unwrap().token(),
-        winner.token()
+        selected.token()
     );
 }
 

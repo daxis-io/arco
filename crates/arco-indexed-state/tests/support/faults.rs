@@ -33,6 +33,7 @@ use arco_core::storage::{
 use arco_core::{Error, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
@@ -114,8 +115,12 @@ impl Pause {
 
 type Landing = Pin<Box<dyn Future<Output = Result<WriteResult>> + Send>>;
 
-/// A write that its caller believes has failed. It lands only through [`Self::land`],
-/// and never if this is dropped.
+/// A write that its caller believes has failed. It lands only through [`Self::land`].
+///
+/// Dropping this prevents the landing only before `land` has sent the write to the
+/// store. After that the write may have landed. If its rule is no longer in
+/// [`Faults::unfired`] and its [`Request::store`] is empty, it was sent and its
+/// outcome is unknown.
 #[must_use]
 pub struct LateWrite(Option<Landing>);
 
@@ -123,8 +128,11 @@ impl LateWrite {
     /// Delivers the write once, with its original precondition, which the store
     /// checks now, and returns the answer that nobody else sees.
     ///
-    /// This first waits until the caller was told of the failure or abandoned the
-    /// write. If this call is cancelled, the next one goes on from the same place,
+    /// The landing comes after the end of the failed or abandoned request is in the
+    /// log. On another thread that can be just before the caller sees the error. A
+    /// test that needs the caller to have seen it must call this after `put` returns.
+    ///
+    /// If this call is cancelled, the next one goes on from the same place,
     /// also inside the store. It is an error if the write can no longer start or has
     /// already been delivered.
     pub async fn land(&mut self) -> Result<WriteResult> {
@@ -143,6 +151,11 @@ struct Gate {
 }
 
 impl Gate {
+    /// Whether the test still wants to hold the write.
+    fn is_wanted(&mut self) -> bool {
+        matches!(self.release.try_recv(), Err(TryRecvError::Empty))
+    }
+
     async fn hold(self) {
         self.held.send_replace(true);
         let _ = self.release.await;
@@ -154,7 +167,7 @@ enum Fault {
     PauseAfter(Gate),
     LoseReply,
     Fail,
-    LandLater(oneshot::Sender<Write>),
+    LandLater(oneshot::Sender<(usize, Write)>),
     DeliverTwice,
 }
 
@@ -245,7 +258,7 @@ struct Call {
     delay: Duration,
     outcome: Outcome,
     /// Handed over when the request has ended.
-    late: Option<(oneshot::Sender<Write>, Write)>,
+    late: Option<(oneshot::Sender<(usize, Write)>, usize, Write)>,
 }
 
 impl Call {
@@ -272,8 +285,8 @@ impl Drop for Call {
         request.end = Some(self.epoch.elapsed());
         request.outcome = Some(self.outcome.clone());
         drop(state);
-        if let Some((late, write)) = self.late.take() {
-            let _ = late.send(write);
+        if let Some((late, rule, write)) = self.late.take() {
+            let _ = late.send((rule, write));
         }
     }
 }
@@ -335,8 +348,8 @@ impl Faults {
 
     /// The caller gets an error now. The write lands when the test says so.
     pub fn fail_write_and_land_later(&self, path: &str, nth: usize) -> LateWrite {
-        let (send, sent) = oneshot::channel::<Write>();
-        let rule = self.add(
+        let (send, sent) = oneshot::channel::<(usize, Write)>();
+        let name = self.add(
             "fail_write_and_land_later",
             path,
             nth,
@@ -344,8 +357,11 @@ impl Faults {
         );
         LateWrite(Some(Box::pin(async move {
             match sent.await {
-                Ok(write) => write.deliver().await,
-                Err(_) => Err(Error::storage(format!("{rule} met no write"))),
+                Ok((rule, write)) => {
+                    lock(&write.state).rules[rule].fired = true;
+                    write.deliver().await
+                }
+                Err(_) => Err(Error::storage(format!("{name} met no write"))),
             }
         })))
     }
@@ -356,8 +372,9 @@ impl Faults {
         self.add("deliver_twice", path, nth, Fault::DeliverTwice);
     }
 
-    /// The faults that had no effect: their write has not come yet, was abandoned
-    /// too early, or was not one that landed where the fault needs that.
+    /// The faults that had no effect, or not yet: the write did not come, was
+    /// abandoned too early or did not land where the fault needs that, the pause was
+    /// released or dropped before it held the write, or the late write was not sent.
     pub fn unfired(&self) -> Vec<String> {
         let state = lock(&self.state);
         let unfired = state.rules.iter().filter(|rule| !rule.fired);
@@ -591,19 +608,23 @@ impl StorageBackend for Faults {
         };
         if let Some((rule, Fault::LandLater(late))) = fault {
             // From here on it can land, whatever its caller does.
-            self.fired(rule);
-            call.late = Some((late, write.clone()));
+            call.late = Some((late, rule, write.clone()));
             fault = Some((rule, Fault::Fail));
         }
         call.until(call.delay / 2).await;
         let reply = match fault {
             Some((rule, Fault::Fail | Fault::LandLater(_))) => {
-                self.fired(rule);
+                // A late write has its effect when it is sent.
+                if call.late.is_none() {
+                    self.fired(rule);
+                }
                 Err(Error::storage("the request failed"))
             }
-            Some((rule, Fault::PauseBefore(gate))) => {
-                self.fired(rule);
-                gate.hold().await;
+            Some((rule, Fault::PauseBefore(mut gate))) => {
+                if gate.is_wanted() {
+                    self.fired(rule);
+                    gate.hold().await;
+                }
                 write.deliver().await
             }
             Some((rule, Fault::DeliverTwice)) => {
@@ -611,9 +632,9 @@ impl StorageBackend for Faults {
                 self.fired(rule);
                 write.deliver().await
             }
-            Some((rule, Fault::PauseAfter(gate))) => {
+            Some((rule, Fault::PauseAfter(mut gate))) => {
                 let reply = write.deliver().await;
-                if write_outcome(&reply) == Outcome::Ok {
+                if write_outcome(&reply) == Outcome::Ok && gate.is_wanted() {
                     self.fired(rule);
                     gate.hold().await;
                 }

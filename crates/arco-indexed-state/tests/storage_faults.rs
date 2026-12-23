@@ -16,7 +16,7 @@ use arco_core::{Error, MemoryBackend, Result, ScopedStorage};
 use arco_indexed_state::{Authority, Error as EngineError, Resolution, Token};
 use async_trait::async_trait;
 use bytes::Bytes;
-use faults::{Delay, Faults, Kind, Outcome, Pause};
+use faults::{Delay, Faults, Kind, LateWrite, Outcome, Pause};
 use tokio::time::{Instant, timeout};
 
 const HEAD: &str = "/indexed/head";
@@ -54,6 +54,14 @@ async fn held(faults: &Faults, pause: &mut Pause) {
     match timeout(ms(60_000), pause.reached()).await {
         Ok(reached) => reached.unwrap(),
         Err(_) => panic!("no write was held, unmatched: {:?}", faults.unfired()),
+    }
+}
+
+/// Lands a late write, bounded in the same way.
+async fn land(faults: &Faults, late: &mut LateWrite) -> Result<WriteResult> {
+    match timeout(ms(60_000), late.land()).await {
+        Ok(landing) => landing,
+        Err(_) => panic!("no write landed, unmatched: {:?}", faults.unfired()),
     }
 }
 
@@ -229,7 +237,7 @@ async fn a_late_create_on_an_empty_name_lands() {
     let mut late = faults.fail_write_and_land_later("a", 1);
     assert!(create(&faults, "a", "late").await.is_err());
     assert!(inner.head("a").await.unwrap().is_none());
-    let landed = version(late.land().await);
+    let landed = version(land(&faults, &mut late).await);
     let (body, meta) = inner.get_bounded_with_meta("a", 9).await.unwrap();
     assert_eq!((&body[..], meta.version), (&b"late"[..], landed));
     let request = faults.log().remove(0);
@@ -243,7 +251,7 @@ async fn a_late_create_on_a_taken_name_is_refused() {
     let mut late = faults.fail_write_and_land_later("a", 1);
     assert!(create(&faults, "a", "late").await.is_err());
     version(create(&faults, "a", "other").await);
-    let landing = late.land().await;
+    let landing = land(&faults, &mut late).await;
     assert!(refused(&landing), "{landing:?}");
     assert_eq!(inner.get("a").await.unwrap(), "other");
     assert_eq!(faults.log()[0].store, [Outcome::Refused]);
@@ -258,7 +266,7 @@ async fn a_late_conditional_write_on_a_changed_version_is_refused() {
     let reply = faults.put("a", "late".into(), matches.clone()).await;
     assert!(reply.is_err());
     version(faults.put("a", "other".into(), matches).await);
-    let landing = late.land().await;
+    let landing = land(&faults, &mut late).await;
     assert!(refused(&landing), "{landing:?}");
     assert_eq!(inner.get("a").await.unwrap(), "other");
 }
@@ -386,13 +394,13 @@ fn the_first_logged_write_takes_the_first_fault() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_late_write_lands_only_after_its_failure_was_reported() {
+async fn a_late_write_lands_only_after_its_failure_was_recorded() {
     let faults = Faults::new(Arc::new(MemoryBackend::new()), 1)
         .with_delay(Kind::CreatePut, Delay::Fixed(ms(100)));
     let mut late = faults.fail_write_and_land_later("a", 1);
     let start = Instant::now();
     let (reply, landing) = tokio::join!(create(&faults, "a", "late"), async {
-        let landing = late.land().await;
+        let landing = land(&faults, &mut late).await;
         assert_eq!(start.elapsed(), ms(100));
         assert_eq!(faults.log()[0].end, Some(ms(100)));
         landing
@@ -409,7 +417,7 @@ async fn a_late_write_that_its_caller_abandoned_can_still_land() {
     let reply = timeout(ms(25), create(&faults, "a", "late")).await;
     assert!(reply.is_err());
     assert!(inner.head("a").await.unwrap().is_none());
-    version(late.land().await);
+    version(land(&faults, &mut late).await);
     assert_eq!(inner.get("a").await.unwrap(), "late");
     let request = faults.log().remove(0);
     assert_eq!(request.outcome, Some(Outcome::Abandoned));
@@ -423,10 +431,10 @@ async fn a_landing_cancelled_before_the_write_can_be_repeated() {
     let mut late = faults.fail_write_and_land_later("a", 1);
     assert!(timeout(ms(1), late.land()).await.is_err());
     assert!(create(&faults, "a", "late").await.is_err());
-    version(late.land().await);
+    version(land(&faults, &mut late).await);
     assert_eq!(inner.get("a").await.unwrap(), "late");
     // It is delivered once, and a third call says so.
-    assert!(late.land().await.is_err());
+    assert!(land(&faults, &mut late).await.is_err());
     assert_eq!(faults.log()[0].store, [Outcome::Ok]);
 }
 
@@ -439,8 +447,11 @@ async fn a_landing_cancelled_inside_the_store_goes_on() {
     assert!(create(&faults, "a", "late").await.is_err());
     assert!(timeout(ms(1), late.land()).await.is_err());
     held(&store, &mut pause).await;
+    // It was sent, and nobody knows its outcome yet.
+    assert!(faults.unfired().is_empty());
+    assert!(faults.log()[0].store.is_empty());
     pause.release();
-    version(late.land().await);
+    version(land(&faults, &mut late).await);
     assert_eq!(store.log().len(), 1);
 }
 
@@ -449,7 +460,8 @@ async fn a_late_write_that_never_started_is_an_error() {
     let (_, faults) = wrapped();
     let mut late = faults.fail_write_and_land_later("a", 1);
     drop(faults);
-    assert!(late.land().await.is_err());
+    let landing = timeout(ms(60_000), late.land()).await;
+    assert!(landing.expect("land() waits for nothing").is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -505,13 +517,46 @@ async fn a_write_abandoned_before_its_fault_leaves_the_rule_unfired() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pause_given_up_before_its_write_stays_unfired() {
+    let (_, faults) = wrapped();
+    drop(faults.pause_before_write("a", 1));
+    drop(faults.pause_after_write("b", 1));
+    faults.pause_before_write("c", 1).release();
+    for path in ["a", "b", "c"] {
+        version(create(&faults, path, "1").await);
+    }
+    let rules = [
+        "pause_before_write(a, 1)",
+        "pause_after_write(b, 1)",
+        "pause_before_write(c, 1)",
+    ];
+    assert_eq!(faults.unfired(), rules);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_write_given_up_before_its_landing_stays_unfired() {
+    let (inner, faults) = wrapped();
+    drop(faults.fail_write_and_land_later("a", 1));
+    let after_the_failure = faults.fail_write_and_land_later("b", 1);
+    assert!(create(&faults, "a", "1").await.is_err());
+    assert!(create(&faults, "b", "1").await.is_err());
+    drop(after_the_failure);
+    let rules = [
+        "fail_write_and_land_later(a, 1)",
+        "fail_write_and_land_later(b, 1)",
+    ];
+    assert_eq!(faults.unfired(), rules);
+    assert!(inner.list("").await.unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_late_conditional_write_on_its_original_version_lands() {
     let (inner, faults) = wrapped();
     let base = version(create(&faults, "a", "1").await);
     let mut late = faults.fail_write_and_land_later("a", 1);
     let matches = WritePrecondition::MatchesVersion(base);
     assert!(faults.put("a", "late".into(), matches).await.is_err());
-    version(late.land().await);
+    version(land(&faults, &mut late).await);
     assert_eq!(inner.get("a").await.unwrap(), "late");
 
     // This store answers with exactly what it was given.
@@ -519,7 +564,8 @@ async fn a_late_conditional_write_on_its_original_version_lands() {
     let mut late = faults.fail_write_and_land_later("a", 1);
     let matches = WritePrecondition::MatchesVersion("opaque-7".into());
     assert!(faults.put("a", "late".into(), matches).await.is_err());
-    let Ok(WriteResult::PreconditionFailed { current_version }) = late.land().await else {
+    let Ok(WriteResult::PreconditionFailed { current_version }) = land(&faults, &mut late).await
+    else {
         panic!("the store always refuses");
     };
     assert_eq!(current_version, "a b\"late\" MatchesVersion(\"opaque-7\")");
@@ -706,7 +752,7 @@ async fn the_engine_reports_a_head_write_that_lands_after_a_successor() {
     assert_eq!(resolution, Resolution::Unclear);
 
     let successor = commit(&authority, "kv/next").await;
-    let landing = late.land().await;
+    let landing = land(&faults, &mut late).await;
     assert!(refused(&landing), "{landing:?}");
     let (resolution, _) = authority.resolve(&attempt).await.unwrap();
     assert_eq!(resolution, Resolution::NotPublished);

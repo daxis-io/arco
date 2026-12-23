@@ -37,6 +37,9 @@ async fn the_wrapper_delays_and_faults_the_counting_backend() {
     let mut late = faults.fail_write_and_land_later("late", 1);
     assert!(create("late").await.is_err());
     assert_eq!(counting.counts.snapshot()[4], 2);
-    assert!(landed(late.land().await));
+    let landing = timeout(bound, late.land()).await;
+    assert!(landed(landing.unwrap_or_else(|_| {
+        panic!("no write landed, unmatched: {:?}", faults.unfired())
+    })));
     assert_eq!(counting.counts.snapshot()[4], 3);
 }

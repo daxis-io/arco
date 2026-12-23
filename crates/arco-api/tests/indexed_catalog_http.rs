@@ -7,6 +7,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
@@ -100,8 +101,30 @@ struct RootReads {
     pause: Option<(u32, Pause)>,
 }
 
+/// The longest chain of requests that had to wait for each other. Backends that
+/// serve one request share it.
+#[derive(Default)]
+struct Steps(Mutex<u32>);
+
+impl Steps {
+    /// Runs one request. Requests that start together see the same earlier ones.
+    async fn run<T>(&self, request: impl Future<Output = T>) -> T {
+        let step = *self.0.lock().unwrap() + 1;
+        tokio::task::yield_now().await;
+        let result = request.await;
+        let mut longest = self.0.lock().unwrap();
+        *longest = step.max(*longest);
+        result
+    }
+
+    fn take(&self) -> u32 {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
 #[derive(Default)]
 struct Backend {
+    steps: Arc<Steps>,
     inner: MemoryBackend,
     counts: Mutex<Counts>,
     fault: Mutex<Option<Fault>>,
@@ -184,7 +207,7 @@ impl StorageBackend for Backend {
 
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         self.count(|counts| counts.get += 1);
-        let result = self.inner.get(path).await;
+        let result = self.steps.run(self.inner.get(path)).await;
         self.after_read(path).await;
         result
     }
@@ -195,14 +218,14 @@ impl StorageBackend for Backend {
         max_bytes: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
         self.count(|counts| counts.get_with_meta += 1);
-        let result = self.inner.get_bounded_with_meta(path, max_bytes).await;
+        let result = self.steps.run(self.inner.get_bounded_with_meta(path, max_bytes)).await;
         self.after_read(path).await;
         result
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
         self.count(|counts| counts.get_range += 1);
-        let result = self.inner.get_range(path, range).await;
+        let result = self.steps.run(self.inner.get_range(path, range)).await;
         self.after_read(path).await;
         result
     }
@@ -221,7 +244,7 @@ impl StorageBackend for Backend {
         };
         let lost = || Err(arco_core::Error::storage("injected: no answer"));
         match fault {
-            None => self.inner.put(path, data, precondition).await,
+            None => self.steps.run(self.inner.put(path, data, precondition)).await,
             Some(Fault::NotLanded) => lost(),
             Some(Fault::LostAnswer) => {
                 self.inner.put(path, data, precondition).await?;
@@ -259,7 +282,7 @@ impl StorageBackend for Backend {
         if path.ends_with("ready-check") && self.fail_readiness.load(Ordering::Relaxed) {
             return Err(arco_core::Error::storage("denied for s3://catalog"));
         }
-        let result = self.inner.head(path).await;
+        let result = self.steps.run(self.inner.head(path)).await;
         self.after_read(path).await;
         result
     }
@@ -333,7 +356,7 @@ impl Metastore {
     /// A provisioned indexed root without a marker or permissions.
     async fn provisioned() -> Self {
         let data = Arc::new(Backend::default());
-        let registry = Arc::new(Backend::default());
+        let registry = Arc::new(Backend { steps: Arc::clone(&data.steps), ..Backend::default() });
         let operation_id = Uuid::new_v4();
         CatalogStorageProvisioner::new_indexed_metastore(
             registry.clone(),
@@ -945,7 +968,9 @@ async fn a_refused_create_does_the_same_work_whatever_is_stored() {
             metastore.data.take_counts();
             metastore.registry.take_counts();
             metastore.data.take_root_reads();
+            metastore.data.steps.take();
             let answer = create(&server, "bob", label, name).await;
+            println!("refused create, packed {packed}: {} steps", metastore.data.steps.take());
             assert_eq!(answer.status, StatusCode::FORBIDDEN);
             assert_eq!(metastore.data.take_root_reads(), 0, "{label} {name}");
             seen.push((
@@ -955,7 +980,34 @@ async fn a_refused_create_does_the_same_work_whatever_is_stored() {
             ));
         }
     }
+    println!("refused create: {:?} {:?}", seen[0].1, seen[0].2);
     assert!(seen.iter().all(|one| *one == seen[0]), "{seen:?}");
+}
+
+#[tokio::test]
+async fn before_numbers_of_the_ledger() {
+    let metastore = Metastore::ready().await;
+    for entries in [10, 100] {
+        while metastore.ledger.latest_watermark().await.unwrap().unwrap().sequence < entries {
+            let id = format!("p{}", Uuid::new_v4());
+            metastore.principal(&id, LifecycleState::Active).await;
+        }
+        let server = metastore.server().await;
+        for load in ["cold", "same position", "one more entry"] {
+            if load == "one more entry" {
+                metastore.data.take_counts();
+                metastore.data.steps.take();
+                metastore.principal("one", LifecycleState::Active).await;
+                println!("{entries} entries, append one: {:?} in {} steps",
+                    metastore.data.take_counts(), metastore.data.steps.take());
+            }
+            metastore.data.take_counts();
+            metastore.data.steps.take();
+            create(&server, "stranger", "k", "sales").await;
+            println!("{entries} entries, {load}: {:?} in {} steps",
+                metastore.data.take_counts(), metastore.data.steps.take());
+        }
+    }
 }
 
 #[tokio::test]
@@ -1696,6 +1748,7 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
     create(&warm, ADMIN, "k1", "first").await;
     get(&warm, ADMIN, "first").await;
     let calls = || {
+        println!("  (steps before this line: {})", metastore.data.steps.take());
         (
             metastore.data.take_counts(),
             metastore.registry.take_counts(),
@@ -1713,6 +1766,7 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         };
         calls();
         let created = create(&for_create, ADMIN, case, case).await;
+        println!("next steps: {case} create");
         let create_calls = calls();
         assert_eq!(created.status, StatusCode::CREATED);
         if case == "packed" {
@@ -1720,6 +1774,7 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
             calls();
         }
         assert_eq!(get(&for_get, ADMIN, case).await.status, StatusCode::OK);
+        println!("next steps: {case} get");
         let get_calls = calls();
         let for_replay = if case == "warm" {
             warm.clone()
@@ -1729,6 +1784,7 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         calls();
         let replayed = create(&for_replay, ADMIN, case, case).await;
         assert_eq!(replayed, created);
+        println!("next steps: {case} replay");
         let replay_calls = calls();
         println!("{case} create (data, registry): {create_calls:?}");
         println!("{case} get (data, registry): {get_calls:?}");

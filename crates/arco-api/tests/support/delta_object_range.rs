@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
+use arco_core::audit::{AuditAction, AuditEmitter, AuditEvent, TestAuditSink};
 use arco_core::storage::{ListPage, ObjectMeta};
 use arco_storage_object_store::ObjectStoreBackend;
 use arco_uc::context::UnityCatalogRequestContext;
@@ -646,6 +646,21 @@ fn preview_path(table_id: &str, operation: &str) -> String {
     format!("/api/2.1/unity-catalog/extensions/delta-preview/{table_id}/{operation}")
 }
 
+fn preview_decisions(sink: &TestAuditSink) -> Vec<AuditEvent> {
+    sink.events()
+        .into_iter()
+        .filter(|event| {
+            event.action != AuditAction::AuthAllow || event.decision_reason != "jwt_valid"
+        })
+        .collect()
+}
+
+fn only_preview_decision(sink: &TestAuditSink) -> AuditEvent {
+    let mut events = preview_decisions(sink);
+    assert_eq!(events.len(), 1);
+    events.pop().unwrap()
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // Compare binding rejections with the existing decisions on the same preparation.
 async fn governed_delta_preview_audits_borrowed_preparations_once() {
@@ -721,8 +736,7 @@ async fn governed_delta_preview_audits_borrowed_preparations_once() {
             post_json(&router, &objects, &token, request.clone()).await,
             (status, expected.clone())
         );
-        assert_eq!(sink.len(), 1);
-        let event = sink.last().unwrap();
+        let event = only_preview_decision(&sink);
         assert_eq!(event.action, AuditAction::AuthDeny);
         assert_eq!(
             event.actor,
@@ -775,14 +789,16 @@ async fn governed_delta_preview_audits_borrowed_preparations_once() {
         } else {
             assert_eq!(miss, (status, expected));
         }
-        assert!(sink.is_empty());
+        assert!(preview_decisions(&sink).is_empty());
         assert_eq!(probe.read_count(), 0);
     }
 
     let (status, _) = post_json(&router, &prepare, &intruder, json!({"delta_version": 0})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(sink.len(), 1);
-    assert_eq!(sink.last().unwrap().action, AuditAction::CredVendDeny);
+    assert_eq!(
+        only_preview_decision(&sink).action,
+        AuditAction::CredVendDeny
+    );
     assert_eq!(probe.read_count(), 0);
 
     let objects = preview_path(&fixture.table_id, "objects");
@@ -791,8 +807,7 @@ async fn governed_delta_preview_audits_borrowed_preparations_once() {
     sink.clear();
     let (status, _) = post_json(&router, &objects, &reader, request.clone()).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(sink.len(), 1);
-    let event = sink.last().unwrap();
+    let event = only_preview_decision(&sink);
     assert_eq!(event.action, AuditAction::AuthAllow);
     assert_eq!(event.actor, owner_actor);
     assert_eq!(
@@ -807,8 +822,10 @@ async fn governed_delta_preview_audits_borrowed_preparations_once() {
     probe.reset_reads();
     let (status, _) = post_json(&router, &objects, &reader, request).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(sink.len(), 1);
-    assert_eq!(sink.last().unwrap().action, AuditAction::CredVendDeny);
+    assert_eq!(
+        only_preview_decision(&sink).action,
+        AuditAction::CredVendDeny
+    );
     assert_eq!(probe.read_count(), 0);
 }
 
@@ -854,7 +871,7 @@ async fn governed_delta_preview_expires_preparations_and_bounds_admission() {
         post_json(&router, &objects, &intruder, old_request.clone()).await,
         miss
     );
-    assert!(sink.is_empty());
+    assert!(preview_decisions(&sink).is_empty());
     assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
 
     let (status, replacement) = post_json(&router, &prepare, &token, body).await;
@@ -867,6 +884,6 @@ async fn governed_delta_preview_expires_preparations_and_bounds_admission() {
         post_json(&router, &objects, &intruder, old_request).await,
         miss
     );
-    assert!(sink.is_empty());
+    assert!(preview_decisions(&sink).is_empty());
     assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
 }

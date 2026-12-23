@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- CI proves governed Delta range reads with the S3 adapter in its R2 mode. An
+  external delta-rs and DataFusion engine reads one authorized version through
+  the `delta-preview` routes. The storage is an emulation of R2, so this does
+  not qualify R2. The external reader now also refuses `R2_*`, `CLOUDFLARE_*`
+  and `CF_*` variables. See
+  [storage emulator fidelity](docs/guide/src/reference/storage-emulator-fidelity.md#governed-delta-range-reads-on-an-r2-emulation).
+
 - A build with the default-off `experimental-indexed-catalog` feature can serve
   catalog create and get from one indexed metastore. See
   [configuration](docs/guide/src/reference/configuration.md#experimental-indexed-catalog-server).

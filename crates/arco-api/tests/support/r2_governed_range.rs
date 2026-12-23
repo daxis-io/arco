@@ -1,0 +1,724 @@
+//! Governed Delta range reads through the S3 adapter's R2 branch.
+//!
+//! The storage behind these cases is an EMULATION of the R2 S3 API, not R2:
+//! `scripts/storage-emulators/r2_governed_range.py` puts a TLS origin with a
+//! synthetic R2 account hostname in front of loopback `MinIO`. It runs every
+//! case once per profile, because Cloudflare does not document whether
+//! `GetObject` returns a version ID or how `If-Match` combines with `Range`.
+//! The origin logs each storage request, so the cases count real wire I/O.
+
+#![allow(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "integration tests assert concrete JSON wire shapes and multi-step flows"
+)]
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use arco_core::audit::{AuditAction, AuditEmitter, AuditEvent, TestAuditSink};
+use base64::Engine as _;
+
+use super::datafusion_delta_read::{
+    HookPoint, LoopbackHost, ORDERS_TABLE, parse_error_code, run_external_reader,
+};
+use super::delta_object_range::preview_config;
+use super::*;
+
+const LOG_V0: &str = "_delta_log/00000000000000000000.json";
+const LOG_V1: &str = "_delta_log/00000000000000000001.json";
+const DATA_V0: &str = "orders-0.parquet";
+const DATA_V1: &str = "orders-1.parquet";
+const DENIED: &str = "user_unrelated";
+const NO_GRANT: &str = "authz_absence_of_allow";
+const MISMATCH: &str = "delta_read_object_identity_mismatch";
+
+fn variable(name: &str) -> String {
+    std::env::var(name).expect(name)
+}
+
+/// One storage request as the emulated R2 origin saw it.
+#[derive(Debug, serde::Deserialize)]
+struct StorageRequest {
+    operation: String,
+    key: String,
+    range: Option<String>,
+    if_match: bool,
+    status: u16,
+}
+
+impl StorageRequest {
+    /// Whether this request could disclose table objects, listings included.
+    fn reads_table(&self) -> bool {
+        matches!(self.operation.as_str(), "GET" | "HEAD" | "LIST")
+            && self.key.contains("/tables/")
+            && (self.operation == "LIST"
+                || self.key.contains("/_delta_log/")
+                || self.key.ends_with(".parquet"))
+    }
+}
+
+struct Lab {
+    backend: Arc<dyn StorageBackend>,
+    root: String,
+    profile: String,
+    fixture: Arc<TableReadFixture>,
+    owner: Router,
+    paths: DeltaPaths,
+    reader: String,
+    sink: Arc<TestAuditSink>,
+    storage_log: PathBuf,
+    logged: AtomicUsize,
+}
+
+impl Lab {
+    /// Opens the real adapter on the synthetic R2 hostname and commits v0.
+    #[allow(
+        clippy::print_stdout,
+        reason = "names the profile in the hosted job log"
+    )]
+    async fn open() -> Self {
+        let root = variable("ARCO_R2_RANGE_BUCKET");
+        let profile = variable("ARCO_R2_RANGE_PROFILE");
+        let endpoint = format!("https://{SYNTHETIC_R2_ACCOUNT}.r2.cloudflarestorage.com");
+        let proxy: axum::http::Uri = variable("AWS_PROXY_URL").parse().unwrap();
+        assert_eq!(variable("AWS_ENDPOINT"), endpoint);
+        assert_eq!(proxy.host(), Some("127.0.0.1"));
+        assert!(std::env::var_os("AWS_PROXY_EXCLUDES").is_none());
+        let backend = arco_storage::from_bucket(&root).unwrap();
+        assert!(
+            arco_storage::matches_r2_authority(
+                backend.as_ref(),
+                &endpoint,
+                root.strip_prefix("s3://").unwrap(),
+            ),
+            "the adapter must take its R2 branch"
+        );
+        println!("R2 emulation profile: {profile}");
+
+        let (fixture, owner, paths) =
+            managed_delta_fixture(Arc::clone(&backend), &root, WORKSPACE).await;
+        let reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+        let log = delta_orders_commit(&fixture, &paths, 0, &[1_000, -200], None).await;
+        commit_delta(&owner, &fixture.table_id, &reader, 0, &log).await;
+        Self {
+            backend,
+            root,
+            profile,
+            fixture: Arc::new(fixture),
+            owner,
+            paths,
+            reader,
+            sink: Arc::new(TestAuditSink::new()),
+            storage_log: variable("ARCO_R2_RANGE_STORAGE_LOG").into(),
+            logged: AtomicUsize::new(0),
+        }
+    }
+
+    fn router(&self, tables: &[&str]) -> Router {
+        let mut config = preview_config(tables, tables);
+        config.storage.bucket = Some(self.root.clone());
+        config.rate_limit.burst_size = 256;
+        ServerBuilder::new()
+            .config(config)
+            .storage_backend(Arc::clone(&self.backend))
+            .audit_emitter(Arc::new(AuditEmitter::with_test_sink(Arc::clone(
+                &self.sink,
+            ))))
+            .build()
+            .test_router()
+    }
+
+    async fn commit_v1(&self) {
+        commit_orders_v1(&self.fixture, &self.owner, &self.paths, &self.reader).await;
+    }
+
+    fn object_key(&self, path: &str) -> String {
+        format!("{}/{path}", self.paths.table_root())
+    }
+
+    async fn object(&self, path: &str) -> Bytes {
+        self.fixture
+            .storage
+            .get_raw(&self.object_key(path))
+            .await
+            .unwrap()
+    }
+
+    async fn overwrite(&self, path: &str, bytes: Bytes) {
+        self.fixture
+            .storage
+            .put_raw(&self.object_key(path), bytes, WritePrecondition::None)
+            .await
+            .unwrap();
+    }
+
+    /// Table reads that reached storage since the previous call.
+    fn new_table_reads(&self) -> Vec<StorageRequest> {
+        let log = std::fs::read_to_string(&self.storage_log).unwrap();
+        let requests: Vec<StorageRequest> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let seen = self.logged.swap(requests.len(), Ordering::Relaxed);
+        requests
+            .into_iter()
+            .skip(seen)
+            .filter(StorageRequest::reads_table)
+            .collect()
+    }
+
+    fn assert_no_table_reads(&self, context: &str) {
+        let reads = self.new_table_reads();
+        assert!(reads.is_empty(), "{context}: {reads:?}");
+    }
+
+    /// Fails on a credential, token or URL in any audit event, without printing it.
+    fn assert_audit_has_no_secret(&self, tokens: &[&str]) {
+        let events = serde_json::to_string(&self.sink.events()).unwrap();
+        let secret_key = variable("AWS_SECRET_ACCESS_KEY");
+        let key_id = variable("AWS_ACCESS_KEY_ID");
+        let markers = ["Bearer", "X-Amz-", "http://", "https://", "PRIVATE KEY"];
+        for (index, secret) in [secret_key.as_str(), key_id.as_str()]
+            .iter()
+            .chain(tokens)
+            .chain(&markers)
+            .enumerate()
+        {
+            assert!(!events.contains(secret), "secret {index} in audit events");
+        }
+    }
+
+    fn write_evidence(&self, name: &str, content: &Value) {
+        let directory = variable("ARCO_R2_RANGE_EVIDENCE");
+        let content = json!({
+            "storage": "emulated R2 on loopback MinIO, not R2",
+            "profile": self.profile,
+            "evidence": content,
+        });
+        write_proof_json(Path::new(&directory), name, &content);
+    }
+}
+
+async fn commit_orders_v1(
+    fixture: &TableReadFixture,
+    owner: &Router,
+    paths: &DeltaPaths,
+    reader: &str,
+) {
+    let log = delta_orders_commit(fixture, paths, 1, &[300], None).await;
+    commit_delta(owner, &fixture.table_id, reader, 1, &log).await;
+}
+
+async fn prepare(router: &Router, table_id: &str, token: &str) -> (StatusCode, Value) {
+    let path = format!("{}/prepare", extension_path("delta-preview", table_id));
+    post_json(router, &path, token, json!({"delta_version": 0})).await
+}
+
+async fn prepared(router: &Router, table_id: &str, token: &str) -> Value {
+    let (status, body) = prepare(router, table_id, token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn objects(
+    router: &Router,
+    table_id: &str,
+    token: &str,
+    preparation: &Value,
+    action: Value,
+) -> (StatusCode, Value) {
+    let path = format!("{}/objects", extension_path("delta-preview", table_id));
+    let body = json!({
+        "preparation_id": preparation["preparation_id"],
+        "delta_version": preparation["input_identity"]["delta_version"],
+        "expected_snapshot_id": preparation["input_identity"]["snapshot_id"],
+        "request": action,
+    });
+    post_json(router, &path, token, body).await
+}
+
+fn range(path: &str, end: usize) -> Value {
+    json!({"action": "range", "path": path, "start": 0, "end": end})
+}
+
+fn data(body: &Value) -> Vec<u8> {
+    base64::engine::general_purpose::STANDARD
+        .decode(body["data_base64"].as_str().unwrap())
+        .unwrap()
+}
+
+fn assert_denied(result: &(StatusCode, Value), status: StatusCode, message: &str) {
+    assert_eq!(result.0, status, "{}", result.1);
+    assert_eq!(result.1["error"]["message"], message, "{}", result.1);
+    assert!(result.1.get("data_base64").is_none());
+}
+
+fn actor(principal: &str) -> String {
+    format!("user:{}", hex::encode(Sha256::digest(principal)))
+}
+
+fn assert_scope(event: &AuditEvent, principal: &str) {
+    assert_eq!(event.tenant_id.as_deref(), Some(TENANT));
+    assert_eq!(event.workspace_id.as_deref(), Some(WORKSPACE));
+    assert_eq!(event.actor, actor(principal));
+}
+
+/// Registers a readable `default.archive.orders` holding one row of 42 cents.
+async fn same_name_table_in_archive_schema(lab: &Lab) -> (String, DeltaPaths) {
+    let storage = &lab.fixture.storage;
+    let writer = CatalogWriter::new(storage.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
+    writer
+        .create_schema("default", "archive", None, WriteOptions::default())
+        .await
+        .unwrap();
+    let fields = [
+        ("day", "date"),
+        ("amount_cents", "long"),
+        ("status", "string"),
+    ];
+    let table = writer
+        .register_table_in_schema(
+            "default",
+            "archive",
+            RegisterTableInSchemaRequest {
+                name: "orders".into(),
+                format: Some("delta".into()),
+                table_type: Some("MANAGED".into()),
+                columns: (0..)
+                    .zip(fields)
+                    .map(|(ordinal, (name, data_type))| ColumnDefinition {
+                        name: name.into(),
+                        data_type: data_type.into(),
+                        is_nullable: false,
+                        ordinal,
+                        description: None,
+                    })
+                    .collect(),
+                description: None,
+                location: None,
+                properties: None,
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    for privilege in ["SELECT", "MODIFY"] {
+        governed_catalog_read::append_grant(storage, &table.id, READER, privilege).await;
+    }
+    let paths = DeltaPaths::legacy(Uuid::parse_str(&table.id).unwrap());
+    let log = delta_fixture_commit(storage, &paths, 0, orders_parquet(&[42]), &fields, None).await;
+    commit_delta(&lab.owner, &table.id, &lab.reader, 0, &log).await;
+    (table.id, paths)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the loopback R2 emulation"]
+async fn preparation_is_bound_to_tenant_workspace_and_table_uuid() {
+    let lab = Lab::open().await;
+    let table = lab.fixture.table_id.as_str();
+    let (archive, _) = same_name_table_in_archive_schema(&lab).await;
+    let (foreign, _, foreign_paths) =
+        managed_delta_fixture(Arc::clone(&lab.backend), &lab.root, "workspace2").await;
+    let foreign_reader = table_read_rs256_jwt(TENANT, "workspace2", READER);
+    let log = delta_orders_commit(&foreign, &foreign_paths, 0, &[7], None).await;
+    commit_delta(&lab.owner, &foreign.table_id, &foreign_reader, 0, &log).await;
+
+    // Every UUID is admitted, so a denial comes from scope and grants.
+    let router = lab.router(&[table, &archive, &foreign.table_id]);
+    let preparation = prepared(&router, table, &lab.reader).await;
+    let identity = &preparation["input_identity"];
+    assert_eq!(identity["tenant"], TENANT);
+    assert_eq!(identity["workspace"], WORKSPACE);
+    assert_eq!(identity["table_id"], table);
+    assert_eq!(identity["delta_version"], 0);
+    let other = prepared(&router, &archive, &lab.reader).await;
+    assert_eq!(other["input_identity"]["table_id"], archive);
+    assert_ne!(
+        other["input_identity"]["snapshot_id"],
+        identity["snapshot_id"]
+    );
+    lab.new_table_reads();
+
+    // The same principal, table name and object path in another workspace.
+    let (status, body) = prepare(&router, &foreign.table_id, &lab.reader).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let other_tenant = table_read_rs256_jwt("tenant2", WORKSPACE, READER);
+    for token in [&foreign_reader, &other_tenant] {
+        let (status, body) = prepare(&router, table, token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = objects(&router, table, token, &preparation, range(DATA_V0, 4)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    for id in [&archive, &foreign.table_id] {
+        let crossed = objects(&router, id, &lab.reader, &preparation, range(DATA_V0, 4)).await;
+        assert_denied(
+            &crossed,
+            StatusCode::CONFLICT,
+            "table_read_snapshot_mismatch",
+        );
+    }
+    lab.assert_no_table_reads("cross-scope requests");
+
+    // All three tables hold `orders-0.parquet`. Only this table's bytes return.
+    let expected = lab.object(DATA_V0).await;
+    lab.new_table_reads();
+    let (status, body) = objects(
+        &router,
+        table,
+        &lab.reader,
+        &preparation,
+        range(DATA_V0, expected.len()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(data(&body), expected);
+    let reads = lab.new_table_reads();
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert!(reads[0].key.ends_with(&format!(
+        "tenant={TENANT}/workspace={WORKSPACE}/{}",
+        lab.object_key(DATA_V0)
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the loopback R2 emulation"]
+async fn denied_principal_is_audited_and_reads_no_table_object() {
+    let lab = Lab::open().await;
+    let table = lab.fixture.table_id.as_str();
+    append_unrelated_principal(&lab.fixture).await;
+    let denied = table_read_rs256_jwt(TENANT, WORKSPACE, DENIED);
+    let router = lab.router(&[table]);
+
+    let preparation = prepared(&router, table, &lab.reader).await;
+    let allowed = objects(&router, table, &lab.reader, &preparation, range(DATA_V0, 4)).await;
+    assert_eq!(allowed.0, StatusCode::OK, "{}", allowed.1);
+    assert_eq!(data(&allowed.1), b"PAR1");
+    let snapshot = preparation["input_identity"]["snapshot_id"]
+        .as_str()
+        .unwrap();
+    let allows = lab.sink.find_by_action(AuditAction::AuthAllow);
+    assert_eq!(allows.len(), 2, "one allow each for prepare and range");
+    for event in &allows {
+        assert_scope(event, READER);
+        assert_eq!(event.resource, format!("uc_table_read:{table}:{snapshot}"));
+        assert_eq!(event.decision_reason, "allowed");
+        assert!(!event.policy_version.is_empty());
+    }
+    lab.assert_audit_has_no_secret(&[&lab.reader, &denied]);
+    let mut evidence = json!({"allow": lab.sink.events()});
+
+    lab.sink.clear();
+    lab.new_table_reads();
+    let refused = prepare(&router, table, &denied).await;
+    assert_denied(
+        &refused,
+        StatusCode::FORBIDDEN,
+        "credential_scope_denied:authz_absence_of_allow",
+    );
+    // A preparation ID is not a bearer capability for another principal.
+    let borrowed = objects(&router, table, &denied, &preparation, range(DATA_V0, 4)).await;
+    assert_denied(
+        &borrowed,
+        StatusCode::FORBIDDEN,
+        "delta_read_binding_scope_denied",
+    );
+    lab.assert_no_table_reads("denied principal");
+    let denials = lab.sink.find_by_action(AuditAction::CredVendDeny);
+    assert_eq!(denials.len(), 1, "{denials:?}");
+    assert_scope(&denials[0], DENIED);
+    assert_eq!(denials[0].resource, table);
+    assert_eq!(denials[0].decision_reason, NO_GRANT);
+    assert!(lab.sink.find_by_action(AuditAction::AuthAllow).is_empty());
+    lab.assert_audit_has_no_secret(&[&lab.reader, &denied]);
+    evidence["deny"] = json!(lab.sink.events());
+    lab.write_evidence("audit.json", &evidence);
+}
+
+/// Names of the variables the engine process started with.
+fn engine_environment() -> Vec<String> {
+    let names = std::fs::read_to_string(variable("ARCO_R2_RANGE_ENGINE_ENV")).unwrap();
+    names.lines().map(ToOwned::to_owned).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the loopback R2 emulation"]
+async fn delta_rs_and_datafusion_read_the_authorized_version_through_arco_ranges() {
+    let lab = Lab::open().await;
+    let table = lab.fixture.table_id.clone();
+    let host = LoopbackHost::start(lab.router(&[&table])).await;
+    let python = std::ffi::OsString::from(variable("ARCO_DATAFUSION_PROOF_PYTHON"));
+    let temp = tempfile::tempdir().unwrap();
+    let token = temp.path().join("reader.jwt");
+    std::fs::write(&token, &lab.reader).unwrap();
+    let read = |version, extra: &'static [(&'static str, &'static str)]| {
+        run_external_reader(
+            &python,
+            &host.base_url,
+            &token,
+            ORDERS_TABLE,
+            version,
+            extra,
+        )
+    };
+    lab.new_table_reads();
+
+    // Ambient storage variables stop the reader before it contacts Arco or starts the engine.
+    for extra in [
+        &[("AWS_ACCESS_KEY_ID", "ambient-value")],
+        &[("AWS_PROFILE", "ambient-value")],
+        &[("R2_SECRET_ACCESS_KEY", "ambient-value")],
+        &[("CLOUDFLARE_API_TOKEN", "ambient-value")],
+    ] {
+        let refused = read(0, extra).await;
+        let (code, _, _) = parse_error_code(&refused);
+        assert_eq!(code, "ambient_storage_credentials_present");
+        assert!(refused.stderr.contains(extra[0].0));
+        assert!(!refused.stderr.contains("ambient-value"));
+    }
+    assert_eq!(host.prepare_attempt_count(), 0);
+    assert!(!Path::new(&variable("ARCO_R2_RANGE_ENGINE_ENV")).exists());
+    lab.assert_no_table_reads("ambient credentials");
+
+    // Commit v1 after v0 is prepared, before the engine reads anything.
+    {
+        let fixture = Arc::clone(&lab.fixture);
+        let (owner, paths, reader) = (lab.owner.clone(), lab.paths.clone(), lab.reader.clone());
+        host.on(HookPoint::AfterPrepareOk(1), move || async move {
+            commit_orders_v1(&fixture, &owner, &paths, &reader).await;
+        })
+        .await;
+    }
+    let output = read(0, &[]).await;
+    assert!(output.success, "governed v0 read failed: {}", output.stderr);
+    let v0: Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(v0["table_id"], table);
+    assert_eq!(v0["delta_version"], 0);
+    assert_eq!(v0["renewal_count"], 0);
+    let plan = v0["physical_plan"].as_str().unwrap();
+    assert!(plan.contains("DeltaScanExec"), "{plan}");
+    assert_eq!(
+        v0["rows"],
+        json!([{"status": "paid", "day": "2026-01-01", "order_count": 2, "total_cents": 800}])
+    );
+    assert_eq!(v0["log_files_read"], json!([LOG_V0]));
+    assert_eq!(v0["scan_files_read"], json!([DATA_V0]));
+
+    // Each range the engine asked Arco for is one conditional range on storage.
+    let ranges: Vec<_> = lab
+        .new_table_reads()
+        .into_iter()
+        .filter(|read| read.if_match)
+        .collect();
+    assert_eq!(v0["range_request_count"], ranges.len());
+    for read in &ranges {
+        assert_eq!(read.operation, "GET");
+        assert_eq!(read.status, 206);
+        assert!(read.range.is_some());
+        assert!(!read.key.ends_with(LOG_V1) && !read.key.ends_with(DATA_V1));
+    }
+    let log_ranges = ranges.iter().filter(|r| r.key.ends_with(LOG_V0)).count();
+    let data_ranges = ranges.iter().filter(|r| r.key.ends_with(DATA_V0)).count();
+    assert!(log_ranges > 0 && data_ranges > 0, "{ranges:?}");
+    assert_eq!(log_ranges + data_ranges, ranges.len());
+
+    // Every successful Arco call for this snapshot left one allow event.
+    let snapshot = v0["input_identity"]["snapshot_id"].as_str().unwrap();
+    let resource = format!("uc_table_read:{table}:{snapshot}");
+    let allows = lab.sink.find_by_action(AuditAction::AuthAllow);
+    assert_eq!(
+        allows.iter().filter(|e| e.resource == resource).count(),
+        host.prepare_ok_count() + host.objects_ok_count()
+    );
+    lab.assert_audit_has_no_secret(&[&lab.reader]);
+
+    // The server holds storage credentials. The engine process does not.
+    let secret = variable("AWS_SECRET_ACCESS_KEY");
+    let names = engine_environment();
+    assert!(names.iter().any(|name| name == "PATH"), "{names:?}");
+    for name in &names {
+        assert!(
+            ["PATH", "PWD", "OLDPWD", "SHLVL", "_", "LC_CTYPE"].contains(&name.as_str()),
+            "unexpected engine variable {name}"
+        );
+    }
+    for text in [&output.stdout, &output.stderr] {
+        assert!(!text.contains(&secret) && !text.contains(&lab.reader));
+    }
+
+    // v1 is committed and readable by its own pin. v0 still returns v0.
+    let output = read(1, &[]).await;
+    assert!(output.success, "governed v1 read failed: {}", output.stderr);
+    let v1: Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(
+        v1["rows"],
+        json!([{"status": "paid", "day": "2026-01-01", "order_count": 3, "total_cents": 1100}])
+    );
+    let output = read(0, &[]).await;
+    assert!(output.success, "second v0 read failed: {}", output.stderr);
+    let again: Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(again["input_identity"], v0["input_identity"]);
+    assert_eq!(again["rows"], v0["rows"]);
+    lab.write_evidence(
+        "governed-read.json",
+        &json!({
+            "read": v0, "log_range_requests": log_ranges, "parquet_range_requests": data_ranges,
+            "engine_environment_names": names,
+        }),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the loopback R2 emulation"]
+async fn replaced_objects_and_paths_outside_the_snapshot_are_denied() {
+    let lab = Lab::open().await;
+    let table = lab.fixture.table_id.as_str();
+    let (archive, _) = same_name_table_in_archive_schema(&lab).await;
+    let router = lab.router(&[table]);
+    let preparation = prepared(&router, table, &lab.reader).await;
+    let act = |action| objects(&router, table, &lab.reader, &preparation, action);
+
+    // Real objects next to the snapshot: a later commit, an uncommitted file,
+    // another table, and a root that shares this table's prefix.
+    lab.commit_v1().await;
+    let original = lab.object(DATA_V0).await;
+    lab.overwrite("stray.parquet", original.clone()).await;
+    let sibling = format!("{}-sibling/{DATA_V0}", lab.paths.table_root());
+    lab.fixture
+        .storage
+        .put_raw(&sibling, original.clone(), WritePrecondition::DoesNotExist)
+        .await
+        .unwrap();
+    lab.new_table_reads();
+    for path in [
+        DATA_V1,
+        LOG_V1,
+        "stray.parquet",
+        &format!("../{archive}/{DATA_V0}"),
+        &format!("../{table}-sibling/{DATA_V0}"),
+        &format!("../{table}/{DATA_V0}"),
+        "/orders-0.parquet",
+        "./orders-0.parquet",
+        "%2e%2e/orders-0.parquet",
+        "orders-0",
+        "",
+    ] {
+        for action in [range(path, 1), json!({"action": "head", "path": path})] {
+            assert_denied(
+                &act(action).await,
+                StatusCode::NOT_FOUND,
+                "delta_read_object_not_in_snapshot",
+            );
+        }
+    }
+    for prefix in [DATA_V1, "stray", "../", "/"] {
+        let (status, body) = act(json!({"action": "list", "prefix": prefix})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["objects"], json!([]), "{prefix}");
+    }
+    let (status, body) = act(json!({"action": "list"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let members: Vec<_> = body["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|object| object["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(members, [LOG_V0, DATA_V0]);
+    lab.assert_no_table_reads("paths outside the snapshot");
+
+    // What the emulated origin answers for a stale ETag, and for equal bytes
+    // under a new upload ID. Arco must deny changed bytes in every profile.
+    let (stale_status, same_bytes_status) = match lab.profile.as_str() {
+        "get-omits-version" => (412, StatusCode::OK),
+        "get-returns-version" => (412, StatusCode::CONFLICT),
+        "range-ignores-if-match" => (206, StatusCode::OK),
+        other => unreachable!("unknown R2 emulation profile {other}"),
+    };
+    for path in [DATA_V0, LOG_V0] {
+        let original = lab.object(path).await;
+        let (status, body) = act(range(path, 4)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(data(&body), original.slice(..4));
+
+        let mut changed = original.to_vec();
+        changed[0] ^= 1;
+        lab.overwrite(path, changed.into()).await;
+        lab.new_table_reads();
+        assert_denied(&act(range(path, 4)).await, StatusCode::CONFLICT, MISMATCH);
+        let reads = lab.new_table_reads();
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert!(reads[0].if_match);
+        assert_eq!(reads[0].status, stale_status);
+        assert_denied(
+            &prepare(&router, table, &lab.reader).await,
+            StatusCode::CONFLICT,
+            MISMATCH,
+        );
+
+        // Equal bytes have the same ETag. Without a version ID that is the
+        // same content, so the pinned bytes are still what is served.
+        lab.overwrite(path, original.clone()).await;
+        let (status, body) = act(range(path, 4)).await;
+        assert_eq!(status, same_bytes_status, "{body}");
+        if status == StatusCode::OK {
+            assert_eq!(data(&body), original.slice(..4));
+        }
+
+        lab.fixture
+            .storage
+            .delete(&lab.object_key(path))
+            .await
+            .unwrap();
+        assert_denied(&act(range(path, 4)).await, StatusCode::CONFLICT, MISMATCH);
+        lab.overwrite(path, original).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the loopback R2 emulation"]
+async fn select_revocation_denies_ranges_and_preparations_until_regrant() {
+    let lab = Lab::open().await;
+    let table = lab.fixture.table_id.as_str();
+    let router = lab.router(&[table]);
+    let first = prepared(&router, table, &lab.reader).await;
+    let expected = lab.object(DATA_V0).await;
+    let full = || range(DATA_V0, expected.len());
+    let (status, body) = objects(&router, table, &lab.reader, &first, full()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(data(&body), expected);
+
+    revoke_fixture_select(&lab.fixture, READER).await;
+    lab.sink.clear();
+    lab.new_table_reads();
+    for action in [
+        full(),
+        json!({"action": "head", "path": DATA_V0}),
+        json!({"action": "list"}),
+    ] {
+        let (status, body) = objects(&router, table, &lab.reader, &first, action).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.get("data_base64").is_none() && body.get("objects").is_none());
+    }
+    let (status, body) = prepare(&router, table, &lab.reader).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    lab.assert_no_table_reads("revoked SELECT");
+    let denials = lab.sink.find_by_action(AuditAction::CredVendDeny);
+    assert_eq!(denials.len(), 4, "{denials:?}");
+    for event in &denials {
+        assert_scope(event, READER);
+        assert_eq!(event.resource, table);
+        assert_eq!(event.decision_reason, NO_GRANT);
+    }
+    assert!(lab.sink.find_by_action(AuditAction::AuthAllow).is_empty());
+    lab.assert_audit_has_no_secret(&[&lab.reader]);
+
+    governed_catalog_read::append_grant(&lab.fixture.storage, table, READER, "SELECT").await;
+    let fresh = prepared(&router, table, &lab.reader).await;
+    assert_ne!(fresh["preparation_id"], first["preparation_id"]);
+    assert_eq!(fresh["input_identity"], first["input_identity"]);
+    let (status, body) = objects(&router, table, &lab.reader, &fresh, full()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(data(&body), expected);
+}

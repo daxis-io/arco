@@ -57,6 +57,44 @@ cargo test --locked -p arco-api --features aws,test-utils \
   "$receipt/build.jsonl" "$receipt/cases"
 ```
 
+## Governed Delta range reads on an R2 emulation
+
+The `Governed Delta range (R2 emulation)` job runs the `r2_governed_range`
+cases of `unity_catalog_table_read_production`. An external delta-rs and
+DataFusion engine reads one exact Delta version through the
+`delta-preview/{table}/prepare` and `/objects` routes. Arco's S3 adapter runs
+in its R2 mode.
+
+**This is an emulation, not R2.** `scripts/storage-emulators/r2_governed_range.py`
+puts a TLS origin with a synthetic R2 account hostname in front of the pinned
+MinIO image. A pass qualifies no provider. The origin changes only these
+behaviours:
+
+| Behaviour | Source | Emulated as |
+|-----------|--------|-------------|
+| PUT returns a version ID that HEAD omits | Live R2 campaign, `docs/runbooks/provider-qualification-030.md` | A new opaque ID for each upload |
+| No object versioning | `GetBucketVersioning` is listed as unimplemented in the [S3 compatibility table](https://developers.cloudflare.com/r2/api/s3/api/) | Version-addressed requests return 501 |
+| Whether GET returns a version ID | Not documented | Profiles `get-omits-version` and `get-returns-version` |
+| Whether `If-Match` applies to a ranged GET | Both headers are listed for `GetObject`; the combination is not documented | Enforced, except in profile `range-ignores-if-match` |
+
+Every case runs under all three profiles. The range path needs no R2-specific
+code: `prepare` and each range take the object identity from GET responses, so
+the ID that HEAD and LIST omit is never compared. The adapter also compares
+the ETag, size and version ID in the range response with the prepared ones. A
+changed object is therefore denied even if the store ignores `If-Match`.
+
+When GET returns no version ID, identity is the ETag alone. Replacing an object
+with identical bytes is then not detected, and the pinned bytes are still
+served. If GET returned a version ID only sometimes, ranges would be denied.
+
+To reproduce, build `build.jsonl` as in the previous section, then:
+
+```bash
+cargo build --locked --manifest-path experiments/governed-delta-datafusion/Cargo.toml
+python3.12 scripts/storage-emulators/r2_governed_range.py "$receipt/build.jsonl" \
+  experiments/governed-delta-datafusion/target/debug/governed-delta-datafusion "$receipt/r2"
+```
+
 ## Semantics Arco relies on
 
 Arco's state kernel publishes authority heads with conditional writes and

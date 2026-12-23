@@ -275,8 +275,15 @@ withdrawn, free storage that is still in use, or pair old columns with newer fil
 one pinned HEAD. A read of an older revision finds the data by object ID in the trees
 of that revision, including the format state of that time. It is authorized with
 the *current* guard, permissions and tenant identity. A missing guard, or one
-that says the object is released, is a refusal, also for old revisions. The final
-check before the answer is sent pins HEAD again.
+that says the object is released, is a refusal, also for old revisions.
+
+**Final HEAD check.** Before an answer is sent, HEAD is checked once more. A successful
+HEAD write counts as this check for every command in its revision, and for refusals that
+were checked against the same base, because it proves that the base was still current. A
+group that saved nothing, and any plain read, needs a HEAD read made after its last
+command arrived. This is a rule of the HEAD publisher and not of the shared checks. It
+never replaces the final check of the tenant identity, which happens after the outcome of
+the write is known.
 
 **Governed paths.** The path is the canonical URI with a final `/`, as path
 normalization returns it. Normalization runs once, before this encoding, and decides

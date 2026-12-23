@@ -1,4 +1,7 @@
-//! Every valid command makes progress after bounded maintenance (section 12).
+//! Bounded progress of the largest commands on the crafted and grown roots below
+//! (section 12). This is shown for these cases and not proved for every valid command.
+//! The format itself has exceptions where no maintenance makes room: a checkpoint
+//! without a free place, and an insert into a tree with the most cells.
 //!
 //! [`attempt`] sends one identical command until it is published. If a maintenance
 //! round leaves everything as it was that decides whether the command fits, and the
@@ -31,6 +34,8 @@ const LARGEST_COMMAND: u64 = 3_031_102;
 /// Recent and staged pages up to which section 12 lets another command join.
 const JOIN_BYTES: usize = 950_272;
 const JOIN_PAGES: usize = 670;
+/// The setup of the case near the byte limit stops less than this below it.
+const JOIN_TOLERANCE: usize = 7_000;
 
 /// One command that can be sent again without any difference.
 #[derive(Default)]
@@ -471,19 +476,25 @@ async fn check(case: Case) {
     ));
 }
 
-/// Commands for the start of a revision that leave room for only one more command.
+/// Commands for the start of a revision, up to at most [`JOIN_TOLERANCE`] bytes below
+/// the byte limit for joining. This says nothing about the page limit.
+///
+/// A cut can add references on several levels, so one insert may take more than the
+/// tolerance. Then the engine may rightly refuse to open the next command. That is a
+/// failure of this setup and not of the largest command, and the message says so.
 async fn earlier_commands(authority: &Authority, leaves: &[String]) -> Vec<Vec<String>> {
-    /// More than one insert adds, with the cuts that it can cause.
-    const INSERT: usize = 7_000;
     let mut txn = authority.begin_points().await.unwrap();
     let mut commands = Vec::new();
     let mut number = 0;
     loop {
         let mut pages = authority.staged_pages(&txn.trees, &txn.session).unwrap();
         pages.extend(txn.session.head.pages().clone());
-        assert!(pages.len() <= JOIN_PAGES);
-        let room = JOIN_BYTES - pages.values().map(Bytes::len).sum::<usize>();
-        let count = (room / INSERT).min(UNITS);
+        assert!(pages.len() <= JOIN_PAGES, "SETUP failed: too many pages");
+        let bytes: usize = pages.values().map(Bytes::len).sum();
+        let Some(room) = JOIN_BYTES.checked_sub(bytes) else {
+            panic!("SETUP failed: {bytes} bytes are above the joining limit");
+        };
+        let count = (room / JOIN_TOLERANCE).min(UNITS);
         if count == 0 {
             return commands;
         }
@@ -491,8 +502,17 @@ async fn earlier_commands(authority: &Authority, leaves: &[String]) -> Vec<Vec<S
             .map(|at| pad(&format!("{}8{at:03}", leaves[at % leaves.len()]), "n"))
             .collect();
         number += count;
-        insert(&mut txn, &keys, MAX_VALUE).await.unwrap();
-        txn.next_command().unwrap();
+        let mut done = insert(&mut txn, &keys, MAX_VALUE).await;
+        if done.is_ok() {
+            done = txn.next_command().map(|_| ());
+        }
+        if let Err(error) = done {
+            panic!(
+                "SETUP failed, the largest command was not sent: {error} after {} earlier \
+                 commands, with {room} bytes left before the last one",
+                commands.len()
+            );
+        }
         commands.push(keys);
     }
 }
@@ -567,11 +587,11 @@ async fn the_largest_inserts_that_raise_both_trees_pass_a_head_full_of_pages() {
     .await;
 }
 
-/// The earlier commands of the revision use all the room that they may.
+/// The earlier commands end less than [`JOIN_TOLERANCE`] bytes below the byte limit.
 #[tokio::test]
-async fn the_largest_inserts_still_fit_behind_a_revision_at_the_joining_limit() {
+async fn the_largest_inserts_still_fit_behind_a_revision_near_the_joining_byte_limit() {
     check(Case {
-        name: "inserts that join a revision",
+        name: "inserts near the joining byte limit",
         extra: true,
         packs: MAX_PACKS - 1,
         least: 3_400_000,
@@ -797,17 +817,7 @@ impl Engine for TooLarge {
     async fn maintain(&self, _: usize) -> Result<()> {
         match self.upkeep {
             Upkeep::Nothing => {}
-            Upkeep::Counter => {
-                let mut session = self.authority.pin().await?;
-                session.head.begin_write(&new_id())?;
-                let bytes = session.head.encode()?;
-                let version = session.version.clone();
-                let write = self
-                    .authority
-                    .write_head(bytes, &version, &mut session.work)
-                    .await;
-                assert!(matches!(write, HeadWrite::Selected(_)));
-            }
+            Upkeep::Counter => raise_counter(&self.authority).await,
             Upkeep::Endless => {
                 put(&self.authority, "kv/a", "again").await;
             }
@@ -816,19 +826,37 @@ impl Engine for TooLarge {
     }
 }
 
+/// Writes HEAD again with the next counter and no other change.
+async fn raise_counter(authority: &Authority) {
+    let mut session = authority.pin().await.unwrap();
+    session.head.begin_write(&new_id()).unwrap();
+    let bytes = session.head.encode().unwrap();
+    let version = session.version.clone();
+    let write = authority
+        .write_head(bytes, &version, &mut session.work)
+        .await;
+    assert!(matches!(write, HeadWrite::Selected(_)));
+}
+
 /// The owner's case: the identical command stays too large, and maintenance makes no
 /// room. A HEAD write by itself is no progress and does not end the round early.
 #[tokio::test]
 async fn a_command_that_stays_too_large_fails_as_soon_as_maintenance_makes_no_room() {
-    // (maintenance, commands sent, HEAD writes)
-    for (upkeep, sent, writes) in [
-        (Upkeep::Nothing, 2, 0),
-        (Upkeep::Counter, 2, STEPS as u64),
-        (Upkeep::Endless, MAX_ROUNDS + 1, MAX_ROUNDS as u64),
+    // (maintenance, rounds, commands sent, HEAD writes). These are plain numbers, so
+    // that a higher limit in the helper fails here.
+    for (upkeep, rounds, sent, writes) in [
+        (Upkeep::Nothing, 1, 2, 0),
+        (Upkeep::Counter, 1, 2, 3),
+        (Upkeep::Endless, 3, 4, 3),
     ] {
         let (_, _, authority) = open().await;
         put(&authority, "kv/a", "first").await;
+        // From 9 the next write makes the counter, and so HEAD, one byte longer.
+        for _ in 0..7 {
+            raise_counter(&authority).await;
+        }
         let before = authority.pin().await.unwrap().head.metadata.write.sequence;
+        assert_eq!(before, 9);
         let root = TooLarge {
             authority,
             upkeep,
@@ -840,7 +868,6 @@ async fn a_command_that_stays_too_large_fails_as_soon_as_maintenance_makes_no_ro
         assert_eq!(root.sent.load(Ordering::SeqCst), sent, "{upkeep:?}");
         let head = root.authority.pin().await.unwrap().head;
         assert_eq!(head.metadata.write.sequence, before + writes, "{upkeep:?}");
-        let rounds = sent - 1;
         let changed = matches!(upkeep, Upkeep::Endless);
         let size = UNITS * (MAX_KEY + MAX_VALUE);
         for part in [

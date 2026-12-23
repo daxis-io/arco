@@ -62,7 +62,7 @@ impl IndexedCatalog {
     ) -> Result<Self> {
         Ok(Self {
             scope: StateScope::from_authority_scope(storage.scope(), "catalog")?,
-            authority: Authority::new_framed(storage.clone()),
+            authority: Authority::new(storage.clone()),
             storage,
             immutable_reads,
             active_marker: OnceLock::new(),

@@ -42,6 +42,7 @@ pub struct S3StorageBackend {
     inner: ObjectStoreBackend,
     r2_authority: Option<(String, String)>,
     exact_delete_client: Option<Arc<AmazonS3>>,
+    verifies_put_body: bool,
     #[cfg(feature = "qualification")]
     qualification_listing: Option<ObjectStoreBackend>,
 }
@@ -69,10 +70,12 @@ impl S3StorageBackend {
         let etag_version_tokens = uses_r2_version_tokens(&builder);
         let r2_authority = r2_account_endpoint(&builder).map(|endpoint| (endpoint, bucket.into()));
         let supports_exact_delete = supports_exact_delete(bucket, &builder);
+        let verifies_put_body = signs_put_body(&builder);
         let (s3, conditional_s3) = build_s3_clients(builder.clone(), builder, bucket)?;
         let mut backend =
             Self::from_clients(bucket, s3, conditional_s3.clone(), etag_version_tokens);
         backend.r2_authority = r2_authority;
+        backend.verifies_put_body = verifies_put_body;
         backend.exact_delete_client = supports_exact_delete.then_some(conditional_s3);
         Ok(backend)
     }
@@ -247,6 +250,7 @@ impl S3StorageBackend {
             inner,
             r2_authority: None,
             exact_delete_client: None,
+            verifies_put_body: false,
             #[cfg(feature = "qualification")]
             qualification_listing: None,
         }
@@ -288,6 +292,23 @@ fn supports_exact_delete(bucket: &str, builder: &AmazonS3Builder) -> bool {
         && !["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"]
             .iter()
             .any(|suffix| bucket.ends_with(suffix))
+}
+
+/// S3 rejects a body that differs from its signed hash. Other providers behind a
+/// configured endpoint may not check it, so they are not trusted here. The client
+/// takes an endpoint from two settings, and the S3-specific one wins.
+fn signs_put_body(builder: &AmazonS3Builder) -> bool {
+    [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint]
+        .into_iter()
+        .all(|key| builder.get_config_value(&key).is_none())
+        && [
+            AmazonS3ConfigKey::UnsignedPayload,
+            AmazonS3ConfigKey::SkipSignature,
+            AmazonS3ConfigKey::S3Express,
+            AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
+        ]
+        .into_iter()
+        .all(|key| builder.get_config_value(&key).as_deref() == Some("false"))
 }
 
 fn uses_r2_version_tokens(builder: &AmazonS3Builder) -> bool {
@@ -377,6 +398,10 @@ fn supports_ordered_listing(bucket: &str) -> bool {
 
 #[async_trait]
 impl StorageBackend for S3StorageBackend {
+    fn verifies_put_body(&self) -> bool {
+        self.verifies_put_body
+    }
+
     async fn get_bounded_with_meta(
         &self,
         path: &str,
@@ -485,9 +510,27 @@ mod tests {
 
     use super::{
         AmazonS3Builder, AmazonS3ConfigKey, S3StorageBackend, build_s3_clients,
-        configured_s3_builder, normalize_bucket, r2_account_endpoint, supports_ordered_listing,
-        uses_r2_version_tokens,
+        configured_s3_builder, normalize_bucket, r2_account_endpoint, signs_put_body,
+        supports_ordered_listing, uses_r2_version_tokens,
     };
+
+    #[test]
+    fn only_a_signed_body_sent_to_s3_itself_counts_as_verified() {
+        let base = || AmazonS3Builder::new().with_bucket_name("body-probe");
+        assert!(signs_put_body(&base()));
+        assert!(!signs_put_body(&base().with_unsigned_payload(true)));
+        assert!(!signs_put_body(&base().with_skip_signature(true)));
+        assert!(!signs_put_body(
+            &base().with_endpoint("https://storage.example")
+        ));
+        // The setting that `AWS_ENDPOINT_URL_S3` fills.
+        let key: AmazonS3ConfigKey = "aws_endpoint_url_s3".parse().unwrap();
+        let elsewhere = base().with_config(key, "https://storage.example");
+        assert!(!signs_put_body(&elsewhere));
+        assert!(!signs_put_body(&base().with_client_options(
+            object_store::ClientOptions::new().with_allow_invalid_certificates(true)
+        )));
+    }
 
     #[derive(Debug, Default)]
     struct RequestCounts {

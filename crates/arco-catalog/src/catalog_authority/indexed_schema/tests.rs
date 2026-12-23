@@ -119,7 +119,7 @@ async fn activate(storage: &ScopedStorage) {
 }
 
 async fn assert_commit_records(storage: ScopedStorage, created: &IndexedSchemaCommit) {
-    let fresh = Authority::new_framed(storage);
+    let fresh = Authority::new(storage);
     let schema_key = key(&super::super::object_key(
         super::super::SCHEMA_KIND,
         &created.schema.id,
@@ -167,7 +167,7 @@ async fn assert_commit_records(storage: ScopedStorage, created: &IndexedSchemaCo
 
 async fn activate_and_seed_parent(storage: &ScopedStorage) {
     activate(storage).await;
-    let setup = Authority::new_framed(storage.clone());
+    let setup = Authority::new(storage.clone());
     let mut txn = setup.begin_points().await.unwrap();
     for (key, bytes) in schema_fixture_rows(0).unwrap() {
         txn.point_put(&key, bytes).await.unwrap();
@@ -203,7 +203,7 @@ async fn allocated_rows(pack_schemas: Option<usize>) -> AllocatedCommand {
         // Replace only the empty bootstrap of this isolated fixture before opening it.
         storage.delete(arco_indexed_state::HEAD).await.unwrap();
         activate(&storage).await;
-        let authority = Authority::new_framed(storage.clone());
+        let authority = Authority::new(storage.clone());
         initialize_rows(&authority, count).await;
         let mut txn = authority.begin_points().await.unwrap();
         txn.put("fixture", b"packed".to_vec()).await.unwrap();
@@ -231,7 +231,7 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
     } = allocated_command().await;
     let writer = Arc::new(writer);
     let task = Arc::clone(&writer);
-    let (selected, release) = backend.arm("/head.json", true);
+    let (selected, release) = backend.arm("/indexed/head", true);
     backend.counts.reset();
     let mut active = tokio::spawn(async move {
         task.create_schema(
@@ -256,7 +256,7 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
     assert_eq!(created.work.put_attempts, 1);
     assert_eq!(backend.counts.snapshot()[4], 1);
     assert_eq!(created.schema.owner_principal_id.as_deref(), Some("alice"));
-    assert!(created.revision.committed_at_ms().is_some());
+    assert!(created.revision.committed_at_ms() > 0);
 
     assert_commit_records(storage, &created).await;
 
@@ -437,15 +437,11 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
 #[tokio::test]
 async fn packed_root_must_still_exist_before_publication() {
     let fixture = allocated_command().await;
-    Authority::new_framed(fixture.storage.clone())
+    Authority::new(fixture.storage.clone())
         .pack()
         .await
         .unwrap();
-    let packs = fixture
-        .storage
-        .list("experiments/indexed-journal-v3/packs")
-        .await
-        .unwrap();
+    let packs = fixture.storage.list("indexed/packs").await.unwrap();
     assert_eq!(packs.len(), 1);
     let pack = packs.first().unwrap();
     fixture.catalog.counts.reset();
@@ -481,7 +477,7 @@ async fn seeded_writer(count: usize) -> (Arc<Backend>, IndexedSchemaWriter) {
     let backend = Arc::new(Backend::default());
     let storage = ScopedStorage::new_metastore_scoped(backend.clone(), &scope()).unwrap();
     activate(&storage).await;
-    initialize_rows(&Authority::new_framed(storage.clone()), count).await;
+    initialize_rows(&Authority::new(storage.clone()), count).await;
     (backend, IndexedSchemaWriter::new(storage, None).unwrap())
 }
 
@@ -524,7 +520,7 @@ async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
             assert_eq!(created.work.put_attempts, 1);
             assert_eq!(data[4], 1);
             assert!(created.work.range_reads > 0);
-            assert!(created.work.range_reads <= 24);
+            assert!(created.work.range_reads <= 19);
             assert!(created.work.rows_examined < 400);
             assert_commit_records(fixture.storage, &created).await;
             let retry = fixture
@@ -571,7 +567,7 @@ async fn packed_receipt_replay_rechecks_the_registry_before_returning() {
         )
         .await
         .unwrap();
-    Authority::new_framed(fixture.storage.clone())
+    Authority::new(fixture.storage.clone())
         .pack()
         .await
         .unwrap();
@@ -706,8 +702,13 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
         assert_eq!(outcome.work.head_reads, 1);
         assert_eq!(calls[4], 1);
         assert!(
-            outcome.work.range_reads <= 24,
+            outcome.work.range_reads <= 19,
             "depth grew beyond budget at {count}: {:?}",
+            outcome.work
+        );
+        assert!(
+            outcome.work.bytes_read <= 260_000 && outcome.work.bytes_hashed <= 45_000,
+            "read or hashed too much at {count}: {:?}",
             outcome.work
         );
         assert!(

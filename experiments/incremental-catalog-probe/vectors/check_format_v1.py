@@ -10,14 +10,14 @@ import json
 import pathlib
 import struct
 import sys
+import uuid
 
 SCOPE = "tenant=acme/metastore=main"
 ALLOCATION = {"id": "018f0000-0000-7000-8000-000000000001", "incarnation": 1}
 NOW = 1766000000000
-OUTPUT = (
-    pathlib.Path(__file__).resolve().parents[3]
-    / "crates/arco-indexed-state/vectors/format-v1.json"
-)
+CRATES = pathlib.Path(__file__).resolve().parents[3] / "crates"
+OUTPUT = CRATES / "arco-indexed-state/vectors/format-v1.json"
+RECORDS = CRATES / "arco-catalog/vectors/indexed-records-v1.json"
 
 
 def encode(value):
@@ -196,12 +196,101 @@ def build():
     }
 
 
+def build_records():
+    """The example of section 11: one schema create with a key."""
+    key = "018f0000-0000-7000-8000-0000000000aa"
+    principal = "alice"
+    parent = "018f0000-0000-7000-8000-0000000000c1"
+    schema = "018f0000-0000-7000-8000-0000000000d1"
+    commit = digest("commit", encode([ALLOCATION["id"], 1, 7, identifier(0xB7)]))
+    request = encode(
+        {
+            "family": "create_schema",
+            "input": {"catalog": "sales", "description": 'the "raw" data', "name": "raw"},
+        }
+    )
+    operation = bytearray.fromhex(digest("operation", encode([key, principal]))[:32])
+    operation[6] = operation[6] & 0x0F | 0x80
+    operation[8] = operation[8] & 0x3F | 0x80
+    receipt = {
+        "version": 1,
+        "key": key,
+        "principal": principal,
+        "family": "create_schema",
+        "request_digest": digest("request", request),
+        "commit_id": commit,
+        "revision": 7,
+        "command": 0,
+        "restore_generation": 0,
+        "target": f"CATALOG:{parent}",
+        "replayable_until_ms": NOW + 86400000,
+        "result": {
+            "type": "schema.v1",
+            "body": {
+                "id": schema,
+                "catalog": "sales",
+                "name": "raw",
+                "description": 'the "raw" data',
+                "created_at": "2025-12-17T19:33:20+00:00",
+                "updated_at": "2025-12-17T19:33:20+00:00",
+            },
+        },
+    }
+    audit = {
+        "version": 1,
+        "commit_id": commit,
+        "revision": 7,
+        "command": 0,
+        "restore_generation": 0,
+        "receipt": key,
+        "operation_id": str(uuid.UUID(bytes=bytes(operation))),
+        "principal": principal,
+        "family": "create_schema",
+        "request_id": "018f0000-0000-7000-8000-0000000000e1",
+        "request_digest": digest("request", request),
+        "occurred_at_ms": NOW,
+        "identity": "unchecked",
+        "permissions": {"sequence": 9, "event_id": "event-9"},
+        "decisions": [
+            {
+                "id": "01HF7YAT000000000000000000",
+                "at_ms": NOW,
+                "securable": f"CATALOG:{parent}",
+                "privilege": "CREATE_SCHEMA",
+                "allow_via": "v2",
+                "reason": "requirements_satisfied",
+            }
+        ],
+    }
+    guard = {"version": 1, "owner": principal, "state": "active"}
+    rows = {
+        "name": ("", {"version": 1, "id": schema}),
+        "guard": (f"guard/2/{schema}", guard),
+        "receipt": (
+            f"receipt/{key.replace('-', '')}/{digest('principal', principal.encode())}",
+            receipt,
+        ),
+        "audit": ("audit/00000000000000000007/00", audit),
+    }
+    return {
+        "scope": SCOPE,
+        "request": request.decode(),
+        "request_digest": digest("request", request),
+        "commit_id": commit,
+        "rows": {
+            name: {"key": row_key, "value": encode(value).decode()}
+            for name, (row_key, value) in rows.items()
+        },
+    }
+
+
 def main():
-    text = json.dumps(build(), indent=1) + "\n"
-    if sys.argv[1:] == ["--write"]:
-        OUTPUT.write_text(text)
-    elif OUTPUT.read_text() != text:
-        raise SystemExit("format v1 vectors differ from the independent encoder")
+    for output, vectors in ((OUTPUT, build()), (RECORDS, build_records())):
+        text = json.dumps(vectors, indent=1) + "\n"
+        if sys.argv[1:] == ["--write"]:
+            output.write_text(text)
+        elif output.read_text() != text:
+            raise SystemExit(f"{output.name} differs from the independent encoder")
 
 
 if __name__ == "__main__":

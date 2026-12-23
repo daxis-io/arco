@@ -1,0 +1,24 @@
+{
+ "scope": "tenant=acme/metastore=main",
+ "request": "{\"family\":\"create_schema\",\"input\":{\"catalog\":\"sales\",\"description\":\"the \\\"raw\\\" data\",\"name\":\"raw\"}}",
+ "request_digest": "5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b",
+ "commit_id": "b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff",
+ "rows": {
+  "name": {
+   "key": "",
+   "value": "{\"version\":1,\"id\":\"018f0000-0000-7000-8000-0000000000d1\"}"
+  },
+  "guard": {
+   "key": "guard/2/018f0000-0000-7000-8000-0000000000d1",
+   "value": "{\"version\":1,\"owner\":\"alice\",\"state\":\"active\"}"
+  },
+  "receipt": {
+   "key": "receipt/018f00000000700080000000000000aa/2e378933400320a711b5f8c73dbfc4b707562743c45dde565e034efeeb0be0b0",
+   "value": "{\"version\":1,\"key\":\"018f0000-0000-7000-8000-0000000000aa\",\"principal\":\"alice\",\"family\":\"create_schema\",\"request_digest\":\"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b\",\"commit_id\":\"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff\",\"revision\":7,\"command\":0,\"restore_generation\":0,\"target\":\"CATALOG:018f0000-0000-7000-8000-0000000000c1\",\"replayable_until_ms\":1766086400000,\"result\":{\"type\":\"schema.v1\",\"body\":{\"id\":\"018f0000-0000-7000-8000-0000000000d1\",\"catalog\":\"sales\",\"name\":\"raw\",\"description\":\"the \\\"raw\\\" data\",\"created_at\":\"2025-12-17T19:33:20+00:00\",\"updated_at\":\"2025-12-17T19:33:20+00:00\"}}}"
+  },
+  "audit": {
+   "key": "audit/00000000000000000007/00",
+   "value": "{\"version\":1,\"commit_id\":\"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff\",\"revision\":7,\"command\":0,\"restore_generation\":0,\"receipt\":\"018f0000-0000-7000-8000-0000000000aa\",\"operation_id\":\"5f99cb5e-44d6-8024-bfc6-f61d28b2abd7\",\"principal\":\"alice\",\"family\":\"create_schema\",\"request_id\":\"018f0000-0000-7000-8000-0000000000e1\",\"request_digest\":\"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b\",\"occurred_at_ms\":1766000000000,\"identity\":\"unchecked\",\"permissions\":{\"sequence\":9,\"event_id\":\"event-9\"},\"decisions\":[{\"id\":\"01HF7YAT000000000000000000\",\"at_ms\":1766000000000,\"securable\":\"CATALOG:018f0000-0000-7000-8000-0000000000c1\",\"privilege\":\"CREATE_SCHEMA\",\"allow_via\":\"v2\",\"reason\":\"requirements_satisfied\"}]}"
+  }
+ }
+}

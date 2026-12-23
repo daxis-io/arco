@@ -123,6 +123,17 @@ fn now_ms() -> Result<i64> {
         .ok_or_else(|| invalid("system clock"))
 }
 
+/// What a digest stored in a row covers. The engine never reads such a digest.
+#[derive(Clone, Copy, Debug)]
+pub enum RecordDigest {
+    /// The bytes of a principal, for the key of a receipt.
+    Principal,
+    /// One request without its idempotency key.
+    Request,
+    /// The identity of one keyed operation.
+    Operation,
+}
+
 const CATALOG: usize = 0;
 const RECORDS: usize = 1;
 /// Catalog families keep their `kv/` keys. Every other family is a record.
@@ -388,6 +399,17 @@ impl Authority {
 
     fn scope(&self) -> &str {
         &self.context.scope
+    }
+
+    /// The digest of a value that a row stores, bound to this root's scope.
+    #[must_use]
+    pub fn record_digest(&self, kind: RecordDigest, bytes: &[u8]) -> String {
+        let domain = match kind {
+            RecordDigest::Principal => "principal",
+            RecordDigest::Request => "request",
+            RecordDigest::Operation => "operation",
+        };
+        format::digest(self.scope(), domain, bytes)
     }
 
     /// Checks backend identity, prefix and scope before sharing gate evidence.

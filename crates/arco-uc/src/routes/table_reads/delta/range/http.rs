@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arco_core::audit::{AuditAction, AuditEvent};
 use arco_core::managed_delta_snapshot::ManagedDeltaSnapshotObject;
 use axum::extract::{DefaultBodyLimit, Extension, Path, State};
 use axum::response::Response;
@@ -16,7 +17,7 @@ use uuid::Uuid;
 
 use super::{
     DeltaObjectRangeRequest, VerifiedDeltaRangeSnapshot, binding_denied, json_response,
-    object_not_in_snapshot, prepare_delta_range_snapshot,
+    object_not_in_snapshot, prepare_delta_range_snapshot, sha256_hex,
 };
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogResult};
@@ -127,22 +128,31 @@ async fn objects(
     Path(table_id): Path<String>,
     Json(request): Json<ObjectRequest>,
 ) -> UnityCatalogResult<Response> {
-    let table_uuid = admit(&profile, &ctx, &table_id)?;
+    let table_uuid = admit(&profile, &ctx, &table_id);
     let entry = preparations
         .entries
         .lock()
         .await
         .iter()
         .find(|entry| entry.id == request.preparation_id && Instant::now() < entry.expires)
-        .cloned()
-        .ok_or_else(preparation_miss)?;
+        .cloned();
+    let Some(entry) = entry else {
+        return Err(table_uuid.err().unwrap_or_else(preparation_miss));
+    };
     let snapshot = &entry.snapshot;
-    snapshot.require_match(
+    let binding = snapshot.require_match(
         &ctx,
         &table_id,
         request.delta_version,
         &request.expected_snapshot_id,
-    )?;
+    );
+    // Keep admission errors authoritative even when a live binding is found.
+    if matches!(binding, Err(UnityCatalogError::Forbidden { .. })) || snapshot.table_id != table_id
+    {
+        emit_preparation_deny(&state, &ctx, table_uuid.as_ref().ok());
+    }
+    let table_uuid = table_uuid?;
+    binding?;
 
     let response = match request.request {
         ObjectAction::Range { path, start, end } => {
@@ -178,6 +188,35 @@ async fn objects(
         return Err(preparation_miss());
     }
     Ok(response)
+}
+
+fn emit_preparation_deny(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    admitted_table: Option<&Uuid>,
+) {
+    let Some(emitter) = state.audit_emitter.as_ref() else {
+        return;
+    };
+    let actor = ctx.user_id.as_deref().map_or_else(
+        || "anonymous".to_string(),
+        |id| format!("user:{}", sha256_hex(id.as_bytes())),
+    );
+    if let Ok(event) = AuditEvent::builder()
+        .action(AuditAction::AuthDeny)
+        .actor(actor)
+        .tenant_id(&ctx.tenant)
+        .workspace_id(&ctx.workspace)
+        .resource(admitted_table.map_or_else(
+            || "uc_table_read".to_string(),
+            |id| format!("uc_table_read:{id}"),
+        ))
+        .decision_reason("delta_read_preparation_binding_denied")
+        .request_id(&ctx.request_id)
+        .try_build()
+    {
+        emitter.emit(event);
+    }
 }
 
 async fn metadata<'a>(

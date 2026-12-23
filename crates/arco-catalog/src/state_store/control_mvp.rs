@@ -670,6 +670,59 @@ impl ControlMvpStateStore {
         .await
     }
 
+    /// Reads the principal authority head in exactly one storage request.
+    ///
+    /// Unlike [`Self::load_pinned_pointer`] this has no multi-request fallback:
+    /// a backend that cannot bind bytes to their version is refused.
+    pub(super) async fn principal_head(&self) -> Result<PrincipalHead> {
+        let (bytes, meta) = self
+            .storage
+            .get_bounded_with_meta(&self.paths.current_pointer(), MAX_HEAD_JSON_BYTES)
+            .await?;
+        if meta.version.is_empty() || meta.size != bytes.len() as u64 {
+            return Err(invariant_violation("invalid native HEAD metadata or size"));
+        }
+        self.decode_pinned_pointer(&bytes).map(PrincipalHead)
+    }
+
+    /// Reads the value that the newest commit under `head` wrote for `key`.
+    ///
+    /// Four storage requests at most: manifest, transaction, segment directory
+    /// and one block of at most `max_block_bytes`. Every principal commit
+    /// rewrites its event log, so a newest commit without the key is invalid.
+    /// So is a manifest without commits: identity maintenance is not admitted.
+    pub(super) async fn newest_principal_value(
+        &self,
+        head: &PrincipalHead,
+        key: &[u8],
+        max_block_bytes: u64,
+    ) -> Result<Bytes> {
+        let missing = || invariant_violation("newest principal commit has no event log");
+        let manifest = self.load_manifest_for_pointer(&head.0).await?;
+        let newest = manifest.tx_refs.last().ok_or_else(missing)?;
+        let segment = self.load_tx_metadata_direct(newest).await?.l0_segment;
+        let (_, index) = self.load_segment_index_direct(&segment).await?;
+        for block in &index.blocks {
+            if block.record_kind == Some(SEGMENT_RECORD_KV)
+                && block_key_bounds(block)?
+                    .is_some_and(|(min, max)| key >= min.as_slice() && key <= max.as_slice())
+            {
+                if block.length > max_block_bytes {
+                    return Err(invariant_violation("principal event log exceeds its bound"));
+                }
+                return self
+                    .load_block_direct(&segment, block)
+                    .await?
+                    .into_iter()
+                    .find(|row| row.key == key)
+                    .and_then(|row| row.value)
+                    .map(Bytes::from)
+                    .ok_or_else(missing);
+            }
+        }
+        Err(missing())
+    }
+
     #[cfg(feature = "test-utils")]
     pub(super) fn identity_lifecycle(&self) -> (&RootStorage, &StateScope) {
         (&self.retention, &self.scope)
@@ -8903,6 +8956,32 @@ impl ControlMvpPointer {
             return Err(invariant_violation("invalid pointer writer claim id"));
         }
         Ok(())
+    }
+}
+
+/// The head of a principal authority, decoded from one storage response.
+pub(super) struct PrincipalHead(ControlMvpPointer);
+
+impl PrincipalHead {
+    /// Whether both heads select the same manifest bytes.
+    pub(super) fn selects_same_manifest(&self, other: &Self) -> bool {
+        self.0.manifest_id == other.0.manifest_id
+            && self.0.manifest_checksum_sha256 == other.0.manifest_checksum_sha256
+            && self.0.logical_sequence == other.0.logical_sequence
+    }
+
+    /// Whether any counter that only grows is lower than in `seen`.
+    pub(super) fn went_back_from(&self, seen: &Self) -> bool {
+        self.0.logical_sequence < seen.0.logical_sequence
+            || self.0.writer_epoch < seen.0.writer_epoch
+            || self.0.reclamation_generation < seen.0.reclamation_generation
+    }
+
+    /// Names the selected manifest as a state token of `store`.
+    pub(super) fn token(&self, store: &ControlMvpStateStore) -> StateToken {
+        store
+            .token(self.0.manifest_id.clone(), self.0.logical_sequence)
+            .with_manifest_witness(self.0.manifest_checksum_sha256.clone())
     }
 }
 

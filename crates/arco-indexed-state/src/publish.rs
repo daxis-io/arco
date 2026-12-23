@@ -30,46 +30,11 @@ pub enum Resolution {
 
 pub(super) enum HeadWrite {
     Selected(String),
-    /// The write did not happen and never will.
-    Refused(Error),
+    Refused,
     Unknown,
 }
 
-/// Refusal of a HEAD that a storage handle made before it sent anything. Only
-/// [`Authority::check_proposed_head`] makes one, so no transport error looks like it.
-#[derive(Debug)]
-struct Unsent(Error);
-
-impl std::fmt::Display for Unsent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
-    }
-}
-impl std::error::Error for Unsent {}
-
-fn unsent(error: arco_core::Error) -> Option<Error> {
-    let arco_core::Error::Storage {
-        source: Some(source),
-        ..
-    } = error
-    else {
-        return None;
-    };
-    source.downcast::<Unsent>().ok().map(|refusal| refusal.0)
-}
-
 impl Authority {
-    /// Checks the format, scope and allocation of HEAD bytes that are not stored yet.
-    ///
-    /// This makes no storage request. A storage handle calls it before it sends the
-    /// write and returns the error unchanged. The writer then knows that nothing
-    /// was written.
-    pub fn check_proposed_head(&self, bytes: &Bytes) -> arco_core::Result<()> {
-        self.open_head(bytes).map(|_| ()).map_err(|error| {
-            arco_core::Error::storage_with_source("the proposed HEAD is refused", Unsent(error))
-        })
-    }
-
     /// Publishes the first HEAD of the expected allocation, with two empty trees.
     ///
     /// Existing state is never adopted or overwritten. After a lost reply the
@@ -100,7 +65,7 @@ impl Authority {
         match written {
             Ok(WriteResult::Success { .. }) => Ok(()),
             Ok(WriteResult::PreconditionFailed { .. }) => Err(Error::Conflict),
-            Err(error) => Err(unsent(error).unwrap_or(Error::Ambiguous)),
+            Err(_) => Err(Error::Ambiguous),
         }
     }
 
@@ -158,8 +123,8 @@ impl Authority {
             .await;
         match reply {
             Ok(WriteResult::Success { version }) => HeadWrite::Selected(version),
-            Ok(WriteResult::PreconditionFailed { .. }) => HeadWrite::Refused(Error::Conflict),
-            Err(error) => unsent(error).map_or(HeadWrite::Unknown, HeadWrite::Refused),
+            Ok(WriteResult::PreconditionFailed { .. }) => HeadWrite::Refused,
+            Err(_) => HeadWrite::Unknown,
         }
     }
 
@@ -339,7 +304,7 @@ impl PointTxn {
             .await
         {
             HeadWrite::Selected(version) => version,
-            HeadWrite::Refused(error) => return Err(error),
+            HeadWrite::Refused => return Err(Error::Conflict),
             HeadWrite::Unknown => return Err(Error::Ambiguous),
         };
         authority.remember_pages(&root, &staged);

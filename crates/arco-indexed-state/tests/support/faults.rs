@@ -167,7 +167,7 @@ enum Fault {
     PauseAfter(Gate),
     LoseReply,
     Fail,
-    LandLater(oneshot::Sender<(usize, Write)>),
+    LandLater(oneshot::Sender<Late>),
     DeliverTwice,
 }
 
@@ -237,6 +237,9 @@ struct Write {
     precondition: WritePrecondition,
 }
 
+/// A write that is to land later, with the rule that chose it.
+type Late = (usize, Write);
+
 impl Write {
     async fn deliver(&self) -> Result<WriteResult> {
         let (data, precondition) = (self.data.clone(), self.precondition.clone());
@@ -258,7 +261,7 @@ struct Call {
     delay: Duration,
     outcome: Outcome,
     /// Handed over when the request has ended.
-    late: Option<(oneshot::Sender<(usize, Write)>, usize, Write)>,
+    late: Option<(oneshot::Sender<Late>, Late)>,
 }
 
 impl Call {
@@ -285,8 +288,8 @@ impl Drop for Call {
         request.end = Some(self.epoch.elapsed());
         request.outcome = Some(self.outcome.clone());
         drop(state);
-        if let Some((late, rule, write)) = self.late.take() {
-            let _ = late.send((rule, write));
+        if let Some((sender, late)) = self.late.take() {
+            let _ = sender.send(late);
         }
     }
 }
@@ -348,7 +351,7 @@ impl Faults {
 
     /// The caller gets an error now. The write lands when the test says so.
     pub fn fail_write_and_land_later(&self, path: &str, nth: usize) -> LateWrite {
-        let (send, sent) = oneshot::channel::<(usize, Write)>();
+        let (send, sent) = oneshot::channel::<Late>();
         let name = self.add(
             "fail_write_and_land_later",
             path,
@@ -606,9 +609,9 @@ impl StorageBackend for Faults {
             data,
             precondition,
         };
-        if let Some((rule, Fault::LandLater(late))) = fault {
+        if let Some((rule, Fault::LandLater(sender))) = fault {
             // From here on it can land, whatever its caller does.
-            call.late = Some((late, rule, write.clone()));
+            call.late = Some((sender, (rule, write.clone())));
             fault = Some((rule, Fault::Fail));
         }
         call.until(call.delay / 2).await;

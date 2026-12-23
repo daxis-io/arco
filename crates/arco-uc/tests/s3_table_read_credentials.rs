@@ -412,19 +412,12 @@ async fn read_returns_uc_wire_session_and_fresh_renewal() {
         .await;
         assert_eq!(status, StatusCode::OK, "{response}");
         assert_eq!(headers["cache-control"], "no-store");
-        assert_eq!(response["url"], DIRECTORY);
-        assert_eq!(
-            response["aws_temp_credentials"],
-            json!({
-                "access_key_id": format!("test-key-{sequence}"),
-                "secret_access_key": "test-secret",
-                "session_token": "test-token",
-            })
-        );
-        assert_eq!(
-            response["expiration_time"],
-            issuer.expiration_ms.load(Ordering::Relaxed)
-        );
+        assert_eq!(headers["x-request-id"], "same-request-id");
+        let mut expected: Value =
+            serde_json::from_str(include_str!("fixtures/catalog-sts-read-response.json")).unwrap();
+        expected["expiration_time"] = json!(issuer.expiration_ms.load(Ordering::Relaxed));
+        expected["aws_temp_credentials"]["access_key_id"] = json!(format!("test-key-{sequence}"));
+        assert_eq!(response, expected);
     }
     let schema: Value =
         serde_yaml::from_str(include_str!("fixtures/unitycatalog-openapi.yaml")).unwrap();

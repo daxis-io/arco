@@ -292,6 +292,15 @@ async fn an_abandoned_request_is_logged_and_no_longer_in_flight() {
     assert_eq!((faults.max_in_flight(), faults.longest_chain()), (1, 2));
 }
 
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "two faults chose the same write")]
+async fn two_faults_cannot_choose_the_same_write() {
+    let (_, faults) = wrapped();
+    faults.lose_reply("a", 1);
+    faults.fail_write("a", 1);
+    let _ = create(&faults, "a", "1").await;
+}
+
 /// Answers every method, also those with a default, in its own way.
 struct Distinct;
 

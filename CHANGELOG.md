@@ -469,6 +469,10 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - The native API conversion from `CoreError::Storage` returns HTTP 500 with the message `Storage operation failed`.
 - `arco_flow::orchestration::flow_service::orchestration_ledger_freshness` takes `(&ScopedStorage, &OrchestrationManifest)` instead of `(&ScopedStorage, &Watermarks, DateTime<Utc>)`. Pass the manifest returned by the same `MicroCompactor::load_state` call that produced the projection being judged (#337).
 - `arco_catalog::metastore::events::MetastoreMutation` gains the `AppendAborted` variant; update exhaustive matches. `MetastoreLedger::append_event` no longer releases the sequence of a failed append: the sequence is consumed and a retry must use the next one.
+- UC S3 table READ treats a registered location with an `--xa-s3` bucket name, an
+  access point for a directory bucket, as ambiguous and denies the session. It
+  also refuses such a bucket in the binding. The S3 qualification tool refuses it
+  in its manifest.
 
 ## [0.3.0] - 2026-10-21
 

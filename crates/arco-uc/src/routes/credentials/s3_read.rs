@@ -23,8 +23,8 @@ use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogResult};
 use crate::routes::common::{catalog_authority_for_read, map_catalog_error, scoped_storage};
 use crate::s3_table_read::{
-    MIN_DURATION_SECONDS, S3TableReadBinding, S3TableReadIssueRequest, S3TableReadSession,
-    S3TableReadVending, STS_ISSUANCE_MARGIN, s3_directory, session_policy,
+    MIN_DURATION_SECONDS, S3_RESERVED_SUFFIXES, S3TableReadBinding, S3TableReadIssueRequest,
+    S3TableReadSession, S3TableReadVending, STS_ISSUANCE_MARGIN, s3_directory, session_policy,
 };
 use crate::state::UnityCatalogState;
 
@@ -405,7 +405,7 @@ fn overlaps_s3(path: &str, scope: &GovernedPath, url: &str) -> bool {
 
 fn s3_alias(bucket: &str) -> bool {
     let bucket = bucket.to_ascii_lowercase();
-    ["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"]
+    S3_RESERVED_SUFFIXES
         .iter()
         .any(|suffix| bucket.ends_with(suffix))
 }

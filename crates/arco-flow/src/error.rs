@@ -108,6 +108,14 @@ pub enum Error {
         source: Box<Self>,
     },
 
+    /// This start request definitively did not reserve an attempt.
+    #[error("durable push request did not start: {source}")]
+    DurablePushNotStarted {
+        /// The reason the reservation was never made by this request.
+        #[source]
+        source: Box<Self>,
+    },
+
     /// A durable push operation cannot prove its exact outcome.
     #[error("durable push publication is indeterminate: {source}")]
     DurablePushIndeterminate {

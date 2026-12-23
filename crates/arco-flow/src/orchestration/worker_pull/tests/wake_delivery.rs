@@ -589,8 +589,22 @@ async fn stale_wake_delivery_fails_closed_under_pointer_takeover() {
                 .unwrap();
             assert_eq!(attempts(&fold, "run"), [1]);
             let identity = &candidate.worker_pull.as_ref().unwrap().accepted_runs["run"];
-            let candidate_ack = identity.wake.as_ref().unwrap().acknowledgement.clone();
-            assert_eq!(candidate_ack.map(|ack| ack.generation), Some(1));
+            let staged = identity.wake.as_ref().unwrap();
+            assert!(!staged.pending);
+            let staged_ack = staged.acknowledgement.as_ref().unwrap();
+            assert_eq!(
+                (staged_ack.generation, &staged_ack.acceptance_revision),
+                (1, &wake.acceptance_revision)
+            );
+            // Its recorded dispatch is the candidate's single attempt-1 dispatch.
+            let staged_dispatch: Vec<_> = fold
+                .dispatch_outbox
+                .iter()
+                .filter(|(_, row)| row.run_id == "run" && row.attempt == 1)
+                .map(|(id, _)| id.clone())
+                .collect();
+            assert_eq!(staged_dispatch.len(), 1);
+            assert_eq!(staged_ack.dispatched, staged_dispatch);
 
             // B takes the fence over the paused writer under a newer pointer claim.
             lock(&second.storage).force_break().await.unwrap();

@@ -263,11 +263,21 @@ impl S3StorageBackend {
     }
 }
 
+/// Returns the configured endpoint that the S3 client will use, or `None` when
+/// the client derives the AWS endpoint from the region.
+///
+/// This is the client's own rule: the S3-specific setting wins over the general
+/// one, and a blank value counts as set. The client reads no endpoint from a
+/// profile file and does not know `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`.
+fn effective_endpoint(builder: &AmazonS3Builder) -> Option<String> {
+    builder
+        .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+        .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint))
+}
+
 fn supports_exact_delete(bucket: &str, builder: &AmazonS3Builder) -> bool {
     // Only the standard regional AWS endpoint derived by the signed S3 builder qualifies.
-    builder
-        .get_config_value(&AmazonS3ConfigKey::Endpoint)
-        .is_none()
+    effective_endpoint(builder).is_none()
         && [
             AmazonS3ConfigKey::SkipSignature,
             AmazonS3ConfigKey::S3Express,
@@ -295,12 +305,9 @@ fn supports_exact_delete(bucket: &str, builder: &AmazonS3Builder) -> bool {
 }
 
 /// S3 rejects a body that differs from its signed hash. Other providers behind a
-/// configured endpoint may not check it, so they are not trusted here. The client
-/// takes an endpoint from two settings, and the S3-specific one wins.
+/// configured endpoint may not check it, so they are not trusted here.
 fn signs_put_body(builder: &AmazonS3Builder) -> bool {
-    [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint]
-        .into_iter()
-        .all(|key| builder.get_config_value(&key).is_none())
+    effective_endpoint(builder).is_none()
         && [
             AmazonS3ConfigKey::UnsignedPayload,
             AmazonS3ConfigKey::SkipSignature,
@@ -312,17 +319,15 @@ fn signs_put_body(builder: &AmazonS3Builder) -> bool {
 }
 
 fn uses_r2_version_tokens(builder: &AmazonS3Builder) -> bool {
-    builder
-        .get_config_value(&AmazonS3ConfigKey::Endpoint)
-        .is_some_and(|endpoint| {
-            endpoint
-                .trim_end_matches('/')
-                .strip_prefix("https://")
-                .and_then(|host| host.strip_suffix(".r2.cloudflarestorage.com"))
-                .is_some_and(|account| {
-                    account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-        })
+    effective_endpoint(builder).is_some_and(|endpoint| {
+        endpoint
+            .trim_end_matches('/')
+            .strip_prefix("https://")
+            .and_then(|host| host.strip_suffix(".r2.cloudflarestorage.com"))
+            .is_some_and(|account| {
+                account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+    })
 }
 
 fn r2_account_endpoint(builder: &AmazonS3Builder) -> Option<String> {
@@ -337,7 +342,7 @@ fn r2_account_endpoint(builder: &AmazonS3Builder) -> Option<String> {
             return None;
         }
     }
-    let endpoint = builder.get_config_value(&AmazonS3ConfigKey::Endpoint)?;
+    let endpoint = effective_endpoint(builder)?;
     (builder
         .get_config_value(&AmazonS3ConfigKey::Region)
         .as_deref()
@@ -492,6 +497,7 @@ impl StorageBackend for S3StorageBackend {
 
 #[cfg(test)]
 mod tests {
+    mod effective_endpoint;
     mod exact_version_delete;
 
     use std::fmt::Write as _;
@@ -779,7 +785,7 @@ mod tests {
             format!("https://{account}.r2.cloudflarestorage.com/"),
         ] {
             assert!(uses_r2_version_tokens(
-                &configured_s3_builder("probe").with_endpoint(endpoint)
+                &AmazonS3Builder::new().with_endpoint(endpoint)
             ));
         }
         for endpoint in [
@@ -789,7 +795,7 @@ mod tests {
             "http://127.0.0.1:9000",
         ] {
             assert!(!uses_r2_version_tokens(
-                &configured_s3_builder("probe").with_endpoint(endpoint)
+                &AmazonS3Builder::new().with_endpoint(endpoint)
             ));
         }
     }

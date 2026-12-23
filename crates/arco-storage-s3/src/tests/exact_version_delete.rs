@@ -5,7 +5,7 @@ use std::time::Duration;
 use arco_core::Error;
 use arco_core::storage::StorageBackend;
 use object_store::ClientOptions;
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use reqwest::Url;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -300,8 +300,20 @@ async fn foreign_authority_and_unsupported_profiles_send_no_delete() {
             .await,
         Err(Error::InvalidInput(_))
     ));
+    let endpoint = builder
+        .get_config_value(&AmazonS3ConfigKey::Endpoint)
+        .unwrap();
+    let only_s3_specific = AmazonS3Builder::new()
+        .with_bucket_name(BUCKET)
+        .with_region(REGION)
+        .with_access_key_id("test-access-key")
+        .with_secret_access_key("test-secret-key")
+        .with_allow_http(true)
+        .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint);
     for profile in [
         builder.clone(),
+        only_s3_specific.clone(),
+        only_s3_specific.with_config(AmazonS3ConfigKey::S3Endpoint, ""),
         builder
             .clone()
             .with_endpoint("https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com")

@@ -83,7 +83,7 @@ fn request(principal: &str, key: Option<&str>) -> Request {
         key,
     )
     .unwrap();
-    request.request_id = "018f0000-0000-7000-8000-0000000000e1".into();
+    request.record_id = "018f0000-0000-7000-8000-0000000000e1".into();
     request.occurred_at_ms = NOW;
     request
 }
@@ -243,7 +243,7 @@ fn the_request_digest_covers_the_family_and_leaves_out_absent_inputs() {
 fn records_with_every_field_at_its_limit_have_the_promised_size() {
     let mut request = request(&"p".repeat(MAX_PRINCIPAL), Some(KEY));
     request.family = Box::leak("f".repeat(MAX_LABEL).into_boxed_str());
-    request.request_id = "r".repeat(MAX_LABEL);
+    request.record_id = "r".repeat(MAX_LABEL);
     request.occurred_at_ms = i64::MAX;
     let source = Source {
         commit_id: "c".repeat(64),

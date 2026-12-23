@@ -65,13 +65,13 @@ impl IndexedCatalog {
         storage: ScopedStorage,
         immutable_reads: ScopedAuthorityStore,
         allocation: Allocation,
-    ) -> Result<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             authority: Authority::new(storage.clone(), allocation),
             storage,
             immutable_reads,
             active_marker: OnceLock::new(),
-        })
+        }
     }
 
     /// Creates a catalog, or returns the original result of the same request.
@@ -210,11 +210,7 @@ impl IndexedCatalog {
         let (txn, found) = match pinned {
             Ok(pinned) => pinned,
             Err(error @ CatalogError::Storage { .. }) => return Err(error),
-            Err(error)
-                if self
-                    .allows_create(&authorizer, caller, "unpinned")
-                    .is_some() =>
-            {
+            Err(error) if Self::allows_create(&authorizer, caller, "unpinned").is_some() => {
                 return Err(error);
             }
             Err(error) => {
@@ -285,13 +281,12 @@ impl IndexedCatalog {
     {
         latest_permissions(load, caller)
             .await?
-            .and_then(|authorizer| self.allows_create(&authorizer, caller, revision))
+            .and_then(|authorizer| Self::allows_create(&authorizer, caller, revision))
             .ok_or_else(catalog_create_forbidden)
     }
 
     /// The evidence of a metastore-level create decision, if allowed.
     fn allows_create(
-        &self,
         authorizer: &CatalogAuthorizer,
         caller: &CatalogCaller,
         revision: &str,

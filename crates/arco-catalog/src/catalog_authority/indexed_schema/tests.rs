@@ -574,10 +574,7 @@ async fn seeded_writer(count: usize) -> (Arc<Backend>, IndexedSchemaWriter) {
     let storage = ScopedStorage::new_metastore_scoped(backend.clone(), &scope()).unwrap();
     activate(&storage).await;
     initialize_rows(&Authority::new(storage.clone(), ALLOCATION), count).await;
-    (
-        backend,
-        IndexedSchemaWriter::new(storage, None, ALLOCATION).unwrap(),
-    )
+    (backend, IndexedSchemaWriter::new(storage, None, ALLOCATION))
 }
 
 async fn initialize_rows(authority: &Authority, count: usize) {
@@ -668,8 +665,7 @@ async fn packed_receipt_replay_rechecks_the_registry_before_returning() {
         fixture.writer.storage.clone(),
         fixture.writer.immutable_reads.clone(),
         ALLOCATION,
-    )
-    .unwrap();
+    );
     let replay = fresh
         .create_schema(
             "parent",

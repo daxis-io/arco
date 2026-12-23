@@ -113,13 +113,13 @@ impl IndexedSchemaWriter {
         storage: ScopedStorage,
         immutable_reads: Option<ScopedAuthorityStore>,
         allocation: Allocation,
-    ) -> Result<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             authority: Authority::new(storage.clone(), allocation),
             immutable_reads,
             storage,
             active_marker: OnceLock::new(),
-        })
+        }
     }
 
     /// Creates a schema, or returns the original result of the same request.
@@ -276,13 +276,13 @@ impl IndexedSchemaWriter {
     {
         let mut txn = begin_points(&self.authority, self.immutable_reads.as_ref()).await?;
         let original = request.original(&mut txn).await?;
-        let mut published = None;
-        if let Parent::Of(lost) = parent
-            && let Resolution::Published(revision) =
-                txn.resolve(&lost.attempt).await.map_err(engine_error)?
-        {
-            published = Some(*revision);
-        }
+        let published = match parent {
+            Parent::Of(lost) => match txn.resolve(&lost.attempt).await.map_err(engine_error)? {
+                Resolution::Published(revision) => Some(*revision),
+                _ => None,
+            },
+            Parent::Named(_) => None,
+        };
         let catalog_id = if let Some(target) = original.as_ref().and_then(Original::replay_target) {
             let id = target.strip_prefix(CATALOG_TARGET);
             Some(

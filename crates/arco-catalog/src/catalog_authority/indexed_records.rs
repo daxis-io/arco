@@ -237,7 +237,8 @@ pub(super) struct Request {
     pub(super) key: Option<Uuid>,
     pub(super) principal: String,
     pub(super) principal_digest: String,
-    pub(super) request_id: String,
+    /// The server-issued ID of the request that wrote the audit row.
+    pub(super) record_id: String,
     pub(super) occurred_at_ms: i64,
 }
 
@@ -277,9 +278,14 @@ impl Request {
             principal: principal.into(),
             principal_digest: authority
                 .record_digest(RecordDigest::Principal, principal.as_bytes()),
-            request_id: caller.request_record_id().into(),
+            record_id: caller.request_record_id().into(),
             occurred_at_ms: Utc::now().timestamp_millis(),
         })
+    }
+
+    fn is_answered_by(&self, receipt: &Receipt) -> bool {
+        let asked = (self.family, self.digest.as_str());
+        asked == (receipt.family.as_str(), receipt.request_digest.as_str())
     }
 
     /// The row that only this caller's requests with this key use.
@@ -308,7 +314,7 @@ impl Request {
             .await
             .map_err(engine_error)?;
         Ok(Some(Original {
-            answers: receipt.family == self.family && receipt.request_digest == self.digest,
+            answers: self.is_answered_by(&receipt),
             receipt,
             revision,
         }))
@@ -388,7 +394,7 @@ impl Request {
         let decision = &allow.decision;
         check_lengths(&[
             ("the operation family", self.family, MAX_LABEL),
-            ("the request ID", &self.request_id, MAX_LABEL),
+            ("the request ID", &self.record_id, MAX_LABEL),
             (
                 "the permission event ID",
                 &allow.permissions.event_id,
@@ -409,7 +415,7 @@ impl Request {
             operation_id: self.operation_id,
             principal: &self.principal,
             family: self.family,
-            request_id: &self.request_id,
+            request_id: &self.record_id,
             request_digest: &self.digest,
             occurred_at_ms: self.occurred_at_ms,
             identity: UNCHECKED_IDENTITY,

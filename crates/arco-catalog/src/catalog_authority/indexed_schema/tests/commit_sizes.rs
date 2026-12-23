@@ -158,7 +158,7 @@ impl Fixture {
         let key = key.to_string();
         let mut request =
             Request::freeze(&self.authority, family, input, &caller("alice"), Some(&key)).unwrap();
-        request.request_id = "00000000-0000-7000-8000-000000000000".into();
+        request.record_id = "00000000-0000-7000-8000-000000000000".into();
         request.occurred_at_ms = NOW;
         request
     }

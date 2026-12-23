@@ -758,7 +758,11 @@ impl CatalogStorageProvisioner {
     ) -> crate::Result<crate::catalog_authority::IndexedSchemaWriter> {
         let allocation = self.indexed_allocation();
         let (storage, reads) = self.open_indexed_root().await?;
-        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads), allocation)
+        Ok(crate::catalog_authority::IndexedSchemaWriter::new(
+            storage,
+            Some(reads),
+            allocation,
+        ))
     }
 
     /// Opens the experimental catalog commands on a ready indexed allocation.
@@ -774,7 +778,9 @@ impl CatalogStorageProvisioner {
     ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
         let allocation = self.indexed_allocation();
         let (storage, reads) = self.open_indexed_root().await?;
-        crate::catalog_authority::IndexedCatalog::new(storage, reads, allocation)
+        Ok(crate::catalog_authority::IndexedCatalog::new(
+            storage, reads, allocation,
+        ))
     }
 
     #[cfg(feature = "experimental-indexed-capture")]

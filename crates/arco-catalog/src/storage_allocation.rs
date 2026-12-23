@@ -70,7 +70,6 @@ impl AllocationIdentity {
         }
     }
 
-    #[cfg(feature = "experimental-indexed-capture")]
     const fn operation_id(&self) -> Uuid {
         match self {
             Self::Workspace(allocation) => allocation.operation_id,

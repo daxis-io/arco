@@ -404,7 +404,14 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - The S3 adapter decides exact-version deletes and R2 handling from the endpoint
   that its client uses. It ignored `AWS_ENDPOINT_URL_S3` before, so it could
   allow an exact delete on a store that is not AWS S3, and it did not recognize
-  R2 configured that way.
+  R2 configured that way. It also refuses exact deletes, and reads uploads back,
+  when a proxy CA certificate is configured or when the region or bucket name
+  could change the request host. A trailing slash, letter case or the default
+  port in an R2 endpoint no longer changes how it is handled.
+  **Breaking for R2 set only by `AWS_ENDPOINT_URL_S3`:** version tokens now hold
+  only the ETag, as for R2 set by `AWS_ENDPOINT`. References stored with the old
+  tokens no longer match, so reads that depend on them fail. There is no
+  migration.
 - Native table update and drop and UC table delete commit only against the table
   ID they authorized. A table dropped and recreated under the same name during
   the request is refused (412 native, 409 UC) and keeps its catalog state and

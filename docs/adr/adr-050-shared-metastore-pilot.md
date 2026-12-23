@@ -56,8 +56,8 @@ repository.
 
 ### What is missing
 
-- **Bootstrap at a metastore root cannot work in production.** It requires an
-  initialized tenant identity authority
+- **Bootstrap at a metastore root is not supported in production at this base.** It
+  requires an initialized tenant identity authority
   (`crates/arco-catalog/src/metastore/ledger/bootstrap.rs:591`), and
   `PrincipalIdentityStore::commit` exists only with the `test-utils` feature
   (`crates/arco-catalog/src/state_store/principal_authority.rs:353`). It also
@@ -77,14 +77,14 @@ repository.
 
 ## Decision
 
-The owner is asked to decide points 1 to 5 and to confirm points 6 and 7.
+The owner is asked to decide points 1 to 6 and to confirm points 7 and 8.
 
 ### 1. Where bindings are authoritative
 
 | Option | What it needs beyond the shared work |
 |---|---|
 | A. Ledger at the metastore root | Either a production tenant identity writer and a permission source that accepts its grants, or a separately gated synthetic bootstrap. Also exact replay and a permission source for this root. Final location under ADR-044. |
-| B. Ledger at a Workspace root with a reserved ID (recommended) | A reserved ID that every server refuses as a real Workspace, and provenance outside the ledger event. Bootstrap, exact replay and the permission source keep their present root and scope. |
+| B. Ledger at a Workspace root with a reserved ID (recommended) | A reserved ID inside an isolated pilot deployment, and provenance outside the ledger event. Bootstrap, exact replay and the permission source keep their present root and scope. |
 | C. `binding/<ID>` in the records tree | New records and commands. It is the final place in the [format](../spec/indexed-catalog-format-v1.md), but grants still need A or B. |
 | D. Static configuration | No position, audit record or acknowledgment for a withdrawal, and replicas can disagree. Grants still need A or B. |
 
@@ -95,24 +95,28 @@ setup.
 three security checks to reach a better location, and the pilot gains little from
 that because its ledger is deleted at the end.
 
-- **Home ID.** The metastore ID is also the home ID, with the reserved prefix
-  `metastore-home-`. The ledger is at `tenant={tenant}/workspace={home}/` and the
-  indexed root at `tenant={tenant}/metastore={home}/`.
-- **Refusal.** Every HTTP, gRPC, table-protocol and Flow entry point refuses a
-  request Workspace with this prefix before storage access. Workspace provisioning
-  refuses it, and a binding may not name it. Older binaries do not know the rule,
-  so the pilot has its own bucket, which no other server can reach.
-- **Scope.** All ledger events have the one scope tenant, home, home. After the
-  binding check, the server evaluates the verified caller in this scope and keeps
-  the requesting Workspace beside it.
+- **Home ID.** The metastore ID is also the home ID. The ledger is at
+  `tenant={tenant}/workspace={home}/` and the indexed root at
+  `tenant={tenant}/metastore={home}/`.
+- **Reservation.** The pilot has its own bucket, which no other server can reach.
+  Its setup refuses a home ID whose Workspace root already holds objects. The
+  shared-mode server refuses the home ID as a request Workspace, and a binding may
+  not name it. **Nothing is reserved elsewhere**, because any such ID is a valid
+  Workspace ID today. A global reservation would need its own compatibility
+  decision and a check for collisions.
+- **Caller mapping.** The server canonicalizes and validates the public Workspace,
+  then checks its binding, and only then builds the internal caller in the scope
+  tenant, home, home. Principal, issuer and claim stay the authenticated ones. The
+  original Workspace is kept for later checks and the audit.
 - **Provenance.** The audit row of a catalog write gets a field for the requesting
   Workspace, because its format has none. An offline ledger change records its
   operator, operation ID and event in a durable audit record.
 - A binding names one Workspace, object type `METASTORE` and the home ID.
   Storage-governance readers skip exactly that target.
 
-**Consequences.** The reserved prefix outlives the pilot in every request parser.
-Lasting use still needs option A or C.
+**Consequences.** Isolation of the home ID depends on the separate deployment and
+bucket. Outside them the ID has no protection. Lasting use still needs option A
+or C.
 
 ### 2. Which identity the pilot uses
 
@@ -145,29 +149,41 @@ generation when the record was absent, disabled or deleted, or when it changes:
 
 - for a grant: principal, object, privilege or grant option;
 - for a binding: Workspace or target;
-- for a principal: kind, issuer or claim.
+- for a principal: kind, issuer or claim. `PrincipalIdentityBound` replays apart
+  from the principal record, so a change in either event counts.
 
 Other updates keep it. Generations are compared for equality only.
 
-A **contribution** records the generations of the source grant, which lets the
-reporting side use the source, and of the source binding. A **result** records
-everything that decision 5 compares. Losing and regaining access has this effect:
+**Consequences.** Catalog get does not return generations, so Turntable needs an
+interface that is still to be decided.
 
-| What was withdrawn and restored | Results in flight or cached | Contributions |
+### 4. Which changes invalidate contributions
+
+A **contribution** is published data of one source. A **result** is an answer
+computed from contributions, in flight or cached. The *source grant* lets the
+reporting side use the source. The handoff says that a regrant must not revive old
+data. This can mean the source grant only, or every grant and binding.
+
+| Option | For | Against |
 |---|---|---|
-| Source grant or source binding | Invalid | **Invalid. The source must publish again** |
-| Reporting binding, viewer grant or assignment | Invalid | Kept |
-| Principal, by disable and re-enable | Invalid | Kept |
+| A. Only a change of the source grant or source binding (recommended) | These two express the source's consent. Other changes say who may see the data, not that the source withdrew it. | An old contribution is used again after a viewer or the reporting Workspace regains access. |
+| B. A change of any grant or binding | Strictest reading of the handoff. | One viewer's regrant or a reporting rebind forces every affected source to publish again. Until then other viewers lose complete totals. |
 
-A contribution stands for the source's consent, which only its grant and binding
-express. Disabling a principal says who may act or see, not that the source
-withdrew its data. To withdraw contributions, revoke the source grant or binding.
+**Recommendation: A.** A contribution records the generations of its source grant
+and source binding, and is eligible only while both are current.
 
-**Consequences.** After a regrant without new data the account is missing and a
-complete total is unavailable. Catalog get does not return generations, so
-Turntable needs an interface that is still to be decided.
+- After a source regrant or rebind, the source must publish again.
+- Any other change, including an assignment or a principal's disable and
+  re-enable, invalidates only results from before it. A fresh computation may use
+  the kept contribution.
+- A paused publication is authorized again under current generations before it is
+  selected. If its source grant or binding changed, it is discarded.
 
-### 4. Who owns viewer-to-account assignments
+**Consequences.** After a source regrant without new data the account is missing
+and a complete total is unavailable. To withdraw contributions, revoke the source
+grant or binding.
+
+### 5. Who owns viewer-to-account assignments
 
 | Option | For | Against |
 |---|---|---|
@@ -186,26 +202,26 @@ relationships in Arco.
 **Consequences.** Each viewer needs direct grants in Arco. Turntable owns the
 audit and withdrawal time of assignments. Decide again before real users.
 
-### 5. Read order and final check
+### 6. Read order and final check
 
 **Recommendation: the order of ADR-049 section 8**, with the exception in
 decision 2.
 
 1. Verify the credentials and compare the tenant exactly.
 2. Pin HEAD and load exactly the permission prefix that it selects.
-3. Check the binding, the principal and the grant in that prefix. Keep their
-   generations with the attempt.
+3. Check the binding, the principal and the grant in that prefix. Keep the exact
+   proof that the evaluator used: the generations of the binding and principal, and
+   the object ID and generation of each supporting grant. If ownership gave the
+   privilege, keep the guard of the owned object instead.
 4. Read from the pinned HEAD. A write publishes only on the exact HEAD it was
    admitted on. If HEAD or its prefix advances first, pin and authorize again.
 5. After the data is resolved or the outcome of the write is known, and directly
    before the answer, pin current HEAD again. Check current permission, visibility
    and the guard of the object to disclose.
-6. **Compare the evidence, not only the verdict.** The generations of the grant,
-   the source and reporting bindings and the principal must equal those kept with
-   the result. This covers every grant that the decision used. If access came from
-   ownership, the guard must be unchanged. For a reporting result it covers every
-   contained source and the current assignment version. Cached results get the same
-   check.
+6. **Compare the proof, not only the verdict.** Every part must equal the one kept
+   with the result. For a reporting result this covers the source binding of every
+   contained source, the reporting binding and the current assignment version.
+   Cached results get the same check.
 7. On any difference, discard the result and compute it again from step 2, or
    withhold it. If evidence cannot be read, release nothing.
 
@@ -227,7 +243,7 @@ second authority to order.
 HEAD covers it. A check that starts later must see it. A response that has already
 started may finish.
 
-### 6. Isolation invariants
+### 7. Isolation invariants
 
 Each line needs a test before the mode that it concerns is switched on.
 
@@ -236,8 +252,10 @@ Each line needs a test before the mode that it concerns is switched on.
 - The tenant matches exactly in token, configuration, allocation, ledger and view.
   A second tenant with identical names sees nothing.
 - A missing, disabled or deleted binding denies. Two active bindings of one
-  Workspace also deny. There is no implicit binding.
-- A token that names the home ID is refused on every entry point.
+  Workspace also deny. The offline writer refuses to activate a second one, so
+  removing a duplicate cannot silently restore the first. There is no implicit
+  binding.
+- The shared-mode server refuses the home ID as a Workspace, in any letter case.
 - For an unbound Workspace, get answers like an absent catalog and create like any
   forbidden create, in status, code and body. Timing is not covered.
 - Unreadable evidence gives every caller the same retryable error.
@@ -251,7 +269,9 @@ Each line needs a test before the mode that it concerns is switched on.
   withdrawn and restored. The old result is not released.
 - A prefix advance before publication forces a new authorization. A revoke after
   publication withholds the answer and keeps the write.
-- One-to-one deployments give the same answers as before and need no binding.
+- **With shared mode off**, a Workspace named like a home ID keeps working, and a
+  one-to-one indexed root with `permissions: null` gives the same answers as
+  before, from the latest ledger position and without a binding.
 
 **Reporting pilot**
 
@@ -261,13 +281,18 @@ Each line needs a test before the mode that it concerns is switched on.
   is withdrawn it is **2**. After a regrant without new data, complete mode is
   **incomplete** without a total. After Acme publishes 1 it is **3**. Contoso never
   affects an answer or an error.
+- After a reporting rebind or a viewer regrant, a fresh computation uses the kept
+  contribution, and no result from before the change is released.
+- A publication paused across a source regrant or rebind is not selected.
+- Unassigned and unauthorized sources are removed before any aggregation. All
+  answers are produced with the source processes stopped.
 - Losing binding, principal, grant, generation or assignment evidence before
   delivery releases nothing, also from a cache.
 
 One ledger cannot show that a Workspace is also bound to another metastore. The
 pilot operator must prevent this.
 
-### 7. Limits, exit and implementation
+### 8. Limits, exit and implementation
 
 **Limits.** Arco offers catalog create and get only, on one new metastore, behind
 the existing build feature. There are two separate settings, both off by default:
@@ -283,9 +308,11 @@ tenants or regions, more than one metastore for a Workspace, conversion of a
 one-to-one deployment, strict delivery, and any performance claim.
 
 **One-to-one deployments** keep their Workspace ledger and the permission path in
-`crates/arco-uc/src/permissions.rs:394`, without a binding. The default server does
-not change. A one-to-one indexed server uses the prefix in HEAD once row 2 exists,
-as ADR-049 requires.
+`crates/arco-uc/src/permissions.rs:394`, without a binding. Existing indexed roots
+have no prefix in HEAD, so they stay on the latest ledger position after row 2. A
+separate cutover, outside this split, must first select and verify their first
+prefix. The format document says that catalog routes will refuse `null`. For these
+roots that may start only with that cutover.
 
 **Exit.** The pilot ends by deleting its metastore, home ledger and contributions.
 Nothing is migrated. A later decision for lasting use chooses the final ledger
@@ -296,20 +323,20 @@ places are never authoritative at once.
 
 | Row | Content | Depends on |
 |---|---|---|
-| 1. Home ID | Reserved prefix and its refusal everywhere. Storage-governance readers skip the metastore binding. | - |
-| 2. HEAD publisher | Verifies and selects a settled prefix, acknowledges changes and recovers interrupted ones. | #864, #867 |
-| 3. Operator setup | Commands for the indexed allocation, format markers of both roots, ledger activation, bootstrap and the first verified prefix. Separate storage credentials for provisioner, operator and server. | 1, 2 |
-| 4. Evidence | Binding evaluation and generations. | 1 |
+| 1. Home ID | Home ID rules and storage-governance readers that skip the metastore binding. No change to other servers. | - |
+| 2. HEAD publisher | Verifies and selects a settled prefix, acknowledges changes and recovers interrupted ones. Shared roots only, with the mode-off regression tests. | #864, #867 |
+| 3. Operator setup | Commands for the indexed allocation, format markers of both roots, ledger activation, bootstrap and the first verified prefix. Refuses a home ID in use. Separate storage credentials for provisioner, operator and server. | 1, 2 |
+| 4. Evidence | Binding evaluation, generations and the exact proof of each decision. | 1 |
 | 5. Offline changes | Commands for bindings, principals with issuer and claim, and grants. Row 2 acknowledges and recovers each change. | 2, 3, 4 |
-| 6. Admission and final check | Caller mapping to the home scope, all steps of decision 5 and the audit field. | 2, 4 |
+| 6. Admission and final check | Home ID refusal, caller mapping, all steps of decision 6 with the kept proof, and the audit field. | 2, 4 |
 | 7. Catalog-only shared mode | Setting, routes and its tests. | 3, 5, 6 |
 | 8. Generation interface | How Turntable reads current generations. Needs its own decision. | 4, 6 |
-| 9. Turntable integration | Contributions, assignments and the check at delivery, in the Turntable repository. | 7, 8 |
-| 10. Reporting pilot | Setting and its tests with three sources and one reporting Workspace. | 9 |
+| 9. Turntable integration | Contributions, assignments, filtering before aggregation and the check at delivery, in the Turntable repository. | 7, 8 |
+| 10. Reporting pilot | Setting and its tests with three sources and one reporting Workspace, with the source processes stopped. | 9 |
 
-ADR-049 needs row 2 anyway. If its owner delivers it, this split only depends on
-it. The server credential can read the registry and the home ledger and can write
-only the indexed root.
+ADR-049 needs the publisher of row 2 anyway. If its owner delivers it, this split
+only depends on it. The server credential can read the registry and the home
+ledger and can write only the indexed root.
 
 ## Consequences
 

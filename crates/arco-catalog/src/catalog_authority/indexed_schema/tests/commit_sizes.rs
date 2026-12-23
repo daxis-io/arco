@@ -180,8 +180,7 @@ impl Fixture {
             validate_name(&name, "schema").unwrap();
             let key = key_at(NOW + i64::try_from(number).unwrap());
             let target = "CATALOG:parent-id";
-            let mut description = None;
-            if limits {
+            let description = if limits {
                 // Without its own description, how much room does a receipt leave?
                 let body = SchemaBody {
                     id: id.clone(),
@@ -196,8 +195,10 @@ impl Fixture {
                     .receipt_row(&Source::open(txn), target, &Answer::schema(&body).unwrap())
                     .unwrap()
                     .unwrap();
-                description = Some("x".repeat(VALUE_LIMIT - receipt.len()));
-            }
+                Some("x".repeat(VALUE_LIMIT - receipt.len()))
+            } else {
+                None
+            };
             let command = NewSchema {
                 id,
                 catalog: "parent",
@@ -318,6 +319,11 @@ impl Split {
     }
 }
 
+/// Prints at once, so that a job that is stopped still shows what it measured.
+fn report(line: &str) {
+    println!("{line}");
+}
+
 fn sample(
     fixture: &Fixture,
     case: &str,
@@ -364,13 +370,7 @@ fn sample(
 }
 
 /// Publishes single creates until one also packs, and returns the creates per pack.
-async fn measure_window(
-    fixture: &Fixture,
-    packed: &Bytes,
-    case: &str,
-    names: Names,
-    output: &mut Vec<String>,
-) -> usize {
+async fn measure_window(fixture: &Fixture, packed: &Bytes, case: &str, names: Names) -> usize {
     let mut before = packed.clone();
     for number in 0..=8 {
         let mut txn = fixture.authority.begin_points().await.unwrap();
@@ -378,7 +378,7 @@ async fn measure_window(
         let work = publish(txn).await;
         let after = fixture.head().await;
         if work.put_attempts == 2 {
-            output.push(format!(
+            report(&format!(
                 "{case} single-{} packs uploaded={} HEAD={}",
                 number + 1,
                 work.put_bytes,
@@ -387,7 +387,7 @@ async fn measure_window(
             return number + 1;
         }
         let sent = usize::try_from(work.put_bytes).unwrap();
-        output.push(sample(
+        report(&sample(
             fixture,
             case,
             &format!("single-{}", number + 1),
@@ -408,7 +408,6 @@ async fn measure_groups(
     packed: &Bytes,
     case: &str,
     names: Names,
-    output: &mut Vec<String>,
 ) -> (usize, usize) {
     let mut one_put = 0;
     for commands in 1..=64 {
@@ -418,7 +417,7 @@ async fn measure_groups(
         let work = publish(txn).await;
         let after = fixture.head().await;
         if work.put_attempts == 2 {
-            output.push(format!(
+            report(&format!(
                 "{case} group {commands} packs uploaded={} HEAD={}",
                 work.put_bytes,
                 after.len()
@@ -427,7 +426,7 @@ async fn measure_groups(
         }
         one_put = commands;
         let sent = usize::try_from(work.put_bytes).unwrap();
-        output.push(sample(
+        report(&sample(
             fixture, case, "group", commands, packed, &after, sent,
         ));
     }
@@ -435,24 +434,21 @@ async fn measure_groups(
     let mut txn = fixture.authority.begin_points().await.unwrap();
     let staged = fixture.stage(&mut txn, 0, 64, names).await;
     let work = publish(txn).await;
-    output.push(format!(
+    report(&format!(
         "{case} group {staged} is the most, uploaded={}",
         work.put_bytes
     ));
     (one_put, staged)
 }
 
-async fn measure_case(
-    fixture: &Fixture,
-    packed: &Bytes,
-    case: &str,
-    names: Names,
-    output: &mut Vec<String>,
-) {
+async fn measure_case(fixture: &Fixture, packed: &Bytes, case: &str, names: Names) {
+    let started = Instant::now();
     fixture.restore(packed).await;
-    let window = measure_window(fixture, packed, case, names, output).await;
-    let (one_put, group) = measure_groups(fixture, packed, case, names, output).await;
-    output.push(format!("capacity {case} {window} {one_put} {group}"));
+    let window = measure_window(fixture, packed, case, names).await;
+    let (one_put, group) = measure_groups(fixture, packed, case, names).await;
+    report(&format!("capacity {case} {window} {one_put} {group}"));
+    let seconds = started.elapsed().as_secs_f64();
+    println!("{case} took {seconds:.2}s");
 }
 
 /// Requests and bytes of creates or maintenance, as the backend saw them.
@@ -517,14 +513,7 @@ impl Requests {
 
 /// Creates schemas past the 16 packs that HEAD can list. Maintenance runs only when
 /// a create is refused for space, and the refused attempt counts as create work.
-async fn sustain(
-    fixture: &Fixture,
-    case: &str,
-    names: Names,
-    creates: usize,
-    group: usize,
-    output: &mut Vec<String>,
-) {
+async fn sustain(fixture: &Fixture, case: &str, names: Names, creates: usize, group: usize) {
     let old = pack_sizes(fixture).await;
     let mut create = Requests::default();
     let mut maintenance = Requests::default();
@@ -560,13 +549,13 @@ async fn sustain(
     assert!(packs > 16, "{case}: only {packs} packs");
     assert!(!create.ranges.contains_key("repeated"), "{case}");
     let count = |value| f64::from(u32::try_from(value).unwrap());
-    output.push(format!(
+    report(&format!(
         "sustained {case} creates={done} revisions={revisions} packs={packs} maintenance={runs} creates/pack={:.2} | create {} | maintenance {}",
         count(done) / count(packs),
         create.per_create(done),
         maintenance.per_create(done),
     ));
-    output.push(format!(
+    report(&format!(
         "pack bytes {case} smallest={} median={} largest={}",
         size(0),
         size(packs / 2),
@@ -590,13 +579,7 @@ fn reset(fixture: &Fixture) {
 
 /// The first create of a restarted server, and the next ones of the same server.
 /// HEAD holds no pages at the start, so that every old page is in an object.
-async fn restart(
-    fixture: &Fixture,
-    case: &str,
-    names: Names,
-    first: usize,
-    output: &mut Vec<String>,
-) {
+async fn restart(fixture: &Fixture, case: &str, names: Names, first: usize) {
     fixture.authority.pack_with_checkpoint().await.unwrap();
     let server = Authority::new(fixture.storage.clone(), FIXTURE_ALLOCATION);
     for (number, label) in [(0, "cold"), (1, "second"), (2, "third")] {
@@ -607,7 +590,7 @@ async fn restart(
         let mut requests = Requests::default();
         requests.add(&fixture.backend).await;
         let outcome = result.map_or_else(|error| error.to_string(), |_| "published".into());
-        output.push(format!(
+        report(&format!(
             "restart {case} {label} {outcome} {}",
             requests.per_create(1)
         ));
@@ -637,7 +620,10 @@ async fn restart(
         assert!(owner.unwrap().is_some());
         let mut requests = Requests::default();
         requests.add(&fixture.backend).await;
-        output.push(format!("restart {case} {label} {}", requests.per_create(1)));
+        report(&format!(
+            "restart {case} {label} {}",
+            requests.per_create(1)
+        ));
     }
 }
 
@@ -645,44 +631,44 @@ async fn restart(
 #[ignore = "run in the indexed commit size job"]
 async fn sustained_creates_with_maintenance() {
     let started = Instant::now();
-    let mut output = Vec::new();
+    println!("\nper create, as the backend saw it (refusals included)");
     for count in [1_000, 100_000] {
         for group in [1, 8] {
             let fixture = Fixture::new();
             fixture.packed(fixture.rows(count, true), ORGANIC).await;
+            println!("loaded after {:.2}s", started.elapsed().as_secs_f64());
             let case = format!("{count}/history/organic/spread/group-{group}");
             let names = Names::Spread(count);
             let loaded = format!("{case}/loaded");
-            restart(&fixture, &loaded, names, 900_000, &mut output).await;
-            sustain(&fixture, &case, names, 96 * group, group, &mut output).await;
-            restart(&fixture, &case, names, 910_000, &mut output).await;
+            restart(&fixture, &loaded, names, 900_000).await;
+            sustain(&fixture, &case, names, 96 * group, group).await;
+            restart(&fixture, &case, names, 910_000).await;
         }
     }
-    println!(
-        "\nper create, as the backend saw it (refusals included)\n{}\nmeasured in {:.2}s",
-        output.join("\n"),
-        started.elapsed().as_secs_f64(),
-    );
+    println!("measured in {:.2}s", started.elapsed().as_secs_f64());
 }
 
 #[tokio::test]
 #[ignore = "run in the indexed commit size job"]
 async fn indexed_commit_size_matrix() {
     let started = Instant::now();
-    let mut output = Vec::new();
+    println!(
+        "\nmeasured in memory (bytes)\ncase action cmds HEAD inline new | catalog-tree leaves branches | records-tree guards receipts audit mixed branches | HEAD/cmd growth/cmd new/cmd\ncapacity rows: case creates-per-pack creates-in-one-PUT creates-in-one-revision"
+    );
     for count in [100, 1_000, 100_000] {
         for history in [false, true] {
             let fixture = Fixture::new();
             let rows = fixture.rows(count, history);
             let organic = (count > 100 && history).then(|| rows.clone());
             let kind = if history { "history" } else { "empty" };
+            println!("made rows after {:.2}s", started.elapsed().as_secs_f64());
             let packed = fixture.packed(rows, FULL).await;
+            println!("loaded after {:.2}s", started.elapsed().as_secs_f64());
             measure_case(
                 &fixture,
                 &packed,
                 &format!("{count}/{kind}/full/adjacent"),
                 Names::Adjacent,
-                &mut output,
             )
             .await;
             if count > 100 {
@@ -691,7 +677,6 @@ async fn indexed_commit_size_matrix() {
                     &packed,
                     &format!("{count}/{kind}/full/scattered"),
                     Names::Scattered(count),
-                    &mut output,
                 )
                 .await;
             }
@@ -708,7 +693,6 @@ async fn indexed_commit_size_matrix() {
                         &packed,
                         &format!("{count}/{kind}/organic/{label}"),
                         names,
-                        &mut output,
                     )
                     .await;
                 }
@@ -721,7 +705,7 @@ async fn indexed_commit_size_matrix() {
     assert_eq!(fixture.stage(&mut txn, 0, 1, Names::Limits).await, 1);
     let work = publish(txn).await;
     assert_eq!(work.put_attempts, 1);
-    output.push(sample(
+    report(&sample(
         &fixture,
         "1000/history-limits",
         "single-1",
@@ -730,11 +714,7 @@ async fn indexed_commit_size_matrix() {
         &fixture.head().await,
         usize::try_from(work.put_bytes).unwrap(),
     ));
-    println!(
-        "\nmeasured in memory (bytes)\ncase action cmds HEAD inline new | catalog-tree leaves branches | records-tree guards receipts audit mixed branches | HEAD/cmd growth/cmd new/cmd\ncapacity rows: case creates-per-pack creates-in-one-PUT creates-in-one-revision\n{}\nmeasured in {:.2}s",
-        output.join("\n"),
-        started.elapsed().as_secs_f64(),
-    );
+    println!("measured in {:.2}s", started.elapsed().as_secs_f64());
 }
 
 #[tokio::test]

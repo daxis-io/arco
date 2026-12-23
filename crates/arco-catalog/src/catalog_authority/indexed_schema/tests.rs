@@ -606,6 +606,10 @@ async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let registry = fixture.registry.counts.snapshot();
             let data = fixture.catalog.counts.snapshot();
+            println!(
+                "cold packed create beside {schemas} schemas: {:?}",
+                created.work
+            );
             assert_eq!(created.work.head_reads, 1);
             assert_eq!(created.work.put_attempts, 1);
             assert_eq!(data[4], 1);
@@ -788,6 +792,7 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
             .unwrap();
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let calls = backend.counts.snapshot();
+        println!("first create beside {count} schemas: {:?}", outcome.work);
         assert_eq!(outcome.work.put_attempts, 1);
         assert_eq!(outcome.work.head_reads, 1);
         assert_eq!(calls[4], 1);

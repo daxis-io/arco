@@ -133,11 +133,8 @@ fn ci_runs_deterministic_user_acceptance_uat_after_merge() {
         "both jobs should use the same checkout version"
     );
     assert!(
-        checkout
-            .get("with")
-            .and_then(|with| with.get("ref"))
-            .is_none(),
-        "the acceptance job should check out the pushed revision"
+        checkout.get("with").is_none(),
+        "the acceptance job should check out the whole pushed revision, without inputs"
     );
     assert!(
         checkout.get("if").is_none(),

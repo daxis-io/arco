@@ -263,7 +263,12 @@ no reader for earlier formats and no dual write.
   are admitted against exactly that prefix, also when permissions are cached.
   If it cannot be loaded, the request is denied or retried. Ledger entries
   after the prefix grant no access.
-- A request reads tenant identity after it pins HEAD.
+- At admission and before an answer, a request pins HEAD and then reads tenant
+  identity. If the tenant identity sequence equals one observed before that pin,
+  identity did not change in between and the pair is used. Otherwise the request
+  verifies after the identity read that HEAD still has the pinned version. If
+  not, it repeats the check or denies access. Without this rule a revoke followed
+  by a re-enable could pass both reads, although the caller never had access.
 - A writer pins HEAD before it loads permissions. A catalog write that is
   still pending when the prefix advances must be authorized again before it
   can publish.
@@ -289,8 +294,8 @@ no reader for earlier formats and no dual write.
 - A successful HEAD write proves that its base was still current, for the
   commands of its revision and for refusals checked against that base. It is not
   the last check before their answers. After the outcome of the write is known,
-  current HEAD is pinned again and tenant identity is read after that pin, in
-  this order. The same holds for a plain read and for a group that publishes
+  current HEAD is pinned again and tenant identity is read after that pin, by
+  the same rule. The same holds for a plain read and for a group that publishes
   nothing. Requests may share the two reads if both start after the last of them
   arrived. Permissions, the guard and identity are then evaluated for each
   caller. If either read fails, the outcome is reported as unknown.
@@ -338,8 +343,8 @@ its setup proves that the storage supports the conditional writes it needs.
 ### 11. Room for a write-ahead log
 
 Version 1 publishes each commit with one HEAD conditional write, after any
-immutable uploads that the commit needs. A small commit fits in HEAD and needs
-none. Version 1 has no write-ahead log.
+immutable uploads that the commit needs. A commit that fits in HEAD
+beside the recent revisions and has no large values needs none. Version 1 has no write-ahead log.
 
 A sealed write-ahead log is designed separately and is not part of version 1.
 In that design one attached writer owns a

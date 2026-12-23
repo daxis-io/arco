@@ -14,8 +14,8 @@ const HEAD_NEEDLE: &str = "/indexed/head";
 const PACK_NEEDLE: &str = "/indexed/packs/";
 const CHECKPOINT_NEEDLE: &str = "/indexed/checkpoints/";
 /// Measured by `create_work_is_bounded_by_catalog_size_and_after_a_restart`.
-const COLD_CREATE_READS: u64 = 10;
-const COLD_CREATE_BYTES: u64 = 325_000;
+const COLD_CREATE_READS: u64 = 24;
+const COLD_CREATE_BYTES: u64 = 3_000_000;
 const CREATE_BYTES_HASHED: u64 = 20_000;
 
 async fn open() -> (Arc<Backend>, ScopedStorage, Authority) {
@@ -1120,11 +1120,103 @@ async fn a_cold_batch_shares_its_reads_and_fails_whole_without_its_history() {
     assert_eq!(values, [one.clone(), Some(b"2".to_vec()), one, None]);
     // The checkpoint page and one small pack serve all keys.
     assert_eq!((work.head_reads, work.range_reads), (1, 2));
-    let packs = storage.list("indexed/packs").await.unwrap();
-    storage.delete(packs[0].as_str()).await.unwrap();
-    backend.counts.reset();
-    assert!(authority.cold().get_many_at(&token, &keys).await.is_err());
-    assert_eq!(backend.counts.snapshot()[4], 0);
+    // A missing object is damage and not the answer "not found".
+    for kind in ["indexed/packs", "indexed/checkpoints"] {
+        let object = storage.list(kind).await.unwrap()[0].as_str().to_owned();
+        let bytes = storage.get_raw(&object).await.unwrap();
+        storage.delete(&object).await.unwrap();
+        backend.counts.reset();
+        let cold = authority.cold();
+        let refused = cold.get_many_at(&token, &keys).await;
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{kind}");
+        let refused = cold.scan_at(&token, "kv/", "kv0", 8).await;
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{kind}");
+        assert_eq!(backend.counts.snapshot()[4], 0);
+        storage
+            .put_raw(&object, bytes, WritePrecondition::DoesNotExist)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn two_references_to_one_index_are_each_checked_in_one_session() {
+    let (backend, storage, authority) = open().await;
+    let token = authority_with_pack(&authority).await;
+    let page = token.root.records.digest.clone();
+    let pack = authority.pin().await.unwrap().head.metadata.packs[0].clone();
+    let bytes = storage
+        .get_raw(&format::pack_path(&pack.object))
+        .await
+        .unwrap();
+    for need in [Need::Root, Need::Pages] {
+        let cold = authority.cold();
+        let mut session = cold.pin().await.unwrap();
+        cold.pack_index(&pack, need, &mut session).await.unwrap();
+        cold.packed_page(&pack, &page, &mut session).await.unwrap();
+        let mut other = pack.clone();
+        other.object = new_id();
+        let mut later = pack.clone();
+        later.last += 1;
+        for wrong in [&other, &later] {
+            assert!(cold.pack_index(wrong, need, &mut session).await.is_err());
+            let read = cold.packed_page(wrong, &page, &mut session).await;
+            assert!(matches!(read, Err(Error::Invalid(_))));
+        }
+        // An equal object under the other name is good, and it is read itself.
+        let path = format::pack_path(&other.object);
+        storage
+            .put_raw(&path, bytes.clone(), WritePrecondition::DoesNotExist)
+            .await
+            .unwrap();
+        take_ranges(&backend);
+        cold.pack_index(&other, need, &mut session).await.unwrap();
+        cold.packed_page(&other, &page, &mut session).await.unwrap();
+        let ranges = take_ranges(&backend);
+        assert!(!ranges.is_empty());
+        assert!(ranges.iter().all(|(read, _)| read.ends_with(&path)));
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_of_a_root_reads_only_the_index_of_its_pack() {
+    let (backend, _, authority) = open().await;
+    let old = put(&authority, "kv/a", "1").await;
+    put(&authority, "kv/a", "2").await;
+    authority.pack().await.unwrap();
+    let pack = authority.pin().await.unwrap().head.metadata.packs[0].clone();
+    let keys = TokenKeys::new(vec![vec![7; 32]]).unwrap();
+    let time = old.committed_at_ms() + 1;
+    take_ranges(&backend);
+    let cold = authority.cold();
+    cold.issue_at(time, &keys, Some(old.revision()))
+        .await
+        .unwrap();
+    let ranges = std::mem::take(&mut *backend.ranges.lock().unwrap());
+    assert_eq!(ranges.len(), 1);
+    assert_eq!((ranges[0].1.start, ranges[0].1.end), (0, pack.index_bytes));
+}
+
+#[tokio::test]
+async fn a_warm_server_reads_a_checkpoint_page_once() {
+    let (backend, _, authority) = open().await;
+    let mut tokens = Vec::new();
+    for value in ["1", "2"] {
+        tokens.push(put(&authority, "kv/a", value).await);
+        authority.pack().await.unwrap();
+    }
+    authority.checkpoint().await.unwrap();
+    let server = authority.cold();
+    let mut checkpoint_reads = Vec::new();
+    for token in &tokens {
+        take_ranges(&backend);
+        assert!(server.get_at(token, "kv/a").await.unwrap().0.is_some());
+        let ranges = take_ranges(&backend);
+        assert!(ranges.iter().any(|(path, _)| path.contains(PACK_NEEDLE)));
+        let pages = ranges.iter().filter(|(p, _)| p.contains(CHECKPOINT_NEEDLE));
+        checkpoint_reads.push(pages.count());
+    }
+    assert_eq!(checkpoint_reads, [1, 0]);
 }
 
 #[tokio::test]
@@ -1642,12 +1734,62 @@ async fn consolidation_passes_over_a_pair_with_too_many_pages() {
     let (first, second) = (&before[0], &before[1]);
     assert!(first.bytes + second.bytes < format::MAX_PACK as u64);
     let work = authority.cold().consolidate().await.unwrap();
-    assert!(work.range_reads <= CONSOLIDATION_BUDGET.reads);
+    assert!(work.range_reads <= CHOICE_BUDGET.reads + INPUT_BUDGET.reads);
     let after = authority.pin().await.unwrap().head.metadata.packs;
     assert_eq!(after.len(), before.len() - 1);
     assert_eq!(after[..2], before[..2]);
     let value = read(&authority, &token, "kv/20000").await;
     assert_eq!(value.unwrap(), [1]);
+}
+
+#[tokio::test]
+async fn consolidation_joins_packs_that_only_fit_because_they_share_pages() {
+    let (_, storage, authority) = open().await;
+    let scope = authority.scope();
+    // Together 3.2 MB, in both packs.
+    let shared: Pages = (0..100)
+        .map(|at| Bytes::from(vec![at; 32_768]))
+        .map(|page| (format::digest(scope, "page", &page), page))
+        .collect();
+    let mut tokens = Vec::new();
+    for value in ["1", "2"] {
+        tokens.push(put(&authority, "kv/a", value).await);
+        authority.pack().await.unwrap();
+    }
+    let mut head = authority.pin().await.unwrap().head;
+    for pack in &mut head.metadata.packs {
+        let bytes = storage
+            .get_raw(&format::pack_path(&pack.object))
+            .await
+            .unwrap();
+        let (index, mut pages) = format::decode_pack(scope, pack, &bytes).unwrap();
+        pages.extend(shared.clone());
+        let covered = (pack.first, pack.last);
+        let (larger, _, bytes) =
+            format::encode_pack(scope, &new_id(), index.base, covered, index.roots, &pages)
+                .unwrap();
+        storage
+            .put_raw(
+                &format::pack_path(&larger.object),
+                bytes,
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        *pack = larger;
+    }
+    let sum: u64 = head.metadata.packs.iter().map(|pack| pack.bytes).sum();
+    assert!(sum > format::MAX_PACK as u64);
+    replace_head(&storage, head.encode().unwrap().to_vec()).await;
+    let work = authority.cold().consolidate().await.unwrap();
+    assert_eq!(work.range_reads, 4, "two indexes and then two packs");
+    let packs = authority.pin().await.unwrap().head.metadata.packs;
+    assert_eq!(packs.len(), 1);
+    assert!(packs[0].bytes < format::MAX_PACK as u64);
+    for (token, value) in tokens.iter().zip(["1", "2"]) {
+        let found = read(&authority, token, "kv/a").await.unwrap();
+        assert_eq!(found, value.as_bytes());
+    }
 }
 
 #[tokio::test]
@@ -1761,6 +1903,14 @@ async fn the_bytes_of_head_add_up_without_storage_or_cache_work() {
     let metadata = u32::from_be_bytes(head[12..16].try_into().unwrap()) as usize;
     let held: usize = pages.values().map(Bytes::len).sum();
     assert_eq!(16 + metadata + held, head.len());
+    // The directory in the metadata lists each held page with its length.
+    let fields: serde_json::Value = serde_json::from_slice(&head[16..16 + metadata]).unwrap();
+    let directory: BTreeMap<String, usize> =
+        serde_json::from_value(fields["pages"].clone()).unwrap();
+    let lengths = pages
+        .iter()
+        .map(|(digest, page)| (digest.clone(), page.len()));
+    assert_eq!(directory, lengths.collect());
     // The current revision is one leaf in each tree. The rest is older history.
     let root = Head::decode(authority.scope(), &head)
         .unwrap()
@@ -1776,6 +1926,14 @@ async fn the_bytes_of_head_add_up_without_storage_or_cache_work() {
     assert_eq!(backend.counts.snapshot(), [0; 7]);
     let after = serde_json::to_string(&authority.cache_stats().unwrap()).unwrap();
     assert_eq!(after, cache);
+    // A value is stored in base64, so 3 bytes of it take 4 bytes of a page.
+    let mut sizes = Vec::new();
+    for length in [300, 600] {
+        put(&authority, "kv/a", &"v".repeat(length)).await;
+        let head = authority.pin().await.unwrap().head;
+        sizes.push(head.metadata.current.catalog.bytes);
+    }
+    assert_eq!(sizes[1] - sizes[0], 400);
 }
 
 /// Requests, bytes and hashing of one create by catalog size: with a warm cache, on
@@ -1783,11 +1941,12 @@ async fn the_bytes_of_head_add_up_without_storage_or_cache_work() {
 #[tokio::test]
 async fn create_work_is_bounded_by_catalog_size_and_after_a_restart() {
     let mut report = Vec::new();
-    for schemas in [100, 1_000, 10_000] {
+    for schemas in [100, 1_000, 10_000, 100_000] {
         let backend = Arc::new(Backend::default());
-        let authority = Authority::new(backend.storage("workspace"));
-        authority.initialize_fixture("main", schemas).await.unwrap();
-        let cold = authority.cold();
+        // A server that shares nothing with an earlier one except the bucket.
+        let restart = || Authority::new(backend.storage("workspace"));
+        restart().initialize_fixture("main", schemas).await.unwrap();
+        let cold = restart();
         let mut rows = Vec::new();
         for (server, name) in [(&cold, "first"), (&cold, "warm")] {
             rows.push((
@@ -1804,7 +1963,8 @@ async fn create_work_is_bounded_by_catalog_size_and_after_a_restart() {
                 .work,
         ));
         cold.pack().await.unwrap();
-        let restarted = authority.cold();
+        drop(cold);
+        let restarted = restart();
         rows.push((
             "restarted",
             restarted
@@ -1835,29 +1995,56 @@ async fn create_work_is_bounded_by_catalog_size_and_after_a_restart() {
 }
 
 #[tokio::test]
-async fn one_operation_reads_a_limited_number_of_packs_whole() {
+async fn one_operation_reads_a_limited_number_of_bytes_as_whole_packs() {
+    const PACKS: usize = 24;
     let (backend, storage, _) = open().await;
-    let key = |at: usize| format!("kv/{at:05}");
-    let rows = (0..640).map(|at| (key(at), vec![1])).collect();
+    let key = |pack: usize, at: usize| format!("kv/{:05}", pack * 80 + at);
+    let rows = (0..PACKS * 80).map(|at| (key(0, at), vec![1])).collect();
     authority_with_rows(&storage, rows).await;
     let authority = Authority::new(storage);
-    // Every leaf is changed in a revision and a pack of its own.
-    let changed: Vec<_> = (0..24).map(|at| key(at * 16)).collect();
     let mut token = None;
-    for key in &changed {
-        token = Some(put(&authority, key, "new").await);
+    for pack in 0..PACKS {
+        let mut txn = authority.begin_points().await.unwrap();
+        for command in 0..5 {
+            for at in 0..16 {
+                let key = key(pack, command * 16 + at);
+                txn.put(&key, vec![2; MAX_VALUE]).await.unwrap();
+            }
+            if command < 4 {
+                txn.next_command().unwrap();
+            }
+        }
+        token = Some(txn.publish().await.unwrap().0);
         authority.pack_with_checkpoint().await.unwrap();
     }
     take_ranges(&backend);
-    let keys: Vec<_> = changed.iter().map(String::as_str).collect();
+    let keys: Vec<_> = (0..PACKS).map(|pack| key(pack, 40)).collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
     let cold = authority.cold();
     let (values, _) = cold.get_many_at(&token.unwrap(), &keys).await.unwrap();
-    assert!(values.iter().all(|value| value.as_deref() == Some(b"new")));
+    assert!(
+        values
+            .iter()
+            .flatten()
+            .all(|value| value.len() == MAX_VALUE)
+    );
+    assert_eq!(values.iter().flatten().count(), PACKS);
     let ranges = std::mem::take(&mut *backend.ranges.lock().unwrap());
-    let mut whole = 0;
+    let (mut whole, mut small) = (0, 0);
     for (path, range) in &ranges {
         let size = backend.inner.head(path).await.unwrap().unwrap().size;
-        whole += usize::from(path.contains(PACK_NEEDLE) && (range.start, range.end) == (0, size));
+        if path.contains(PACK_NEEDLE) && range.start == 0 {
+            small += u64::from(size <= format::SMALL_PACK);
+            whole += if range.end == size { size } else { 0 };
+        }
     }
-    assert_eq!(whole, format::MAX_WHOLE_PACKS);
+    assert!(
+        small * 200_000 > format::MAX_WHOLE_BYTES,
+        "{small} small packs"
+    );
+    assert!(whole <= format::MAX_WHOLE_BYTES);
+    assert!(
+        whole + format::SMALL_PACK > format::MAX_WHOLE_BYTES,
+        "{whole}"
+    );
 }

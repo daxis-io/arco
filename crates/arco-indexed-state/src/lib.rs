@@ -34,13 +34,16 @@ use serde::{Deserialize, Serialize};
 
 use cache::{Cache, Item};
 use format::{
-    CheckpointPage, Head, MAX_HEAD, MAX_WHOLE_PACKS, Node, PackIndex, PackRef, Pages, Pointer, Ref,
+    CheckpointPage, Head, MAX_HEAD, MAX_WHOLE_BYTES, Node, PackIndex, PackRef, Pages, Pointer, Ref,
     Root, SMALL_PACK,
 };
 
 /// Scope-relative path of the selection object.
 pub const HEAD: &str = format::HEAD_PATH;
 /// Default time for which a superseded revision stays readable: 30 days.
+/// Incarnation that the first HEAD of every allocation has.
+pub const FIRST_INCARNATION: u64 = 1;
+
 const RETENTION_MS: u64 = 2_592_000_000;
 const READ_BUDGET: &str = "selected read budget";
 
@@ -244,15 +247,27 @@ const CHECKPOINT_BUDGET: Budget = Budget {
     reads: 4,
     bytes: 128_742,
 };
-/// Up to 16 packs to choose from, small ones whole, and then the chosen pair.
-const CONSOLIDATION_BUDGET: Budget = Budget {
-    reads: 18,
-    bytes: 9_437_184,
+/// Choosing two of up to 16 packs: small ones whole, and else only their indexes.
+const CHOICE_BUDGET: Budget = Budget {
+    reads: 16,
+    bytes: 4_718_592,
+};
+/// The two chosen packs, each of any allowed size. Only their union has to fit.
+const INPUT_BUDGET: Budget = Budget {
+    reads: 2,
+    bytes: 8_388_608,
 };
 const RANGE_BUDGET: Budget = Budget {
     reads: 256,
     bytes: 16_777_216,
 };
+
+/// What an operation needs from a pack besides its index.
+#[derive(Clone, Copy)]
+enum Need {
+    Root,
+    Pages,
+}
 
 /// One pinned HEAD with everything an operation reads or stages below it.
 struct Session {
@@ -263,9 +278,12 @@ struct Session {
     /// Revision being staged, whose pages are in `pending`.
     staging: Option<u64>,
     pending: Pages,
-    indexes: BTreeMap<String, Arc<PackIndex>>,
-    /// Pages of the packs that this operation read whole, by index digest.
-    packs: BTreeMap<String, Pages>,
+    /// Checked indexes by their complete reference. A digest alone does not say
+    /// which object or which revisions a reference selects.
+    indexes: BTreeMap<PackRef, Arc<PackIndex>>,
+    /// Pages of the packs that this operation read whole.
+    packs: BTreeMap<PackRef, Pages>,
+    whole_bytes: u64,
     /// Pages this operation used. The shared cache may drop them before it ends.
     kept: Option<BTreeMap<String, Item>>,
     budget: Budget,
@@ -283,6 +301,7 @@ impl Session {
             pending: Pages::new(),
             indexes: BTreeMap::new(),
             packs: BTreeMap::new(),
+            whole_bytes: 0,
             kept: None,
             budget: POINT_BUDGET,
             work,
@@ -299,10 +318,15 @@ impl Session {
     fn next_command(&mut self) {
         self.budget = POINT_BUDGET;
         self.indexes.clear();
-        self.packs.clear();
+        self.forget_packs();
         if let Some(kept) = &mut self.kept {
             kept.clear();
         }
+    }
+
+    fn forget_packs(&mut self) {
+        self.packs.clear();
+        self.whole_bytes = 0;
     }
 
     fn keep(&mut self, digest: &str, item: &Item) {
@@ -320,6 +344,9 @@ pub struct VerifiedHeadSnapshot {
     pub meta: ObjectMeta,
     /// Whether both root pages are inside these HEAD bytes.
     pub root_inline: bool,
+    /// The allocation that these HEAD bytes name: its ID and incarnation. The
+    /// owner of the allocation record compares them with its own.
+    pub allocation: (String, u64),
 }
 
 impl Authority {
@@ -380,6 +407,7 @@ impl Authority {
         let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
         let mut session = self.head_session(&bytes, meta.version.clone())?;
         let root = session.head.metadata.current.clone();
+        let allocation = session.head.metadata.allocation.clone();
         let mut root_inline = true;
         for tree in root.trees() {
             root_inline &= session.head.pages().contains_key(&tree.digest);
@@ -390,6 +418,7 @@ impl Authority {
                 bytes,
                 meta,
                 root_inline,
+                allocation: (allocation.id, allocation.incarnation),
             },
             session.work,
         ))
@@ -442,6 +471,8 @@ impl Authority {
         ))
     }
 
+    /// Reads a pack or checkpoint object that checked history selects. If it is
+    /// missing, history is damaged. That must never look like an absent record.
     async fn range(&self, path: &str, range: Range<u64>, session: &mut Session) -> Result<Bytes> {
         let length = range.end - range.start;
         let (Some(reads), Some(bytes)) = (
@@ -456,7 +487,12 @@ impl Authority {
             .immutable_reads
             .as_ref()
             .unwrap_or(&self.context.store);
-        let bytes = store.get_range(path, range).await?;
+        let bytes = match store.get_range(path, range).await {
+            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
+                return Err(invalid("a selected object is missing"));
+            }
+            reply => reply?,
+        };
         if let Some(paths) = &mut session.read_paths {
             paths.insert(path.to_owned());
         }
@@ -491,16 +527,26 @@ impl Authority {
         }
     }
 
-    async fn pack_index(&self, pack: &PackRef, session: &mut Session) -> Result<Arc<PackIndex>> {
-        if let Some(index) = session.indexes.get(&pack.index_digest) {
+    /// A cached index serves only the reference it was checked for. Any other
+    /// reference to the same index is read and checked itself.
+    async fn pack_index(
+        &self,
+        pack: &PackRef,
+        need: Need,
+        session: &mut Session,
+    ) -> Result<Arc<PackIndex>> {
+        if let Some(index) = session.indexes.get(pack) {
             return Ok(index.clone());
         }
-        let index = if let Some(Item::Index(owner, index)) = self.cached(&pack.index_digest)? {
-            if owner != *pack {
-                return Err(invalid("pack index belongs to another pack"));
-            }
+        let index = if let Some(Item::Index(owner, index)) = self.cached(&pack.index_digest)?
+            && owner == *pack
+        {
             index
-        } else if pack.bytes <= SMALL_PACK && session.packs.len() < MAX_WHOLE_PACKS {
+        } else if matches!(need, Need::Pages)
+            && pack.bytes <= SMALL_PACK
+            && session.whole_bytes + pack.bytes <= MAX_WHOLE_BYTES
+        {
+            session.whole_bytes += pack.bytes;
             return self.whole_pack(pack, session).await;
         } else {
             let path = format::pack_path(&pack.object);
@@ -513,9 +559,7 @@ impl Authority {
             );
             index
         };
-        session
-            .indexes
-            .insert(pack.index_digest.clone(), index.clone());
+        session.indexes.insert(pack.clone(), index.clone());
         Ok(index)
     }
 
@@ -530,10 +574,8 @@ impl Authority {
             pack.index_bytes,
             Item::Index(pack.clone(), index.clone()),
         );
-        session.packs.insert(pack.index_digest.clone(), pages);
-        session
-            .indexes
-            .insert(pack.index_digest.clone(), index.clone());
+        session.packs.insert(pack.clone(), pages);
+        session.indexes.insert(pack.clone(), index.clone());
         Ok(index)
     }
 
@@ -544,11 +586,11 @@ impl Authority {
         digest: &str,
         session: &mut Session,
     ) -> Result<Bytes> {
-        let index = self.pack_index(pack, session).await?;
+        let index = self.pack_index(pack, Need::Pages, session).await?;
         let range = index
             .range(pack, digest)
             .ok_or_else(|| invalid("page is missing from its pack"))?;
-        let held = session.packs.get(&pack.index_digest);
+        let held = session.packs.get(pack);
         match held.and_then(|pages| pages.get(digest)) {
             Some(bytes) => Ok(bytes.clone()),
             None => {
@@ -700,7 +742,8 @@ impl Authority {
         self.cell(tree, key, session).await?.map(inline).transpose()
     }
 
-    async fn root_at(&self, revision: u64, session: &mut Session) -> Result<Root> {
+    /// `need` says whether the operation reads pages of the revision afterwards.
+    async fn root_at(&self, revision: u64, need: Need, session: &mut Session) -> Result<Root> {
         let head = &session.head.metadata;
         if revision < head.history.oldest {
             return Err(Error::Expired);
@@ -712,7 +755,7 @@ impl Authority {
             return Err(invalid("revision is not published"));
         }
         let pack = self.pack_for(revision, session).await?;
-        let index = self.pack_index(&pack, session).await?;
+        let index = self.pack_index(&pack, need, session).await?;
         index
             .root(revision)
             .cloned()
@@ -723,7 +766,10 @@ impl Authority {
         if token.scope != self.context.scope {
             return Err(invalid("token scope"));
         }
-        if self.root_at(token.root.revision, session).await? != token.root {
+        let root = self
+            .root_at(token.root.revision, Need::Pages, session)
+            .await?;
+        if root != token.root {
             return Err(invalid("revision not selected"));
         }
         Ok(())

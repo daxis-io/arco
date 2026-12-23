@@ -3,7 +3,7 @@
 //! None of them changes a page, reference, commit ID, revision or token.
 
 use super::*;
-use crate::format::{CheckpointWriter, MAX_CHECKPOINT_ENTRIES, MAX_PACK, MAX_PACKS};
+use crate::format::{CheckpointWriter, MAX_CHECKPOINT_ENTRIES, MAX_PACKS};
 use crate::publish::HeadWrite;
 
 /// What proves that a maintenance write took effect.
@@ -163,23 +163,24 @@ impl Authority {
     /// The union keeps every root and page. Both old packs stay in storage.
     pub async fn consolidate(&self) -> Result<Work> {
         let mut session = self.pin().await?;
-        session.budget = CONSOLIDATION_BUDGET;
+        session.budget = CHOICE_BUDGET;
         let mut head = session.head.clone();
         let base = head.metadata.write.sequence;
         let at = self
             .neighbours(&head.metadata.packs, base, &mut session)
             .await?
             .ok_or(Error::Backpressure("no neighbouring packs fit together"))?;
+        session.budget = INPUT_BUDGET;
         let mut roots = Vec::new();
         let mut pages = Pages::new();
         let pair = head.metadata.packs[at..at + 2].to_vec();
         for pack in &pair {
-            if !session.packs.contains_key(&pack.index_digest) {
+            if !session.packs.contains_key(pack) {
                 self.whole_pack(pack, &mut session).await?;
             }
-            let index = self.pack_index(pack, &mut session).await?;
+            let index = self.pack_index(pack, Need::Pages, &mut session).await?;
             roots.extend(index.roots.iter().cloned());
-            pages.extend(session.packs.remove(&pack.index_digest).unwrap_or_default());
+            pages.extend(session.packs.remove(pack).unwrap_or_default());
         }
         let covered = (pair[0].first, pair[1].last);
         let (pack, index, object) =
@@ -194,8 +195,8 @@ impl Authority {
         Ok(work)
     }
 
-    /// Place of the first pair whose union meets every limit of a pack. Only the
-    /// indexes tell how many pages and roots there are, so at most 16 are read.
+    /// Place of the first pair whose union meets every limit of a pack. Neighbours
+    /// can share pages, so only their indexes tell the size. At most 16 are read.
     async fn neighbours(
         &self,
         packs: &[PackRef],
@@ -203,11 +204,8 @@ impl Authority {
         session: &mut Session,
     ) -> Result<Option<usize>> {
         for (at, pair) in packs.windows(2).enumerate() {
-            if pair.iter().map(|pack| pack.bytes).sum::<u64>() > MAX_PACK as u64 {
-                continue;
-            }
-            let left = self.pack_index(&pair[0], session).await?;
-            let right = self.pack_index(&pair[1], session).await?;
+            let left = self.pack_index(&pair[0], Need::Pages, session).await?;
+            let right = self.pack_index(&pair[1], Need::Pages, session).await?;
             if left.joins(&right, base)? {
                 return Ok(Some(at));
             }

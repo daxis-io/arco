@@ -272,7 +272,7 @@ impl CapturedRevision {
     pub async fn get_many(&mut self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
         check_keys(keys)?;
         // Whole packs serve one call. A long-lived capture must not hold them.
-        self.session.packs.clear();
+        self.session.forget_packs();
         let token = self.token().clone();
         self.authority
             .check_token(&token, &mut self.session)

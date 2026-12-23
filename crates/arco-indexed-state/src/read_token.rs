@@ -149,8 +149,8 @@ impl Authority {
         let (root, from) = if revision == current.revision {
             (current, now)
         } else {
-            let root = self.root_at(revision, &mut session).await?;
-            let next = self.root_at(revision + 1, &mut session).await?;
+            let root = self.root_at(revision, Need::Root, &mut session).await?;
+            let next = self.root_at(revision + 1, Need::Root, &mut session).await?;
             (root, next.committed_at_ms)
         };
         let claims = ReadClaims {
@@ -192,7 +192,9 @@ impl Authority {
         if claims.expires_at_ms <= clock()? {
             return Err(Error::Expired);
         }
-        let root = self.root_at(claims.revision, &mut session).await?;
+        let root = self
+            .root_at(claims.revision, Need::Root, &mut session)
+            .await?;
         if root.commit_id != claims.commit_id {
             return Err(invalid("read token names another commit"));
         }

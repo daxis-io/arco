@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use arco_core::audit::{
     DecisionAuditFields, DecisionAuditKind, DecisionAuditRecord, DecisionAuditScope,
 };
-use arco_core::{ControlPlaneScope, ScopedAuthorityStore};
+use arco_core::{AuthorityScope, ControlPlaneScope, ScopedAuthorityStore};
 use arco_indexed_state::{Authority, Error, PointTxn, Token, Work};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -51,13 +51,13 @@ fn key(bytes: &[u8]) -> String {
     format!("kv/{}", hex::encode(bytes))
 }
 
-fn engine_error(error: Error) -> CatalogError {
+pub(super) fn engine_error(error: Error) -> CatalogError {
     match error {
         Error::Storage(source) => source.into(),
         Error::Conflict => CatalogError::CasFailed {
             message: "indexed HEAD changed".into(),
         },
-        Error::Backpressure("point value bound") => CatalogError::Validation {
+        Error::Limit(_) => CatalogError::Validation {
             message: "catalog record exceeds the indexed value limit".into(),
         },
         Error::Backpressure(message) => CatalogError::MaintenanceBackpressure {
@@ -103,7 +103,7 @@ impl IndexedSchemaWriter {
     ) -> Result<Self> {
         let scope = StateScope::from_authority_scope(storage.scope(), "catalog")?;
         Ok(Self {
-            authority: Authority::new_framed(storage.clone()),
+            authority: Authority::new(storage.clone()),
             immutable_reads,
             storage,
             scope,
@@ -241,15 +241,7 @@ impl IndexedSchemaWriter {
         Load: Fn(ControlPlaneScope) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
-        let mut txn = match &self.immutable_reads {
-            Some(reads) => {
-                self.authority
-                    .begin_points_with_immutable_reads(reads.clone())
-                    .await
-            }
-            None => self.authority.begin_points().await,
-        }
-        .map_err(engine_error)?;
+        let mut txn = begin_points(&self.authority, self.immutable_reads.as_ref()).await?;
         let (_, parent) =
             resolve_catalog(&mut txn, catalog)
                 .await
@@ -273,31 +265,15 @@ impl IndexedSchemaWriter {
             txn.base_token().logical_id(),
         );
         let authorizer = load(caller.scope().clone()).await?;
-        if authorizer.mode() != DecisionMode::Enforce {
-            return Err(refused());
-        }
-        let decision = authorizer.authorize(caller, &request);
-        let Verdict::Allow(allow_via) = decision.verdict() else {
-            return Err(refused());
-        };
-        let evidence = decision.evidence().ok_or_else(refused)?;
-        let audit = DecisionAuditRecord::new(
-            DecisionAuditKind::Allow,
-            DecisionAuditFields {
-                scope: DecisionAuditScope::new(self.storage.scope()),
-                request_id: caller.request_record_id().into(),
-                principal: caller.principal_id().into(),
-                securable: format!("CATALOG:{}", parent.id),
-                privilege: "CREATE_SCHEMA".into(),
-                reason: "requirements_satisfied".into(),
-                allow_via: Some(allow_via.as_str().into()),
-                watermark: evidence.permission_watermark().into(),
-                identity_cut: evidence
-                    .identity_cut()
-                    .map(|cut| cut.authority_manifest_id().into()),
-                operation: request.operation().name().into(),
-            },
-        );
+        let audit = allow_record(
+            &authorizer,
+            caller,
+            &request,
+            self.storage.scope(),
+            format!("CATALOG:{}", parent.id),
+            "CREATE_SCHEMA",
+        )
+        .ok_or_else(refused)?;
         Ok(Admitted {
             txn,
             catalog_id: parent.id,
@@ -313,38 +289,116 @@ impl IndexedSchemaWriter {
         catalog_id: &str,
         work: &mut Work,
     ) -> Result<Option<(MutationResponseV1, Token)>> {
-        let Some(receipt) = load_receipt(txn, &frozen.receipt_key).await? else {
-            return Ok(None);
-        };
-        let StoredReceipt::Bound(bound) = &receipt else {
-            return Err(CatalogError::UnsupportedAuthorityFormat {
-                message: "indexed schema replay requires a caller-bound receipt".into(),
-            });
-        };
-        let source_id = bound.authority_manifest_id.clone();
-        let sequence = bound.logical_sequence;
-        let response = receipt.replay(frozen.family, &frozen.digest, Some(binding))?;
-        if !matches!(&response, MutationResponseV1::Schema(schema) if schema.catalog_id == catalog_id)
-        {
-            return Err(refused());
-        }
-        let token = txn
-            .source_token(&source_id, sequence)
-            .await
-            .map_err(engine_error)?;
-        work.add(txn.work());
-        if self.immutable_reads.is_some() && txn.work().range_reads > 0 {
-            // Replay has no publication fence after reading immutable objects.
-            work.add(
-                &self
-                    .authority
-                    .verify_current_root()
-                    .await
-                    .map_err(engine_error)?,
-            );
-        }
-        Ok(Some((response, token)))
+        load_replay(
+            &self.authority,
+            self.immutable_reads.is_some(),
+            txn,
+            frozen,
+            binding,
+            |response| {
+                if matches!(response, MutationResponseV1::Schema(schema) if schema.catalog_id == catalog_id)
+                {
+                    Ok(())
+                } else {
+                    Err(refused())
+                }
+            },
+            work,
+        )
+        .await
     }
+}
+
+/// Pins the current HEAD for one attempt.
+pub(super) async fn begin_points(
+    authority: &Authority,
+    immutable_reads: Option<&ScopedAuthorityStore>,
+) -> Result<PointTxn> {
+    match immutable_reads {
+        Some(reads) => {
+            authority
+                .begin_points_with_immutable_reads(reads.clone())
+                .await
+        }
+        None => authority.begin_points().await,
+    }
+    .map_err(engine_error)
+}
+
+/// Decides one attempt and returns its allow record, or nothing when refused.
+pub(super) fn allow_record(
+    authorizer: &CatalogAuthorizer,
+    caller: &CatalogCaller,
+    request: &AccessRequest<'_>,
+    scope: &AuthorityScope,
+    securable: String,
+    privilege: &str,
+) -> Option<DecisionAuditRecord> {
+    if authorizer.mode() != DecisionMode::Enforce {
+        return None;
+    }
+    let decision = authorizer.authorize(caller, request);
+    let Verdict::Allow(allow_via) = decision.verdict() else {
+        return None;
+    };
+    let evidence = decision.evidence()?;
+    Some(DecisionAuditRecord::new(
+        DecisionAuditKind::Allow,
+        DecisionAuditFields {
+            scope: DecisionAuditScope::new(scope),
+            request_id: caller.request_record_id().into(),
+            principal: caller.principal_id().into(),
+            securable,
+            privilege: privilege.into(),
+            reason: "requirements_satisfied".into(),
+            allow_via: Some(allow_via.as_str().into()),
+            watermark: evidence.permission_watermark().into(),
+            identity_cut: evidence
+                .identity_cut()
+                .map(|cut| cut.authority_manifest_id().into()),
+            operation: request.operation().name().into(),
+        },
+    ))
+}
+
+/// Finds this request's receipt in the pinned revision. The caller must
+/// check permissions before it reports the result or an error.
+pub(super) async fn load_replay(
+    authority: &Authority,
+    immutable_reads: bool,
+    txn: &mut PointTxn,
+    frozen: &FrozenMutation,
+    binding: &arco_core::ReplayBinding,
+    accept: impl Fn(&MutationResponseV1) -> Result<()> + Send,
+    work: &mut Work,
+) -> Result<Option<(MutationResponseV1, Token)>> {
+    let Some(receipt) = load_receipt(txn, &frozen.receipt_key).await? else {
+        return Ok(None);
+    };
+    let StoredReceipt::Bound(bound) = &receipt else {
+        return Err(CatalogError::UnsupportedAuthorityFormat {
+            message: "indexed replay requires a caller-bound receipt".into(),
+        });
+    };
+    let source_id = bound.authority_manifest_id.clone();
+    let sequence = bound.logical_sequence;
+    let response = receipt.replay(frozen.family, &frozen.digest, Some(binding))?;
+    accept(&response)?;
+    let token = txn
+        .source_token(&source_id, sequence)
+        .await
+        .map_err(engine_error)?;
+    work.add(txn.work());
+    if immutable_reads && txn.work().range_reads > 0 {
+        // Replay has no publication fence after reading immutable objects.
+        work.add(
+            &authority
+                .verify_current_root()
+                .await
+                .map_err(engine_error)?,
+        );
+    }
+    Ok(Some((response, token)))
 }
 
 fn refused() -> CatalogError {
@@ -414,9 +468,21 @@ async fn stage(
         identity.owner_for_create().as_deref(),
     )
     .await?;
+    stage_records(txn, frozen, &response, source, binding).await?;
+    Ok(response)
+}
+
+/// Stages the caller-bound receipt and the audit intent of one mutation.
+pub(super) async fn stage_records(
+    txn: &mut PointTxn,
+    frozen: &FrozenMutation,
+    response: &MutationResponseV1,
+    source: &CommitSource,
+    binding: &arco_core::ReplayBinding,
+) -> Result<()> {
     let (receipt, expiry, audit) = commit_record_bytes(
         frozen,
-        &response,
+        response,
         source,
         Some(binding),
         ReceiptLifetime::default(),
@@ -438,7 +504,7 @@ async fn stage(
     txn.put(&intent_key, bytes.to_vec())
         .await
         .map_err(engine_error)?;
-    Ok(response)
+    Ok(())
 }
 
 /// Indexed storage keeps the JSON audit payload inline to fit the point-value
@@ -474,7 +540,7 @@ fn encode_indexed_audit_intent(intent: &ProjectionIntentV1) -> Result<Bytes> {
     )
 }
 
-fn matches_source(token: &Token, source: &CommitSource) -> bool {
+pub(super) fn matches_source(token: &Token, source: &CommitSource) -> bool {
     token.logical_id() == source.manifest_id && token.revision() == source.sequence
 }
 

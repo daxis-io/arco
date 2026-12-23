@@ -254,6 +254,11 @@ pub struct Config {
     #[serde(default)]
     pub catalog_control_v1_root: Option<ControlV1CatalogRootConfig>,
 
+    /// Metastore whose catalog create and get this server reads and writes in
+    /// an indexed root. Such a server exposes no other data route.
+    #[serde(default)]
+    pub indexed_catalog: Option<IndexedCatalogConfig>,
+
     /// Base64-encoded 32-byte key that seals control catalog list cursors.
     ///
     /// Required whenever the pilot root is configured. Private deployment
@@ -537,6 +542,7 @@ impl Default for Config {
             usage_bindings: arco_uc::UsageBindings::default(),
             governed_catalog_read: None,
             catalog_control_v1_root: None,
+            indexed_catalog: None,
             catalog_control_v1_cursor_key: None,
             catalog_control_v1_conflict_budget_ms: None,
             audit: AuditConfig::default(),
@@ -556,6 +562,24 @@ impl Default for Config {
 
 const fn default_bind_ip() -> std::net::IpAddr {
     std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+}
+
+/// The ready indexed allocation that `ARCO_INDEXED_CATALOG` binds.
+///
+/// The catalog bucket is the server's own storage bucket.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IndexedCatalogConfig {
+    /// Tenant that owns the metastore.
+    pub tenant_id: String,
+    /// Workspace whose callers are served.
+    pub workspace_id: String,
+    /// Metastore to serve. It must equal the workspace ID for now.
+    pub metastore_id: String,
+    /// Independent bucket that holds the allocation record.
+    pub registry_bucket: String,
+    /// Operation ID the metastore was provisioned with.
+    pub operation_id: uuid::Uuid,
 }
 
 /// Exact synthetic tenant/workspace root selected for the `control/v1` pilot.
@@ -1031,6 +1055,10 @@ impl Config {
             }
         }
 
+        config.indexed_catalog = std::env::var_os("ARCO_INDEXED_CATALOG")
+            .map(|value| parse_indexed_catalog(&value))
+            .transpose()?;
+
         let control_tenant = env_string("ARCO_CATALOG_CONTROL_V1_TENANT_ID");
         let control_workspace = env_string("ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID");
         config.catalog_control_v1_root = match (control_tenant, control_workspace) {
@@ -1279,6 +1307,16 @@ fn posture_from_values(environment: &str, api_public: bool) -> Result<Posture> {
     };
 
     Ok(posture)
+}
+
+/// Any value that is set must be a binding. An empty one is a mistake, not a
+/// request for the default catalog.
+fn parse_indexed_catalog(value: &std::ffi::OsStr) -> Result<IndexedCatalogConfig> {
+    let value = value.to_str().ok_or_else(|| {
+        Error::InvalidInput("ARCO_INDEXED_CATALOG must be valid UTF-8".to_string())
+    })?;
+    serde_json::from_str(value)
+        .map_err(|error| Error::InvalidInput(format!("invalid ARCO_INDEXED_CATALOG: {error}")))
 }
 
 fn env_string(name: &str) -> Option<String> {

@@ -14,7 +14,7 @@ use utoipa::{Modify, OpenApi};
     info(
         title = "Arco API",
         version = env!("CARGO_PKG_VERSION"),
-        description = "Arco catalog REST API (M4/M5)",
+        description = "Arco catalog REST API (M4/M5). This describes the default server. A server with ARCO_INDEXED_CATALOG set serves only catalog create and get, with a different contract that this document does not describe. See the configuration guide.",
         contact(
             name = "Daxis",
             email = "engineering@daxis.io"

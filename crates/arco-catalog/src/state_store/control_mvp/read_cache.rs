@@ -854,6 +854,9 @@ fn copy_error_direct(error: &CatalogError) -> CatalogError {
         CatalogError::StaleWriterEpoch { message } => CatalogError::StaleWriterEpoch {
             message: message.clone(),
         },
+        CatalogError::OutcomeUnavailable { message } => CatalogError::OutcomeUnavailable {
+            message: message.clone(),
+        },
         CatalogError::AmbiguousAuthorityOutcome { message } => {
             CatalogError::AmbiguousAuthorityOutcome {
                 message: message.clone(),

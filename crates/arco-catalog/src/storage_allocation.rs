@@ -28,7 +28,7 @@ pub const IDENTITY_CLAIM: &str = "manifests/storage-identity.json";
 /// Maximum size of an allocation record or identity claim.
 pub const MAX_RECORD_BYTES: usize = 4096;
 // Inspect this authority even when the optional indexed reader is disabled.
-const INDEXED_HEAD: &str = "experiments/indexed-journal-v3/head.json";
+const INDEXED_HEAD: &str = "indexed/head";
 const RESTORED_WORKSPACE_VERSION: u32 = 4;
 const ADVANCE_CAS_ATTEMPTS: usize = 3;
 
@@ -67,6 +67,13 @@ impl AllocationIdentity {
         match self {
             Self::Workspace(_) => 1,
             Self::Metastore { .. } => 2,
+        }
+    }
+
+    const fn operation_id(&self) -> Uuid {
+        match self {
+            Self::Workspace(allocation) => allocation.operation_id,
+            Self::Metastore { operation_id, .. } => *operation_id,
         }
     }
 
@@ -358,13 +365,15 @@ impl CatalogStorageProvisioner {
     #[cfg(feature = "experimental-indexed-capture")]
     async fn read_verified_indexed_head(&self, max_bytes: usize) -> Result<IndexedHeadSnapshot> {
         // Verify against the physical object using a fresh authority with no cached pages.
-        let authority = arco_indexed_state::Authority::new_framed(self.catalog.clone());
+        let authority = arco_indexed_state::Authority::new(self.catalog.clone());
         let verified = authority
             .verified_head_with_root_location(max_bytes)
             .await
             .map_err(|e| Error::storage(e.to_string()))?;
         Ok(IndexedHeadSnapshot {
             snapshot: (verified.bytes, verified.meta),
+            first_allocation: (verified.allocation.1 == arco_indexed_state::FIRST_INCARNATION)
+                .then_some(verified.allocation.0),
             inline_root: verified.root_inline,
         })
     }
@@ -512,14 +521,23 @@ impl CatalogStorageProvisioner {
                 .await?
                 .is_none()
             {
-                arco_indexed_state::Authority::new_framed(self.catalog.clone())
-                    .initialize_empty()
+                arco_indexed_state::Authority::new(self.catalog.clone())
+                    .initialize_empty(&self.allocation.operation_id().to_string())
                     .await
                     .map_err(|e| {
                         failure("initialize_indexed_catalog", Error::storage(e.to_string()))
                     })?;
             }
-            self.verify_indexed_head(usize::MAX).await?;
+            let head = self.verify_indexed_head(usize::MAX).await?;
+            // A HEAD that was already here belongs to this claim only if it names
+            // this allocation. Another one in the same scope is left untouched.
+            let own = self.allocation.operation_id().to_string();
+            if head.first_allocation != Some(own) {
+                return Err(failure(
+                    "validate_pending_indexed_head",
+                    Error::storage("the indexed HEAD belongs to another allocation"),
+                ));
+            }
         } else {
             Tier1Writer::new(self.catalog.clone())
                 .initialize()
@@ -718,6 +736,29 @@ impl CatalogStorageProvisioner {
     pub async fn open_indexed_schema_writer(
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedSchemaWriter> {
+        let (storage, reads) = self.open_indexed_root().await?;
+        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads))
+    }
+
+    /// Opens the experimental catalog commands on a ready indexed allocation.
+    ///
+    /// The embedder supplies trusted caller identity and a fresh metastore
+    /// authorizer for every attempt.
+    ///
+    /// # Errors
+    /// Rejects legacy, pending, mixed or unavailable allocations.
+    #[cfg(feature = "experimental-indexed-capture")]
+    pub async fn open_indexed_catalog(
+        self,
+    ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
+        let (storage, reads) = self.open_indexed_root().await?;
+        crate::catalog_authority::IndexedCatalog::new(storage, reads)
+    }
+
+    #[cfg(feature = "experimental-indexed-capture")]
+    async fn open_indexed_root(
+        self,
+    ) -> crate::Result<(ScopedStorage, arco_core::ScopedAuthorityStore)> {
         let AllocationIdentity::Metastore {
             tenant, metastore, ..
         } = &self.allocation
@@ -734,12 +775,14 @@ impl CatalogStorageProvisioner {
         // page reader uses the inner handle after pinning through the checked one.
         let reads = arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone().into());
         let storage = ScopedStorage::new_metastore_scoped(Arc::new(checked), &scope)?;
-        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads))
+        Ok((storage, reads))
     }
 }
 
 struct IndexedHeadSnapshot {
     snapshot: (Bytes, ObjectMeta),
+    /// Allocation ID that this HEAD names, if it is in its first incarnation.
+    first_allocation: Option<String>,
     inline_root: bool,
 }
 
@@ -810,7 +853,7 @@ impl CheckedCatalogBackend {
                 .read_verified_indexed_head(requested_head.unwrap_or(usize::MAX))
                 .await?;
             if mutation
-                && !relative.starts_with("experiments/indexed-journal-v3/")
+                && !relative.starts_with("indexed/")
                 && !relative.starts_with("retention/")
                 && !relative.starts_with("locks/")
             {
@@ -859,6 +902,9 @@ impl CheckedCatalogBackend {
 
 #[async_trait]
 impl StorageBackend for CheckedCatalogBackend {
+    fn verifies_put_body(&self) -> bool {
+        self.owner.catalog.backend().verifies_put_body()
+    }
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.check(path, false).await?;
         self.owner.catalog.backend().get(path).await

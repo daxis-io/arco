@@ -15,7 +15,7 @@ const PACK_NEEDLE: &str = "/indexed/packs/";
 const CHECKPOINT_NEEDLE: &str = "/indexed/checkpoints/";
 /// Range reads, bytes read and bytes hashed of one create, up to 10,000 schemas and
 /// with 100,000. Measured by `create_work_is_bounded_by_catalog_size_and_after_a_restart`.
-const CREATE_LIMITS: [(u64, u64, u64); 2] = [(10, 325_000, 20_000), (24, 3_000_000, 40_000)];
+const CREATE_LIMITS: [(u64, u64, u64); 2] = [(10, 325_000, 20_000), (15, 280_000, 24_000)];
 
 async fn open() -> (Arc<Backend>, ScopedStorage, Authority) {
     let backend = Arc::new(Backend::default());

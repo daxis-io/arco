@@ -513,16 +513,13 @@ fn refused(result: &PullResult<WakeDelivery>, expected: &str) {
     );
 }
 
-fn acknowledgement_of(
-    wake: &AcceptedWake,
-    delivered: &WakeDelivery,
-) -> Option<WakeAcknowledgement> {
-    Some(WakeAcknowledgement {
+fn acknowledgement_of(wake: &AcceptedWake, delivered: &WakeDelivery) -> WakeAcknowledgement {
+    WakeAcknowledgement {
         generation: wake.generation,
         acceptance_revision: wake.acceptance_revision.clone(),
         dispatched: delivered.dispatched.clone(),
         acknowledged_at: delivered.acknowledged_at,
-    })
+    }
 }
 
 /// A fresh host sees exactly the expected selection, no pending wake, and replays the
@@ -605,7 +602,10 @@ async fn stale_wake_delivery_fails_closed_under_pointer_takeover() {
             assert_ne!(won.logical, proposed.logical_bytes.to_vec());
             assert_ne!(won.revision, candidate.revision_ulid);
             assert!(!won.pending);
-            assert_eq!(won.acknowledgement, acknowledgement_of(&wake, &delivered));
+            assert_eq!(
+                won.acknowledgement,
+                Some(acknowledgement_of(&wake, &delivered))
+            );
             assert_eq!(won.proof, accepted.proof);
             backend.take_lock_acquisitions();
             let writes = backend.pointer_writes.lock().unwrap().len();
@@ -681,7 +681,7 @@ async fn lost_wake_delivery_reply_is_recovered_under_a_newer_claim() {
     assert_eq!(recovered.wake, wake);
     assert_eq!(
         selected_by_a.acknowledgement,
-        acknowledgement_of(&wake, &recovered)
+        Some(acknowledgement_of(&wake, &recovered))
     );
     assert_eq!(selected_wake(&second).await, selected_by_a);
 

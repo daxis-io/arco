@@ -44,7 +44,7 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 fn descriptor_path(id: &str) -> String {
-    format!("{PREFIX}{id}.json")
+    format!("{PREFIX}{id}")
 }
 
 async fn read_root(
@@ -459,7 +459,7 @@ mod tests {
     use crate::gc::reachability::RetainedAuthorityRoots;
     use crate::state_store::indexed_capture::test_support::Backend;
     use arco_core::WritePrecondition;
-    use arco_indexed_state::Authority;
+    use arco_indexed_state::{Allocation, Authority, FIXTURE_ALLOCATION, HEAD};
 
     const PIN: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     const OTHER_PIN: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAW";
@@ -471,7 +471,7 @@ mod tests {
             .initialize()
             .await
             .unwrap();
-        let authority = Authority::new(storage.clone());
+        let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         authority.initialize_fixture("catalog", 100).await.unwrap();
         let store = IndexedCaptureStore::new(storage.clone(), authority).unwrap();
         store
@@ -490,7 +490,7 @@ mod tests {
         for schemas in [100, 1_000] {
             let backend = Arc::new(Backend::default());
             let storage = backend.storage("point-read");
-            let authority = Authority::new(storage.clone());
+            let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
             authority
                 .initialize_fixture("catalog", schemas)
                 .await
@@ -567,7 +567,7 @@ mod tests {
                     .is_err()
             );
             let drift = backend.storage("different-workspace");
-            let other_authority = Authority::new(drift.clone());
+            let other_authority = Authority::new(drift.clone(), FIXTURE_ALLOCATION);
             let other_store = IndexedCaptureStore::new(drift.clone(), other_authority).unwrap();
             for object in storage.list("retention/pins/").await.unwrap() {
                 drift
@@ -602,6 +602,39 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_cold_protected_read_uses_the_path_and_allocation_of_the_format() {
+        let (_, storage, store) = fixture().await;
+        store.protect("saved", PIN).await.unwrap();
+        for kind in ["captures", "protected"] {
+            let prefix = format!("indexed/{kind}/");
+            let stored = storage.list(&prefix).await.unwrap();
+            assert_eq!(stored.len(), 1);
+            for object in stored {
+                let name = object.as_str().strip_prefix(&prefix).unwrap();
+                assert_eq!(name.len(), 64, "{name}");
+                assert!(name.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+            }
+        }
+        // The reclamation report knows only the names of the format.
+        let plan = store.authority.plan_retention().await;
+        assert_eq!(plan.refusal, None);
+        storage.delete(HEAD).await.unwrap();
+        let read = async |allocation| {
+            let cold = Authority::new(storage.clone(), allocation);
+            IndexedCaptureStore::new(storage.clone(), cold)
+                .unwrap()
+                .get_many_protected(PIN, &["kv/catalog/catalog"])
+                .await
+        };
+        assert_eq!(
+            read(FIXTURE_ALLOCATION).await.unwrap(),
+            [Some(b"catalog".to_vec())]
+        );
+        let later = Allocation::new(FIXTURE_ALLOCATION.operation_id(), 2);
+        assert!(read(later).await.is_err());
     }
 
     #[tokio::test]
@@ -736,7 +769,7 @@ mod tests {
                 storage.delete(object.as_str()).await.unwrap();
             }
         }
-        let cold_authority = Authority::new(storage.clone());
+        let cold_authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         let cold = IndexedCaptureStore::new(storage.clone(), cold_authority).unwrap();
         let rows = cold
             .get_many_protected(

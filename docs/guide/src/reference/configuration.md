@@ -334,6 +334,18 @@ key. It does not start in debug mode, with a wrong binding, or together with
 another catalog, operator or worker surface. A value that is set but empty or
 malformed also stops the server; it does not select the default catalog.
 
+The server compares the operation ID with the indexed HEAD on every request. A
+HEAD of another allocation is refused, also when it was replaced under a running
+server.
+
+`ARCO_INDEXED_CATALOG_TOKEN_KEYS`, or a file named by
+`ARCO_INDEXED_CATALOG_TOKEN_KEYS_FILE`, holds the keys for read tokens: one to
+four base64 values of at least 32 random bytes each, separated by commas. The
+first key signs, and the others are previous keys that are still accepted. To
+rotate, put the new key first and remove an old one 30 days later. All servers of
+a metastore need the same keys. There is no default key: without one, every read
+token is refused. No route issues or accepts read tokens yet.
+
 This server mounts only `POST /api/v1/catalogs`, `GET /api/v1/catalogs/{name}`
 and the health checks. Every other path returns 501, and no gRPC listener
 starts. The create body accepts only `name`. A caller who may not create

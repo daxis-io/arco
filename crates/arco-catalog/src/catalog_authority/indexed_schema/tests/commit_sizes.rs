@@ -8,7 +8,7 @@ use crate::catalog_authority::{
 };
 use arco_core::ReplayBinding;
 use arco_core::storage::StorageBackend as _;
-use arco_indexed_state::HEAD;
+use arco_indexed_state::{FIXTURE_ALLOCATION, HEAD};
 use serde::{Deserialize, de::IgnoredAny};
 
 const NOW: i64 = 1_700_000_000_000;
@@ -82,7 +82,7 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let authority = Authority::new(storage.clone());
+        let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         let scope = StateScope::from_authority_scope(storage.scope(), "catalog").unwrap();
         Self {
             backend,
@@ -642,7 +642,7 @@ async fn restart(
     output: &mut Vec<String>,
 ) {
     fixture.authority.pack_with_checkpoint().await.unwrap();
-    let server = Authority::new(fixture.storage.clone());
+    let server = Authority::new(fixture.storage.clone(), FIXTURE_ALLOCATION);
     for (number, label) in [(0, "cold"), (1, "second"), (2, "third")] {
         reset(fixture);
         let mut txn = server.begin_points().await.unwrap();

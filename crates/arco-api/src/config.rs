@@ -259,6 +259,13 @@ pub struct Config {
     #[serde(default)]
     pub indexed_catalog: Option<IndexedCatalogConfig>,
 
+    /// Base64 keys for read tokens of the indexed metastore, separated by commas.
+    ///
+    /// The first key signs. Up to three previous keys are still accepted, so that
+    /// keys can rotate. Without a key every read token is refused.
+    #[serde(default, skip_serializing)]
+    pub indexed_catalog_token_keys: Option<Redacted<String>>,
+
     /// Base64-encoded 32-byte key that seals control catalog list cursors.
     ///
     /// Required whenever the pilot root is configured. Private deployment
@@ -543,6 +550,7 @@ impl Default for Config {
             governed_catalog_read: None,
             catalog_control_v1_root: None,
             indexed_catalog: None,
+            indexed_catalog_token_keys: None,
             catalog_control_v1_cursor_key: None,
             catalog_control_v1_conflict_budget_ms: None,
             audit: AuditConfig::default(),
@@ -1058,6 +1066,8 @@ impl Config {
         config.indexed_catalog = std::env::var_os("ARCO_INDEXED_CATALOG")
             .map(|value| parse_indexed_catalog(&value))
             .transpose()?;
+        config.indexed_catalog_token_keys =
+            env_secret("ARCO_INDEXED_CATALOG_TOKEN_KEYS")?.map(Redacted::new);
 
         let control_tenant = env_string("ARCO_CATALOG_CONTROL_V1_TENANT_ID");
         let control_workspace = env_string("ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID");
@@ -1802,6 +1812,7 @@ mod tests {
         let bearer = "api-compactor-bearer-sentinel";
         let audit = STANDARD.encode("api-audit-key-sentinel");
         let cursor = STANDARD.encode("api-cursor-key-sentinel-32-bytes");
+        let read_token = STANDARD.encode("api-read-token-key-sentinel-32-by");
         let pem = "misconfigured-api-key-pem-sentinel";
         let compactor_url = "https://user:compactor-url-password-sentinel@compactor.example";
         let orchestration_url = "https://bearer:orchestration-url-token-sentinel@compactor.example";
@@ -1825,6 +1836,7 @@ mod tests {
             "workspace_id": "pilot-workspace"
         });
         input["catalog_control_v1_cursor_key"] = json!(cursor);
+        input["indexed_catalog_token_keys"] = json!(read_token);
         let config: Config = from_value(input).expect("config input");
         config
             .task_token
@@ -1860,6 +1872,7 @@ mod tests {
             bearer,
             &audit,
             &cursor,
+            &read_token,
             pem,
             "compactor-url-password-sentinel",
             "orchestration-url-token-sentinel",

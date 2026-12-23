@@ -3,7 +3,7 @@
 use arco_core::{AuthorityWritePrecondition, WriteResult};
 
 use super::*;
-use crate::format::{Allocation, MAX_CHECKPOINT_PACKS, MAX_PACKS};
+use crate::format::{MAX_CHECKPOINT_PACKS, MAX_PACKS};
 
 /// Identity of one commit attempt, for resolving a lost reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,19 +32,15 @@ pub(super) enum HeadWrite {
 }
 
 impl Authority {
-    /// Publishes the first HEAD of an allocation, with two empty trees.
+    /// Publishes the first HEAD of the expected allocation, with two empty trees.
     ///
-    /// `allocation` is the lowercase UUID that the allocation record gives this
-    /// root. Existing state is never adopted or overwritten. After a lost reply the
+    /// Existing state is never adopted or overwritten. After a lost reply the
     /// result is `Ambiguous`, and the owner of the allocation resolves it under its
     /// own fence.
-    pub async fn initialize_empty(&self, allocation: &str) -> Result<Token> {
+    pub async fn initialize_empty(&self) -> Result<Token> {
         let head = Head::genesis(
             self.scope(),
-            Allocation {
-                id: allocation.to_owned(),
-                incarnation: FIRST_INCARNATION,
-            },
+            self.context.allocation,
             &new_id(),
             RETENTION_MS,
             now_ms()?,

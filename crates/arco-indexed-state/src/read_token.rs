@@ -14,7 +14,7 @@ const MAX_KEYS: usize = 4;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadClaims {
-    allocation: String,
+    allocation: uuid::Uuid,
     incarnation: u64,
     revision: u64,
     commit_id: String,
@@ -48,7 +48,6 @@ impl ClockEvidence {
 }
 
 /// Server keys for read tokens. They are configuration and are never stored.
-#[derive(Clone)]
 pub struct TokenKeys {
     keys: Vec<Vec<u8>>,
 }
@@ -60,12 +59,14 @@ impl std::fmt::Debug for TokenKeys {
 }
 
 impl TokenKeys {
-    /// Signs with the first key and accepts all of them, so that keys can rotate.
+    /// Signs with `current`. Tokens of a `previous` key stay valid until they expire.
     ///
     /// # Errors
-    /// Refuses no keys, more than four, or a key shorter than 32 bytes.
-    pub fn new(keys: Vec<Vec<u8>>) -> Result<Self> {
-        if keys.is_empty() || keys.len() > MAX_KEYS || keys.iter().any(|key| key.len() < 32) {
+    /// Refuses more than four keys in total, or a key shorter than 32 bytes.
+    pub fn new(current: Vec<u8>, previous: Vec<Vec<u8>>) -> Result<Self> {
+        let mut keys = vec![current];
+        keys.extend(previous);
+        if keys.len() > MAX_KEYS || keys.iter().any(|key| key.len() < 32) {
             return Err(invalid("read token keys"));
         }
         Ok(Self { keys })
@@ -121,6 +122,12 @@ impl TokenKeys {
 }
 
 impl Authority {
+    fn token_keys(&self) -> Result<&TokenKeys> {
+        self.token_keys
+            .as_deref()
+            .ok_or_else(|| invalid("no read token key is configured"))
+    }
+
     /// Issues a token for the current revision or an older readable one.
     ///
     /// The clock is sampled before HEAD is pinned. Trimming relies on this: a
@@ -128,22 +135,17 @@ impl Authority {
     pub async fn issue_read_token(
         &self,
         _clock: &ClockEvidence,
-        keys: &TokenKeys,
         revision: Option<u64>,
     ) -> Result<(String, Work)> {
-        self.issue_at(now_ms()?, keys, revision).await
+        self.issue_at(now_ms()?, revision).await
     }
 
-    pub(super) async fn issue_at(
-        &self,
-        now: i64,
-        keys: &TokenKeys,
-        revision: Option<u64>,
-    ) -> Result<(String, Work)> {
+    pub(super) async fn issue_at(&self, now: i64, revision: Option<u64>) -> Result<(String, Work)> {
+        let keys = self.token_keys()?;
         let mut session = self.pin().await?;
         let head = &session.head.metadata;
         let retention = i64::try_from(head.history.retention_ms).unwrap_or(i64::MAX);
-        let allocation = head.allocation.clone();
+        let allocation = head.allocation;
         let current = head.current.clone();
         let revision = revision.unwrap_or(current.revision);
         let (root, from) = if revision == current.revision {
@@ -168,27 +170,22 @@ impl Authority {
 
     /// Checks a client token and finds its revision, wherever that is stored.
     /// The caller authorizes the read separately. Nothing is written.
-    pub async fn open_read_token(
-        &self,
-        keys: &TokenKeys,
-        token: &str,
-    ) -> Result<(Token, ReadClaims, Work)> {
-        self.open_with(keys, token, now_ms).await
+    pub async fn open_read_token(&self, token: &str) -> Result<(Token, ReadClaims, Work)> {
+        self.open_with(token, now_ms).await
     }
 
     /// The clock is sampled after HEAD is pinned.
     pub(super) async fn open_with(
         &self,
-        keys: &TokenKeys,
         token: &str,
         clock: impl FnOnce() -> Result<i64> + Send,
     ) -> Result<(Token, ReadClaims, Work)> {
-        let claims = keys.open(self.scope(), token)?;
-        let mut session = self.pin().await?;
-        let allocation = &session.head.metadata.allocation;
-        if (&allocation.id, allocation.incarnation) != (&claims.allocation, claims.incarnation) {
-            return Err(invalid("read token belongs to another allocation"));
+        let claims = self.token_keys()?.open(self.scope(), token)?;
+        // Pinning compares HEAD with the same expected allocation.
+        if Allocation::new(claims.allocation, claims.incarnation) != self.context.allocation {
+            return Err(Error::OtherAllocation);
         }
+        let mut session = self.pin().await?;
         if claims.expires_at_ms <= clock()? {
             return Err(Error::Expired);
         }
@@ -211,7 +208,7 @@ mod tests {
 
     fn claims() -> ReadClaims {
         ReadClaims {
-            allocation: "018f0000-0000-7000-8000-000000000001".into(),
+            allocation: FIXTURE_ALLOCATION.id,
             incarnation: 1,
             revision: 0,
             commit_id: "656336046d3e5f0b940fef0ec67ee4bf230e96ce46c18651cfa4989e01d90993".into(),
@@ -221,7 +218,7 @@ mod tests {
 
     #[test]
     fn the_tag_of_the_specification_example_is_reproduced() {
-        let keys = TokenKeys::new(vec![(0..32).collect()]).unwrap();
+        let keys = TokenKeys::new((0..32).collect(), Vec::new()).unwrap();
         let token = keys.seal(SCOPE, &claims()).unwrap();
         assert!(token.ends_with(".awQRzYswWe2Q4io6UyjRu3jnBVFwusnGZ6D1EV-0ivA"));
         assert_eq!(keys.open(SCOPE, &token).unwrap(), claims());
@@ -229,9 +226,9 @@ mod tests {
 
     #[test]
     fn keys_rotate_and_every_forgery_is_refused() {
-        let old = TokenKeys::new(vec![vec![1; 32]]).unwrap();
-        let both = TokenKeys::new(vec![vec![2; 32], vec![1; 32]]).unwrap();
-        let new = TokenKeys::new(vec![vec![2; 32]]).unwrap();
+        let old = TokenKeys::new(vec![1; 32], Vec::new()).unwrap();
+        let both = TokenKeys::new(vec![2; 32], vec![vec![1; 32]]).unwrap();
+        let new = TokenKeys::new(vec![2; 32], Vec::new()).unwrap();
         let token = old.seal(SCOPE, &claims()).unwrap();
         assert!(both.open(SCOPE, &token).is_ok());
         assert!(new.open(SCOPE, &token).is_err());
@@ -246,7 +243,10 @@ mod tests {
             old.open(SCOPE, &token.replacen('1', "2", 1)),
             Err(Error::Unsupported(_))
         ));
-        assert!(TokenKeys::new(vec![vec![1; 31]]).is_err());
-        assert!(TokenKeys::new(Vec::new()).is_err());
+        assert!(TokenKeys::new(vec![1; 31], Vec::new()).is_err());
+        assert!(TokenKeys::new(Vec::new(), Vec::new()).is_err());
+        assert!(TokenKeys::new(vec![2; 32], vec![vec![1; 31]]).is_err());
+        assert!(TokenKeys::new(vec![2; 32], vec![vec![1; 32]; 4]).is_err());
+        assert_eq!(format!("{both:?}"), "TokenKeys(2)");
     }
 }

@@ -765,7 +765,7 @@ mod indexed {
     use arco_catalog::state_store::indexed_capture::IndexedCaptureStore;
     use arco_catalog::storage_allocation::{ALLOCATION_RECORD, IDENTITY_CLAIM};
     use arco_core::{CatalogPaths, ControlPlaneScope, ScopedStorage};
-    use arco_indexed_state::{Authority, HEAD};
+    use arco_indexed_state::{Allocation, Authority, FIRST_INCARNATION, HEAD};
 
     struct Fixture {
         registry: Arc<ObservedBackend>,
@@ -782,6 +782,10 @@ mod indexed {
                 scope: ControlPlaneScope::new("acme", "request", "indexed").unwrap(),
                 operation: uuid::Uuid::new_v4(),
             }
+        }
+
+        fn allocation(&self) -> Allocation {
+            Allocation::new(self.operation, FIRST_INCARNATION)
         }
 
         fn owner(&self) -> CatalogStorageProvisioner {
@@ -814,7 +818,7 @@ mod indexed {
             &fixture.scope,
         )
         .unwrap();
-        let authority = Authority::new(storage.clone());
+        let authority = Authority::new(storage.clone(), fixture.allocation());
         let mut txn = authority.begin_points().await.unwrap();
         txn.put("schema", b"before".to_vec()).await.unwrap();
         let (before, _) = txn.publish().await.unwrap();
@@ -854,7 +858,11 @@ mod indexed {
             &fixture.scope,
         )
         .unwrap();
-        let store = IndexedCaptureStore::new(reopened.clone(), Authority::new(reopened)).unwrap();
+        let store = IndexedCaptureStore::new(
+            reopened.clone(),
+            Authority::new(reopened, fixture.allocation()),
+        )
+        .unwrap();
         assert_eq!(
             store
                 .get_many_protected(pin, &["schema", "new"])
@@ -952,7 +960,7 @@ mod indexed {
                 .is_err()
         );
 
-        let authority = Authority::new(raw.clone());
+        let authority = Authority::new(raw.clone(), fixture.allocation());
         let mut writer = authority.begin_points().await.unwrap();
         writer.put("key", b"new head".to_vec()).await.unwrap();
         writer.publish().await.unwrap();
@@ -1027,6 +1035,7 @@ mod indexed {
         let checked = fixture.owner().open().await.unwrap();
         let authority = Authority::new(
             ScopedStorage::new_metastore_scoped(checked.clone(), &fixture.scope).unwrap(),
+            fixture.allocation(),
         );
         let mut txn = authority.begin_points().await.unwrap();
         txn.put("key", b"value".to_vec()).await.unwrap();
@@ -1041,7 +1050,7 @@ mod indexed {
             Some(&1)
         );
         fixture.owner().provision().await.unwrap();
-        let cold = Authority::new(fixture.storage(false));
+        let cold = Authority::new(fixture.storage(false), fixture.allocation());
         assert_eq!(
             cold.get_at(&token, "key").await.unwrap().0,
             Some(b"value".to_vec())
@@ -1136,8 +1145,9 @@ mod indexed {
             .await
             .unwrap();
         raw.delete(HEAD).await.unwrap();
-        Authority::new(raw.clone())
-            .initialize_empty(&uuid::Uuid::new_v4().to_string())
+        let other = Allocation::new(uuid::Uuid::new_v4(), FIRST_INCARNATION);
+        Authority::new(raw.clone(), other)
+            .initialize_empty()
             .await
             .unwrap();
         let foreign = raw.get_raw(HEAD).await.unwrap();
@@ -1160,6 +1170,58 @@ mod indexed {
         fixture.owner().provision().await.unwrap();
         fixture.owner().open().await.unwrap();
         assert_eq!(raw.get_raw(HEAD).await.unwrap(), own);
+    }
+
+    #[tokio::test]
+    async fn a_ready_allocation_refuses_a_root_replaced_under_its_clients() {
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let raw = fixture.storage(false);
+        let checked = ScopedStorage::new_metastore_scoped(
+            fixture.owner().open().await.unwrap(),
+            &fixture.scope,
+        )
+        .unwrap();
+        let running = Authority::new(checked.clone(), fixture.allocation());
+        let mut txn = running.begin_points().await.unwrap();
+        txn.put("key", b"value".to_vec()).await.unwrap();
+        let (token, _) = txn.publish().await.unwrap();
+        let own = raw.get_raw(HEAD).await.unwrap();
+        for other in [
+            Allocation::new(uuid::Uuid::new_v4(), FIRST_INCARNATION),
+            Allocation::new(fixture.operation, FIRST_INCARNATION + 1),
+        ] {
+            let mut staged = running.begin_points().await.unwrap();
+            staged.put("key", b"later".to_vec()).await.unwrap();
+            raw.delete(HEAD).await.unwrap();
+            Authority::new(raw.clone(), other)
+                .initialize_empty()
+                .await
+                .unwrap();
+            let foreign = raw.get_raw(HEAD).await.unwrap();
+
+            assert!(fixture.owner().provision().await.is_err());
+            assert!(fixture.owner().open().await.is_err());
+            assert!(fixture.owner().open_indexed_catalog(None).await.is_err());
+            assert!(fixture.owner().open_indexed_schema_writer().await.is_err());
+            assert!(checked.get_raw(HEAD).await.is_err());
+            assert!(checked.head_raw("indexed/packs/any").await.is_err());
+            assert!(running.get_at(&token, "key").await.is_err());
+            assert!(staged.publish().await.is_err());
+            // Someone who knows the other identity gets no access to this root either.
+            let stranger = Authority::new(checked.clone(), other);
+            assert!(stranger.verify_current_root().await.is_err());
+            assert_eq!(raw.get_raw(HEAD).await.unwrap(), foreign);
+
+            raw.put_raw(HEAD, own.clone(), WritePrecondition::None)
+                .await
+                .unwrap();
+            fixture.owner().open().await.unwrap();
+            assert_eq!(
+                running.get_at(&token, "key").await.unwrap().0,
+                Some(b"value".to_vec())
+            );
+        }
     }
 
     #[tokio::test]
@@ -1253,7 +1315,7 @@ mod indexed {
             )
             .unwrap()
         };
-        let authority = Authority::new(checked_storage().await);
+        let authority = Authority::new(checked_storage().await, fixture.allocation());
         let genesis = authority.capture_current().await.unwrap().token().clone();
         let mut first = authority.begin_points().await.unwrap();
         first.put("key", b"before".to_vec()).await.unwrap();
@@ -1284,7 +1346,11 @@ mod indexed {
         drop(authority);
 
         let reopened = checked_storage().await;
-        let reader = IndexedCaptureStore::new(reopened.clone(), Authority::new(reopened)).unwrap();
+        let reader = IndexedCaptureStore::new(
+            reopened.clone(),
+            Authority::new(reopened, fixture.allocation()),
+        )
+        .unwrap();
         fixture.data.take_calls();
         let (values, work) = reader
             .get_many_in_token_window(&before, &["key"])

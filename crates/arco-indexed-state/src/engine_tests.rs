@@ -7,9 +7,16 @@ use arco_core::storage::{StorageBackend, WritePrecondition};
 
 use super::test_support::Backend;
 use super::*;
-use crate::format::{Allocation, MAX_PACKS, MAX_VALUE};
+use crate::format::{MAX_PACKS, MAX_VALUE};
 
-const UUID: &str = "018f0000-0000-7000-8000-0000000000aa";
+/// Another operation, and the same operation in a later incarnation.
+const OTHER_ALLOCATIONS: [Allocation; 2] = [
+    Allocation::new(
+        uuid::Uuid::from_u128(0x018f0000_0000_7000_8000_0000000000aa),
+        1,
+    ),
+    Allocation::new(FIXTURE_ALLOCATION.id, 2),
+];
 const HEAD_NEEDLE: &str = "/indexed/head";
 const PACK_NEEDLE: &str = "/indexed/packs/";
 const CHECKPOINT_NEEDLE: &str = "/indexed/checkpoints/";
@@ -20,9 +27,15 @@ const CREATE_LIMITS: [(u64, u64, u64); 2] = [(10, 325_000, 20_000), (15, 280_000
 async fn open() -> (Arc<Backend>, ScopedStorage, Authority) {
     let backend = Arc::new(Backend::default());
     let storage = backend.storage("workspace");
-    let authority = Authority::new(storage.clone());
-    authority.initialize_empty(UUID).await.unwrap();
+    let authority =
+        Authority::new(storage.clone(), FIXTURE_ALLOCATION).with_token_keys(keys(7, &[]));
+    authority.initialize_empty().await.unwrap();
     (backend, storage, authority)
+}
+
+fn keys(current: u8, previous: &[u8]) -> Option<TokenKeys> {
+    let previous = previous.iter().map(|key| vec![*key; 32]).collect();
+    Some(TokenKeys::new(vec![current; 32], previous).unwrap())
 }
 
 async fn put(authority: &Authority, key: &str, value: &str) -> Token {
@@ -62,14 +75,14 @@ async fn largest_command(txn: &mut PointTxn, tag: &str) {
 async fn first_head_has_two_empty_trees_and_is_never_overwritten() {
     let (backend, _, authority) = open().await;
     assert!(matches!(
-        authority.initialize_empty(UUID).await,
+        authority.initialize_empty().await,
         Err(Error::Conflict)
     ));
     let session = authority.pin().await.unwrap();
     let head = &session.head.metadata;
     assert_eq!((head.current.revision, head.write.sequence), (0, 1));
     assert_eq!(head.current.catalog, head.current.records);
-    assert_eq!(head.allocation.id, UUID);
+    assert_eq!(head.allocation, FIXTURE_ALLOCATION);
     assert_eq!(backend.counts.snapshot()[4], 2);
 }
 
@@ -530,7 +543,6 @@ async fn a_restore_brings_back_the_catalog_and_keeps_the_records() {
 #[tokio::test]
 async fn a_token_and_a_lost_receipt_survive_a_later_head_version() {
     let (backend, storage, authority) = open().await;
-    let keys = TokenKeys::new(vec![vec![7; 32]]).unwrap();
     put(&authority, "kv/catalog/main", "main").await;
     backend.lose(HEAD_NEEDLE, true);
     let created = authority
@@ -539,7 +551,7 @@ async fn a_token_and_a_lost_receipt_survive_a_later_head_version() {
         .unwrap();
     assert!(created.duplicate, "found through its receipt");
     let (client, _) = authority
-        .issue_read_token(&ClockEvidence::assumed(), &keys, None)
+        .issue_read_token(&ClockEvidence::assumed(), None)
         .await
         .unwrap();
     // The later version moves every page out of HEAD and rewrites the object.
@@ -549,7 +561,7 @@ async fn a_token_and_a_lost_receipt_survive_a_later_head_version() {
     let original = session.head.encode().unwrap().to_vec();
     replace_head(&storage, later).await;
     assert!(matches!(
-        authority.open_read_token(&keys, &client).await,
+        authority.open_read_token(&client).await,
         Err(Error::Unsupported(_))
     ));
     // Going back, or converting, finds both by revision and never by HEAD version.
@@ -558,7 +570,7 @@ async fn a_token_and_a_lost_receipt_survive_a_later_head_version() {
     put(&authority, "kv/other", "x").await;
     authority.checkpoint().await.unwrap();
     let fresh = authority.cold();
-    let (token, claims, _) = fresh.open_read_token(&keys, &client).await.unwrap();
+    let (token, claims, _) = fresh.open_read_token(&client).await.unwrap();
     assert_eq!(token, created.token);
     assert_eq!(claims.revision(), created.token.revision());
     let replay = fresh
@@ -575,36 +587,169 @@ async fn a_token_and_a_lost_receipt_survive_a_later_head_version() {
 #[tokio::test]
 async fn tokens_are_bound_to_scope_allocation_and_commit() {
     let (backend, _, authority) = open().await;
-    let keys = TokenKeys::new(vec![vec![7; 32]]).unwrap();
     let first = put(&authority, "kv/a", "1").await;
     let (current, _) = authority
-        .issue_read_token(&ClockEvidence::assumed(), &keys, None)
+        .issue_read_token(&ClockEvidence::assumed(), None)
         .await
         .unwrap();
     put(&authority, "kv/a", "2").await;
     let revision = Some(first.revision());
     let (older, _) = authority
-        .issue_read_token(&ClockEvidence::assumed(), &keys, revision)
+        .issue_read_token(&ClockEvidence::assumed(), revision)
         .await
         .unwrap();
     for client in [&current, &older] {
-        let (token, claims, _) = authority.open_read_token(&keys, client).await.unwrap();
+        let (token, claims, _) = authority.open_read_token(client).await.unwrap();
         assert_eq!(token, first);
         assert!(claims.expires_at_ms() > now_ms().unwrap());
     }
     assert!(
         authority
-            .issue_read_token(&ClockEvidence::assumed(), &keys, Some(99))
+            .issue_read_token(&ClockEvidence::assumed(), Some(99))
             .await
             .is_err()
     );
-    let other = Authority::new(backend.storage("other"));
-    other.initialize_empty(UUID).await.unwrap();
-    assert!(other.open_read_token(&keys, &current).await.is_err());
+    let other =
+        Authority::new(backend.storage("other"), FIXTURE_ALLOCATION).with_token_keys(keys(7, &[]));
+    other.initialize_empty().await.unwrap();
+    assert!(other.open_read_token(&current).await.is_err());
     assert!(other.get_at(&first, "kv/a").await.is_err());
     let mut forged = first.clone();
     forged.root.commit_id = "0".repeat(64);
     assert!(authority.get_at(&forged, "kv/a").await.is_err());
+}
+
+#[tokio::test]
+async fn tokens_need_a_configured_key_and_survive_its_rotation() {
+    let (backend, _, authority) = open().await;
+    let clock = ClockEvidence::assumed();
+    let (old, _) = authority.issue_read_token(&clock, None).await.unwrap();
+
+    let rotated = authority.clone().with_token_keys(keys(8, &[7]));
+    assert!(rotated.open_read_token(&old).await.is_ok());
+    assert!(rotated.cold().open_read_token(&old).await.is_ok());
+    let (new, _) = rotated.issue_read_token(&clock, None).await.unwrap();
+    assert!(rotated.open_read_token(&new).await.is_ok());
+
+    backend.counts.reset();
+    let refused = |error: Option<Error>| {
+        assert!(matches!(error, Some(Error::Invalid(_))), "{error:?}");
+    };
+    refused(authority.open_read_token(&new).await.err());
+    let retired = authority.clone().with_token_keys(keys(8, &[]));
+    refused(retired.open_read_token(&old).await.err());
+    let unset = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
+    for server in [authority.with_token_keys(None), unset] {
+        refused(server.open_read_token(&old).await.err());
+        refused(server.issue_read_token(&clock, None).await.err());
+    }
+    assert_eq!(backend.counts.snapshot(), [0; 7], "refused before storage");
+}
+
+/// Deletes the root and creates one of `other` in the same place.
+async fn replace_root(storage: &ScopedStorage, other: Allocation) -> Authority {
+    storage.delete(HEAD).await.unwrap();
+    let foreign = Authority::new(storage.clone(), other).with_token_keys(keys(7, &[]));
+    foreign.initialize_empty().await.unwrap();
+    foreign
+}
+
+#[tokio::test]
+async fn a_root_of_another_allocation_stops_every_warm_and_cold_entry_point() {
+    for other in OTHER_ALLOCATIONS {
+        let (backend, storage, authority) = open().await;
+        let token = put(&authority, "kv/a", "1").await;
+        authority.pack().await.unwrap();
+        let clock = ClockEvidence::assumed();
+        let (client, _) = authority.issue_read_token(&clock, None).await.unwrap();
+        let frozen = authority.capture_current().await.unwrap();
+        let mut staged = authority.begin_points().await.unwrap();
+        staged.put("kv/a", b"staged".to_vec()).await.unwrap();
+        assert!(authority.get_at(&token, "kv/a").await.is_ok(), "warm");
+
+        let foreign = replace_root(&storage, other).await;
+        put(&foreign, "kv/a", "foreign").await;
+        let (foreign_client, _) = foreign.issue_read_token(&clock, None).await.unwrap();
+        let foreign_frozen = foreign.capture_current().await.unwrap();
+        let stored = storage.get_raw(HEAD).await.unwrap();
+        let refused = |error: Option<Error>| {
+            assert!(matches!(error, Some(Error::OtherAllocation)), "{error:?}");
+        };
+        for server in [authority.clone(), authority.cold()] {
+            backend.counts.reset();
+            refused(server.get_at(&token, "kv/a").await.err());
+            refused(server.scan_at(&token, "kv/", "kv0", 1).await.err());
+            refused(server.begin_points().await.err());
+            refused(server.begin_restore(&token).await.err());
+            refused(server.pack().await.err());
+            refused(server.checkpoint().await.err());
+            refused(server.consolidate().await.err());
+            refused(server.capture_current().await.err());
+            refused(server.capture_at(&token).await.err());
+            refused(server.selected_pack_paths().await.err());
+            refused(server.verify_current_root().await.err());
+            refused(server.issue_read_token(&clock, None).await.err());
+            refused(server.open_read_token(&client).await.err());
+            let [bound, range, get, head, puts, ..] = backend.counts.snapshot();
+            assert_eq!([bound, range, get, head, puts], [13, 0, 0, 0, 0]);
+            // These need no storage request at all.
+            refused(server.open_read_token(&foreign_client).await.err());
+            refused(server.decode_capture(foreign_frozen.encoded()).err());
+            refused(foreign.decode_capture(frozen.encoded()).err());
+            assert_eq!(backend.counts.snapshot()[0], 13);
+            let plan = server.plan_retention().await;
+            assert_eq!(plan.refusal, Some(Refusal::HeadUnreadable));
+        }
+        assert!(matches!(staged.publish().await, Err(Error::Conflict)));
+        assert_eq!(storage.get_raw(HEAD).await.unwrap(), stored);
+    }
+}
+
+#[tokio::test]
+async fn a_prepared_successor_cannot_publish_over_another_allocation() {
+    for other in OTHER_ALLOCATIONS {
+        let (_, storage, authority) = open().await;
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put("kv/a", vec![1]).await.unwrap();
+        let (_, _, successor) = txn.publish_successor().await.unwrap();
+        replace_root(&storage, other).await;
+        let stored = storage.get_raw(HEAD).await.unwrap();
+        let mut txn = authority.begin_successor(successor.unwrap()).unwrap();
+        txn.put("kv/a", vec![2]).await.unwrap();
+        assert!(matches!(txn.publish().await, Err(Error::Conflict)));
+        assert_eq!(storage.get_raw(HEAD).await.unwrap(), stored);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_not_settled_by_the_head_of_another_allocation() {
+    for other in OTHER_ALLOCATIONS {
+        let (backend, storage, authority) = open().await;
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put("kv/a", vec![1]).await.unwrap();
+        let attempt = txn.attempt();
+        let (reached, release) = backend.arm(HEAD_NEEDLE, true);
+        let (result, ()) = tokio::join!(txn.publish(), async {
+            reached.await.unwrap();
+            replace_root(&storage, other).await;
+            release.send(()).unwrap();
+        });
+        assert!(matches!(result, Err(Error::Ambiguous)));
+        // The foreign revision is lower, which would otherwise prove a failure.
+        for server in [authority.clone(), authority.cold()] {
+            let settled = server.resolve(&attempt).await;
+            assert!(matches!(settled, Err(Error::OtherAllocation)));
+        }
+
+        let (backend, storage, authority) = open().await;
+        let (reached, release) = backend.arm(HEAD_NEEDLE, true);
+        let (result, ()) = tokio::join!(authority.pack(), async {
+            reached.await.unwrap();
+            replace_root(&storage, other).await;
+            release.send(()).unwrap();
+        });
+        assert!(matches!(result, Err(Error::Ambiguous)));
+    }
 }
 
 #[tokio::test]
@@ -813,7 +958,7 @@ async fn a_successor_saves_the_head_read_and_belongs_to_one_authority() {
         (0, 0, 1)
     );
     assert_eq!(backend.counts.snapshot()[0], 0);
-    let other = Authority::new(storage);
+    let other = Authority::new(storage, FIXTURE_ALLOCATION);
     assert!(other.begin_successor(successor.unwrap()).is_err());
 }
 
@@ -889,7 +1034,7 @@ async fn frozen_revisions_inventory_exactly_the_objects_they_need() {
         .map(|at| (format!("kv/{at:05}"), vec![1; 100]))
         .collect();
     let token = authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage.clone());
+    let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     put(&authority, "kv/00001", "changed").await;
     authority.pack().await.unwrap();
     let captured = authority.capture_at(&token).await.unwrap();
@@ -910,7 +1055,7 @@ async fn frozen_revisions_inventory_exactly_the_objects_they_need() {
 
 async fn authority_with_rows(storage: &ScopedStorage, rows: BTreeMap<String, Vec<u8>>) -> Token {
     storage.delete(HEAD).await.unwrap();
-    Authority::new(storage.clone())
+    Authority::new(storage.clone(), FIXTURE_ALLOCATION)
         .initialize_rows_fixture(rows)
         .await
         .unwrap()
@@ -920,7 +1065,7 @@ async fn authority_with_rows(storage: &ScopedStorage, rows: BTreeMap<String, Vec
 async fn a_large_fixture_is_an_ordinary_history_to_every_reader_and_writer() {
     let backend = Arc::new(Backend::default());
     let storage = backend.storage("workspace");
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     let token = authority.initialize_fixture("main", 100_000).await.unwrap();
     assert_eq!(token.root.catalog.count, 200_001);
     assert_eq!(authority.plan_retention().await.refusal, None);
@@ -956,7 +1101,7 @@ fn token_before(token: &Token) -> Token {
 #[tokio::test]
 async fn warm_create_work_is_reported_through_packs_and_checkpoints() {
     let backend = Arc::new(Backend::default());
-    let authority = Authority::new(backend.storage("workspace"));
+    let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
     authority.initialize_fixture("main", 1_000).await.unwrap();
     authority
         .create_schema("main", "warm", "warm")
@@ -1003,15 +1148,14 @@ async fn warm_create_work_is_reported_through_packs_and_checkpoints() {
 #[tokio::test]
 async fn an_unknown_allocation_or_scope_is_refused_before_any_write() {
     let backend = Arc::new(Backend::default());
-    let authority = Authority::new(backend.storage("workspace"));
-    assert!(authority.initialize_empty("not-a-uuid").await.is_err());
+    let unborn = Allocation::new(FIXTURE_ALLOCATION.id, 0);
+    let unborn = Authority::new(backend.storage("workspace"), unborn);
+    assert!(unborn.initialize_empty().await.is_err());
+    let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
     assert_eq!(backend.counts.snapshot()[4], 0);
     let foreign = Head::genesis(
         "tenant=other/workspace=workspace",
-        Allocation {
-            id: UUID.into(),
-            incarnation: 1,
-        },
+        FIXTURE_ALLOCATION,
         &new_id(),
         RETENTION_MS,
         1,
@@ -1080,7 +1224,7 @@ async fn one_command_reads_no_range_twice_even_when_the_cache_overflows() {
     let key = |at: usize| format!("kv/{at:05}{}", "k".repeat(632));
     let rows = (0..900).map(|at| (key(at), vec![7; MAX_VALUE])).collect();
     let token = authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     let mut txn = authority.begin_points().await.unwrap();
     take_ranges(&backend);
     for at in 0..8 {
@@ -1184,13 +1328,10 @@ async fn a_lookup_of_a_root_reads_only_the_index_of_its_pack() {
     put(&authority, "kv/a", "2").await;
     authority.pack().await.unwrap();
     let pack = authority.pin().await.unwrap().head.metadata.packs[0].clone();
-    let keys = TokenKeys::new(vec![vec![7; 32]]).unwrap();
     let time = old.committed_at_ms() + 1;
     take_ranges(&backend);
     let cold = authority.cold();
-    cold.issue_at(time, &keys, Some(old.revision()))
-        .await
-        .unwrap();
+    cold.issue_at(time, Some(old.revision())).await.unwrap();
     let ranges = std::mem::take(&mut *backend.ranges.lock().unwrap());
     assert_eq!(ranges.len(), 1);
     assert_eq!((ranges[0].1.start, ranges[0].1.end), (0, pack.index_bytes));
@@ -1400,7 +1541,7 @@ async fn a_maintenance_successor_loses_to_an_independent_write() {
     let (_, successor) = authority.pack_with_checkpoint_successor().await.unwrap();
     let mut txn = authority.begin_successor(successor.unwrap()).unwrap();
     txn.put("kv/a", vec![2]).await.unwrap();
-    let token = put(&Authority::new(storage), "kv/a", "3").await;
+    let token = put(&Authority::new(storage, FIXTURE_ALLOCATION), "kv/a", "3").await;
     assert!(matches!(txn.publish().await, Err(Error::Conflict)));
     assert_eq!(read(&authority, &token, "kv/a").await.unwrap(), b"3");
     // Without a version in the reply there is nothing to continue from.
@@ -1431,7 +1572,7 @@ async fn a_cancelled_writer_leaves_one_object_that_becomes_unselected() {
 #[tokio::test]
 async fn a_report_never_names_the_object_of_a_running_attempt() {
     let (backend, storage, authority) = open().await;
-    let empty = Authority::new(backend.storage("missing"));
+    let empty = Authority::new(backend.storage("missing"), FIXTURE_ALLOCATION);
     let plan = empty.plan_retention().await;
     assert_eq!(plan.refusal, Some(Refusal::HeadUnreadable));
     put(&authority, "kv/a", "1").await;
@@ -1494,7 +1635,7 @@ async fn a_failed_or_cancelled_inventory_step_makes_no_progress() {
         .map(|at| (format!("kv/{at:05}"), vec![1; 100]))
         .collect();
     authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     let captured = authority.capture_current().await.unwrap();
     let run = async |mut inventory: DependencyInventory| {
         let mut steps = 0;
@@ -1540,11 +1681,11 @@ async fn packs_in_checkpoint(authority: &Authority, count: usize) {
 async fn an_unclear_first_head_is_never_reported_as_a_storage_error() {
     for lands in [true, false] {
         let backend = Arc::new(Backend::default());
-        let authority = Authority::new(backend.storage("workspace"));
+        let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
         backend.lose(HEAD_NEEDLE, lands);
-        let first = authority.initialize_empty(UUID).await;
+        let first = authority.initialize_empty().await;
         assert!(matches!(first, Err(Error::Ambiguous)));
-        let again = authority.initialize_empty(UUID).await;
+        let again = authority.initialize_empty().await;
         assert_eq!(matches!(again, Err(Error::Conflict)), lands);
         assert_eq!(again.is_ok(), !lands);
     }
@@ -1562,7 +1703,10 @@ async fn a_maintenance_outcome_that_cannot_be_proved_is_ambiguous() {
         let (reached, release) = backend.arm(HEAD_NEEDLE, true);
         let (result, ()) = tokio::join!(authority.consolidate(), async {
             reached.await.unwrap();
-            Authority::new(storage.clone()).checkpoint().await.unwrap();
+            Authority::new(storage.clone(), FIXTURE_ALLOCATION)
+                .checkpoint()
+                .await
+                .unwrap();
             if !readable {
                 let objects = storage.list("indexed/checkpoints").await.unwrap();
                 storage.delete(objects[0].as_str()).await.unwrap();
@@ -1585,7 +1729,7 @@ async fn a_lost_checkpoint_is_found_below_a_new_root() {
         let (reached, release) = backend.arm(HEAD_NEEDLE, true);
         let (result, ()) = tokio::join!(authority.checkpoint(), async {
             reached.await.unwrap();
-            let other = Authority::new(storage.clone());
+            let other = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
             put(&other, "kv/a", "later").await;
             other.pack().await.unwrap();
             other.checkpoint().await.unwrap();
@@ -1611,7 +1755,12 @@ async fn combined_maintenance_is_proved_after_an_independent_commit() {
     let (reached, release) = backend.arm(HEAD_NEEDLE, true);
     let (result, token) = tokio::join!(authority.pack_with_checkpoint_successor(), async {
         reached.await.unwrap();
-        let token = put(&Authority::new(storage.clone()), "kv/b", "other").await;
+        let token = put(
+            &Authority::new(storage.clone(), FIXTURE_ALLOCATION),
+            "kv/b",
+            "other",
+        )
+        .await;
         release.send(()).unwrap();
         token
     });
@@ -1628,7 +1777,12 @@ async fn a_checkpoint_loses_to_an_independent_write() {
     let (reached, release) = backend.arm(CHECKPOINT_NEEDLE, false);
     let (lost, ()) = tokio::join!(authority.checkpoint(), async {
         reached.await.unwrap();
-        put(&Authority::new(storage.clone()), "kv/a", "winner").await;
+        put(
+            &Authority::new(storage.clone(), FIXTURE_ALLOCATION),
+            "kv/a",
+            "winner",
+        )
+        .await;
         release.send(()).unwrap();
     });
     assert!(matches!(lost, Err(Error::Conflict)));
@@ -1642,7 +1796,7 @@ async fn a_checkpoint_loses_to_an_independent_write() {
 async fn maintenance_continuations_are_bound_and_absent_after_a_no_op() {
     let (backend, storage, authority) = open().await;
     let (_, successor) = authority.pack_with_checkpoint_successor().await.unwrap();
-    let other = Authority::new(storage);
+    let other = Authority::new(storage, FIXTURE_ALLOCATION);
     assert!(other.begin_successor(successor.unwrap()).is_err());
     backend.counts.reset();
     let (work, successor) = authority.pack_with_checkpoint_successor().await.unwrap();
@@ -1724,7 +1878,7 @@ async fn consolidation_passes_over_a_pair_with_too_many_pages() {
         .map(|at| (format!("kv/{at:05}"), vec![1]))
         .collect();
     let token = authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     for value in ["1", "2"] {
         put(&authority, "zz", value).await;
         authority.pack().await.unwrap();
@@ -1798,7 +1952,10 @@ async fn each_command_of_a_revision_has_its_own_read_budget() {
         .map(|at| (format!("kv/{at:05}"), vec![1; 100]))
         .collect();
     authority_with_rows(&storage, rows).await;
-    let mut txn = Authority::new(storage).begin_points().await.unwrap();
+    let mut txn = Authority::new(storage, FIXTURE_ALLOCATION)
+        .begin_points()
+        .await
+        .unwrap();
     let left = |txn: &PointTxn| (txn.session.budget.reads, txn.session.budget.bytes);
     let full = (POINT_BUDGET.reads, POINT_BUDGET.bytes);
     txn.put("kv/00001", vec![2]).await.unwrap();
@@ -1836,7 +1993,6 @@ async fn a_reader_admitted_before_maintenance_still_reads_its_revision() {
 #[tokio::test]
 async fn a_read_token_ends_exactly_at_its_expiry() {
     let (_, _, authority) = open().await;
-    let keys = TokenKeys::new(vec![vec![7; 32]]).unwrap();
     let first = put(&authority, "kv/a", "1").await;
     let mut txn = authority.begin_points().await.unwrap();
     txn.put("kv/a", vec![2]).await.unwrap();
@@ -1844,12 +2000,12 @@ async fn a_read_token_ends_exactly_at_its_expiry() {
     txn.publish_tracked_at(time).await.0.unwrap();
     let end = time + i64::try_from(RETENTION_MS).unwrap();
     let older = Some(first.revision());
-    let (client, _) = authority.issue_at(end - 1, &keys, older).await.unwrap();
+    let (client, _) = authority.issue_at(end - 1, older).await.unwrap();
     assert!(matches!(
-        authority.issue_at(end, &keys, older).await,
+        authority.issue_at(end, older).await,
         Err(Error::Expired)
     ));
-    let open = async |now| authority.open_with(&keys, &client, move || Ok(now)).await;
+    let open = async |now| authority.open_with(&client, move || Ok(now)).await;
     let (token, claims, _) = open(end - 1).await.unwrap();
     assert_eq!((token, claims.expires_at_ms()), (first, end));
     assert!(matches!(open(end).await, Err(Error::Expired)));
@@ -1861,7 +2017,7 @@ async fn duplicates_and_the_longest_keys_of_a_batch_cost_nothing_extra() {
     let key = |at: usize| format!("kv/{at:05}{}", "k".repeat(632));
     let rows = (0..600).map(|at| (key(at), vec![at as u8; 64])).collect();
     let token = authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     put(&authority, "kv/other", "later").await;
     authority.pack().await.unwrap();
     authority.checkpoint().await.unwrap();
@@ -1943,7 +2099,7 @@ async fn create_work_is_bounded_by_catalog_size_and_after_a_restart() {
     for schemas in [100, 1_000, 10_000, 100_000] {
         let backend = Arc::new(Backend::default());
         // A server that shares nothing with an earlier one except the bucket.
-        let restart = || Authority::new(backend.storage("workspace"));
+        let restart = || Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
         restart().initialize_fixture("main", schemas).await.unwrap();
         let cold = restart();
         let mut rows = Vec::new();
@@ -2003,7 +2159,7 @@ async fn one_operation_reads_a_limited_number_of_bytes_as_whole_packs() {
     let key = |pack: usize, at: usize| format!("kv/{:05}", pack * 80 + at);
     let rows = (0..PACKS * 80).map(|at| (key(0, at), vec![1])).collect();
     authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     let mut token = None;
     for pack in 0..PACKS {
         let mut txn = authority.begin_points().await.unwrap();

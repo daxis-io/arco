@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::Tier1Writer;
+#[cfg(feature = "experimental-indexed-capture")]
+pub use arco_indexed_state::TokenKeys;
 
 /// Scope-relative allocation record in the independent registry backend.
 pub const ALLOCATION_RECORD: &str = "admin/catalog-storage-allocation.json";
@@ -343,6 +345,21 @@ impl CatalogStorageProvisioner {
         Ok(owner)
     }
 
+    /// Identity that every indexed HEAD of this allocation must name. The record has
+    /// no incarnation, because storage replacement is not supported yet.
+    #[cfg(feature = "experimental-indexed-capture")]
+    const fn indexed_allocation(&self) -> arco_indexed_state::Allocation {
+        arco_indexed_state::Allocation::new(
+            self.allocation.operation_id(),
+            arco_indexed_state::FIRST_INCARNATION,
+        )
+    }
+
+    #[cfg(feature = "experimental-indexed-capture")]
+    fn indexed_authority(&self) -> arco_indexed_state::Authority {
+        arco_indexed_state::Authority::new(self.catalog.clone(), self.indexed_allocation())
+    }
+
     async fn verify_indexed_layout(&self) -> Result<()> {
         let control_head =
             crate::state_store::control_mvp::ControlMvpPaths::new("catalog").current_pointer();
@@ -365,15 +382,13 @@ impl CatalogStorageProvisioner {
     #[cfg(feature = "experimental-indexed-capture")]
     async fn read_verified_indexed_head(&self, max_bytes: usize) -> Result<IndexedHeadSnapshot> {
         // Verify against the physical object using a fresh authority with no cached pages.
-        let authority = arco_indexed_state::Authority::new(self.catalog.clone());
-        let verified = authority
+        let verified = self
+            .indexed_authority()
             .verified_head_with_root_location(max_bytes)
             .await
             .map_err(|e| Error::storage(e.to_string()))?;
         Ok(IndexedHeadSnapshot {
             snapshot: (verified.bytes, verified.meta),
-            first_allocation: (verified.allocation.1 == arco_indexed_state::FIRST_INCARNATION)
-                .then_some(verified.allocation.0),
             inline_root: verified.root_inline,
         })
     }
@@ -521,23 +536,18 @@ impl CatalogStorageProvisioner {
                 .await?
                 .is_none()
             {
-                arco_indexed_state::Authority::new(self.catalog.clone())
-                    .initialize_empty(&self.allocation.operation_id().to_string())
+                self.indexed_authority()
+                    .initialize_empty()
                     .await
                     .map_err(|e| {
                         failure("initialize_indexed_catalog", Error::storage(e.to_string()))
                     })?;
             }
-            let head = self.verify_indexed_head(usize::MAX).await?;
             // A HEAD that was already here belongs to this claim only if it names
             // this allocation. Another one in the same scope is left untouched.
-            let own = self.allocation.operation_id().to_string();
-            if head.first_allocation != Some(own) {
-                return Err(failure(
-                    "validate_pending_indexed_head",
-                    Error::storage("the indexed HEAD belongs to another allocation"),
-                ));
-            }
+            self.verify_indexed_head(usize::MAX)
+                .await
+                .map_err(|error| failure("validate_pending_indexed_head", error))?;
         } else {
             Tier1Writer::new(self.catalog.clone())
                 .initialize()
@@ -736,23 +746,27 @@ impl CatalogStorageProvisioner {
     pub async fn open_indexed_schema_writer(
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedSchemaWriter> {
+        let allocation = self.indexed_allocation();
         let (storage, reads) = self.open_indexed_root().await?;
-        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads))
+        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads), allocation)
     }
 
     /// Opens the experimental catalog commands on a ready indexed allocation.
     ///
     /// The embedder supplies trusted caller identity and a fresh metastore
-    /// authorizer for every attempt.
+    /// authorizer for every attempt. Without `token_keys` every read token is
+    /// refused.
     ///
     /// # Errors
     /// Rejects legacy, pending, mixed or unavailable allocations.
     #[cfg(feature = "experimental-indexed-capture")]
     pub async fn open_indexed_catalog(
         self,
+        token_keys: Option<TokenKeys>,
     ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
+        let allocation = self.indexed_allocation();
         let (storage, reads) = self.open_indexed_root().await?;
-        crate::catalog_authority::IndexedCatalog::new(storage, reads)
+        crate::catalog_authority::IndexedCatalog::new(storage, reads, allocation, token_keys)
     }
 
     #[cfg(feature = "experimental-indexed-capture")]
@@ -781,8 +795,6 @@ impl CatalogStorageProvisioner {
 
 struct IndexedHeadSnapshot {
     snapshot: (Bytes, ObjectMeta),
-    /// Allocation ID that this HEAD names, if it is in its first incarnation.
-    first_allocation: Option<String>,
     inline_root: bool,
 }
 

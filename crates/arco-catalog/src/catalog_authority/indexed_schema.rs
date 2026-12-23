@@ -6,7 +6,7 @@ use arco_core::audit::{
     DecisionAuditFields, DecisionAuditKind, DecisionAuditRecord, DecisionAuditScope,
 };
 use arco_core::{AuthorityScope, ControlPlaneScope, ScopedAuthorityStore};
-use arco_indexed_state::{Authority, Error, PointTxn, Token, Work};
+use arco_indexed_state::{Allocation, Authority, Error, PointTxn, Token, Work};
 use serde::Serialize;
 use serde_json::value::RawValue;
 
@@ -100,10 +100,11 @@ impl IndexedSchemaWriter {
     pub(crate) fn new(
         storage: ScopedStorage,
         immutable_reads: Option<ScopedAuthorityStore>,
+        allocation: Allocation,
     ) -> Result<Self> {
         let scope = StateScope::from_authority_scope(storage.scope(), "catalog")?;
         Ok(Self {
-            authority: Authority::new(storage.clone()),
+            authority: Authority::new(storage.clone(), allocation),
             immutable_reads,
             storage,
             scope,

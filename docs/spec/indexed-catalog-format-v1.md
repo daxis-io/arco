@@ -92,6 +92,11 @@ All names are relative to the authenticated scope. `<id>` is an object ID.
 | Read token | none, prefix `arcoread1.` | prefix |
 | List cursor (reserved, item 2.2) | none, prefix `arcolist1.` | prefix |
 
+The `<digest>` of a capture record is the plain SHA-256 of its capture ID, and that
+of a protection record is the plain SHA-256 of its own bytes. Both are 64 lowercase
+hexadecimal characters without a file suffix. They do not use the digest input of
+section 2, because the engine never reads these records.
+
 Object names carry no format version. This matters for HEAD: a later version must
 replace the same object. If it used another name, an old server would keep
 reading and writing the old one.
@@ -171,6 +176,12 @@ sequence gives different bytes. This also holds for packing, checkpoints and
 restores. It matters on S3, where the write condition is derived from the
 content. That a provider never matches an old condition again is still to be
 qualified for each provider. The random attempt ID keeps a recreated HEAD different too.
+
+**Expected allocation.** Whoever opens a root states the operation ID and incarnation
+that it expects. Each HEAD that is read, and each HEAD inside a capture, is compared
+with both, also when the server is warm and when an unclear write is resolved. A
+mismatch is refused and proves nothing about an earlier write. The allocation record
+has no incarnation in version 1, so its owner expects 1.
 
 **Carry-forward.** Every HEAD writer copies the fields it does not mean to change.
 A writer must refuse a HEAD whose fields it cannot carry forward.
@@ -550,7 +561,8 @@ tag     = HMAC-SHA-256(key, digest input of section 2 with domain "read-token",
 
 Base64url has no padding. Keys have at least 32 random bytes and belong to the
 server configuration, not to storage. A server signs with one key and accepts up to
-4, so that an old key can stay valid until its tokens expire.
+4, so that an old key can stay valid until its tokens expire. There is no default
+key. A server without a key issues no token and refuses every token.
 
 A token names no HEAD version, state digest, page or object. It is checked in this
 order: prefix, tag, allocation and incarnation, expiry, then the root of its

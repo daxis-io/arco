@@ -293,17 +293,12 @@ async fn mounted_r2_read_requires_exact_bearer_scope_principal_and_table() {
             StatusCode::FORBIDDEN,
         ),
     ] {
+        let token = table_read_rs256_jwt(tenant, workspace, principal);
         let response = router
             .clone()
             .oneshot(
                 Request::post("/api/2.1/unity-catalog/temporary-table-credentials")
-                    .header(
-                        header::AUTHORIZATION,
-                        format!(
-                            "Bearer {}",
-                            table_read_rs256_jwt(tenant, workspace, principal)
-                        ),
-                    )
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .header("X-Tenant-Id", tenant)
                     .header("X-Workspace-Id", workspace)
@@ -332,14 +327,18 @@ async fn mounted_r2_read_requires_exact_bearer_scope_principal_and_table() {
         } else {
             assert!(body.get("aws_temp_credentials").is_none());
             assert!(body.get("expiration_time").is_none());
+            if tenant != TENANT || workspace != WORKSPACE {
+                assert_eq!(
+                    body["error"]["message"],
+                    "credential_scope_denied:s3_table_read_binding_mismatch"
+                );
+            }
         }
     }
 }
 
 #[tokio::test]
 async fn mounted_r2_startup_refuses_disabled_production_or_partial_configuration() {
-    use arco_core::lifecycle::{Lifecycle, LifecycleConfig};
-
     let url = format!("{STORAGE_ROOT}/tenant={TENANT}/workspace={WORKSPACE}/orders/");
     let config = r2_config("019b2345-789a-7000-8000-0123456789ab", &url);
     assert!(!config.unity_catalog.r2_table_read_enabled);
@@ -399,21 +398,58 @@ async fn mounted_r2_startup_refuses_disabled_production_or_partial_configuration
             assert!(!diagnostics.contains(R2_SECRET));
             assert!(!diagnostics.contains(R2_KEY_ID));
         }
-        let server = ServerBuilder::new()
-            .config(config)
-            .storage_backend(Arc::new(MemoryBackend::new()))
-            .build();
-        let Err(error) = server
-            .bind(Lifecycle::new(LifecycleConfig::default()))
-            .await
-        else {
-            panic!("invalid R2 startup must fail before binding");
-        };
-        let error = error.to_string();
-        assert!(error.contains(reason), "{error}");
-        assert!(!error.contains(R2_SECRET));
-        assert!(!error.contains(R2_KEY_ID));
+        assert_r2_startup_refusal(config, reason).await;
     }
+}
+
+#[tokio::test]
+async fn mounted_r2_startup_requires_authenticated_uc_and_r2_binding() {
+    let url = format!("{STORAGE_ROOT}/tenant={TENANT}/workspace={WORKSPACE}/orders/");
+    let mut config = r2_config("019b2345-789a-7000-8000-0123456789ab", &url);
+    config.unity_catalog.r2_table_read_enabled = true;
+    config.unity_catalog.r2_table_read_parent_access_key_id = Some(R2_KEY_ID.into());
+    config.unity_catalog.r2_table_read_parent_secret_access_key = Some(R2_SECRET.into());
+
+    for (debug, uc_enabled) in [(true, true), (false, false)] {
+        let mut config = config.clone();
+        config.debug = debug;
+        config.unity_catalog.enabled = uc_enabled;
+        assert_r2_startup_refusal(
+            config,
+            "UC R2 table READ requires the authenticated UC facade",
+        )
+        .await;
+    }
+
+    let reason = "UC R2 table READ settings require an R2 binding";
+    let mut aws = config.clone();
+    aws.unity_catalog.s3_table_read.as_mut().unwrap().provider = S3TableReadProvider::Aws {
+        role_arn: ROLE.into(),
+        region: "us-east-2".into(),
+    };
+    assert_r2_startup_refusal(aws, reason).await;
+
+    config.unity_catalog.s3_table_read = None;
+    assert_r2_startup_refusal(config, reason).await;
+}
+
+async fn assert_r2_startup_refusal(config: Config, reason: &str) {
+    use arco_core::lifecycle::{Lifecycle, LifecycleConfig};
+
+    let server = ServerBuilder::new()
+        .config(config)
+        .storage_backend(Arc::new(MemoryBackend::new()))
+        .build();
+    let Err(error) = server
+        .bind(Lifecycle::new(LifecycleConfig::default()))
+        .await
+    else {
+        unreachable!("invalid R2 startup must fail before binding");
+    };
+    let error = error.to_string();
+    assert!(!error.contains(R2_SECRET));
+    assert!(!error.contains(R2_KEY_ID));
+    assert!(error.contains(reason), "{error}");
 }
 
 #[test]

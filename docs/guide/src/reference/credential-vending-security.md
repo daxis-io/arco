@@ -198,10 +198,12 @@ for the operator approval, provenance, and live evidence requirements.
 Set `unity_catalog.r2_table_read_enabled` or `ARCO_UC_R2_TABLE_READ_ENABLED=true`
 and use dev posture with `debug=false` and the authenticated UC facade. Set
 `ARCO_ENVIRONMENT=dev` and `ARCO_API_PUBLIC=false` for dev posture when configuring
-the server through the environment. R2 issuance defaults off. Startup refuses an R2 binding without explicit
-enablement, either deployed posture (`private` or `public`), and incomplete
-R2 settings. Cloudflare documents object-key scoping and the `ListObjectsV2`
-action. Its temporary credentials documentation leaves open whether
+the server through the environment. R2 issuance defaults off. Startup
+refuses R2 settings without an R2 binding, incomplete credentials, an R2
+binding without explicit enablement, either deployed posture (`private` or
+`public`), debug mode, and a disabled UC facade. Cloudflare documents
+object-key scoping and the `ListObjectsV2` action. Its temporary
+credentials documentation leaves open whether
 `ListObjectsV2` requests for the bucket root, an ancestor, or a sibling
 prefix are rejected. Keep issuance in dev posture pending live qualification
 of those cases. Only use dedicated non-production data under this gate.
@@ -232,11 +234,21 @@ AWS role and region.
 The storage credential's published `cloud` must be exactly `r2`. The
 registered table must be an external Delta table at the bound `s3://` directory
 and covered by the bound external location. Account and jurisdiction come
-from the operator binding. Omit the jurisdiction for the standard endpoint,
-or use `eu` or `fedramp`. Overlap checks also recognize path-style R2
-endpoint aliases. Apply the same directory exclusivity requirements as for
-AWS through the last issued credential's expiry.
-[Cloudflare jurisdiction endpoints](https://developers.cloudflare.com/r2/reference/data-location/#using-jurisdictions-with-the-s3-api)
+from the operator binding. Use `eu`, `fedramp`, or `us`, or omit the
+jurisdiction for the standard endpoint. With an R2 binding configured,
+an otherwise authorized READ on another table governed by a credential with
+`cloud=r2` returns 403 `credential_scope_denied:s3_table_read_binding_mismatch`
+in that API process. This replaces the credential-free decision response
+for those reads.
+[Cloudflare jurisdiction endpoints](https://developers.cloudflare.com/r2/reference/data-location/#available-jurisdictions)
+
+Overlap checks recognize legacy `r2://` locations and path-style R2 S3
+endpoints. Recognizable ambiguous spellings, including percent-encoded
+paths and virtual-hosted forms, fail closed. The checks cannot resolve
+`r2.dev` or custom domains to a bucket and therefore miss overlaps through
+those URLs. The operator must ensure directory exclusivity across those
+aliases through the last issued credential's expiry.
+[Cloudflare public bucket endpoints](https://developers.cloudflare.com/r2/buckets/public-buckets/)
 
 Supply a dedicated parent R2 token's S3 access key ID and secret access key
 through `ARCO_UC_R2_TABLE_READ_PARENT_ACCESS_KEY_ID` and
@@ -250,18 +262,22 @@ key ID is the parent access key ID by design.
 The signed scope permits exactly `GetObject`, `HeadObject`, and
 `ListObjectsV2`. The JWT always includes a non-empty, slash-terminated table
 prefix, so an object under `tables/ab/` fails the starts-with check for
-`tables/a/`. A unique JWT ID keeps mints in the same second distinct. The
-reported epoch-millisecond expiration is the JWT expiry. The same 900-second
-minimum and 3600-second maximum governance window apply. Arco requires
-durable acknowledgement of the mint attempt before signing, acknowledges
-its outcome before disclosure, and rechecks grants, governance and catalog
+`tables/a/`. Arco adds a unique `jti` claim to distinguish mints within
+the same second. Cloudflare's signing example omits this claim, so live R2
+acceptance of `jti` still requires qualification. The reported
+epoch-millisecond expiration is the JWT expiry. The same 900-second minimum
+and 3600-second maximum governance window apply. A signer clock ahead of
+Cloudflare's can extend real validity beyond the intended lifetime. Keep
+the signing host clock synchronized to UTC. Arco requires durable
+acknowledgement of the mint attempt before signing, acknowledges its
+outcome before disclosure, and rechecks grants, governance and catalog
 registration.
 [Cloudflare local signing example](https://developers.cloudflare.com/r2/examples/authenticate-r2-temp-credentials/#generate-locally-client-side-signing)
 
 The UC response supplies the S3 credential triplet in
 `aws_temp_credentials`, the normalized storage path in `url`, and
 `expiration_time`. The consumer supplies its HTTPS S3 endpoint from trusted
-configuration using `<account>[.eu|.fedramp].r2.cloudflarestorage.com`, region
+configuration using `<account>[.eu|.fedramp|.us].r2.cloudflarestorage.com`, region
 `auto`, and path-style addressing. The UC schema has no endpoint field.
 
 Revoking a table grant or removing the binding stops subsequent issuance.

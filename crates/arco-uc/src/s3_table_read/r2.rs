@@ -1,4 +1,4 @@
-//! Cloudflare R2 temporary credentials using the documented local signing format.
+//! Cloudflare R2 temporary credentials using local JWT signing.
 
 use arco_core::Redacted;
 use base64::{Engine, engine::general_purpose};
@@ -20,6 +20,8 @@ pub enum R2Jurisdiction {
     Eu,
     /// The `FedRAMP` jurisdiction.
     Fedramp,
+    /// United States.
+    Us,
 }
 
 /// Operator-selected R2 account, bucket and jurisdiction.
@@ -41,6 +43,7 @@ impl R2TableReadTarget {
             None => "",
             Some(R2Jurisdiction::Eu) => ".eu",
             Some(R2Jurisdiction::Fedramp) => ".fedramp",
+            Some(R2Jurisdiction::Us) => ".us",
         };
         format!(
             "{}{jurisdiction}.r2.cloudflarestorage.com",
@@ -229,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_local_signing_vector_matches_documented_format() {
+    fn r2_local_signing_vector_includes_arco_jwt_id() {
         let signer = signer();
         let session = signer
             .sign("tables/a/", 900, 1_800_000_000, "vector-id")
@@ -262,6 +265,17 @@ mod tests {
         ] {
             assert!(!diagnostics.contains(secret));
         }
+    }
+
+    #[test]
+    fn r2_us_jurisdiction_uses_us_audience() {
+        let mut signer = signer();
+        signer.target.jurisdiction = serde_json::from_str(r#""us""#).unwrap();
+        assert_eq!(signer.target.jurisdiction, Some(R2Jurisdiction::Us));
+        assert_eq!(
+            signer.target.audience(),
+            format!("{ACCOUNT}.us.r2.cloudflarestorage.com")
+        );
     }
 
     #[tokio::test]

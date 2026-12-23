@@ -1378,26 +1378,102 @@ async fn r2_wrong_bucket_https_identity_and_cloud_crossover_do_not_issue() {
 }
 
 #[tokio::test]
+async fn r2_uri_overlap_blocks_only_the_r2_provider() {
+    let alias = "r2://example-bucket/warehouse/orders/day=1";
+    let fixture = Fixture::r2(DIRECTORY, "r2").await;
+    let issuer = Issuer::r2(&fixture.binding, false);
+    register_parquet(&fixture, "overlap", alias, None).await;
+    let (status, _, body) = request(
+        fixture.router(Some((fixture.binding.clone(), issuer.clone()))),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        900,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body["error"]["message"],
+        "credential_scope_denied:s3_table_read_binding_mismatch"
+    );
+    assert_no_session(&body);
+    assert!(issuer.calls.lock().unwrap().is_empty());
+
+    let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
+    let issuer = Issuer::new(Reply::Valid, false);
+    register_parquet(&fixture, "unrelated", alias, None).await;
+    let (status, _, body) = request(
+        fixture.router(Some((fixture.binding.clone(), issuer.clone()))),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        900,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("aws_temp_credentials").is_some());
+    assert_eq!(issuer.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn r2_overlapping_https_aliases_block_issuance() {
     let fixture = Fixture::r2(DIRECTORY, "r2").await;
     let issuer = Issuer::r2(&fixture.binding, false);
-    for jurisdiction in ["", ".eu", ".fedramp"] {
-        register_parquet(
-            &fixture,
-            "overlap",
-            &format!("https://{R2_ACCOUNT}{jurisdiction}.r2.cloudflarestorage.com/example-bucket/warehouse/orders/day=1"),
-            None,
-        )
-        .await;
-        let (status, _, body) = request(
+    let read = || {
+        request(
             fixture.router(Some((fixture.binding.clone(), issuer.clone()))),
             fixture.binding.table_id,
             "workspace",
             "READ",
             900,
         )
+    };
+    let hosts = [
+        format!("{R2_ACCOUNT}.r2.cloudflarestorage.com"),
+        format!("{R2_ACCOUNT}.eu.r2.cloudflarestorage.com"),
+        format!("{R2_ACCOUNT}.fedramp.r2.cloudflarestorage.com"),
+        format!("{R2_ACCOUNT}.us.r2.cloudflarestorage.com"),
+        format!(
+            "{}.EU.R2.CLOUDFLARESTORAGE.COM",
+            R2_ACCOUNT.to_ascii_uppercase()
+        ),
+        format!("{R2_ACCOUNT}.eu.r2.cloudflarestorage.com:443"),
+        format!("{R2_ACCOUNT}.eu.r2.cloudflarestorage.com."),
+    ];
+
+    for (index, host) in hosts.iter().enumerate() {
+        register_parquet(
+            &fixture,
+            &format!("sibling{index}"),
+            &format!("https://{host}/example-bucket/warehouse/orders-archive/"),
+            None,
+        )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _, body) = read().await;
+    assert_eq!(status, StatusCode::OK);
+    r2_jwt(&body);
+    assert_eq!(issuer.calls.lock().unwrap().len(), 1);
+
+    let overlaps = hosts
+        .iter()
+        .map(|host| format!("https://{host}/example-bucket/warehouse/orders/day=1"));
+    let ambiguous = [
+        format!(
+            "https://{R2_ACCOUNT}.eu.r2.cloudflarestorage.com/example-bucket/warehouse/%6frders/day=1"
+        ),
+        format!(
+            "https://example-bucket.{R2_ACCOUNT}.eu.r2.cloudflarestorage.com/warehouse/orders/day=1"
+        ),
+    ];
+    for alias in overlaps.chain(ambiguous) {
+        register_parquet(&fixture, "overlap", &alias, None).await;
+        let (status, _, body) = read().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{alias}");
+        assert_eq!(
+            body["error"]["message"],
+            "credential_scope_denied:s3_table_read_binding_mismatch"
+        );
         assert_no_session(&body);
         fixture
             .writer
@@ -1411,7 +1487,7 @@ async fn r2_overlapping_https_aliases_block_issuance() {
             .unwrap();
         fixture.publish().await;
     }
-    assert!(issuer.calls.lock().unwrap().is_empty());
+    assert_eq!(issuer.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

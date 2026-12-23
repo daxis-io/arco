@@ -374,11 +374,11 @@ fn overlaps_s3(path: &str, scope: &GovernedPath, binding: &S3TableReadBinding) -
     let http = ["http", "https"]
         .iter()
         .any(|candidate| name.eq_ignore_ascii_case(candidate));
-    if !http
-        && !["s3", "s3a", "s3n"]
-            .iter()
-            .any(|candidate| name.eq_ignore_ascii_case(candidate))
-    {
+    let s3 = ["s3", "s3a", "s3n"]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate));
+    let r2 = binding.provider.is_r2() && name.eq_ignore_ascii_case("r2");
+    if !(http || s3 || r2) {
         return false;
     }
     let Some(rest) = rest.strip_prefix("//").filter(|_| scheme == name) else {
@@ -454,6 +454,7 @@ fn r2_http_namespace<'a>(host: &str, key: &'a str) -> Result<Option<(&'a str, &'
     let account = endpoint
         .strip_suffix(".eu")
         .or_else(|| endpoint.strip_suffix(".fedramp"))
+        .or_else(|| endpoint.strip_suffix(".us"))
         .unwrap_or(endpoint);
     if !valid_account_id(account) || key.is_empty() || ambiguous_s3_key(key) {
         return Err(());

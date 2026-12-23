@@ -3,6 +3,7 @@
 use super::pointer_takeover::{current, lock};
 use super::*;
 use crate::orchestration::fold_capabilities::WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1 as CAPABILITY;
+use crate::orchestration_manifest_pointer_path;
 
 fn backend() -> Arc<FaultBackend> {
     Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())).with_bound_pointer_reads())
@@ -441,4 +442,249 @@ async fn pending_wake_becomes_deliverable_only_after_readiness_and_activation() 
     let (_, fold) = selected(&host).await;
     assert_eq!(attempts(&fold, "run"), [1]);
     assert!(attempts(&fold, "later").is_empty());
+}
+
+/// The selected state a contested delivery leaves behind, read through the claim-aware
+/// reader. It compares logical pointer values, never raw pointer bytes, because each pointer
+/// claim rewrites the claim envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContestedState {
+    logical: Vec<u8>,
+    manifest_id: String,
+    revision: String,
+    proof: Option<String>,
+    pending: bool,
+    acknowledgement: Option<WakeAcknowledgement>,
+    outbox: BTreeMap<String, (String, u32)>,
+}
+
+async fn selected_wake(host: &WorkerPull) -> ContestedState {
+    let (pointer, _) = current(&host.storage).await;
+    let (manifest, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(
+        pointer.selected().unwrap().manifest_id,
+        manifest.manifest_id
+    );
+    let state = manifest.worker_pull.unwrap();
+    let wake = state.accepted_runs["run"].wake.clone().unwrap();
+    ContestedState {
+        logical: pointer.logical_bytes.to_vec(),
+        manifest_id: manifest.manifest_id,
+        revision: manifest.revision_ulid,
+        proof: state.wake_selections.get("run").cloned(),
+        pending: wake.pending,
+        acknowledgement: wake.acknowledgement,
+        outbox: fold
+            .dispatch_outbox
+            .iter()
+            .map(|(id, row)| (id.clone(), (row.run_id.clone(), row.attempt)))
+            .collect(),
+    }
+}
+
+/// Accepts one keyed runnable plan on a delivery-ready host and returns its selected wake.
+async fn accepted_wake(backend: &Arc<FaultBackend>) -> (WorkerPull, AcceptedWake, ContestedState) {
+    let host = ready(backend);
+    let revision = host.accept_plan(&plan("run", 1)).await.unwrap();
+    host.activate_wake_delivery().await.unwrap();
+    let [wake] = <[_; 1]>::try_from(host.pending_wakes().await.unwrap()).unwrap();
+    assert_eq!(
+        wake,
+        AcceptedWake {
+            tenant: "tenant".into(),
+            workspace: "pull".into(),
+            run_id: "run".into(),
+            plan_id: "plan-run".into(),
+            delivery_id: "wake:run:1".into(),
+            generation: 1,
+            acceptance_revision: revision,
+        }
+    );
+    let accepted = selected_wake(&host).await;
+    assert!(accepted.pending && accepted.acknowledgement.is_none());
+    assert!(accepted.outbox.is_empty() && accepted.proof.is_some());
+    (host, wake, accepted)
+}
+
+fn refused(result: &PullResult<WakeDelivery>, expected: &str) {
+    assert!(
+        matches!(result, Err(PullError::Authority(Error::Core(arco_core::Error::PreconditionFailed { message }))) if message == expected),
+        "{result:?}"
+    );
+}
+
+fn acknowledgement_of(
+    wake: &AcceptedWake,
+    delivered: &WakeDelivery,
+) -> Option<WakeAcknowledgement> {
+    Some(WakeAcknowledgement {
+        generation: wake.generation,
+        acceptance_revision: wake.acceptance_revision.clone(),
+        dispatched: delivered.dispatched.clone(),
+        acknowledged_at: delivered.acknowledged_at,
+    })
+}
+
+/// A fresh host sees exactly the expected selection, no pending wake, and replays the
+/// recorded delivery by identity, through the library and the control route, without a
+/// new publication.
+async fn assert_settled(
+    backend: &Arc<FaultBackend>,
+    wake: &AcceptedWake,
+    expected: &ContestedState,
+    delivered: &WakeDelivery,
+) {
+    let fresh = ready(backend);
+    assert_eq!(&selected_wake(&fresh).await, expected);
+    let dispatch = <[_; 1]>::try_from(delivered.dispatched.clone()).unwrap();
+    assert_eq!(
+        expected.outbox.iter().collect::<Vec<_>>(),
+        [(&dispatch[0], &("run".to_owned(), 1))]
+    );
+    assert_eq!(attempts(&selected(&fresh).await.1, "run"), [1]);
+    assert!(fresh.pending_wakes().await.unwrap().is_empty());
+    assert_eq!(&fresh.deliver_wake(wake).await.unwrap(), delivered);
+    let control = config().control_token.expose_str().to_owned();
+    let (status, replay) = post(&fresh.router(), "/wakes/deliver", &control, wake).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, serde_json::to_value(delivered).unwrap());
+    assert_eq!(&selected_wake(&fresh).await, expected);
+}
+
+/// Pause point: delivery A's final conditional pointer PUT, after its dispatch and
+/// acknowledgement candidate exists and before the CAS applies. Delivery B, a separate host
+/// with the same configuration and key, takes a newer pointer claim and delivers the same wake.
+/// A's resumed CAS must fail closed and leave B's selection in place.
+#[tokio::test]
+async fn stale_wake_delivery_fails_closed_under_pointer_takeover() {
+    let backend = backend();
+    let (first, wake, accepted) = accepted_wake(&backend).await;
+    let second = ready(&backend);
+
+    backend.arm(Fault::ArmPausePublication);
+    let (late, (paused_version, won_version, writes, delivered, won)) = tokio::join!(
+        first.deliver_wake(&wake),
+        Box::pin(async {
+            tokio::time::timeout(OPERATION_TIMEOUT, backend.arrived.notified())
+                .await
+                .unwrap();
+            // A's actual final PUT, with the candidate and CAS token it already chose.
+            let (path, candidate, condition) = backend.delayed_put.lock().unwrap().take().unwrap();
+            assert!(path.ends_with(orchestration_manifest_pointer_path()));
+            let (paused, paused_version) = current(&first.storage).await;
+            assert_eq!(paused.logical_bytes.to_vec(), accepted.logical);
+            assert!(
+                matches!(&condition, WritePrecondition::MatchesVersion(version) if *version == paused_version)
+            );
+            let proposed = crate::orchestration::compactor::pointer::decode(candidate).unwrap();
+            assert_eq!(proposed.claim(), paused.claim());
+            assert_ne!(proposed.logical_bytes, paused.logical_bytes);
+            // The unselected candidate already holds A's dispatch and acknowledgement.
+            let candidate = second
+                .compactor
+                .manifest_for_pointer(&proposed.logical)
+                .await
+                .unwrap();
+            let fold = second
+                .compactor
+                .load_manifest_projection(&candidate)
+                .await
+                .unwrap();
+            assert_eq!(attempts(&fold, "run"), [1]);
+            let identity = &candidate.worker_pull.as_ref().unwrap().accepted_runs["run"];
+            let candidate_ack = identity.wake.as_ref().unwrap().acknowledgement.clone();
+            assert_eq!(candidate_ack.map(|ack| ack.generation), Some(1));
+
+            // B takes the fence over the paused writer under a newer pointer claim.
+            lock(&second.storage).force_break().await.unwrap();
+            let delivered = second.deliver_wake(&wake).await.unwrap();
+            let (taken, won_version) = current(&second.storage).await;
+            assert!(taken.claim().unwrap().0 > paused.claim().unwrap().0);
+            let won = selected_wake(&second).await;
+            assert_ne!(won.logical, accepted.logical);
+            assert_ne!(won.logical, proposed.logical_bytes.to_vec());
+            assert_ne!(won.revision, candidate.revision_ulid);
+            assert!(!won.pending);
+            assert_eq!(won.acknowledgement, acknowledgement_of(&wake, &delivered));
+            assert_eq!(won.proof, accepted.proof);
+            backend.take_lock_acquisitions();
+            let writes = backend.pointer_writes.lock().unwrap().len();
+            backend.resume.notify_one();
+            (paused_version, won_version, writes, delivered, won)
+        })
+    );
+
+    // A returns the re-evaluation precondition. It does not reacquire, retry or publish.
+    refused(&late, PULL_RECHECK);
+    assert_eq!(backend.take_lock_acquisitions(), 0);
+    assert_eq!(backend.pointer_writes.lock().unwrap().len(), writes + 1);
+    let last = backend.pointer_writes.lock().unwrap().last().cloned();
+    assert!(matches!(
+        last,
+        Some((WritePrecondition::MatchesVersion(expected), WriteResult::PreconditionFailed { current_version }))
+            if expected == paused_version && current_version == won_version
+    ));
+    assert_eq!(current(&second.storage).await.1, won_version);
+    assert_eq!(selected_wake(&second).await, won);
+
+    drop((first, second));
+    Box::pin(assert_settled(&backend, &wake, &won, &delivered)).await;
+}
+
+/// Pause point: delivery A's selection CAS has applied, but A has not replied. Delivery B,
+/// under a newer pointer claim, recovers A's recorded outcome without a second dispatch or
+/// acknowledgement, and A's late reply is refused.
+#[tokio::test]
+async fn lost_wake_delivery_reply_is_recovered_under_a_newer_claim() {
+    let backend = backend();
+    let (first, wake, accepted) = accepted_wake(&backend).await;
+    let second = ready(&backend);
+
+    backend.arm(Fault::ArmPausePublicationAck);
+    let (late, (selected_by_a, recovered)) = tokio::join!(
+        first.deliver_wake(&wake),
+        Box::pin(async {
+            tokio::time::timeout(OPERATION_TIMEOUT, backend.arrived.notified())
+                .await
+                .unwrap();
+            let (paused, _) = current(&first.storage).await;
+            // A's dispatch and acknowledgement are already selected.
+            let selected_by_a = selected_wake(&second).await;
+            assert_ne!(selected_by_a.logical, accepted.logical);
+            assert!(!selected_by_a.pending);
+            assert_eq!(selected_by_a.proof, accepted.proof);
+            let ack = selected_by_a.acknowledgement.clone().unwrap();
+            assert_eq!(
+                (
+                    ack.generation,
+                    &ack.acceptance_revision,
+                    ack.dispatched.len()
+                ),
+                (1, &wake.acceptance_revision, 1)
+            );
+
+            lock(&second.storage).force_break().await.unwrap();
+            let recovered = second.deliver_wake(&wake).await.unwrap();
+            let (taken, _) = current(&second.storage).await;
+            assert!(taken.claim().unwrap().0 > paused.claim().unwrap().0);
+            assert_eq!(selected_wake(&second).await, selected_by_a);
+            assert_eq!(second.deliver_wake(&wake).await.unwrap(), recovered);
+            backend.resume.notify_one();
+            (selected_by_a, recovered)
+        })
+    );
+
+    refused(
+        &late,
+        "orchestration pointer no longer matches the pinned claim",
+    );
+    assert_eq!(recovered.wake, wake);
+    assert_eq!(
+        selected_by_a.acknowledgement,
+        acknowledgement_of(&wake, &recovered)
+    );
+    assert_eq!(selected_wake(&second).await, selected_by_a);
+
+    drop((first, second));
+    Box::pin(assert_settled(&backend, &wake, &selected_by_a, &recovered)).await;
 }

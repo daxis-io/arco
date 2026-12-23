@@ -10,7 +10,6 @@ use uuid::Uuid;
 
 mod r2;
 
-pub(crate) use r2::valid_account_id;
 pub use r2::{R2Jurisdiction, R2TableReadIssuer, R2TableReadTarget};
 
 pub(crate) const MIN_DURATION_SECONDS: u64 = 900;
@@ -42,7 +41,7 @@ pub struct S3TableReadBinding {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum S3TableReadProvider {
-    /// AWS STS AssumeRole.
+    /// AWS STS `AssumeRole`.
     Aws {
         /// Approved IAM role ARN in the AWS commercial partition.
         role_arn: String,
@@ -176,6 +175,10 @@ fn valid_role_arn(arn: &str) -> bool {
         })
 }
 
+pub(crate) fn valid_account_id(account: &str) -> bool {
+    account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 pub(crate) fn valid_region(region: &str) -> bool {
     let mut parts = region.split('-');
     matches!(
@@ -269,7 +272,7 @@ impl S3TableReadVending {
 
 /// Exact provider-specific parameters for a single session.
 pub enum S3TableReadIssueRequest<'a> {
-    /// AWS STS AssumeRole.
+    /// AWS STS `AssumeRole`.
     Aws {
         /// Validated IAM reader role ARN.
         role_arn: &'a str,

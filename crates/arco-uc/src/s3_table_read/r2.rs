@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     MIN_DURATION_SECONDS, S3TableReadIssueError, S3TableReadIssueRequest, S3TableReadIssuer,
-    S3TableReadSession, valid_s3_directory,
+    S3TableReadSession, valid_account_id, valid_s3_directory,
 };
 
 /// Cloudflare R2 jurisdiction. Unset uses the standard endpoint.
@@ -18,7 +18,7 @@ use super::{
 pub enum R2Jurisdiction {
     /// European Union.
     Eu,
-    /// FedRAMP.
+    /// The `FedRAMP` jurisdiction.
     Fedramp,
 }
 
@@ -59,10 +59,6 @@ impl R2TableReadTarget {
         (valid_account_id(&self.account_id) && bucket == self.bucket && self.valid_prefix(prefix))
             .then_some(prefix)
     }
-}
-
-pub(crate) fn valid_account_id(account: &str) -> bool {
-    account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Local issuer bound to one operator-configured R2 target and parent token.
@@ -132,7 +128,7 @@ impl R2TableReadIssuer {
             actions: ["GetObject", "HeadObject", "ListObjectsV2"],
             paths: Paths {
                 prefix_paths: [prefix],
-                object_paths: [],
+                object_paths: &[],
             },
             sub: &self.target.account_id.to_ascii_lowercase(),
             iss: access_key_id,
@@ -180,7 +176,7 @@ struct Claims<'a> {
 #[serde(rename_all = "camelCase")]
 struct Paths<'a> {
     prefix_paths: [&'a str; 1],
-    object_paths: [&'a str; 0],
+    object_paths: &'a [&'a str],
 }
 
 #[async_trait::async_trait]

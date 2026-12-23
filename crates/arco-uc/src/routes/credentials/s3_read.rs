@@ -51,14 +51,14 @@ pub(super) async fn vend(
     requested_ttl: std::time::Duration,
 ) -> UnityCatalogResult<Response> {
     let binding = &vending.binding;
-    let table_id = table.target.object_id.clone();
-    let table_id = table_id.as_str();
+    let target = table.target;
+    let table_id = target.object_id.as_str();
     let authorization = authorize_path_access(
         state,
         ctx,
         &binding.url,
         CredentialOperation::Read,
-        Some(table.target.clone()),
+        Some(target.clone()),
         Some(table.observed),
         requested_ttl,
     )
@@ -79,7 +79,6 @@ pub(super) async fn vend(
     .await?;
 
     // The audit write may span a grant, governance or catalog change.
-    let target = table.target;
     let window = async {
         recheck_binding(state, ctx, &target, binding, &authorization, requested_ttl).await?;
         check_window(state, ctx, table_id, &authorization, ttl)
@@ -93,14 +92,13 @@ pub(super) async fn vend(
         }
     };
     let policy;
-    let duration_seconds = window.duration_seconds;
     let issue_request = match &binding.provider {
         S3TableReadProvider::Aws { role_arn, .. } => {
             policy = session_policy(&binding.url).ok_or_else(|| deny(state, ctx, table_id))?;
             S3TableReadIssueRequest::Aws {
                 role_arn,
                 policy: &policy,
-                duration_seconds,
+                duration_seconds: window.duration_seconds,
             }
         }
         S3TableReadProvider::R2(target) => S3TableReadIssueRequest::R2 {
@@ -108,7 +106,7 @@ pub(super) async fn vend(
             prefix: target
                 .prefix(&binding.url)
                 .ok_or_else(|| deny(state, ctx, table_id))?,
-            duration_seconds,
+            duration_seconds: window.duration_seconds,
         },
     };
     // A timeout or opaque AWS error may follow a mint with a lost response.

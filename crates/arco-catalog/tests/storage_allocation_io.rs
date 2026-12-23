@@ -1442,7 +1442,8 @@ mod indexed {
         }
     }
 
-    fn assert_unknown(error: Option<arco_indexed_state::Error>) {
+    fn assert_unknown<T>(result: &std::result::Result<T, arco_indexed_state::Error>) {
+        let error = result.as_ref().err();
         assert!(
             matches!(error, Some(arco_indexed_state::Error::Ambiguous)),
             "{error:?}"
@@ -1470,11 +1471,11 @@ mod indexed {
             let writer = Authority::new(storage, other);
             fixture.data.take_calls();
 
-            assert_unknown(writer.initialize_empty().await.err());
+            assert_unknown(&writer.initialize_empty().await);
             let mut txn = writer.begin_points().await.unwrap();
             txn.put("key", b"value".to_vec()).await.unwrap();
-            assert_unknown(txn.publish().await.err());
-            assert_unknown(writer.pack().await.err());
+            assert_unknown(&txn.publish().await);
+            assert_unknown(&writer.pack().await);
 
             let calls = fixture.data.take_calls();
             assert!(calls.keys().all(|(verb, _)| verb != "put"), "{calls:?}");
@@ -1497,12 +1498,12 @@ mod indexed {
             let storage = ScopedStorage::new_metastore_scoped(backend, &fixture.scope).unwrap();
             let writer = Authority::new(storage, fixture.allocation());
 
-            assert_unknown(writer.initialize_empty().await.err());
+            assert_unknown(&writer.initialize_empty().await);
             assert!(raw.head_raw(HEAD).await.unwrap().is_some());
             let mut txn = writer.begin_points().await.unwrap();
             txn.put("key", b"value".to_vec()).await.unwrap();
             let attempt = txn.attempt();
-            assert_unknown(txn.publish().await.err());
+            assert_unknown(&txn.publish().await);
             let (found, _) = writer.resolve(&attempt).await.unwrap();
             assert!(matches!(
                 found,

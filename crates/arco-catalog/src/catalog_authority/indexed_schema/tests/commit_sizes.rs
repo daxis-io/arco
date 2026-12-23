@@ -1,7 +1,7 @@
 #![allow(clippy::print_stdout)]
 
 use super::*;
-use crate::catalog_authority::indexed_records::{CatalogBody, Decision, Permissions};
+use crate::catalog_authority::indexed_records::CatalogBody;
 use crate::catalog_authority::{CatalogRecordV1, SchemaRecordV1, resolve_catalog};
 use arco_core::storage::StorageBackend as _;
 use arco_indexed_state::{FIXTURE_ALLOCATION, HEAD};
@@ -234,23 +234,6 @@ fn key_at(ms: i64) -> Uuid {
         *place = byte;
     }
     uuid::Builder::from_unix_timestamp_millis(ms.unsigned_abs(), &random).into_uuid()
-}
-
-fn allow(securable: &str, privilege: &str) -> Allow {
-    Allow {
-        permissions: Permissions {
-            sequence: 1_000,
-            event_id: "00000000-0000-4000-8000-000000000000".into(),
-        },
-        decision: Decision {
-            id: "01HF7YAT000000000000000000".into(),
-            at_ms: NOW,
-            securable: securable.into(),
-            privilege: privilege.into(),
-            allow_via: "v2".into(),
-            reason: "requirements_satisfied".into(),
-        },
-    }
 }
 
 async fn publish(txn: PointTxn) -> Work {
@@ -589,9 +572,9 @@ async fn restart(fixture: &Fixture, case: &str, names: Names, first: usize) {
         let (result, _) = txn.publish_tracked_at(NOW).await;
         let mut requests = Requests::default();
         requests.add(&fixture.backend).await;
-        let outcome = result.map_or_else(|error| error.to_string(), |_| "published".into());
+        result.unwrap();
         report(&format!(
-            "restart {case} {label} {outcome} {}",
+            "restart {case} {label} published {}",
             requests.per_create(1)
         ));
     }

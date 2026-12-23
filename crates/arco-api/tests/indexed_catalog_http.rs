@@ -1137,7 +1137,9 @@ async fn a_refused_create_does_the_same_work_whatever_is_stored() {
             let answer = create(&server, "bob", label, name).await;
             assert_eq!(answer.status, StatusCode::FORBIDDEN);
             let counts = metastore.data.take_counts();
-            assert_eq!(counts.get_range, 0, "a tree was read");
+            // Once the root page is packed, the check of the allocation reads it
+            // for every request. Nothing else reads a tree.
+            assert_eq!(counts.get_range, u32::from(packed), "a tree was read");
             seen.push((answer, counts, metastore.registry.take_counts()));
         }
         println!(
@@ -2029,12 +2031,12 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         }
         // (get, get_with_meta, head, put), then the registry's get_with_meta.
         let expected = if case == "warm" {
-            [((1, 3, 12, 1), 2), ((1, 2, 6, 0), 1), ((1, 2, 9, 0), 1)]
+            [((1, 3, 7, 1), 2), ((1, 2, 4, 0), 1), ((1, 2, 4, 0), 1)]
         } else {
             [
-                ((30, 7, 29, 1), 4),
-                ((30, 6, 23, 0), 3),
-                ((30, 6, 26, 0), 3),
+                ((30, 7, 24, 1), 4),
+                ((30, 6, 21, 0), 3),
+                ((30, 6, 21, 0), 3),
             ]
         };
         for ((data, registry), ((get, get_with_meta, head, put), registry_reads)) in

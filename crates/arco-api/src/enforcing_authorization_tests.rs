@@ -77,7 +77,7 @@ async fn enforcing(
 ) -> arco_catalog::Result<CatalogAuthorizer> {
     let storage = ScopedStorage::new(backend, scope.tenant_id(), scope.workspace_id())?;
     let latest = MetastoreLedger::new(storage)?.latest_watermark().await?;
-    let latest = latest.unwrap_or(MetastoreLedgerWatermark {
+    let latest = latest.unwrap_or_else(|| MetastoreLedgerWatermark {
         event_id: "none".into(),
         sequence: 1,
     });

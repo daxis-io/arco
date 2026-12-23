@@ -45,7 +45,7 @@ async fn profile(settings: Settings, endpoint: Option<&str>) -> (bool, bool) {
     );
     let r2_tokens = uses_r2_version_tokens(&builder);
     let backend = S3StorageBackend::from_builder(BUCKET, builder).unwrap();
-    let signed = backend.signed_url("key", Duration::from_secs(60)).await;
+    let signed = backend.signed_url("key", Duration::from_mins(1)).await;
     if endpoint == Some("") {
         assert!(signed.is_err(), "{settings:?}");
     } else {

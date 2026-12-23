@@ -7,12 +7,13 @@ use arco_indexed_state::{Allocation, FIRST_INCARNATION};
 use serde_json::Value;
 
 use super::*;
-use crate::catalog_authority::SCHEMA_KIND;
+use crate::catalog_authority::{SCHEMA_KIND, name_index_key};
 
 const NOW: i64 = 1_766_000_000_000;
-const KEY: &str = "018f0000-0000-7000-8000-0000000000aa";
+/// Its time is `NOW`.
+const KEY: &str = "019b2dcd-7c00-7000-8000-0000000000aa";
 const PARENT: &str = "018f0000-0000-7000-8000-0000000000c1";
-const SCHEMA: &str = "018f0000-0000-7000-8000-0000000000d1";
+const SCHEMA: &str = "019b2dcd-7c00-7000-8000-0000000000d1";
 
 /// Made by `experiments/incremental-catalog-probe/vectors/check_format_v1.py`.
 #[derive(Deserialize)]
@@ -83,7 +84,7 @@ fn request(principal: &str, key: Option<&str>) -> Request {
         key,
     )
     .unwrap();
-    request.record_id = "018f0000-0000-7000-8000-0000000000e1".into();
+    request.record_id = "019b2dcd-7c00-7000-8000-0000000000e1".into();
     request.occurred_at_ms = NOW;
     request
 }
@@ -116,7 +117,7 @@ fn allow() -> Allow {
             event_id: "event-9".into(),
         },
         decision: Decision {
-            id: "01HF7YAT000000000000000000".into(),
+            id: "01KCPWTZ000000000000000000".into(),
             at_ms: NOW,
             securable: format!("CATALOG:{PARENT}"),
             privilege: "CREATE_SCHEMA".into(),
@@ -137,10 +138,14 @@ fn rows_equal_the_vectors_of_the_independent_encoder() {
     );
     assert_eq!(request.digest, vectors.request_digest);
 
-    let name = to_stored(&[NAME_INDEX_KEY_TAG], Bytes::from_static(SCHEMA.as_bytes())).unwrap();
-    assert_eq!(&row((String::new(), name.clone())), vectors.row("name"));
+    assert!(key_starts_new_work(Uuid::parse_str(KEY).unwrap(), NOW));
+
+    let name_key = name_index_key(SCHEMA_KIND, Some(PARENT), "raw");
+    let name = to_stored(&name_key, Bytes::from_static(SCHEMA.as_bytes())).unwrap();
+    let stored_key = format!("kv/{}", hex::encode(&name_key));
+    assert_eq!(&row((stored_key, name.clone())), vectors.row("name"));
     assert_eq!(
-        from_stored(&[NAME_INDEX_KEY_TAG], name.to_vec()).unwrap(),
+        from_stored(&name_key, name.to_vec()).unwrap(),
         SCHEMA.as_bytes()
     );
     let guard = new_guard(SCHEMA_KIND, SCHEMA, "alice").unwrap();

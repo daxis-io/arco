@@ -198,10 +198,12 @@ def build():
 
 def build_records():
     """The example of section 11: one schema create with a key."""
-    key = "018f0000-0000-7000-8000-0000000000aa"
+    # The time in the key and in the new IDs is `NOW`, so that the key is admitted.
+    key = "019b2dcd-7c00-7000-8000-0000000000aa"
     principal = "alice"
     parent = "018f0000-0000-7000-8000-0000000000c1"
-    schema = "018f0000-0000-7000-8000-0000000000d1"
+    schema = "019b2dcd-7c00-7000-8000-0000000000d1"
+    name_key = b"\x02\x02" + parent.encode() + bytes(2) + b"raw" + bytes(2)
     commit = digest("commit", encode([ALLOCATION["id"], 1, 7, identifier(0xB7)]))
     request = encode(
         {
@@ -246,14 +248,14 @@ def build_records():
         "operation_id": str(uuid.UUID(bytes=bytes(operation))),
         "principal": principal,
         "family": "create_schema",
-        "request_id": "018f0000-0000-7000-8000-0000000000e1",
+        "request_id": "019b2dcd-7c00-7000-8000-0000000000e1",
         "request_digest": digest("request", request),
         "occurred_at_ms": NOW,
         "identity": "unchecked",
         "permissions": {"sequence": 9, "event_id": "event-9"},
         "decisions": [
             {
-                "id": "01HF7YAT000000000000000000",
+                "id": "01KCPWTZ000000000000000000",
                 "at_ms": NOW,
                 "securable": f"CATALOG:{parent}",
                 "privilege": "CREATE_SCHEMA",
@@ -264,7 +266,7 @@ def build_records():
     }
     guard = {"version": 1, "owner": principal, "state": "active"}
     rows = {
-        "name": ("", {"version": 1, "id": schema}),
+        "name": (f"kv/{name_key.hex()}", {"version": 1, "id": schema}),
         "guard": (f"guard/2/{schema}", guard),
         "receipt": (
             f"receipt/{key.replace('-', '')}/{digest('principal', principal.encode())}",

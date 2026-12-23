@@ -1265,3 +1265,46 @@ async fn the_largest_result_is_stored_and_a_larger_one_is_refused_before_any_wri
     assert!(matches!(refused, Err(CatalogError::Validation { .. })));
     assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
 }
+
+/// The limit is one of the stored row. Without a key no row has the response.
+#[tokio::test]
+async fn a_result_above_the_row_limit_is_refused_only_with_a_key() {
+    let fixture = allocated_command().await;
+    // JSON writes each of these characters as two.
+    let parent = "\"".repeat(255);
+    let name = key(&name_index_key(CATALOG_KIND, None, &parent));
+    let row = br#"{"version":1,"id":"parent-id"}"#.to_vec();
+    put_rows(&fixture.storage, [(name, row)]).await;
+    let description = "x".repeat(1_500);
+    fixture.catalog.counts.reset();
+    let refused = fixture
+        .writer
+        .create_schema(
+            &parent,
+            "raw",
+            Some(&description),
+            options("alice", "large"),
+            permitted(),
+        )
+        .await;
+    assert!(matches!(refused, Err(CatalogError::Validation { .. })));
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
+    let created = fixture
+        .writer
+        .create_schema(
+            &parent,
+            "raw",
+            Some(&description),
+            without_key("alice"),
+            permitted(),
+        )
+        .await
+        .unwrap();
+    assert!(created.response.get().len() > 2_048);
+    let body = schema(&created);
+    assert_eq!(
+        (body.catalog, body.description),
+        (parent, Some(description))
+    );
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 1);
+}

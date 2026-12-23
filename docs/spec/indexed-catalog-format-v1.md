@@ -749,9 +749,11 @@ summary row.
 - `expires_at_ms` of the cell equals `replayable_until_ms`. Until item 1.1c sets the
   numbers, this is 24 hours after the first attempt. A key without a receipt is admitted
   from 23 hours before the server time to 5 minutes after it.
-- Until large values exist (item 1.2), only the first form is written. A response that
-  does not fit is refused before any write, as permanent.
-- A request without a key gets no receipt. The server does not invent one.
+- Until large values exist (item 1.2), only the first form is written. If a request has
+  a key and its receipt does not fit in 2,048 bytes, it is refused before any write, as
+  permanent.
+- A request without a key gets no receipt. The server does not invent one. Its response is
+  stored nowhere, so this limit does not apply to it.
 
 **Request digest.** The digest with the domain `request` over
 
@@ -824,7 +826,8 @@ cell. If the write does not happen, every record is made again from the new plac
 
 `alice` creates the schema `raw` with the comment `the "raw" data` in the catalog `sales`,
 with the scope and allocation of the example in section 13. It is command 0 of revision 7
-and its attempt is `000000000000000000000000000000b7`.
+and its attempt is `000000000000000000000000000000b7`. The server time and the time in the
+key are 1766000000000.
 
 Request: `{"family":"create_schema","input":{"catalog":"sales","description":"the \"raw\" data","name":"raw"}}`
 
@@ -832,20 +835,20 @@ Request: `{"family":"create_schema","input":{"catalog":"sales","description":"th
 |---|---|
 | Request digest | `5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b` |
 | Principal digest | `2e378933400320a711b5f8c73dbfc4b707562743c45dde565e034efeeb0be0b0` |
-| Operation ID | `5f99cb5e-44d6-8024-bfc6-f61d28b2abd7` |
-| Name row | `{"version":1,"id":"018f0000-0000-7000-8000-0000000000d1"}` |
-| Guard `guard/2/018f0000-0000-7000-8000-0000000000d1` | `{"version":1,"owner":"alice","state":"active"}` |
+| Operation ID | `5d8860f2-b0e9-8c0a-8daf-60695739fb79` |
+| Name row `kv/020230313866303030302d303030302d373030302d383030302d30303030303030303030633100007261770000` | `{"version":1,"id":"019b2dcd-7c00-7000-8000-0000000000d1"}` |
+| Guard `guard/2/019b2dcd-7c00-7000-8000-0000000000d1` | `{"version":1,"owner":"alice","state":"active"}` |
 
-Receipt, `receipt/018f00000000700080000000000000aa/<principal digest>`, 635 bytes:
+Receipt, `receipt/019b2dcd7c00700080000000000000aa/<principal digest>`, 635 bytes:
 
 ```text
-{"version":1,"key":"018f0000-0000-7000-8000-0000000000aa","principal":"alice","family":"create_schema","request_digest":"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b","commit_id":"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff","revision":7,"command":0,"restore_generation":0,"target":"CATALOG:018f0000-0000-7000-8000-0000000000c1","replayable_until_ms":1766086400000,"result":{"type":"schema.v1","body":{"id":"018f0000-0000-7000-8000-0000000000d1","catalog":"sales","name":"raw","description":"the \"raw\" data","created_at":"2025-12-17T19:33:20+00:00","updated_at":"2025-12-17T19:33:20+00:00"}}}
+{"version":1,"key":"019b2dcd-7c00-7000-8000-0000000000aa","principal":"alice","family":"create_schema","request_digest":"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b","commit_id":"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff","revision":7,"command":0,"restore_generation":0,"target":"CATALOG:018f0000-0000-7000-8000-0000000000c1","replayable_until_ms":1766086400000,"result":{"type":"schema.v1","body":{"id":"019b2dcd-7c00-7000-8000-0000000000d1","catalog":"sales","name":"raw","description":"the \"raw\" data","created_at":"2025-12-17T19:33:20+00:00","updated_at":"2025-12-17T19:33:20+00:00"}}}
 ```
 
 Audit row, `audit/00000000000000000007/00`, 738 bytes:
 
 ```text
-{"version":1,"commit_id":"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff","revision":7,"command":0,"restore_generation":0,"receipt":"018f0000-0000-7000-8000-0000000000aa","operation_id":"5f99cb5e-44d6-8024-bfc6-f61d28b2abd7","principal":"alice","family":"create_schema","request_id":"018f0000-0000-7000-8000-0000000000e1","request_digest":"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b","occurred_at_ms":1766000000000,"identity":"unchecked","permissions":{"sequence":9,"event_id":"event-9"},"decisions":[{"id":"01HF7YAT000000000000000000","at_ms":1766000000000,"securable":"CATALOG:018f0000-0000-7000-8000-0000000000c1","privilege":"CREATE_SCHEMA","allow_via":"v2","reason":"requirements_satisfied"}]}
+{"version":1,"commit_id":"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff","revision":7,"command":0,"restore_generation":0,"receipt":"019b2dcd-7c00-7000-8000-0000000000aa","operation_id":"5d8860f2-b0e9-8c0a-8daf-60695739fb79","principal":"alice","family":"create_schema","request_id":"019b2dcd-7c00-7000-8000-0000000000e1","request_digest":"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b","occurred_at_ms":1766000000000,"identity":"unchecked","permissions":{"sequence":9,"event_id":"event-9"},"decisions":[{"id":"01KCPWTZ000000000000000000","at_ms":1766000000000,"securable":"CATALOG:018f0000-0000-7000-8000-0000000000c1","privilege":"CREATE_SCHEMA","allow_via":"v2","reason":"requirements_satisfied"}]}
 ```
 
 An independent encoder makes these rows in `crates/arco-catalog/vectors/indexed-records-v1.json`.

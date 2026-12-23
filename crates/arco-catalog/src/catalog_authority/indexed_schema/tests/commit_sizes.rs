@@ -604,14 +604,18 @@ async fn restart(fixture: &Fixture, case: &str, names: Names, first: usize) {
             requests.per_create(1)
         ));
     }
-    // A get of the parent and a replay of the first create, each on a new server.
+    // Each on a new server: a get of the parent, a get of an absent name, which must
+    // look the same to a caller who may not see the parent, and a replay of the
+    // first create.
     fixture.authority.pack_with_checkpoint().await.unwrap();
-    for label in ["get", "replay"] {
+    for label in ["get", "absent", "replay"] {
         let server = Authority::new(fixture.storage.clone(), FIXTURE_ALLOCATION);
         reset(fixture);
         let mut txn = server.begin_points().await.unwrap();
         if label == "get" {
             resolve_catalog(&mut txn, "parent").await.unwrap();
+        } else if label == "absent" {
+            assert!(find_catalog(&mut txn, "parens").await.unwrap().is_none());
         } else {
             let name = names.name(first);
             let command = NewSchema {
@@ -625,8 +629,10 @@ async fn restart(fixture: &Fixture, case: &str, names: Names, first: usize) {
             let original = request.original(&mut txn).await.unwrap().unwrap();
             assert_eq!(original.replay_target(), Some("CATALOG:parent-id"));
         }
-        let owner = current_owner(&mut txn, CATALOG_KIND, "parent-id").await;
-        assert!(owner.unwrap().is_some());
+        if label != "absent" {
+            let owner = current_owner(&mut txn, CATALOG_KIND, "parent-id").await;
+            assert!(owner.unwrap().is_some());
+        }
         let mut requests = Requests::default();
         requests.add(&fixture.backend).await;
         report(&format!(

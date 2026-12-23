@@ -542,7 +542,19 @@ impl Metastore {
 struct Answer {
     status: StatusCode,
     retry_after: bool,
+    /// Every header, in one order.
+    headers: Vec<(String, String)>,
+    /// The body as it was sent, and what it says.
+    raw: String,
     body: Value,
+}
+
+impl Answer {
+    /// Everything a caller sees, with the name they asked for left out.
+    fn without(&self, name: &str) -> (StatusCode, Vec<(String, String)>, String) {
+        let raw = self.raw.replace(name, "NAME");
+        (self.status, self.headers.clone(), raw)
+    }
 }
 
 /// A fresh `UUIDv7` at `ms`, always the same for one label.
@@ -607,10 +619,18 @@ async fn send_as(
         .unwrap();
     let status = response.status();
     let retry_after = response.headers().contains_key("retry-after");
+    let mut headers: Vec<_> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+        .collect();
+    headers.sort();
     let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
     Answer {
         status,
         retry_after,
+        headers,
+        raw: String::from_utf8(bytes.to_vec()).unwrap(),
         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     }
 }
@@ -659,7 +679,7 @@ async fn create_and_get_return_the_same_catalog_and_write_no_legacy_object() {
     for server in [&server, &metastore.server().await] {
         let read = get(server, ADMIN, "sales").await;
         assert_eq!(read.status, StatusCode::OK);
-        assert_eq!(read.body, created.body);
+        assert_eq!(read.raw, created.raw);
     }
     assert_eq!(metastore.data.objects(&legacy_root).await, before);
 
@@ -738,7 +758,7 @@ async fn a_lost_answer_is_recovered_and_replays_on_a_new_server() {
     for server in [server, metastore.server().await] {
         let replay = create(&server, ADMIN, "k1", "sales").await;
         assert_eq!(replay.status, StatusCode::CREATED);
-        assert_eq!(replay.body, created.body);
+        assert_eq!(replay, created);
     }
     assert_eq!(metastore.head_version().await, head, "a replay wrote");
     let (audit, receipts) = metastore.selected().await;
@@ -1121,18 +1141,14 @@ async fn visibility_follows_the_current_guard() {
     let server = metastore.server().await;
     let created = create(&server, ADMIN, "k1", "sales").await;
     let id = created.body["id"].as_str().unwrap();
-    let absent = get(&server, "bob", "absent").await;
+    let absent = get(&server, "bob", "ghost").await;
     assert_eq!(absent.status, StatusCode::NOT_FOUND);
     let is_absent = |answer: Answer| {
-        let body = answer.body.to_string().replace("sales", "absent");
-        assert_eq!(
-            (answer.status, body),
-            (absent.status, absent.body.to_string())
-        );
+        assert_eq!(answer.without("sales"), absent.without("ghost"));
     };
     is_absent(get(&server, "bob", "sales").await);
     metastore.set_guard(id, Some(("bob", "active"))).await;
-    assert_eq!(get(&server, "bob", "sales").await.body, created.body);
+    assert_eq!(get(&server, "bob", "sales").await.raw, created.raw);
     // The row still names the first owner, which gives no access to anyone.
     for guard in [Some(("bob", "dropped")), Some(("bob", "released")), None] {
         metastore.set_guard(id, guard).await;
@@ -1141,7 +1157,7 @@ async fn visibility_follows_the_current_guard() {
         }
         metastore.set_guard(id, Some(("bob", "active"))).await;
     }
-    assert_eq!(get(&server, "bob", "sales").await.body, created.body);
+    assert_eq!(get(&server, "bob", "sales").await.raw, created.raw);
 }
 
 /// A restore puts the catalog tree back. Guards, receipts and audit rows stay.
@@ -1163,7 +1179,7 @@ async fn an_earlier_catalog_tree_keeps_current_owners_and_results() {
     let head = metastore.head_version().await;
     for server in [server, metastore.server().await] {
         // The row is the old one and the owner is the current one.
-        assert_eq!(get(&server, "bob", "first").await.body, first.body);
+        assert_eq!(get(&server, "bob", "first").await.raw, first.raw);
         for who in [ADMIN, "bob"] {
             let gone = get(&server, who, "second").await;
             assert_eq!(gone.status, StatusCode::NOT_FOUND);
@@ -1230,10 +1246,31 @@ async fn hidden_and_absent_catalogs_give_the_same_answer() {
     let absent = get(&server, "bob", "absent").await;
     assert_eq!(hidden.status, StatusCode::NOT_FOUND);
     assert_eq!(absent.status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        hidden.body.to_string().replace("hidden", "NAME"),
-        absent.body.to_string().replace("absent", "NAME")
-    );
+    assert_eq!(hidden.without("hidden"), absent.without("absent"));
+
+    // Both from the same cache state. In HEAD every page is in one object. Once
+    // the pages are packed, only the hidden catalog has a row and a guard to read.
+    for state in ["in HEAD", "packed"] {
+        if state == "packed" {
+            metastore.engine().pack().await.unwrap();
+        }
+        let mut calls = Vec::new();
+        for name in ["hidden", "absent"] {
+            let server = metastore.server().await;
+            metastore.data.take_counts();
+            metastore.registry.take_counts();
+            let answer = get(&server, "bob", name).await;
+            assert_eq!(answer.without(name), absent.without("absent"));
+            calls.push((
+                metastore.data.take_counts(),
+                metastore.registry.take_counts(),
+            ));
+        }
+        println!("{state}, hidden and absent (data, registry): {calls:?}");
+        if state == "in HEAD" {
+            assert_eq!(calls[0], calls[1]);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1691,7 +1728,7 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         };
         calls();
         let replayed = create(&for_replay, ADMIN, case, case).await;
-        assert_eq!(replayed.body, created.body);
+        assert_eq!(replayed, created);
         let replay_calls = calls();
         println!("{case} create (data, registry): {create_calls:?}");
         println!("{case} get (data, registry): {get_calls:?}");

@@ -231,7 +231,9 @@ impl IndexedCatalog {
         .map_err(|error| CatalogError::InvariantViolation {
             message: error.to_string(),
         })?;
-        // The decision runs for an absent name too, so both answers do the same work.
+        // The decision runs for an absent name too, and both answers are equal. The
+        // reads can differ: only a name that exists has a row and a guard to read,
+        // which need requests of their own if they are neither cached nor in HEAD.
         let request = AccessRequest::new(
             CatalogOperation::GetDescriptive,
             path,

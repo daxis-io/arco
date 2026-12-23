@@ -159,11 +159,16 @@ async fn r2_spelling_does_not_change_either_r2_decision() {
             );
             assert!(backend.matches_r2_authority(R2, BUCKET), "{endpoint}");
 
-            // Reader authority still needs signed path-style requests to `auto`.
+            // Reader authority still needs signed path-style requests to `auto`
+            // and a validated certificate.
             for builder in [
                 builder.clone().with_region("us-east-1"),
                 builder.clone().with_virtual_hosted_style_request(true),
-                builder.with_skip_signature(true),
+                builder.clone().with_skip_signature(true),
+                builder.with_config(
+                    AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
+                    "true",
+                ),
             ] {
                 let backend = S3StorageBackend::from_builder(BUCKET, builder).unwrap();
                 assert!(!backend.matches_r2_authority(R2, BUCKET), "{endpoint}");

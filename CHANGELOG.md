@@ -407,12 +407,14 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   R2 configured that way. It also refuses exact deletes, and reads uploads back,
   when a proxy CA certificate is configured or when the region or bucket name
   could change the request host. A trailing slash, letter case or the default
-  port in an R2 endpoint no longer changes how it is handled. Buckets with the
-  `--xa-s3` suffix are no longer taken to list objects in order.
+  port in an R2 endpoint no longer changes how it is handled. R2 reader
+  authority is refused when invalid certificates are allowed. The production
+  adapter no longer takes buckets with the `--xa-s3` suffix to list objects in
+  order.
   **Breaking for R2 set only by `AWS_ENDPOINT_URL_S3`:** version tokens now hold
-  only the ETag, as for R2 set by `AWS_ENDPOINT`. References stored with the old
-  tokens no longer match, so reads that depend on them fail. There is no
-  migration.
+  only the ETag, as for R2 set by `AWS_ENDPOINT`. Stored references that carry
+  a provider version no longer match, so reads that depend on them fail.
+  References with only an ETag can still match. There is no migration.
 - Native table update and drop and UC table delete commit only against the table
   ID they authorized. A table dropped and recreated under the same name during
   the request is refused (412 native, 409 UC) and keeps its catalog state and

@@ -348,6 +348,7 @@ fn r2_account_endpoint(builder: &AmazonS3Builder) -> Option<String> {
         AmazonS3ConfigKey::VirtualHostedStyleRequest,
         AmazonS3ConfigKey::S3Express,
         AmazonS3ConfigKey::SkipSignature,
+        AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
     ] {
         if builder.get_config_value(&key).as_deref() != Some("false") {
             return None;

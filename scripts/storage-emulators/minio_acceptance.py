@@ -25,11 +25,14 @@ R2_GOVERNED_RANGE = tuple(f"r2_governed_range::{case}" for case in (
     "denied_principal_is_audited_and_reads_no_table_object",
     "delta_rs_and_datafusion_read_the_authorized_version_through_arco_ranges",
     "replaced_objects_and_paths_outside_the_snapshot_are_denied",
+    "identical_reupload_is_served_only_as_content_equivalent",
+    "object_replaced_while_a_range_is_in_flight_is_denied",
     "select_revocation_denies_ranges_and_preparations_until_regrant",
 ))
+R2_ASYMMETRIC_VERSION = "r2_governed_range::version_id_on_only_one_get_kind_denies_every_range"
 EXCLUSIONS = (
     *((case, "The governed-range job runs this case with r2_governed_range.py on an R2 emulation.")
-      for case in R2_GOVERNED_RANGE),
+      for case in (*R2_GOVERNED_RANGE, R2_ASYMMETRIC_VERSION)),
     ("datafusion_delta_read::external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http",
      "The governed-delta-preview workflow runs this in-memory proof with pinned DataFusion wheels."),
     ("event_streams::performance::event_stream_append_cost",

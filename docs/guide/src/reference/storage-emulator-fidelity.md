@@ -74,18 +74,31 @@ behaviours:
 |-----------|--------|-------------|
 | PUT returns a version ID that HEAD omits | Live R2 campaign, `docs/runbooks/provider-qualification-030.md` | A new opaque ID for each upload |
 | No object versioning | `GetBucketVersioning` is listed as unimplemented in the [S3 compatibility table](https://developers.cloudflare.com/r2/api/s3/api/) | Version-addressed requests return 501 |
-| Whether GET returns a version ID | Not documented | Profiles `get-omits-version` and `get-returns-version` |
+| Whether a full GET and a ranged GET return a version ID | Not documented | Both omit it: `get-omits-version`. Both return it: `get-returns-version`. Only one does: `only-full-get-returns-version` and `only-range-get-returns-version` |
 | Whether `If-Match` applies to a ranged GET | Both headers are listed for `GetObject`; the combination is not documented | Enforced, except in profile `range-ignores-if-match` |
 
-Every case runs under all three profiles. The range path needs no R2-specific
-code: `prepare` and each range take the object identity from GET responses, so
-the ID that HEAD and LIST omit is never compared. The adapter also compares
-the ETag, size and version ID in the range response with the prepared ones. A
-changed object is therefore denied even if the store ignores `If-Match`.
+`prepare` takes each object's identity from a full GET, and every range
+compares the ETag, size and version ID in its own response with it. HEAD and
+LIST are not used, so the ID they omit does not matter. A changed object is
+denied even if the store ignores `If-Match`.
 
-When GET returns no version ID, identity is the ETag alone. Replacing an object
-with identical bytes is then not detected, and the pinned bytes are still
-served. If GET returned a version ID only sometimes, ranges would be denied.
+**Open live qualification question.** Ranges work only if full and ranged GETs
+agree about the version ID header. If R2 sends it on just one of them,
+preparation succeeds and every range is denied with
+`delta_read_object_identity_mismatch`. That is safe but unusable, and it would
+need an R2-specific change. The two `only-` profiles check the denial. Only a
+live R2 run can show which behaviour applies.
+
+**Content identity.** A preparation binds authorized content, not one upload of
+it. Changed bytes are always denied, including changes that keep the size. A
+re-upload of identical bytes is content-equivalent: it is served when GET
+returns no version ID, and denied when GET returns one. `prepare` checks the
+SHA-256 of each object. A range cannot, so on that path content identity rests
+on the provider's ETag.
+
+The job publishes only files that passed a scan for credentials, tokens and
+signatures. The scan runs after the container has stopped, whether the case
+passed or failed.
 
 To reproduce, build `build.jsonl` as in the previous section, then:
 

@@ -29,6 +29,7 @@ class MinioAcceptanceTest(unittest.TestCase):
             "event_streams::performance::event_stream_append_cost",
             "event_streams::production_event_stream_replays_legacy_logfood_minio",
             *acceptance.R2_GOVERNED_RANGE,
+            acceptance.R2_ASYMMETRIC_VERSION,
         )
         runnable = (
             "packaged_logfood::packaged_logfood_put_output",

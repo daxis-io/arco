@@ -2,10 +2,16 @@
 //!
 //! The storage behind these cases is an EMULATION of the R2 S3 API, not R2:
 //! `scripts/storage-emulators/r2_governed_range.py` puts a TLS origin with a
-//! synthetic R2 account hostname in front of loopback `MinIO`. It runs every
-//! case once per profile, because Cloudflare does not document whether
-//! `GetObject` returns a version ID or how `If-Match` combines with `Range`.
-//! The origin logs each storage request, so the cases count real wire I/O.
+//! synthetic R2 account hostname in front of loopback `MinIO`. It runs the
+//! cases under several profiles, because Cloudflare does not document whether
+//! full and ranged `GetObject` responses carry a version ID or how `If-Match`
+//! combines with `Range`. The origin logs each storage request, so the cases
+//! count real wire I/O.
+//!
+//! A preparation binds authorized content, not one upload of it. Changed bytes
+//! are always denied. Identical bytes may be served after a re-upload when the
+//! provider exposes no version ID. On the range path that content identity
+//! rests on the provider `ETag`.
 
 #![allow(
     clippy::indexing_slicing,
@@ -43,19 +49,58 @@ struct StorageRequest {
     operation: String,
     key: String,
     range: Option<String>,
-    if_match: bool,
+    if_match: Option<String>,
     status: u16,
+    etag: Option<String>,
 }
 
-impl StorageRequest {
-    /// Whether this request could disclose table objects, listings included.
-    fn reads_table(&self) -> bool {
-        matches!(self.operation.as_str(), "GET" | "HEAD" | "LIST")
-            && self.key.contains("/tables/")
-            && (self.operation == "LIST"
-                || self.key.contains("/_delta_log/")
-                || self.key.ends_with(".parquet"))
+const FOREIGN_WORKSPACE: &str = "workspace2";
+
+/// Whether a storage request could disclose table objects.
+///
+/// A listing matches keys by string prefix. It counts when its prefix is at or
+/// below a table root, or is any ancestor of one, the bucket root included.
+fn reads_table(operation: &str, key: &str) -> bool {
+    let mut roots = [WORKSPACE, FOREIGN_WORKSPACE]
+        .map(|workspace| format!("tenant={TENANT}/workspace={workspace}/tables/"))
+        .into_iter();
+    match operation {
+        "LIST" => roots.any(|root| root.starts_with(key) || key.starts_with(&root)),
+        "GET" | "HEAD" => roots.any(|root| key.starts_with(&root)),
+        _ => false,
     }
+}
+
+#[test]
+fn table_read_classifier_counts_ancestor_listings() {
+    let root = format!("tenant={TENANT}/workspace={WORKSPACE}");
+    let table = format!("{root}/tables/00000000-0000-4000-8000-000000000001");
+    for prefix in [
+        String::new(),
+        "tenant=".into(),
+        format!("tenant={TENANT}"),
+        format!("tenant={TENANT}/"),
+        root.clone(),
+        format!("{root}/"),
+        format!("{root}/tables"),
+        format!("{root}/tables/"),
+        table.clone(),
+        format!("{table}/_delta_log/"),
+        format!("tenant={TENANT}/workspace={FOREIGN_WORKSPACE}/tables"),
+    ] {
+        assert!(reads_table("LIST", &prefix), "{prefix:?}");
+    }
+    for prefix in [
+        format!("{root}/metastore/ledger/"),
+        format!("{root}/tables_index/"),
+        "tenant=other/".into(),
+    ] {
+        assert!(!reads_table("LIST", &prefix), "{prefix:?}");
+    }
+    let object = format!("{table}/orders-0.parquet");
+    assert!(reads_table("GET", &object) && reads_table("HEAD", &object));
+    assert!(!reads_table("PUT", &object));
+    assert!(!reads_table("GET", &format!("{root}/metastore/ledger/1")));
 }
 
 struct Lab {
@@ -153,19 +198,37 @@ impl Lab {
             .unwrap();
     }
 
-    /// Table reads that reached storage since the previous call.
-    fn new_table_reads(&self) -> Vec<StorageRequest> {
+    /// Requests that reached storage since the previous call.
+    fn new_requests(&self) -> Vec<StorageRequest> {
         let log = std::fs::read_to_string(&self.storage_log).unwrap();
         let requests: Vec<StorageRequest> = log
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         let seen = self.logged.swap(requests.len(), Ordering::Relaxed);
-        requests
+        requests.into_iter().skip(seen).collect()
+    }
+
+    fn new_table_reads(&self) -> Vec<StorageRequest> {
+        self.new_requests()
             .into_iter()
-            .skip(seen)
-            .filter(StorageRequest::reads_table)
+            .filter(|request| reads_table(&request.operation, &request.key))
             .collect()
+    }
+
+    async fn etag(&self, path: &str) -> String {
+        let key = self.object_key(path);
+        let meta = self.fixture.storage.head_raw(&key).await.unwrap().unwrap();
+        meta.etag.unwrap()
+    }
+
+    /// The origin's status for a range whose `If-Match` is stale.
+    fn stale_range_status(&self) -> u16 {
+        if self.profile == "range-ignores-if-match" {
+            206
+        } else {
+            412
+        }
     }
 
     fn assert_no_table_reads(&self, context: &str) {
@@ -320,8 +383,8 @@ async fn preparation_is_bound_to_tenant_workspace_and_table_uuid() {
     let table = lab.fixture.table_id.as_str();
     let (archive, _) = same_name_table_in_archive_schema(&lab).await;
     let (foreign, _, foreign_paths) =
-        managed_delta_fixture(Arc::clone(&lab.backend), &lab.root, "workspace2").await;
-    let foreign_reader = table_read_rs256_jwt(TENANT, "workspace2", READER);
+        managed_delta_fixture(Arc::clone(&lab.backend), &lab.root, FOREIGN_WORKSPACE).await;
+    let foreign_reader = table_read_rs256_jwt(TENANT, FOREIGN_WORKSPACE, READER);
     let log = delta_orders_commit(&foreign, &foreign_paths, 0, &[7], None).await;
     commit_delta(&lab.owner, &foreign.table_id, &foreign_reader, 0, &log).await;
 
@@ -509,7 +572,7 @@ async fn delta_rs_and_datafusion_read_the_authorized_version_through_arco_ranges
     let ranges: Vec<_> = lab
         .new_table_reads()
         .into_iter()
-        .filter(|read| read.if_match)
+        .filter(|read| read.if_match.is_some())
         .collect();
     assert_eq!(v0["range_request_count"], ranges.len());
     for read in &ranges {
@@ -628,43 +691,31 @@ async fn replaced_objects_and_paths_outside_the_snapshot_are_denied() {
     assert_eq!(members, [LOG_V0, DATA_V0]);
     lab.assert_no_table_reads("paths outside the snapshot");
 
-    // What the emulated origin answers for a stale ETag, and for equal bytes
-    // under a new upload ID. Arco must deny changed bytes in every profile.
-    let (stale_status, same_bytes_status) = match lab.profile.as_str() {
-        "get-omits-version" => (412, StatusCode::OK),
-        "get-returns-version" => (412, StatusCode::CONFLICT),
-        "range-ignores-if-match" => (206, StatusCode::OK),
-        other => unreachable!("unknown R2 emulation profile {other}"),
-    };
+    // Changed bytes are denied in every profile, whether or not the size changes.
     for path in [DATA_V0, LOG_V0] {
         let original = lab.object(path).await;
         let (status, body) = act(range(path, 4)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(data(&body), original.slice(..4));
+        let prepared_etag = lab.etag(path).await;
 
-        let mut changed = original.to_vec();
-        changed[0] ^= 1;
-        lab.overwrite(path, changed.into()).await;
-        lab.new_table_reads();
-        assert_denied(&act(range(path, 4)).await, StatusCode::CONFLICT, MISMATCH);
-        let reads = lab.new_table_reads();
-        assert_eq!(reads.len(), 1, "{reads:?}");
-        assert!(reads[0].if_match);
-        assert_eq!(reads[0].status, stale_status);
+        let mut longer = original.to_vec();
+        longer.push(b'\n');
+        for changed in [flipped(&original), longer.into()] {
+            lab.overwrite(path, changed).await;
+            lab.new_table_reads();
+            assert_denied(&act(range(path, 4)).await, StatusCode::CONFLICT, MISMATCH);
+            let reads = lab.new_table_reads();
+            assert_eq!(reads.len(), 1, "{reads:?}");
+            assert_eq!(reads[0].if_match.as_ref(), Some(&prepared_etag));
+            assert_eq!(reads[0].status, lab.stale_range_status());
+        }
+        lab.overwrite(path, flipped(&original)).await;
         assert_denied(
             &prepare(&router, table, &lab.reader).await,
             StatusCode::CONFLICT,
             MISMATCH,
         );
-
-        // Equal bytes have the same ETag. Without a version ID that is the
-        // same content, so the pinned bytes are still what is served.
-        lab.overwrite(path, original.clone()).await;
-        let (status, body) = act(range(path, 4)).await;
-        assert_eq!(status, same_bytes_status, "{body}");
-        if status == StatusCode::OK {
-            assert_eq!(data(&body), original.slice(..4));
-        }
 
         lab.fixture
             .storage
@@ -673,6 +724,129 @@ async fn replaced_objects_and_paths_outside_the_snapshot_are_denied() {
             .unwrap();
         assert_denied(&act(range(path, 4)).await, StatusCode::CONFLICT, MISMATCH);
         lab.overwrite(path, original).await;
+    }
+}
+
+/// The same number of bytes with the first one changed.
+fn flipped(original: &Bytes) -> Bytes {
+    let mut changed = original.to_vec();
+    changed[0] ^= 1;
+    changed.into()
+}
+
+/// A preparation binds authorized content, not one upload of it. Without a
+/// version ID, a re-upload of identical bytes is content-equivalent and may be
+/// served. The provider `ETag` is what identifies the content here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the loopback R2 emulation"]
+async fn identical_reupload_is_served_only_as_content_equivalent() {
+    let lab = Lab::open().await;
+    let table = lab.fixture.table_id.as_str();
+    let router = lab.router(&[table]);
+    let preparation = prepared(&router, table, &lab.reader).await;
+    let act = |action| objects(&router, table, &lab.reader, &preparation, action);
+    for path in [DATA_V0, LOG_V0] {
+        let (status, body) = act(json!({"action": "head", "path": path})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let member = body["objects"][0].clone();
+        let original = lab.object(path).await;
+        let etag = lab.etag(path).await;
+
+        lab.overwrite(path, original.clone()).await;
+        assert_eq!(lab.etag(path).await, etag, "equal content, equal ETag");
+        let result = act(range(path, original.len())).await;
+        if lab.profile == "get-returns-version" {
+            // The provider names the new upload, so the stricter identity applies.
+            assert_denied(&result, StatusCode::CONFLICT, MISMATCH);
+        } else {
+            assert_eq!(result.0, StatusCode::OK, "{}", result.1);
+            assert_eq!(result.1["object"], member);
+            assert_eq!(
+                member["sha256"],
+                hex::encode(Sha256::digest(data(&result.1))),
+                "served bytes must match the prepared digest"
+            );
+        }
+
+        lab.overwrite(path, flipped(&original)).await;
+        assert_denied(&act(range(path, 4)).await, StatusCode::CONFLICT, MISMATCH);
+    }
+}
+
+/// Full and ranged GETs disagree about the version ID. Preparation succeeds,
+/// and then no range can match it. This must stay a denial without bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the loopback R2 emulation"]
+async fn version_id_on_only_one_get_kind_denies_every_range() {
+    let lab = Lab::open().await;
+    let table = lab.fixture.table_id.as_str();
+    let router = lab.router(&[table]);
+    let preparation = prepared(&router, table, &lab.reader).await;
+    for path in [DATA_V0, LOG_V0] {
+        let etag = lab.etag(path).await;
+        lab.new_table_reads();
+        let action = range(path, 4);
+        let result = objects(&router, table, &lab.reader, &preparation, action).await;
+        assert_denied(&result, StatusCode::CONFLICT, MISMATCH);
+        // The object is unchanged and the origin served it. Only the header differs.
+        let reads = lab.new_table_reads();
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert_eq!(reads[0].status, 206);
+        assert_eq!(reads[0].if_match.as_ref(), Some(&etag));
+        assert_eq!(reads[0].etag.as_ref(), Some(&etag));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the loopback R2 emulation"]
+async fn object_replaced_while_a_range_is_in_flight_is_denied() {
+    let lab = Lab::open().await;
+    let table = lab.fixture.table_id.as_str();
+    let router = lab.router(&[table]);
+    let preparation = prepared(&router, table, &lab.reader).await;
+    let hold = PathBuf::from(variable("ARCO_R2_RANGE_HOLD"));
+    for path in [DATA_V0, LOG_V0] {
+        let original = lab.object(path).await;
+        let prepared_etag = lab.etag(path).await;
+        lab.new_requests();
+
+        // The origin has the request but has not selected the object yet.
+        std::fs::write(hold.join("armed"), "").unwrap();
+        let action = range(path, 4);
+        let (result, ()) = tokio::join!(
+            objects(&router, table, &lab.reader, &preparation, action),
+            async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !hold.join("held").exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the range must reach the origin");
+                lab.overwrite(path, flipped(&original)).await;
+                std::fs::write(hold.join("release"), "").unwrap();
+            }
+        );
+        assert_denied(&result, StatusCode::CONFLICT, MISMATCH);
+
+        let key = lab.object_key(path);
+        let requests: Vec<_> = lab
+            .new_requests()
+            .into_iter()
+            .filter(|request| request.key.ends_with(&key))
+            .collect();
+        let order: Vec<_> = requests.iter().map(|r| r.operation.as_str()).collect();
+        assert_eq!(order, ["PUT", "GET"], "the write lands before the read");
+        let (write, read) = (&requests[0], &requests[1]);
+        assert_eq!(read.if_match.as_ref(), Some(&prepared_etag));
+        assert_eq!(read.status, lab.stale_range_status());
+        assert_ne!(write.etag.as_ref(), Some(&prepared_etag));
+        if read.status == 206 {
+            assert_eq!(read.etag, write.etag, "the origin served the new object");
+        }
+        for name in ["held", "release"] {
+            std::fs::remove_file(hold.join(name)).unwrap();
+        }
     }
 }
 

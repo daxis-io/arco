@@ -9,8 +9,13 @@ origin rewrites only what MinIO does differently from R2:
 * Version-addressed requests are refused. R2 has no object versioning.
 
 Cloudflare documents If-Match and Range on GetObject. It does not say whether
-GetObject returns x-amz-version-id, or how If-Match combines with Range. Each
-profile below fixes one possible answer, and the cases must hold under all.
+a full or a ranged GetObject returns x-amz-version-id, or how If-Match combines
+with Range. Each profile below fixes one possible answer. If full and ranged
+GETs disagree about the header, no range can be served, and the asymmetric
+profiles check that Arco then denies every range.
+
+Raw case output stays in a private directory. Files are scanned after the case
+and its container have stopped, and only clean files are printed or published.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -46,20 +51,43 @@ HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "transfer-encodin
 
 @dataclass(frozen=True)
 class Profile:
-    get_returns_version: bool
+    full_get_returns_version: bool
+    range_get_returns_version: bool
     range_enforces_if_match: bool
+
+    @property
+    def cases(self):
+        symmetric = self.full_get_returns_version == self.range_get_returns_version
+        return acceptance.R2_GOVERNED_RANGE if symmetric else (acceptance.R2_ASYMMETRIC_VERSION,)
 
 
 PROFILES = {
-    "get-omits-version": Profile(False, True),
-    "get-returns-version": Profile(True, True),
-    "range-ignores-if-match": Profile(False, False),
+    "get-omits-version": Profile(False, False, True),
+    "get-returns-version": Profile(True, True, True),
+    "range-ignores-if-match": Profile(False, False, False),
+    "only-full-get-returns-version": Profile(True, False, True),
+    "only-range-get-returns-version": Profile(False, True, True),
 }
+HOLD_SECONDS = 10
+
+
+def hold_range(directory):
+    """If a case armed the hold, park this ranged GET until the case releases it."""
+    try:
+        (directory / "armed").rename(directory / "held")
+    except FileNotFoundError:
+        return
+    deadline = time.monotonic() + HOLD_SECONDS
+    while not (directory / "release").exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError("the held range was never released")
+        time.sleep(0.01)
 
 
 class R2Emulation:
-    def __init__(self, upstream, profile, log, credentials):
+    def __init__(self, upstream, profile, log, credentials, hold):
         self.upstream, self.profile, self.log, self.credentials = upstream, profile, log, credentials
+        self.hold = hold
         self.lock = threading.Lock()
         self.uploads = {}
 
@@ -69,14 +97,17 @@ class R2Emulation:
         lower = {name.lower(): value for name, value in headers.items()}
         listing = method == "GET" and "list-type" in query
         key = query.get("prefix", [""])[0] if listing else unquote(parts.path).split("/", 2)[-1]
+        conditional_range = method == "GET" and "range" in lower and "if-match" in lower
+        if conditional_range:
+            # Before the lock, so that a write can land while the read is in flight.
+            hold_range(self.hold)
         # One request at a time keeps each upload ID paired with the object it names.
         with self.lock:
             if query.keys() & {"versionId", "versions", "versioning"}:
                 status, response, data = 501, [], b"<Error><Code>NotImplemented</Code></Error>"
             else:
                 status, response, data = self.forward(method, target, headers, body)
-                if (status == 412 and method == "GET" and "range" in lower and "if-match" in lower
-                        and not self.profile.range_enforces_if_match):
+                if status == 412 and conditional_range and not self.profile.range_enforces_if_match:
                     status, response, data = self.forward(
                         method, target, self.signed_range(parts.path, lower["range"]), b"")
             response = [(name, value) for name, value in response
@@ -84,11 +115,14 @@ class R2Emulation:
             if method == "PUT" and status == 200:
                 self.uploads[key] = uuid4().hex
                 response.append((VERSION_HEADER, self.uploads[key]))
-            elif method == "GET" and not listing and status in (200, 206) and self.profile.get_returns_version:
+            elif method == "GET" and not listing and (
+                    status == 200 and self.profile.full_get_returns_version
+                    or status == 206 and self.profile.range_get_returns_version):
                 response.append((VERSION_HEADER, self.uploads[key]))
-            # Keys and outcomes only. Headers and query strings can carry signatures.
+            # Keys, ETags and outcomes only. Other headers and queries can carry signatures.
             entry = {"operation": "LIST" if listing else method, "key": key,
-                     "range": lower.get("range"), "if_match": "if-match" in lower, "status": status}
+                     "range": lower.get("range"), "if_match": lower.get("if-match"), "status": status,
+                     "etag": next((value for name, value in response if name.lower() == "etag"), None)}
             with self.log.open("a") as stream:
                 stream.write(json.dumps(entry) + "\n")
         return status, response, data
@@ -177,7 +211,7 @@ def certificate(root):
 
 
 @contextmanager
-def emulate_r2(s3, profile, log):
+def emulate_r2(s3, profile, log, hold):
     """Yield the adapter environment for the synthetic R2 hostname."""
     credentials = s3["AWS_ACCESS_KEY_ID"], s3["AWS_SECRET_ACCESS_KEY"]
     endpoint = urlsplit(s3["AWS_ENDPOINT"])
@@ -187,7 +221,7 @@ def emulate_r2(s3, profile, log):
         server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.tls.load_cert_chain(cert, key)
         server.tls.set_alpn_protocols(["http/1.1"])
-        server.emulation = R2Emulation((endpoint.hostname, endpoint.port), profile, log, credentials)
+        server.emulation = R2Emulation((endpoint.hostname, endpoint.port), profile, log, credentials, hold)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             yield {**s3, "AWS_ENDPOINT": f"https://{HOST}", "AWS_REGION": "auto",
@@ -206,33 +240,72 @@ def engine_wrapper(provider, directory):
     return wrapper, names
 
 
-def reject_secrets(directory, secrets):
-    patterns = [*map(re.escape, secrets), r"eyJ[\w-]+\.eyJ[\w-]+\.", "X-Amz-Signature", "PRIVATE KEY"]
-    for path in sorted(directory.rglob("*")):
-        if path.is_file() and re.search("|".join(patterns), path.read_text(errors="replace")):
-            raise ValueError(f"secret material in evidence file {path.name}")
+def findings(data, canaries):
+    """Name the rules that match. Never return the matching text."""
+    rules = {
+        "fixture storage credential": "|".join(map(re.escape, canaries)),
+        "JSON web token": r"eyJ[\w-]+\.eyJ",
+        "request signature": r"X-Amz-Signature|AWS4-HMAC-SHA256 Credential",
+        "private key": "PRIVATE KEY",
+    }
+    return [rule for rule, pattern in rules.items() if re.search(pattern.encode(), data)]
+
+
+def publish(raw, directory, canaries):
+    """Copy only clean files, then fail if any file was withheld."""
+    directory.mkdir(parents=True)
+    withheld = []
+    for path in sorted(path for path in raw.rglob("*") if path.is_file()):
+        data = path.read_bytes()
+        if found := findings(data, canaries):
+            withheld.append(f"{path.name} ({', '.join(found)})")
+        else:
+            (directory / path.name).write_bytes(data)
+    if withheld:
+        raise ValueError(f"withheld evidence files: {'; '.join(withheld)}")
+
+
+def execute(command, name, raw, env):
+    """Run one case with its output in a private file, and print nothing."""
+    log = raw / "test.log"
+    with log.open("w") as stream:
+        result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=180, env=env)
+    if result.returncode:
+        raise ValueError(f"case exited with status {result.returncode}")
+    acceptance.verify_execution(name, log.read_text(errors="replace"))
 
 
 def run_case(binary, provider, name, profile, directory, service):
-    directory.mkdir(parents=True)
-    log = directory / "storage-requests.jsonl"
-    with acceptance.minio(service, directory) as s3, TemporaryDirectory() as tmp:
-        wrapper, names = engine_wrapper(provider, Path(tmp))
-        with emulate_r2(s3, PROFILES[profile], log) as r2:
-            acceptance.run_test(
-                (binary, "--ignored", "--exact", name, "--color", "never", "--show-output"),
-                name, directory,
-                {"PATH": os.defpath, "RUST_BACKTRACE": "1", "AWS_EC2_METADATA_DISABLED": "true",
-                 "ARCO_R2_RANGE_BUCKET": f"s3://{acceptance.BUCKETS[0]}",
-                 "ARCO_R2_RANGE_PROFILE": profile,
-                 "ARCO_R2_RANGE_STORAGE_LOG": str(log),
-                 "ARCO_R2_RANGE_ENGINE_ENV": str(names),
-                 "ARCO_R2_RANGE_EVIDENCE": str(directory),
-                 "ARCO_DATAFUSION_PROOF_PROVIDER": str(wrapper),
-                 "ARCO_DATAFUSION_PROOF_PYTHON": sys.executable, **r2})
-        reject_secrets(directory, (s3["AWS_SECRET_ACCESS_KEY"],))
-    if not log.stat().st_size:
-        raise ValueError("the case sent no request through the R2 emulation")
+    canaries = (service["environment"]["MINIO_ROOT_PASSWORD"],)
+    with TemporaryDirectory() as private, TemporaryDirectory() as tmp:
+        raw, scratch = Path(private), Path(tmp)
+        log = raw / "storage-requests.jsonl"
+        wrapper, names = engine_wrapper(provider, scratch)
+        hold = scratch / "hold"
+        hold.mkdir()
+        try:
+            with acceptance.minio(service, raw) as s3, emulate_r2(s3, PROFILES[profile], log, hold) as r2:
+                execute(
+                    (binary, "--ignored", "--exact", name, "--color", "never", "--show-output"), name, raw,
+                    {"PATH": os.defpath, "RUST_BACKTRACE": "1", "AWS_EC2_METADATA_DISABLED": "true",
+                     "ARCO_R2_RANGE_BUCKET": f"s3://{acceptance.BUCKETS[0]}",
+                     "ARCO_R2_RANGE_PROFILE": profile,
+                     "ARCO_R2_RANGE_STORAGE_LOG": str(log),
+                     "ARCO_R2_RANGE_HOLD": str(hold),
+                     "ARCO_R2_RANGE_ENGINE_ENV": str(names),
+                     "ARCO_R2_RANGE_EVIDENCE": str(raw),
+                     "ARCO_DATAFUSION_PROOF_PROVIDER": str(wrapper),
+                     "ARCO_DATAFUSION_PROOF_PYTHON": sys.executable, **r2})
+            if not log.stat().st_size:
+                raise ValueError("the case sent no request through the R2 emulation")
+        finally:
+            # The container has stopped, so its log is included in the scan.
+            publish(raw, directory, canaries)
+
+
+def failure(error):
+    """Describe a failure without a command line, which can hold fixture credentials."""
+    return str(error) if isinstance(error, ValueError) else type(error).__name__
 
 
 def main(messages, provider, output):
@@ -242,7 +315,7 @@ def main(messages, provider, output):
     binary = acceptance.executable(messages.read_text())
     listing = acceptance.run(binary, "--ignored", "--list", "--color", "never", check=True)
     found = {name for name in acceptance.discover(listing) if name.startswith("r2_governed_range::")}
-    if found != set(acceptance.R2_GOVERNED_RANGE):
+    if found != {*acceptance.R2_GOVERNED_RANGE, acceptance.R2_ASYMMETRIC_VERSION}:
         raise ValueError(f"governed range cases differ from the declared set: {sorted(found)}")
     config = acceptance.run("docker", "compose", "config", "--format", "json", check=True)
     service = json.loads(config)["services"]["minio"]
@@ -252,17 +325,22 @@ def main(messages, provider, output):
 
     def run_profile(profile):
         results = []
-        for name in acceptance.R2_GOVERNED_RANGE:
+        for name in PROFILES[profile].cases:
+            directory = output / profile / name.split("::")[-1]
+            result = "PASS"
             try:
-                run_case(binary, provider, name, profile, output / profile / name.split("::")[-1], service)
-                results.append((profile, name, "PASS"))
+                run_case(binary, provider, name, profile, directory, service)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
-                print(f"{profile} {name}: {error}", file=sys.stderr, flush=True)
-                results.append((profile, name, "FAILED"))
+                result = f"FAILED: {failure(error)}"
+            # Only a published log has been scanned. One print keeps concurrent cases apart.
+            log = directory / "test.log"
+            text = log.read_text(errors="replace").rstrip() if log.is_file() else "test.log was not published"
+            print(f"--- {profile} {name}: {result}\n{text}", flush=True)
+            results.append((profile, name, result))
         return results
 
     # Each case owns its container and origin, so the profiles can run side by side.
-    with ThreadPoolExecutor(len(PROFILES)) as pool:
+    with ThreadPoolExecutor(3) as pool:
         results = [row for rows in pool.map(run_profile, PROFILES) for row in rows]
     report.extend(f"| `{profile}` | `{name}` | {result} |" for profile, name, result in results)
     failed = sum(result != "PASS" for *_, result in results)

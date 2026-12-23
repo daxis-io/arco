@@ -552,7 +552,7 @@ async fn nonissuance_paths_and_invalid_bindings_never_call_issuer() {
     }
 
     let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
-    let mut binding = fixture.binding.clone();
+    let mut binding = fixture.binding;
     binding.url = "s3://orders--use2-az1--xa-s3/warehouse/orders/".into();
     assert!(S3TableReadVending::new(binding, issuer.clone()).is_err());
 

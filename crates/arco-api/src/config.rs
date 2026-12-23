@@ -705,9 +705,21 @@ pub struct UnityCatalogApiConfig {
     #[serde(default)]
     pub activity_tables: arco_uc::state::ActivityTableBindings,
 
-    /// Optional, exclusive AWS S3 table READ session binding.
+    /// Optional, exclusive S3-compatible table READ session binding.
     #[serde(default)]
     pub s3_table_read: Option<arco_uc::s3_table_read::S3TableReadBinding>,
+
+    /// Enable experimental local R2 table READ signing in dev posture.
+    #[serde(default)]
+    pub r2_table_read_enabled: bool,
+
+    /// Dedicated R2 parent access key ID, loaded separately from the binding.
+    #[serde(skip)]
+    pub r2_table_read_parent_access_key_id: Option<Redacted<String>>,
+
+    /// Dedicated R2 parent secret access key, loaded separately from the binding.
+    #[serde(skip)]
+    pub r2_table_read_parent_secret_access_key: Option<Redacted<String>>,
 
     /// Mount prefix for UC endpoints (must start with `/`).
     #[serde(default = "default_unity_catalog_mount_prefix")]
@@ -726,6 +738,9 @@ impl Default for UnityCatalogApiConfig {
             table_reads_enabled: false,
             activity_tables: arco_uc::state::ActivityTableBindings::default(),
             s3_table_read: None,
+            r2_table_read_enabled: false,
+            r2_table_read_parent_access_key_id: None,
+            r2_table_read_parent_secret_access_key: None,
             mount_prefix: default_unity_catalog_mount_prefix(),
         }
     }
@@ -1035,6 +1050,13 @@ impl Config {
                     Error::InvalidInput("invalid ARCO_UC_S3_TABLE_READ_BINDING".to_string())
                 })?);
         }
+        if let Some(enabled) = env_bool("ARCO_UC_R2_TABLE_READ_ENABLED")? {
+            config.unity_catalog.r2_table_read_enabled = enabled;
+        }
+        config.unity_catalog.r2_table_read_parent_access_key_id =
+            r2_parent_key("ARCO_UC_R2_TABLE_READ_PARENT_ACCESS_KEY_ID")?;
+        config.unity_catalog.r2_table_read_parent_secret_access_key =
+            r2_parent_key("ARCO_UC_R2_TABLE_READ_PARENT_SECRET_ACCESS_KEY")?;
         if let Some(prefix) = env_string("ARCO_UNITY_CATALOG_MOUNT_PREFIX") {
             config.unity_catalog.mount_prefix = prefix;
         }
@@ -1341,6 +1363,12 @@ fn env_string(name: &str) -> Option<String> {
 fn env_secret(name: &str) -> Result<Option<String>> {
     let file_var = format!("{name}_FILE");
     secret_from_sources(name, env_string(name), &file_var, env_string(&file_var))
+}
+
+fn r2_parent_key(name: &str) -> Result<Option<Redacted<String>>> {
+    env_secret(name)
+        .map(|value| value.map(Redacted::new))
+        .map_err(|_| Error::InvalidInput(format!("invalid {name} or {name}_FILE")))
 }
 
 fn secret_from_sources(

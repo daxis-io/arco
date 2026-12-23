@@ -23,8 +23,9 @@ use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogResult};
 use crate::routes::common::{catalog_authority_for_read, map_catalog_error, scoped_storage};
 use crate::s3_table_read::{
-    MIN_DURATION_SECONDS, S3TableReadBinding, S3TableReadIssueRequest, S3TableReadSession,
-    S3TableReadVending, STS_ISSUANCE_MARGIN, s3_directory, session_policy,
+    MIN_DURATION_SECONDS, S3TableReadBinding, S3TableReadIssueRequest, S3TableReadProvider,
+    S3TableReadSession, S3TableReadVending, STS_ISSUANCE_MARGIN, s3_directory, session_policy,
+    valid_account_id,
 };
 use crate::state::UnityCatalogState;
 
@@ -63,7 +64,6 @@ pub(super) async fn vend(
     )
     .await?;
     let (catalog, cut) = verify_binding(state, ctx, table_id, binding, &authorization).await?;
-    let policy = session_policy(&binding.url).ok_or_else(|| deny(state, ctx, table_id))?;
 
     fence(&authorization, state, ctx, table_id).await?;
     fence_catalog(state, ctx, table_id, &catalog, &cut).await?;
@@ -92,21 +92,43 @@ pub(super) async fn vend(
             return Err(error);
         }
     };
-    // A timeout or opaque issuer error may follow a mint with a lost response.
-    let session = tokio::time::timeout(
-        STS_ISSUANCE_MARGIN,
-        vending.issuer.issue(S3TableReadIssueRequest {
-            role_arn: &binding.role_arn,
-            policy: &policy,
-            duration_seconds: window.duration_seconds,
-        }),
-    )
-    .await
-    .map_err(|_| provider_failed(state, ctx, table_id))?
-    .map_err(|_| provider_failed(state, ctx, table_id))?;
+    let policy;
+    let duration_seconds = window.duration_seconds;
+    let issue_request = match &binding.provider {
+        S3TableReadProvider::Aws { role_arn, .. } => {
+            policy = session_policy(&binding.url).ok_or_else(|| deny(state, ctx, table_id))?;
+            S3TableReadIssueRequest::Aws {
+                role_arn,
+                policy: &policy,
+                duration_seconds,
+            }
+        }
+        S3TableReadProvider::R2(target) => S3TableReadIssueRequest::R2 {
+            target,
+            prefix: target
+                .prefix(&binding.url)
+                .ok_or_else(|| deny(state, ctx, table_id))?,
+            duration_seconds,
+        },
+    };
+    // A timeout or opaque AWS error may follow a mint with a lost response.
+    let result =
+        tokio::time::timeout(STS_ISSUANCE_MARGIN, vending.issuer.issue(issue_request)).await;
+    let session = match result {
+        Ok(Ok(session)) => session,
+        Ok(Err(_)) if binding.provider.is_r2() => {
+            audit::record_s3_mint_outcome(state, &attempt, DecisionAuditOutcome::Failed).await;
+            return Err(provider_failed(state, ctx, table_id));
+        }
+        _ => return Err(provider_failed(state, ctx, table_id)),
+    };
     let returned_at = Utc::now();
     // Issuer success proves minting even when the session is withheld.
-    audit::record_s3_mint_outcome(state, &attempt, DecisionAuditOutcome::Committed).await;
+    let acknowledged =
+        audit::record_s3_mint_outcome(state, &attempt, DecisionAuditOutcome::Committed).await;
+    if binding.provider.is_r2() && !acknowledged {
+        return Err(audit::s3_mint_audit_unavailable(state, ctx, table_id));
+    }
     if !complete_session(&session) || !window.accepts(returned_at, session.expires_at) {
         return Err(provider_failed(state, ctx, table_id));
     }
@@ -186,21 +208,20 @@ async fn verify_binding(
         || authorization.decision.authorized_path_prefixes.as_slice() != [url.as_str()]
         || location.lifecycle_state != LifecycleState::Active
         || location.credential_id != binding.storage_credential_id
-        || !matches!(
-            authorization.decision.provider.as_deref(),
-            Some("s3" | "aws")
-        )
+        || !binding
+            .provider
+            .matches_cloud(authorization.decision.provider.as_deref())
         || governance
             .list_external_locations()
             .iter()
             .any(|candidate| {
                 candidate.lifecycle_state == LifecycleState::Active
                     && candidate.location_id != location.location_id
-                    && overlaps_s3(&candidate.path.canonical_uri(), &scope, url)
+                    && overlaps_s3(&candidate.path.canonical_uri(), &scope, binding)
             })
         || governance.list_managed_roots().iter().any(|root| {
             root.lifecycle_state == LifecycleState::Active
-                && overlaps_s3(&root.path.canonical_uri(), &scope, url)
+                && overlaps_s3(&root.path.canonical_uri(), &scope, binding)
         })
         || state
             .managed_delta_storage
@@ -225,16 +246,19 @@ async fn verify_binding(
             .as_ref()
             .is_some_and(|properties| properties.contains_key(PLACEMENT_PROPERTY))
         || tables.iter().any(|other| {
-            other.id != table_id && overlapping_locations(state, ctx, other, &scope, url)
+            other.id != table_id && overlapping_locations(state, ctx, other, &scope, binding)
         })
     {
         return Err(deny());
     }
-    if table
+    let is_delta = table
         .format
         .as_deref()
-        .is_some_and(|format| format.eq_ignore_ascii_case("delta"))
-    {
+        .is_some_and(|format| format.eq_ignore_ascii_case("delta"));
+    if binding.provider.is_r2() && !is_delta {
+        return Err(deny());
+    }
+    if is_delta {
         let storage = scoped_storage(state, ctx)?;
         if resolve_analytical_storage(state.managed_delta_storage.as_ref(), &storage, table)
             .await
@@ -252,7 +276,7 @@ fn overlapping_locations(
     ctx: &UnityCatalogRequestContext,
     table: &Table,
     scope: &GovernedPath,
-    url: &str,
+    binding: &S3TableReadBinding,
 ) -> bool {
     let root = state
         .config
@@ -268,7 +292,7 @@ fn overlapping_locations(
         )
     });
     let overlaps = |path: &str| {
-        if overlaps_s3(path, scope, url) {
+        if overlaps_s3(path, scope, binding) {
             return true;
         }
         let path = path.trim();
@@ -290,7 +314,7 @@ fn overlapping_locations(
                         path.trim_start_matches('/')
                     ),
                     scope,
-                    url,
+                    binding,
                 )
             })
     };
@@ -312,7 +336,7 @@ fn overlapping_locations(
             .properties
             .as_ref()
             .is_some_and(|properties| properties.contains_key(PLACEMENT_PROPERTY))
-        || !overlaps_s3(&workspace, scope, url)
+        || !overlaps_s3(&workspace, scope, binding)
     {
         return false;
     }
@@ -324,13 +348,17 @@ fn overlapping_locations(
     else {
         return true;
     };
-    overlaps_s3(&format!("{workspace}{}", paths.table_root()), scope, url)
+    overlaps_s3(
+        &format!("{workspace}{}", paths.table_root()),
+        scope,
+        binding,
+    )
 }
 
-fn overlaps_s3(path: &str, scope: &GovernedPath, url: &str) -> bool {
+fn overlaps_s3(path: &str, scope: &GovernedPath, binding: &S3TableReadBinding) -> bool {
     let path = path.trim();
     if path.starts_with("//") {
-        return overlaps_s3(&format!("https:{path}"), scope, url);
+        return overlaps_s3(&format!("https:{path}"), scope, binding);
     }
     if path.starts_with("arn:aws:s3:") || path.starts_with("arn:aws:s3-object-lambda:") {
         return true;
@@ -358,7 +386,8 @@ fn overlaps_s3(path: &str, scope: &GovernedPath, url: &str) -> bool {
     let Some(rest) = rest.strip_prefix("//").filter(|_| scheme == name) else {
         return true;
     };
-    let bound_bucket = url
+    let bound_bucket = binding
+        .url
         .strip_prefix("s3://")
         .and_then(|url| url.split('/').next());
     if http {
@@ -374,7 +403,17 @@ fn overlaps_s3(path: &str, scope: &GovernedPath, url: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let uri_path = uri.path();
         let key = uri_path.strip_prefix('/').unwrap_or(uri_path);
-        let (bucket, key) = match s3_http_namespace(&host, key) {
+        let namespace = if binding.provider.is_r2() {
+            r2_http_namespace(&host, key).and_then(|namespace| {
+                namespace.map_or_else(
+                    || s3_http_namespace(&host, key),
+                    |namespace| Ok(Some(namespace)),
+                )
+            })
+        } else {
+            s3_http_namespace(&host, key)
+        };
+        let (bucket, key) = match namespace {
             Ok(Some(namespace)) => namespace,
             Ok(None) if bound_bucket == Some(host.as_str()) => (host.as_str(), key),
             Ok(None) => return false,
@@ -408,6 +447,20 @@ fn s3_alias(bucket: &str) -> bool {
     ["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"]
         .iter()
         .any(|suffix| bucket.ends_with(suffix))
+}
+
+fn r2_http_namespace<'a>(host: &str, key: &'a str) -> Result<Option<(&'a str, &'a str)>, ()> {
+    let Some(endpoint) = host.strip_suffix(".r2.cloudflarestorage.com") else {
+        return Ok(None);
+    };
+    let account = endpoint
+        .strip_suffix(".eu")
+        .or_else(|| endpoint.strip_suffix(".fedramp"))
+        .unwrap_or(endpoint);
+    if !valid_account_id(account) || key.is_empty() || ambiguous_s3_key(key) {
+        return Err(());
+    }
+    Ok(Some(key.split_once('/').unwrap_or((key, ""))))
 }
 
 fn s3_http_namespace<'a>(host: &'a str, key: &'a str) -> Result<Option<(&'a str, &'a str)>, ()> {

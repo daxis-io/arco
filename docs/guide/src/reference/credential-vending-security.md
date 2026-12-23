@@ -81,7 +81,7 @@ The common contract reserves these scope classes:
 Generic raw-path and model-artifact scopes stay `planned` until the
 corresponding authoritative object/path ownership exists. The UC temporary path
 credential route returns decisions over published storage governance. The UC
-temporary table route also supports the opt-in AWS S3 session below.
+temporary table route also supports the opt-in AWS S3 and Cloudflare R2 sessions below.
 
 ## UC AWS S3 table READ
 
@@ -192,6 +192,82 @@ policies and coordinate binding rollout or removal across API replicas.
 
 See the [offline staging qualification preflight](https://github.com/daxis-io/arco/blob/main/docs/runbooks/catalog-sts-staging-qualification.md)
 for the operator approval, provenance, and live evidence requirements.
+
+## UC Cloudflare R2 table READ (dev only)
+
+Set `unity_catalog.r2_table_read_enabled` or `ARCO_UC_R2_TABLE_READ_ENABLED=true`
+and use `posture=dev`, `debug=false`, and the authenticated UC facade. R2
+issuance defaults off. Startup refuses an R2 binding without explicit
+enablement, either deployed posture (`private` or `public`), and incomplete
+R2 settings. Cloudflare documents object-key scoping and the `ListObjectsV2`
+action. Its temporary credentials documentation leaves open whether
+`ListObjectsV2` requests for the bucket root, an ancestor, or a sibling
+prefix are rejected. Keep issuance in dev posture pending live qualification
+of those cases. Only use dedicated non-production data under this gate.
+[Cloudflare temporary credentials](https://developers.cloudflare.com/r2/api/s3/temporary-credentials/)
+
+Use the same binding setting (`unity_catalog.s3_table_read` or
+`ARCO_UC_S3_TABLE_READ_BINDING`) with an R2 provider object in place of the
+AWS role and region.
+
+```json
+{
+  "tenant": "example-tenant",
+  "workspace": "example-workspace",
+  "table_id": "019b2345-789a-7000-8000-0123456789ab",
+  "url": "s3://example-data-bucket/warehouse/orders/",
+  "external_location_id": "orders-location",
+  "storage_credential_id": "orders-credential",
+  "provider": {
+    "type": "r2",
+    "account_id": "0123456789abcdef0123456789abcdef",
+    "bucket": "example-data-bucket",
+    "jurisdiction": "eu"
+  },
+  "max_ttl_seconds": 1200
+}
+```
+
+The storage credential's published `cloud` must be exactly `r2`. The
+registered table must be an external Delta table at the bound `s3://` directory
+and covered by the bound external location. Account and jurisdiction come
+from the operator binding. Omit the jurisdiction for the standard endpoint,
+or use `eu` or `fedramp`. Overlap checks also recognize path-style R2
+endpoint aliases. Apply the same directory exclusivity requirements as for
+AWS through the last issued credential's expiry.
+[Cloudflare jurisdiction endpoints](https://developers.cloudflare.com/r2/reference/data-location/#using-jurisdictions-with-the-s3-api)
+
+Supply a dedicated parent R2 token's S3 access key ID and secret access key
+through `ARCO_UC_R2_TABLE_READ_PARENT_ACCESS_KEY_ID` and
+`ARCO_UC_R2_TABLE_READ_PARENT_SECRET_ACCESS_KEY`, or their corresponding
+`_FILE` settings. Local signing puts the parent secret in the API process.
+Use a parent restricted to the approved bucket and required operations.
+Arco loads this credential separately from its storage credentials and
+omits the parent secret from responses and diagnostics. The temporary access
+key ID is the parent access key ID by design.
+
+The signed scope permits exactly `GetObject`, `HeadObject`, and
+`ListObjectsV2`. The JWT always includes a non-empty, slash-terminated table
+prefix, so an object under `tables/ab/` fails the starts-with check for
+`tables/a/`. A unique JWT ID keeps mints in the same second distinct. The
+reported epoch-millisecond expiration is the JWT expiry. The same 900-second
+minimum and 3600-second maximum governance window apply. Arco requires
+durable acknowledgement of the mint attempt before signing, acknowledges
+its outcome before disclosure, and rechecks grants, governance and catalog
+registration.
+[Cloudflare local signing example](https://developers.cloudflare.com/r2/examples/authenticate-r2-temp-credentials/#generate-locally-client-side-signing)
+
+The UC response supplies the S3 credential triplet in
+`aws_temp_credentials`, the normalized storage path in `url`, and
+`expiration_time`. The consumer supplies its HTTPS S3 endpoint from trusted
+configuration using `<account>[.eu|.fedramp].r2.cloudflarestorage.com`, region
+`auto`, and path-style addressing. The UC schema has no endpoint field.
+
+Revoking a table grant or removing the binding stops subsequent issuance.
+An already issued credential lasts until its expiry. Cloudflare documents
+revocation of the parent token, which invalidates every derived credential.
+Cloudflare provides no documented per-credential revocation.
+[Cloudflare temporary credential security considerations](https://developers.cloudflare.com/r2/api/s3/temporary-credentials/#security-considerations)
 
 ## Provider Extensibility
 

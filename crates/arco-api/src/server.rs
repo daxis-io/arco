@@ -1070,12 +1070,7 @@ impl Server {
         {
             state.indexed_catalog.clone_from(&self.indexed_catalog);
         }
-        #[cfg(feature = "aws")]
-        if let Some(binding) = &self.config.unity_catalog.s3_table_read {
-            use arco_uc::s3_table_read::{AwsStsTableReadIssuer, S3TableReadVending};
-            let issuer = Arc::new(AwsStsTableReadIssuer::new(binding.region.clone()));
-            state.s3_table_read = Some(S3TableReadVending::new(binding.clone(), issuer)?);
-        }
+        state.s3_table_read = self.s3_table_read_vending()?;
         Ok(Arc::new(state))
     }
 
@@ -1898,25 +1893,70 @@ impl Server {
         self.create_router(state, None)
     }
 
+    fn s3_table_read_vending(&self) -> Result<Option<arco_uc::s3_table_read::S3TableReadVending>> {
+        use arco_core::Error::InvalidInput;
+        use arco_uc::s3_table_read::{R2TableReadIssuer, S3TableReadProvider, S3TableReadVending};
+
+        let uc = &self.config.unity_catalog;
+        let r2_configured = uc.r2_table_read_enabled
+            || uc.r2_table_read_parent_access_key_id.is_some()
+            || uc.r2_table_read_parent_secret_access_key.is_some();
+        let authenticated =
+            uc.enabled && !self.config.debug && self.config.governed_catalog_read.is_none();
+        match uc
+            .s3_table_read
+            .as_ref()
+            .map(|binding| (&binding.provider, binding))
+        {
+            Some((S3TableReadProvider::R2(target), binding)) => {
+                if !uc.r2_table_read_enabled || !self.config.posture.is_dev() {
+                    return Err(InvalidInput(
+                        "UC R2 table READ requires ARCO_UC_R2_TABLE_READ_ENABLED=true and dev posture while R2 ListObjectsV2 prefix isolation is unqualified".into(),
+                    ));
+                }
+                if !authenticated {
+                    return Err(InvalidInput(
+                        "UC R2 table READ requires the authenticated UC facade".into(),
+                    ));
+                }
+                let (Some(access_key_id), Some(secret_access_key)) = (
+                    &uc.r2_table_read_parent_access_key_id,
+                    &uc.r2_table_read_parent_secret_access_key,
+                ) else {
+                    return Err(InvalidInput(
+                        "UC R2 table READ requires ARCO_UC_R2_TABLE_READ_PARENT_ACCESS_KEY_ID and ARCO_UC_R2_TABLE_READ_PARENT_SECRET_ACCESS_KEY".into(),
+                    ));
+                };
+                let issuer = R2TableReadIssuer::new(
+                    target.clone(),
+                    access_key_id.clone(),
+                    secret_access_key.clone(),
+                )?;
+                S3TableReadVending::new(binding.clone(), Arc::new(issuer)).map(Some)
+            }
+            _ if r2_configured => Err(InvalidInput(
+                "UC R2 table READ settings require an R2 binding".into(),
+            )),
+            #[cfg(feature = "aws")]
+            Some((S3TableReadProvider::Aws { region, .. }, binding)) if authenticated => {
+                let issuer = arco_uc::s3_table_read::AwsStsTableReadIssuer::new(region.clone());
+                S3TableReadVending::new(binding.clone(), Arc::new(issuer)).map(Some)
+            }
+            Some((S3TableReadProvider::Aws { .. }, _)) => Err(InvalidInput(
+                "UC S3 table READ sessions require the aws feature and authenticated UC facade"
+                    .into(),
+            )),
+            None => Ok(None),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn validate_config(&self) -> Result<()> {
         self.validate_indexed_catalog()?;
         self.config.catalog_authority_bindings()?;
         self.config.event_stream_bindings()?;
         let governed = self.config.governed_catalog_read.as_ref();
-        if let Some(binding) = &self.config.unity_catalog.s3_table_read {
-            if !cfg!(feature = "aws")
-                || !self.config.unity_catalog.enabled
-                || self.config.debug
-                || governed.is_some()
-            {
-                return Err(arco_core::Error::InvalidInput(
-                    "UC S3 table READ sessions require the aws feature and authenticated UC facade"
-                        .into(),
-                ));
-            }
-            binding.validate()?;
-        }
+        self.s3_table_read_vending()?;
         if let Some(profile) = governed {
             profile.validate()?;
             if !profile.delta_preview_table_ids.is_empty()

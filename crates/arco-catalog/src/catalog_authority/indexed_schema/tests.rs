@@ -847,7 +847,7 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
 }
 
 /// Which lookup of a create causes which reads when every page is in a pack.
-/// Each lookup reads its own path, one page for each range read. A page that an
+/// A range read has one page, one pack index or one small pack. A page that an
 /// earlier lookup of the same create needed is not read again.
 #[tokio::test]
 async fn each_lookup_of_a_cold_create_reads_only_pages_that_no_other_one_read() {
@@ -873,9 +873,7 @@ async fn each_lookup_of_a_cold_create_reads_only_pages_that_no_other_one_read() 
         let mut reads = Vec::new();
         let mut step = |lookup: &'static str, txn: &PointTxn| {
             let after = (txn.work().range_reads, txn.work().nodes_authenticated);
-            let pages = after.1 - before.1;
-            // The other reads are pack indexes.
-            reads.push((lookup, pages, after.0 - before.0 - pages));
+            reads.push((lookup, after.0 - before.0, after.1 - before.1));
             before = after;
         };
         assert!(request.original(&mut txn).await.unwrap().is_none());
@@ -902,7 +900,7 @@ async fn each_lookup_of_a_cold_create_reads_only_pages_that_no_other_one_read() 
             .await
             .unwrap();
         step("writes", &txn);
-        println!("{server} create, (lookup, pages, indexes): {reads:?}");
+        println!("{server} create, (lookup, range reads, pages): {reads:?}");
     }
 }
 

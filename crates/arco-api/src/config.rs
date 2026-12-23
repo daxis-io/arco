@@ -1066,7 +1066,7 @@ impl Config {
             }
         }
 
-        config.indexed_catalog = Self::indexed_catalog_from_env()?;
+        config.indexed_catalog = indexed_catalog_from_env()?;
 
         let control_tenant = env_string("ARCO_CATALOG_CONTROL_V1_TENANT_ID");
         let control_workspace = env_string("ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID");

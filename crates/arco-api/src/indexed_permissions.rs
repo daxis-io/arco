@@ -9,7 +9,7 @@ use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark}
 use arco_core::storage::StorageBackend;
 use arco_core::{Error, Result};
 
-use crate::config::{Config, IndexedCatalogConfig};
+use crate::config::{IndexedCatalogConfig, indexed_catalog_from_env};
 
 #[cfg(feature = "experimental-indexed-catalog")]
 type Catalog = arco_catalog::catalog_authority::IndexedCatalog;
@@ -34,7 +34,7 @@ impl PermissionPublisher {
         bucket: &str,
         data: &Arc<dyn StorageBackend>,
     ) -> Result<Option<Self>> {
-        let Some(binding) = Config::indexed_catalog_from_env()? else {
+        let Some(binding) = indexed_catalog_from_env()? else {
             return Ok(None);
         };
         let named = [

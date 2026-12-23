@@ -311,6 +311,81 @@ Service mode and one-shot mode both support environment-based defaults for tenan
 
 - `tools/xtask/src/main.rs` contains repository checks, ADR/parity validation, and hygiene gates.
 
+## Experimental indexed catalog server
+
+A build with the default-off `arco-api/experimental-indexed-catalog` feature
+can serve catalog create and get from one indexed metastore. Set
+`ARCO_INDEXED_CATALOG` to a JSON object:
+
+```json
+{
+  "tenant_id": "acme",
+  "workspace_id": "analytics",
+  "metastore_id": "analytics",
+  "registry_bucket": "s3://allocation-registry",
+  "operation_id": "00000000-0000-4000-8000-000000000001"
+}
+```
+
+The metastore must already be provisioned with this operation ID in
+`ARCO_STORAGE_BUCKET`. The metastore ID must equal the workspace ID. The server
+also needs `ARCO_JWT_ISSUER`, `ARCO_JWT_AUDIENCE` and one token verification
+key. It does not start in debug mode, with a wrong binding, or together with
+another catalog, operator or worker surface. A value that is set but empty or
+malformed also stops the server; it does not select the default catalog.
+
+This server mounts only `POST /api/v1/catalogs`, `GET /api/v1/catalogs/{name}`
+and the health checks. Every other path returns 501, and no gRPC listener
+starts. The create body accepts only `name`. A caller who may not create
+catalogs gets the same 403 whatever is stored, even when the metastore is not
+set up; the server log has the reason. If the permission storage cannot be read,
+every caller gets a 503 instead. Do not run a server without this setting for the same workspace: it would serve the separate
+legacy catalog.
+
+Create requires an `Idempotency-Key` header with a canonical lowercase UUIDv7.
+Send the same key and body again after a lost reply or a 503 to get the original
+result. A key without a stored result starts a new create only from 5 minutes
+before to 23 hours after the time in the key. Outside that window the answer is
+409 with code `CATALOG_AUTHORITY_OUTCOME_UNAVAILABLE`. Check whether the catalog
+exists, then send a new key.
+
+No production packer runs yet. The engine keeps at most eight unpacked
+revisions, and each create adds one. After that, creates return a retryable
+503 with code `CATALOG_AUTHORITY_MAINTENANCE_BACKPRESSURE`. Reads and replays
+continue to work. Use this for evaluation only.
+
+The published OpenAPI document describes the default server, not this one. The
+two routes are:
+
+| Request | Success | Refusals |
+|---|---|---|
+| `POST /api/v1/catalogs`, body `{"name": "sales"}`, required `Idempotency-Key` | 201 | 400 or 422 invalid body, name or key; 401 no valid token; 403 not allowed; 409 name taken, or key outside its window; 412 key used by another caller or body; 503 retry with the same key |
+| `GET /api/v1/catalogs/{name}` | 200 | 401 no valid token; 404 absent or hidden; 503 retry |
+
+Both return `id`, `name`, `created_at` and `updated_at`. A 503 with code
+`CATALOG_AUTHORITY_UNKNOWN_OUTCOME` means that the create may have happened.
+
+Know these limits:
+
+- A revoke can miss a create that checked permissions before the revoke. The
+  next request is refused, and the audit record names the permissions used.
+- The allow record is stored in the same HEAD write as the catalog and its
+  receipt. Refusals are only logged.
+- A caller who may create catalogs learns that a name is taken, even if the
+  catalog is hidden from them, because names are unique.
+- A key is bound to its first caller. Another caller who may create catalogs
+  and sends the same key gets the 412, so they learn that it was used.
+- A running server does not notice that the format marker of the indexed root,
+  or a ledger event it already checked, was removed or replaced in storage.
+  A new permission change makes it check the whole ledger again, and a restart
+  makes it check both.
+- **Never restore permission ledger objects under a live root.** The server
+  accepts the position that the watermark objects name. If they are put back to
+  a time before a revoke, the revoked access returns, also after a restart.
+- A GET must find a catalog before it can decide who may see it. If storage
+  fails while it reads a hidden catalog, the caller gets a 503 where an absent
+  name gives a 404.
+
 ## Experimental indexed capture (Rust library only)
 
 The default-off `arco-catalog/experimental-indexed-capture` Cargo feature exposes

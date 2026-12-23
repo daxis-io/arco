@@ -86,8 +86,9 @@ a new root.
 
 ## Enforcing authorization
 
-The server can build an enforcing authorizer from this ledger. No route uses
-it yet. A route that
+The server can build an enforcing authorizer from this ledger. Only the
+[experimental indexed catalog server](./configuration.md#experimental-indexed-catalog-server)
+uses it. A route that
 uses it refuses the request unless the scope has its format marker, a
 committed bootstrap receipt, and an active principal bound to the caller's
 verified issuer and claim. It also proves every ledger slot up to the
@@ -96,7 +97,7 @@ tenant, workspace and metastore. A missing, malformed or changed event refuses
 the whole scope. Only slots inside the legacy boundary of the protocol
 activation may lack an intent.
 
-Current routes change in one way. On a scope with its format marker, they
+Other routes change in one way. On a scope with its format marker, they
 refuse while a started bootstrap is unfinished, including the one inside orphan
 recovery. A scope without a marker keeps its behaviour, but does not cache or
 share permissions between requests until the bootstrap is finished.
@@ -104,7 +105,7 @@ share permissions between requests until the bootstrap is finished.
 The API role needs read access to exactly two keys:
 `admin/metastore-bootstrap/initial.json` and
 `admin/metastore-bootstrap/orphan-recovery.json`. On a scope with a marker,
-current routes refuse when they cannot read them. On Amazon S3 the role also
+other routes refuse when they cannot read them. On Amazon S3 the role also
 needs `s3:ListBucket` for these keys. Without it, S3 returns 403 instead of 404
 for a receipt that does not exist, and a healthy scope is refused. The server
 log then names the key and this permission.

@@ -74,7 +74,11 @@ mod commit_records;
 pub mod commit_records;
 
 #[cfg(feature = "experimental-indexed-capture")]
+mod indexed_catalog;
+#[cfg(feature = "experimental-indexed-capture")]
 mod indexed_schema;
+#[cfg(feature = "experimental-indexed-capture")]
+pub use indexed_catalog::{IndexedCatalog, catalog_create_forbidden, catalog_not_found};
 #[cfg(feature = "experimental-indexed-capture")]
 pub use indexed_schema::{IndexedSchemaCommit, IndexedSchemaWriter};
 
@@ -151,7 +155,7 @@ fn conflict_budget_exhausted(
     record_conflict_exhausted(path, attempts, started, budget);
     let label = match path {
         "bounded_v2" => "bounded",
-        "indexed_schema" => "indexed",
+        "indexed_schema" | "indexed_catalog" => "indexed",
         _ => "control",
     };
     let mut message = format!(
@@ -5051,7 +5055,7 @@ async fn apply_command(
             properties,
             storage_root,
         } => {
-            create_catalog(
+            stage_catalog(
                 txn,
                 id,
                 name,
@@ -5173,8 +5177,8 @@ async fn apply_command(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn create_catalog(
-    txn: &mut ControlMvpTxn,
+async fn stage_catalog(
+    txn: &mut (impl SchemaPointTxn + ?Sized),
     id: &str,
     name: &str,
     description: Option<String>,
@@ -5197,12 +5201,12 @@ async fn create_catalog(
         updated_at: occurred_at_ms,
         owner_principal_id: owner.map(str::to_string),
     };
-    txn.put(
+    txn.point_put(
         &object_key(CATALOG_KIND, id),
         encode_json(&record, "catalog object")?,
     )
     .await?;
-    txn.put(&index_key, Bytes::copy_from_slice(id.as_bytes()))
+    txn.point_put(&index_key, Bytes::copy_from_slice(id.as_bytes()))
         .await?;
     Ok(MutationResponseV1::Catalog(record))
 }

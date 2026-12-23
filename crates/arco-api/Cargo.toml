@@ -20,6 +20,9 @@ default = ["jwt-aws-lc"]
 test-utils = ["arco-catalog/test-utils"]
 # Qualification only: crash points for recovery trials. Never in a release build.
 fault-injection = ["arco-catalog/fault-injection"]
+# Serve catalog create and get from an indexed metastore. Off by default; the
+# ARCO_INDEXED_CATALOG setting refuses to start without it.
+experimental-indexed-catalog = ["arco-catalog/experimental-indexed-capture"]
 full = ["gcp", "aws", "azure", "jsonwebtoken/use_pem"]
 gcp = [
     "arco-core/gcp",
@@ -119,6 +122,7 @@ metrics-exporter-prometheus = { workspace = true }
 # enable the marker writer.
 arco-catalog = { path = "../arco-catalog", default-features = false, features = ["format-marker-admin", "test-utils"] }
 arco-flow = { path = "../arco-flow", default-features = false, features = ["test-utils"] }
+arco-indexed-state = { path = "../arco-indexed-state" }
 arco-storage-gcs = { path = "../arco-storage-gcs", features = ["test-utils"] }
 arco-storage-object-store = { path = "../arco-storage-object-store" }
 arco-storage-s3 = { path = "../arco-storage-s3" }
@@ -126,6 +130,12 @@ arco-test-utils = { path = "../arco-test-utils", default-features = false }
 object_store = { workspace = true, features = ["fs", "qualification-http-observer"] }
 tempfile = { workspace = true }
 tokio-test = { workspace = true }
+
+# Its own CI job runs this target. `test = false` keeps it out of `--tests`.
+[[test]]
+name = "indexed_catalog_http"
+test = false
+required-features = ["experimental-indexed-catalog"]
 
 [[example]]
 name = "native_inline_catalog_retry"

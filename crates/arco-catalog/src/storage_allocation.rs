@@ -718,6 +718,29 @@ impl CatalogStorageProvisioner {
     pub async fn open_indexed_schema_writer(
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedSchemaWriter> {
+        let (storage, reads) = self.open_indexed_root().await?;
+        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads))
+    }
+
+    /// Opens the experimental catalog commands on a ready indexed allocation.
+    ///
+    /// The embedder supplies trusted caller identity and a fresh metastore
+    /// authorizer for every attempt.
+    ///
+    /// # Errors
+    /// Rejects legacy, pending, mixed or unavailable allocations.
+    #[cfg(feature = "experimental-indexed-capture")]
+    pub async fn open_indexed_catalog(
+        self,
+    ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
+        let (storage, reads) = self.open_indexed_root().await?;
+        crate::catalog_authority::IndexedCatalog::new(storage, reads)
+    }
+
+    #[cfg(feature = "experimental-indexed-capture")]
+    async fn open_indexed_root(
+        self,
+    ) -> crate::Result<(ScopedStorage, arco_core::ScopedAuthorityStore)> {
         let AllocationIdentity::Metastore {
             tenant, metastore, ..
         } = &self.allocation
@@ -734,7 +757,7 @@ impl CatalogStorageProvisioner {
         // page reader uses the inner handle after pinning through the checked one.
         let reads = arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone().into());
         let storage = ScopedStorage::new_metastore_scoped(Arc::new(checked), &scope)?;
-        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads))
+        Ok((storage, reads))
     }
 }
 

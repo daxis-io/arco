@@ -380,3 +380,24 @@ where
         }
     }
 }
+
+/// Stages the catalog, its name and its guard, and freezes the answer.
+async fn stage_create(
+    txn: &mut PointTxn,
+    request: &Request,
+    command: &NewCatalog<'_>,
+) -> Result<Answer> {
+    let created = stage_catalog(
+        txn,
+        &command.id,
+        command.name,
+        None,
+        None,
+        None,
+        request.occurred_at_ms,
+        Some(&request.principal),
+    )
+    .await?;
+    stage_guard(txn, CATALOG_KIND, &command.id, &request.principal).await?;
+    Answer::catalog(&CatalogBody::new(response_catalog(created)?)?)
+}

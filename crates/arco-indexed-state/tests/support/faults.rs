@@ -98,10 +98,11 @@ pub struct Pause {
 
 impl Pause {
     /// Waits until the chosen write is held.
-    pub async fn reached(&mut self) {
+    pub async fn reached(&mut self) -> Result<()> {
         if let Some(reached) = self.reached.take() {
             reached.await.expect("the chosen write was not held");
         }
+        Ok(())
     }
 
     pub fn release(self) {
@@ -111,14 +112,15 @@ impl Pause {
 
 /// A write that its caller believes has failed. It lands only through [`Self::land`].
 #[must_use]
-pub struct LateWrite(oneshot::Receiver<Write>);
+pub struct LateWrite(Option<oneshot::Receiver<Write>>);
 
 impl LateWrite {
     /// Delivers the write with its original precondition, which the store checks
     /// now, and returns the answer that nobody else sees. If the write was not sent
     /// yet, this waits for it.
-    pub async fn land(self) -> Result<WriteResult> {
-        let write = self.0.await.expect("the chosen write was never sent");
+    pub async fn land(&mut self) -> Result<WriteResult> {
+        let sent = self.0.take().expect("the late write is gone");
+        let write = sent.await.expect("the chosen write was never sent");
         write.deliver().await
     }
 }
@@ -145,6 +147,7 @@ enum Fault {
 }
 
 struct Rule {
+    name: String,
     path: String,
     /// Matching writes up to and including the chosen one.
     left: usize,
@@ -265,40 +268,46 @@ impl Faults {
 
     /// Holds the write before the store sees it.
     pub fn pause_before_write(&self, path: &str, nth: usize) -> Pause {
-        self.pause(path, nth, Fault::PauseBefore)
+        self.pause("pause_before_write", path, nth, Fault::PauseBefore)
     }
 
     /// Holds the reply after the store has answered.
     pub fn pause_after_write(&self, path: &str, nth: usize) -> Pause {
-        self.pause(path, nth, Fault::PauseAfter)
+        self.pause("pause_after_write", path, nth, Fault::PauseAfter)
     }
 
     /// The store handles the write, and the caller gets an error.
     pub fn lose_reply(&self, path: &str, nth: usize) {
-        self.add(path, nth, Fault::LoseReply);
+        self.add("lose_reply", path, nth, Fault::LoseReply);
     }
 
     /// The caller gets an error, and the store never sees the write.
     pub fn fail_write(&self, path: &str, nth: usize) {
-        self.add(path, nth, Fault::Fail);
+        self.add("fail_write", path, nth, Fault::Fail);
     }
 
     /// The caller gets an error now. The write lands when the test says so.
     pub fn fail_write_and_land_later(&self, path: &str, nth: usize) -> LateWrite {
         let (send, sent) = oneshot::channel();
-        self.add(path, nth, Fault::LandLater(send));
-        LateWrite(sent)
+        self.add(
+            "fail_write_and_land_later",
+            path,
+            nth,
+            Fault::LandLater(send),
+        );
+        LateWrite(Some(sent))
     }
 
     /// The store gets the write twice in a row, and the caller gets the second
     /// answer, as after a hidden retry. A create is then refused by itself.
     pub fn deliver_twice(&self, path: &str, nth: usize) {
-        self.add(path, nth, Fault::DeliverTwice);
+        self.add("deliver_twice", path, nth, Fault::DeliverTwice);
     }
 
-    /// Faults that have not met their write yet.
-    pub fn unfired(&self) -> usize {
-        lock(&self.state).rules.len()
+    /// The faults that have not met their write yet.
+    pub fn unfired(&self) -> Vec<String> {
+        let state = lock(&self.state);
+        state.rules.iter().map(|rule| rule.name.clone()).collect()
     }
 
     /// Every request so far, in the order in which they started.
@@ -331,23 +340,24 @@ impl Faults {
         chain
     }
 
-    fn pause(&self, path: &str, nth: usize, fault: fn(Gate) -> Fault) -> Pause {
+    fn pause(&self, name: &str, path: &str, nth: usize, fault: fn(Gate) -> Fault) -> Pause {
         let (send_reached, reached) = oneshot::channel();
         let (release, wait_release) = oneshot::channel();
         let gate = Gate {
             reached: send_reached,
             release: wait_release,
         };
-        self.add(path, nth, fault(gate));
+        self.add(name, path, nth, fault(gate));
         Pause {
             reached: Some(reached),
             release,
         }
     }
 
-    fn add(&self, path: &str, nth: usize, fault: Fault) {
+    fn add(&self, name: &str, path: &str, nth: usize, fault: Fault) {
         assert!(nth > 0, "writes count from 1");
         lock(&self.state).rules.push(Rule {
+            name: format!("{name}({path}, {nth})"),
             path: path.into(),
             left: nth,
             fault,

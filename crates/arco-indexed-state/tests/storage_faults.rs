@@ -16,8 +16,8 @@ use arco_core::{Error, MemoryBackend, Result, ScopedStorage};
 use arco_indexed_state::{Authority, Error as EngineError, Resolution, Token};
 use async_trait::async_trait;
 use bytes::Bytes;
-use faults::{Delay, Faults, Kind, Outcome};
-use tokio::time::Instant;
+use faults::{Delay, Faults, Kind, Outcome, Pause};
+use tokio::time::{Instant, timeout};
 
 const HEAD: &str = "/indexed/head";
 
@@ -46,6 +46,15 @@ fn version(result: Result<WriteResult>) -> String {
 
 fn refused(result: &Result<WriteResult>) -> bool {
     matches!(result, Ok(WriteResult::PreconditionFailed { .. }))
+}
+
+/// Waits until the pause holds its write. A rule that matches nothing fails the test
+/// by name, and in paused time at once.
+async fn held(faults: &Faults, pause: &mut Pause) {
+    match timeout(ms(60_000), pause.reached()).await {
+        Ok(reached) => reached.unwrap(),
+        Err(_) => panic!("no write was held, unmatched: {:?}", faults.unfired()),
+    }
 }
 
 /// How long each request of one kind took.
@@ -164,7 +173,7 @@ async fn a_write_paused_before_the_store_can_lose_its_name() {
     let (inner, faults) = wrapped();
     let mut pause = faults.pause_before_write("a", 1);
     let (reply, ()) = tokio::join!(create(&faults, "a", "held"), async {
-        pause.reached().await;
+        held(&faults, &mut pause).await;
         assert!(inner.head("a").await.unwrap().is_none());
         version(create(&*inner, "a", "other").await);
         pause.release();
@@ -181,7 +190,7 @@ async fn a_write_paused_after_landing_is_visible_before_its_reply() {
     let (inner, faults) = wrapped();
     let mut pause = faults.pause_after_write("a", 1);
     let (reply, ()) = tokio::join!(create(&faults, "a", "1"), async {
-        pause.reached().await;
+        held(&faults, &mut pause).await;
         assert_eq!(inner.get("a").await.unwrap(), "1");
         let request = faults.log().remove(0);
         assert_eq!((request.end, request.outcome), (None, None));
@@ -217,7 +226,7 @@ async fn a_failed_write_never_reaches_the_store() {
 #[tokio::test(start_paused = true)]
 async fn a_late_create_on_an_empty_name_lands() {
     let (inner, faults) = wrapped();
-    let late = faults.fail_write_and_land_later("a", 1);
+    let mut late = faults.fail_write_and_land_later("a", 1);
     assert!(create(&faults, "a", "late").await.is_err());
     assert!(inner.head("a").await.unwrap().is_none());
     let landed = version(late.land().await);
@@ -231,7 +240,7 @@ async fn a_late_create_on_an_empty_name_lands() {
 #[tokio::test(start_paused = true)]
 async fn a_late_create_on_a_taken_name_is_refused() {
     let (inner, faults) = wrapped();
-    let late = faults.fail_write_and_land_later("a", 1);
+    let mut late = faults.fail_write_and_land_later("a", 1);
     assert!(create(&faults, "a", "late").await.is_err());
     version(create(&faults, "a", "other").await);
     let landing = late.land().await;
@@ -244,7 +253,7 @@ async fn a_late_create_on_a_taken_name_is_refused() {
 async fn a_late_conditional_write_on_a_changed_version_is_refused() {
     let (inner, faults) = wrapped();
     let base = version(create(&faults, "a", "1").await);
-    let late = faults.fail_write_and_land_later("a", 1);
+    let mut late = faults.fail_write_and_land_later("a", 1);
     let matches = WritePrecondition::MatchesVersion(base);
     let reply = faults.put("a", "late".into(), matches.clone()).await;
     assert!(reply.is_err());
@@ -272,9 +281,9 @@ async fn a_fault_meets_only_the_chosen_write() {
     version(create(&faults, "pack/1", "1").await);
     version(create(&faults, "head", "1").await);
     faults.get("pack/1").await.unwrap();
-    assert_eq!(faults.unfired(), 1);
+    assert_eq!(faults.unfired(), ["fail_write(pack/, 2)"]);
     assert!(create(&faults, "pack/2", "1").await.is_err());
-    assert_eq!(faults.unfired(), 0);
+    assert!(faults.unfired().is_empty());
     version(create(&faults, "pack/2", "1").await);
 }
 
@@ -282,7 +291,7 @@ async fn a_fault_meets_only_the_chosen_write() {
 async fn an_abandoned_request_is_logged_and_no_longer_in_flight() {
     let (inner, faults) = wrapped();
     let _pause = faults.pause_before_write("a", 1);
-    let reply = tokio::time::timeout(ms(5), create(&faults, "a", "1")).await;
+    let reply = timeout(ms(5), create(&faults, "a", "1")).await;
     assert!(reply.is_err());
     let request = faults.log().remove(0);
     assert_eq!(request.end.unwrap() - request.start, ms(5));
@@ -299,6 +308,209 @@ async fn two_faults_cannot_choose_the_same_write() {
     faults.lose_reply("a", 1);
     faults.fail_write("a", 1);
     let _ = create(&faults, "a", "1").await;
+}
+
+/// A store whose writes wait inside the call until two of them are there.
+struct Meeting {
+    inner: MemoryBackend,
+    both: tokio::sync::Barrier,
+}
+
+#[async_trait]
+impl StorageBackend for Meeting {
+    async fn get(&self, path: &str) -> Result<Bytes> {
+        self.inner.get(path).await
+    }
+    async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> Result<WriteResult> {
+        self.both.wait().await;
+        self.inner.put(path, data, precondition).await
+    }
+    async fn delete(&self, path: &str) -> Result<()> {
+        self.inner.delete(path).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+    async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
+        self.inner.head(path).await
+    }
+    async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapped_requests_are_inside_the_store_together() {
+    let store = Meeting {
+        inner: MemoryBackend::new(),
+        both: tokio::sync::Barrier::new(2),
+    };
+    let faults = Faults::new(Arc::new(store), 1).with_delay(Kind::CreatePut, Delay::Fixed(ms(40)));
+    let writes = async { tokio::join!(create(&faults, "a", "1"), create(&faults, "b", "1")) };
+    let (left, right) = timeout(ms(60_000), writes)
+        .await
+        .expect("the store calls did not overlap");
+    version(left);
+    version(right);
+}
+
+/// Threads can only make a wrong order likely, but the right order never fails.
+#[test]
+fn the_first_logged_write_takes_the_first_fault() {
+    for _ in 0..500 {
+        let (_, faults) = wrapped();
+        faults.fail_write("pack/", 1);
+        let together = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap();
+                    together.wait();
+                    let _ = runtime.block_on(create(&faults, "pack/a", "1"));
+                });
+            }
+        });
+        let reached: Vec<_> = faults.log().iter().map(|r| !r.store.is_empty()).collect();
+        assert_eq!(reached, [false, true, true, true]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_write_lands_only_after_its_failure_was_reported() {
+    let faults = Faults::new(Arc::new(MemoryBackend::new()), 1)
+        .with_delay(Kind::CreatePut, Delay::Fixed(ms(100)));
+    let mut late = faults.fail_write_and_land_later("a", 1);
+    let start = Instant::now();
+    let (reply, landing) = tokio::join!(create(&faults, "a", "late"), async {
+        let landing = late.land().await;
+        assert_eq!(start.elapsed(), ms(100));
+        assert_eq!(faults.log()[0].end, Some(ms(100)));
+        landing
+    });
+    assert!(reply.is_err());
+    version(landing);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_write_that_its_caller_abandoned_can_still_land() {
+    let inner = Arc::new(MemoryBackend::new());
+    let faults = Faults::new(inner.clone(), 1).with_delay(Kind::CreatePut, Delay::Fixed(ms(100)));
+    let mut late = faults.fail_write_and_land_later("a", 1);
+    let reply = timeout(ms(25), create(&faults, "a", "late")).await;
+    assert!(reply.is_err());
+    assert!(inner.head("a").await.unwrap().is_none());
+    version(late.land().await);
+    assert_eq!(inner.get("a").await.unwrap(), "late");
+    let request = faults.log().remove(0);
+    assert_eq!(request.outcome, Some(Outcome::Abandoned));
+    assert_eq!(request.store, [Outcome::Ok]);
+    assert!(faults.unfired().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_cancelled_before_the_write_can_be_repeated() {
+    let (inner, faults) = wrapped();
+    let mut late = faults.fail_write_and_land_later("a", 1);
+    assert!(timeout(ms(1), late.land()).await.is_err());
+    assert!(create(&faults, "a", "late").await.is_err());
+    version(late.land().await);
+    assert_eq!(inner.get("a").await.unwrap(), "late");
+    // It is delivered once, and a third call says so.
+    assert!(late.land().await.is_err());
+    assert_eq!(faults.log()[0].store, [Outcome::Ok]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_cancelled_inside_the_store_goes_on() {
+    let store = Arc::new(Faults::new(Arc::new(MemoryBackend::new()), 1));
+    let mut pause = store.pause_before_write("a", 1);
+    let faults = Faults::new(store.clone(), 1);
+    let mut late = faults.fail_write_and_land_later("a", 1);
+    assert!(create(&faults, "a", "late").await.is_err());
+    assert!(timeout(ms(1), late.land()).await.is_err());
+    held(&store, &mut pause).await;
+    pause.release();
+    version(late.land().await);
+    assert_eq!(store.log().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_write_that_never_started_is_an_error() {
+    let (_, faults) = wrapped();
+    let mut late = faults.fail_write_and_land_later("a", 1);
+    drop(faults);
+    assert!(late.land().await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_pause_can_be_cancelled_and_repeated() {
+    let (_, faults) = wrapped();
+    let mut pause = faults.pause_before_write("a", 1);
+    for _ in 0..2 {
+        let early = timeout(ms(1), pause.reached()).await;
+        assert!(early.is_err(), "no write was held yet");
+    }
+    let (reply, ()) = tokio::join!(create(&faults, "a", "1"), async {
+        held(&faults, &mut pause).await;
+        held(&faults, &mut pause).await;
+        pause.release();
+    });
+    version(reply);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_is_not_lost_and_its_rule_stays_unfired() {
+    let (inner, faults) = wrapped();
+    version(create(&*inner, "a", "other").await);
+    faults.lose_reply("a", 1);
+    let reply = create(&faults, "a", "1").await;
+    assert!(refused(&reply), "{reply:?}");
+    assert_eq!(faults.unfired(), ["lose_reply(a, 1)"]);
+    // The rule was for that write only.
+    version(faults.put("a", "2".into(), WritePrecondition::None).await);
+    assert_eq!(faults.unfired(), ["lose_reply(a, 1)"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_is_not_held_and_its_pause_says_so() {
+    let (inner, faults) = wrapped();
+    version(create(&*inner, "a", "other").await);
+    let mut pause = faults.pause_after_write("a", 1);
+    let reply = timeout(ms(1), create(&faults, "a", "1")).await;
+    assert!(refused(&reply.expect("a refusal was held")));
+    assert!(pause.reached().await.is_err());
+    assert_eq!(faults.unfired(), ["pause_after_write(a, 1)"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_conditional_write_on_its_original_version_lands() {
+    let (inner, faults) = wrapped();
+    let base = version(create(&faults, "a", "1").await);
+    let mut late = faults.fail_write_and_land_later("a", 1);
+    let matches = WritePrecondition::MatchesVersion(base);
+    assert!(faults.put("a", "late".into(), matches).await.is_err());
+    version(late.land().await);
+    assert_eq!(inner.get("a").await.unwrap(), "late");
+
+    // This store answers with exactly what it was given.
+    let faults = Faults::new(Arc::new(Distinct), 1);
+    let mut late = faults.fail_write_and_land_later("a", 1);
+    let matches = WritePrecondition::MatchesVersion("opaque-7".into());
+    assert!(faults.put("a", "late".into(), matches).await.is_err());
+    let Ok(WriteResult::PreconditionFailed { current_version }) = late.land().await else {
+        panic!("the store always refuses");
+    };
+    assert_eq!(current_version, "a b\"late\" MatchesVersion(\"opaque-7\")");
 }
 
 /// Answers every method, also those with a default, in its own way.
@@ -472,7 +684,7 @@ async fn commit(authority: &Authority, key: &str) -> Token {
 #[tokio::test(start_paused = true)]
 async fn the_engine_reports_a_head_write_that_lands_after_a_successor() {
     let (faults, _, authority) = engine().await;
-    let late = faults.fail_write_and_land_later(HEAD, 1);
+    let mut late = faults.fail_write_and_land_later(HEAD, 1);
     let mut txn = authority.begin_points().await.unwrap();
     txn.put("kv/late", b"1".to_vec()).await.unwrap();
     let attempt = txn.attempt();
@@ -498,7 +710,7 @@ async fn the_engine_reports_a_conflict_for_a_head_write_held_past_a_successor() 
     let mut txn = first.begin_points().await.unwrap();
     txn.put("kv/held", b"1".to_vec()).await.unwrap();
     let (reply, ()) = tokio::join!(txn.publish(), async {
-        pause.reached().await;
+        held(&faults, &mut pause).await;
         commit(&authority(&storage), "kv/next").await;
         pause.release();
     });

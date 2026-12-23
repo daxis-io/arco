@@ -10,14 +10,13 @@ use arco_catalog::Catalog;
 use arco_catalog::catalog_authority::{
     IndexedCatalog, catalog_create_forbidden, catalog_not_found,
 };
-use arco_catalog::storage_allocation::{CatalogStorageProvisioner, TokenKeys};
+use arco_catalog::storage_allocation::CatalogStorageProvisioner;
 use arco_core::ControlPlaneScope;
 use arco_core::storage::StorageBackend;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 
 use super::catalogs::{CatalogResponse, format_timestamp};
@@ -50,11 +49,6 @@ impl IndexedCatalogBinding {
             &binding.workspace_id,
             &binding.metastore_id,
         )?;
-        let token_keys = config
-            .indexed_catalog_token_keys
-            .as_ref()
-            .map(|keys| parse_token_keys(keys.expose_str()))
-            .transpose()?;
         let catalog = CatalogStorageProvisioner::new_indexed_metastore(
             registry,
             data,
@@ -62,30 +56,13 @@ impl IndexedCatalogBinding {
             bucket.as_str(),
             binding.operation_id,
         )?
-        .open_indexed_catalog(token_keys)
+        .open_indexed_catalog()
         .await
         .map_err(|error| {
             arco_core::Error::storage_with_source("open the indexed metastore", error)
         })?;
         Ok(Self { scope, catalog })
     }
-}
-
-/// The error never contains any part of the value.
-fn parse_token_keys(encoded: &str) -> arco_core::Result<TokenKeys> {
-    let mut keys = encoded.split(',').map(|key| STANDARD.decode(key.trim()));
-    let current = keys.next().and_then(Result::ok);
-    let previous = keys.collect::<Result<Vec<_>, _>>().ok();
-    current
-        .zip(previous)
-        .and_then(|(current, previous)| TokenKeys::new(current, previous).ok())
-        .ok_or_else(|| {
-            arco_core::Error::InvalidInput(
-                "ARCO_INDEXED_CATALOG_TOKEN_KEYS must be one to four base64 keys of at least \
-                 32 bytes, separated by commas"
-                    .into(),
-            )
-        })
 }
 
 /// Request to create a catalog. An indexed catalog has only a name for now.

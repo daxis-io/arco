@@ -8,6 +8,8 @@ use crate::format::{MAX_CHECKPOINT_PACKS, MAX_PACKS};
 /// Identity of one commit attempt, for resolving a lost reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attempt {
+    pub(super) scope: String,
+    pub(super) allocation: Allocation,
     pub(super) revision: u64,
     pub(super) commit_id: String,
     /// Version of the HEAD that the attempt had pinned.
@@ -21,7 +23,8 @@ pub enum Resolution {
     Published(Box<Token>),
     /// The attempt was not published and never will be.
     NotPublished,
-    /// Nothing is proved. A delayed write may still land.
+    /// Nothing is proved. A delayed write may still land, or the attempt belongs
+    /// to another root.
     Unclear,
 }
 
@@ -180,6 +183,10 @@ impl Authority {
     }
 
     async fn resolve_in(&self, attempt: &Attempt, session: &mut Session) -> Result<Resolution> {
+        if attempt.scope != self.scope() || attempt.allocation != self.context.allocation {
+            // The history of one root proves nothing about a write to another.
+            return Ok(Resolution::Unclear);
+        }
         let head = &session.head.metadata;
         if session.version == attempt.base || attempt.revision < head.history.oldest {
             return Ok(Resolution::Unclear);

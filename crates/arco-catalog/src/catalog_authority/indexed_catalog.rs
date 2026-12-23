@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 use arco_core::audit::DecisionAuditRecord;
 use arco_core::{ControlPlaneScope, ScopedAuthorityStore};
-use arco_indexed_state::{Allocation, Authority, Error, PointTxn, Token, TokenKeys, Work};
+use arco_indexed_state::{Allocation, Authority, Error, PointTxn, Token, Work};
 
 use super::commit_records::CommitSource;
 use super::indexed_schema::{
@@ -60,11 +60,10 @@ impl IndexedCatalog {
         storage: ScopedStorage,
         immutable_reads: ScopedAuthorityStore,
         allocation: Allocation,
-        token_keys: Option<TokenKeys>,
     ) -> Result<Self> {
         Ok(Self {
             scope: StateScope::from_authority_scope(storage.scope(), "catalog")?,
-            authority: Authority::new(storage.clone(), allocation).with_token_keys(token_keys),
+            authority: Authority::new(storage.clone(), allocation),
             storage,
             immutable_reads,
             active_marker: OnceLock::new(),

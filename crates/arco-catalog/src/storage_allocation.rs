@@ -20,8 +20,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::Tier1Writer;
-#[cfg(feature = "experimental-indexed-capture")]
-pub use arco_indexed_state::TokenKeys;
 
 /// Scope-relative allocation record in the independent registry backend.
 pub const ALLOCATION_RECORD: &str = "admin/catalog-storage-allocation.json";
@@ -755,19 +753,17 @@ impl CatalogStorageProvisioner {
     /// Opens the experimental catalog commands on a ready indexed allocation.
     ///
     /// The embedder supplies trusted caller identity and a fresh metastore
-    /// authorizer for every attempt. Without `token_keys` every read token is
-    /// refused.
+    /// authorizer for every attempt.
     ///
     /// # Errors
     /// Rejects legacy, pending, mixed or unavailable allocations.
     #[cfg(feature = "experimental-indexed-capture")]
     pub async fn open_indexed_catalog(
         self,
-        token_keys: Option<TokenKeys>,
     ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
         let allocation = self.indexed_allocation();
         let (storage, reads) = self.open_indexed_root().await?;
-        crate::catalog_authority::IndexedCatalog::new(storage, reads, allocation, token_keys)
+        crate::catalog_authority::IndexedCatalog::new(storage, reads, allocation)
     }
 
     #[cfg(feature = "experimental-indexed-capture")]
@@ -808,7 +804,20 @@ struct CheckedCatalogBackend {
 }
 
 impl CheckedCatalogBackend {
+    /// Admits an operation that does not return what the check verified.
+    ///
+    /// The indexed HEAD is refused here, because it could be another one by the time
+    /// of the operation. It is read as a verified snapshot with
+    /// `get_bounded_with_meta` and changed only from an exact verified version.
     async fn check(&self, path: &str, mutation: bool) -> Result<()> {
+        if self.owner.layout.is_some()
+            && path
+                .strip_prefix(self.owner.catalog.scope().prefix().as_str())
+                .and_then(|path| path.strip_prefix('/'))
+                == Some(INDEXED_HEAD)
+        {
+            return Err(refusal());
+        }
         self.check_with_head_snapshot(path, mutation, None, None)
             .await
             .map(|_| ())
@@ -961,8 +970,20 @@ impl StorageBackend for CheckedCatalogBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> Result<WriteResult> {
-        self.check_with_head_snapshot(path, true, None, Some(&precondition))
+        let verified = self
+            .check_with_head_snapshot(path, true, Some(usize::MAX), Some(&precondition))
             .await?;
+        if let Some((_, meta)) = verified {
+            match &precondition {
+                WritePrecondition::MatchesVersion(version) if *version == meta.version => {}
+                WritePrecondition::None => return Err(refusal()),
+                _ => {
+                    return Ok(WriteResult::PreconditionFailed {
+                        current_version: meta.version,
+                    });
+                }
+            }
+        }
         self.owner
             .catalog
             .backend()

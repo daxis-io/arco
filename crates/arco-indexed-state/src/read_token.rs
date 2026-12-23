@@ -1,5 +1,7 @@
 //! Signed read tokens (section 9 of the format). They grant no permission.
 
+use std::collections::BTreeSet;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -59,14 +61,20 @@ impl std::fmt::Debug for TokenKeys {
 }
 
 impl TokenKeys {
-    /// Signs with `current`. Tokens of a `previous` key stay valid until they expire.
+    /// Signs with `current`. A `previous` key never signs, but its tokens are accepted.
+    /// In the first step of a rotation the next key also belongs there.
     ///
     /// # Errors
-    /// Refuses more than four keys in total, or a key shorter than 32 bytes.
+    /// Refuses more than four keys in total, a key shorter than 32 bytes, or the
+    /// same key twice.
     pub fn new(current: Vec<u8>, previous: Vec<Vec<u8>>) -> Result<Self> {
         let mut keys = vec![current];
         keys.extend(previous);
-        if keys.len() > MAX_KEYS || keys.iter().any(|key| key.len() < 32) {
+        let distinct: BTreeSet<_> = keys.iter().collect();
+        if keys.len() > MAX_KEYS
+            || distinct.len() != keys.len()
+            || keys.iter().any(|key| key.len() < 32)
+        {
             return Err(invalid("read token keys"));
         }
         Ok(Self { keys })
@@ -246,7 +254,11 @@ mod tests {
         assert!(TokenKeys::new(vec![1; 31], Vec::new()).is_err());
         assert!(TokenKeys::new(Vec::new(), Vec::new()).is_err());
         assert!(TokenKeys::new(vec![2; 32], vec![vec![1; 31]]).is_err());
-        assert!(TokenKeys::new(vec![2; 32], vec![vec![1; 32]; 4]).is_err());
+        let distinct = |last: u8| (3..=last).map(|key| vec![key; 32]).collect();
+        assert!(TokenKeys::new(vec![2; 32], distinct(5)).is_ok());
+        assert!(TokenKeys::new(vec![2; 32], distinct(6)).is_err());
+        assert!(TokenKeys::new(vec![2; 32], vec![vec![2; 32]]).is_err());
+        assert!(TokenKeys::new(vec![2; 32], vec![vec![1; 32]; 2]).is_err());
         assert_eq!(format!("{both:?}"), "TokenKeys(2)");
     }
 }

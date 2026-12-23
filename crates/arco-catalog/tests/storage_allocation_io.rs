@@ -69,6 +69,8 @@ struct ObservedBackend {
     unsupported: AtomicBool,
     calls: StdMutex<BTreeMap<(String, String), usize>>,
     lost_response_path: StdMutex<Option<String>>,
+    /// Stored in place of an object just after the next snapshot of it was taken.
+    replace_after_snapshot: StdMutex<Option<(String, Bytes)>>,
     restore_writes: StdMutex<VecDeque<WriteFault>>,
     restore_gate: StdMutex<Option<Arc<Barrier>>>,
     delayed_restore: StdMutex<Option<(Bytes, WritePrecondition)>>,
@@ -152,6 +154,14 @@ impl StorageBackend for ObservedBackend {
             .head(path)
             .await?
             .ok_or_else(|| Error::NotFound(path.into()))?;
+        let next = self
+            .replace_after_snapshot
+            .lock()
+            .unwrap()
+            .take_if(|next| next.0 == path);
+        if let Some((_, next)) = next {
+            inner.put(path, next, WritePrecondition::None).await?;
+        }
         drop(inner);
         Ok((bytes, meta))
     }
@@ -1202,9 +1212,10 @@ mod indexed {
 
             assert!(fixture.owner().provision().await.is_err());
             assert!(fixture.owner().open().await.is_err());
-            assert!(fixture.owner().open_indexed_catalog(None).await.is_err());
+            assert!(fixture.owner().open_indexed_catalog().await.is_err());
             assert!(fixture.owner().open_indexed_schema_writer().await.is_err());
-            assert!(checked.get_raw(HEAD).await.is_err());
+            let read = checked.get_bounded_with_meta(HEAD, 256 * 1024).await;
+            assert!(read.is_err());
             assert!(checked.head_raw("indexed/packs/any").await.is_err());
             assert!(running.get_at(&token, "key").await.is_err());
             assert!(staged.publish().await.is_err());
@@ -1222,6 +1233,72 @@ mod indexed {
                 Some(b"value".to_vec())
             );
         }
+    }
+
+    /// A HEAD that is replaced between its check and the operation is neither
+    /// returned nor overwritten.
+    #[tokio::test]
+    async fn the_general_handle_uses_only_the_head_that_it_verified() {
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let raw = fixture.storage(false);
+        let checked = ScopedStorage::new_metastore_scoped(
+            fixture.owner().open().await.unwrap(),
+            &fixture.scope,
+        )
+        .unwrap();
+        let own = raw.get_raw(HEAD).await.unwrap();
+        raw.delete(HEAD).await.unwrap();
+        let other = Allocation::new(uuid::Uuid::new_v4(), FIRST_INCARNATION);
+        let foreign = Authority::new(raw.clone(), other);
+        foreign.initialize_empty().await.unwrap();
+        let foreign_head = raw.get_raw(HEAD).await.unwrap();
+        let foreign_version = raw.head_raw(HEAD).await.unwrap().unwrap().version;
+        let restore = async || {
+            let put = raw.put_raw(HEAD, own.clone(), WritePrecondition::None);
+            put.await.unwrap();
+            raw.head_raw(HEAD).await.unwrap().unwrap().version
+        };
+        let replace_after_check = || {
+            let path = format!("{}/{HEAD}", raw.scope().prefix());
+            *fixture.data.replace_after_snapshot.lock().unwrap() =
+                Some((path, foreign_head.clone()));
+        };
+
+        let version = restore().await;
+        replace_after_check();
+        let read = checked.get_bounded_with_meta(HEAD, 256 * 1024).await;
+        let (bytes, meta) = read.unwrap();
+        assert_eq!((bytes, meta.version), (own.clone(), version));
+        assert_eq!(raw.get_raw(HEAD).await.unwrap(), foreign_head);
+
+        let version = restore().await;
+        replace_after_check();
+        let exact = WritePrecondition::MatchesVersion(version);
+        let write = checked.put_raw(HEAD, own.clone(), exact).await.unwrap();
+        assert!(matches!(write, WriteResult::PreconditionFailed { .. }));
+        assert_eq!(raw.get_raw(HEAD).await.unwrap(), foreign_head);
+
+        // The other operations cannot bind their answer to the check.
+        let version = restore().await;
+        let expiry = Duration::from_secs(1);
+        assert!(checked.get_raw(HEAD).await.is_err());
+        assert!(checked.get_range(HEAD, 0..8).await.is_err());
+        assert!(checked.get_range_with_ownership(HEAD, 0..8).await.is_err());
+        assert!(checked.head_raw(HEAD).await.is_err());
+        assert!(checked.signed_url_raw(HEAD, expiry).await.is_err());
+        assert!(checked.delete(HEAD).await.is_err());
+        let blind = checked.put_raw(HEAD, own.clone(), WritePrecondition::None);
+        assert!(blind.await.is_err());
+        for stale in [
+            WritePrecondition::MatchesVersion(foreign_version),
+            WritePrecondition::DoesNotExist,
+        ] {
+            let write = checked.put_raw(HEAD, own.clone(), stale).await.unwrap();
+            assert!(matches!(write, WriteResult::PreconditionFailed { .. }));
+        }
+        let kept = raw.head_raw(HEAD).await.unwrap().unwrap().version;
+        assert_eq!(kept, version);
     }
 
     #[tokio::test]

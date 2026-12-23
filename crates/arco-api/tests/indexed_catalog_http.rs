@@ -53,9 +53,6 @@ const AUDIENCE: &str = "arco";
 const KEY: &str = "indexed-catalog-http-test-signing-key";
 const ADMIN: &str = "admin";
 const HEAD: &str = "/indexed/head";
-const TOKEN_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
-const OLD_TOKEN_KEY: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
-const SHORT_TOKEN_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==";
 
 // ============================================================================
 // Storage with counted requests and faults at the HEAD write
@@ -1009,35 +1006,6 @@ async fn a_lost_answer_is_not_settled_by_a_root_of_another_allocation() {
         let replayed = create(&server, ADMIN, &label, &name).await;
         assert_eq!(replayed.status, StatusCode::CREATED, "{}", replayed.body);
         assert_eq!(metastore.selected().await.0.len(), number + 1);
-    }
-}
-
-#[tokio::test]
-async fn read_token_keys_are_optional_checked_and_never_reported() {
-    let metastore = Metastore::ready().await;
-    for (keys, starts) in [
-        (TOKEN_KEY.to_string(), true),
-        (format!("{TOKEN_KEY}, {OLD_TOKEN_KEY}"), true),
-        ([TOKEN_KEY; 5].join(","), false),
-        (format!("{TOKEN_KEY},"), false),
-        (format!("{TOKEN_KEY},{SHORT_TOKEN_KEY}"), false),
-        (SHORT_TOKEN_KEY.to_string(), false),
-        ("not base64".to_string(), false),
-        (String::new(), false),
-    ] {
-        let mut config = metastore.config();
-        config.indexed_catalog_token_keys = Some(keys.clone().into());
-        match metastore.open(config).await {
-            Ok(_) => assert!(starts, "{keys} started"),
-            Err(error) => {
-                assert!(!starts, "{error}");
-                let message = format!("{error} {error:?}");
-                assert!(message.contains("ARCO_INDEXED_CATALOG_TOKEN_KEYS"));
-                for part in keys.split(',').filter(|part| !part.is_empty()) {
-                    assert!(!message.contains(part), "{message}");
-                }
-            }
-        }
     }
 }
 

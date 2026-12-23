@@ -502,7 +502,9 @@ Each conditional HEAD write is sent once. The client does not repeat it by itsel
 | The provider refused the condition | Not published by this attempt |
 | Anything else | Unclear. Read HEAD again |
 
-**Commit or restore, unclear.** The attempt's commit ID decides:
+**Commit or restore, unclear.** An attempt names the scope and the allocation that it
+wrote to. The history of any other root leaves it unclear. In its own root, the
+attempt's commit ID decides:
 
 - HEAD still has the pinned version: still unclear, a delayed write can land.
 - The root at the attempt's revision has the attempt's commit ID: published.
@@ -561,8 +563,16 @@ tag     = HMAC-SHA-256(key, digest input of section 2 with domain "read-token",
 
 Base64url has no padding. Keys have at least 32 random bytes and belong to the
 server configuration, not to storage. A server signs with one key and accepts up to
-4, so that an old key can stay valid until its tokens expire. There is no default
-key. A server without a key issues no token and refuses every token.
+4 different keys. There is no default key. A server without a key issues no token
+and refuses every token.
+
+**Key rotation.** Each step is complete on every server before the next one starts:
+
+1. Every server accepts the new key and still signs with the old one.
+2. Every server signs with the new key and still accepts the old one.
+3. The old key is removed after every token signed with it has expired: no earlier
+   than `retention_ms` plus D, the clock allowance below, after the last server
+   stopped signing with it.
 
 A token names no HEAD version, state digest, page or object. It is checked in this
 order: prefix, tag, allocation and incarnation, expiry, then the root of its
@@ -901,7 +911,7 @@ not encodings.
 | Packed commits, splitting by bytes, two commands per revision | Final | 1.1c measures them and adds packing by bytes, consolidation inside the checkpoint, and cleaning |
 | Removing a key | Final, with joining and sharing of siblings | 1.2 uses it in commands |
 | Large values | Checks the reference. Refuses to return such a row, as unsupported | 1.2 |
-| Tokens | Encoding, checks and expiry rule. Issuing needs clock evidence that nothing can create yet | PR B supplies keys; 1.1b adds the clock check; 3.6 adds the API |
+| Tokens | Encoding, checks and expiry rule. Issuing needs clock evidence that nothing can create yet | PR B gives the engine its key interface; 1.1b adds the clock check; 3.6 adds the setting for keys together with the API |
 | Receipts, audit rows and other row values | Opaque bytes to the engine | PR B, as in section 11. Every row value starts with a version |
 | Capture records | Moves the path | PR B |
 

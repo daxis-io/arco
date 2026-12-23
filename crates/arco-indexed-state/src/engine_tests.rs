@@ -646,6 +646,65 @@ async fn tokens_need_a_configured_key_and_survive_its_rotation() {
     assert_eq!(backend.counts.snapshot(), [0; 7], "refused before storage");
 }
 
+#[tokio::test]
+async fn a_rolling_key_rotation_refuses_no_live_token() {
+    let (_, _, authority) = open().await;
+    let clock = ClockEvidence::assumed();
+    let server = |current, previous: &[u8]| {
+        let server = authority.clone();
+        server.with_token_keys(keys(current, previous))
+    };
+    // Two neighbours in this list run side by side during a rolling restart.
+    let steps = [
+        server(1, &[]),
+        server(1, &[2]),
+        server(2, &[1]),
+        server(2, &[]),
+    ];
+    for (step, pair) in steps.windows(2).enumerate() {
+        for issuer in pair {
+            let (token, _) = issuer.issue_read_token(&clock, None).await.unwrap();
+            for reader in pair {
+                assert!(reader.open_read_token(&token).await.is_ok(), "{step}");
+            }
+        }
+    }
+    let (old, _) = steps[1].issue_read_token(&clock, None).await.unwrap();
+    assert!(steps[3].open_read_token(&old).await.is_err());
+}
+
+#[tokio::test]
+async fn an_attempt_is_never_settled_by_the_history_of_another_root() {
+    let (backend, storage, authority) = open().await;
+    let mut txn = authority.begin_points().await.unwrap();
+    txn.put("kv/a", vec![1]).await.unwrap();
+    let attempt = txn.attempt();
+    txn.publish().await.unwrap();
+    let scope = Authority::new(backend.storage("other"), FIXTURE_ALLOCATION);
+    scope.initialize_empty().await.unwrap();
+    let mut others = vec![scope];
+    for other in OTHER_ALLOCATIONS {
+        others.push(replace_root(&storage, other).await);
+        let server = others.last().unwrap();
+        // First the attempt is newer than this history. Then its revision has
+        // another commit ID.
+        for _ in 0..2 {
+            let (found, _) = server.resolve(&attempt).await.unwrap();
+            assert_eq!(found, Resolution::Unclear);
+            let mut txn = server.begin_points().await.unwrap();
+            let found = txn.resolve(&attempt).await.unwrap();
+            assert_eq!(found, Resolution::Unclear);
+            put(server, "kv/a", "other").await;
+        }
+    }
+    let scope = &others[0];
+    for _ in 0..2 {
+        let (found, _) = scope.resolve(&attempt).await.unwrap();
+        assert_eq!(found, Resolution::Unclear);
+        put(scope, "kv/a", "other").await;
+    }
+}
+
 /// Deletes the root and creates one of `other` in the same place.
 async fn replace_root(storage: &ScopedStorage, other: Allocation) -> Authority {
     storage.delete(HEAD).await.unwrap();

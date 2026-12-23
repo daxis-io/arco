@@ -4,6 +4,8 @@
 use super::*;
 
 const RECEIPTS_FULL: &str = "worker-pull request history is full";
+/// Stated independently of the production constant, so a changed horizon fails here.
+const RETENTION_SECONDS: i64 = 24 * 60 * 60;
 
 fn full_width_host(storage: &ScopedStorage, clock: &ManualClock) -> WorkerPull {
     let config = WorkerPullConfig {
@@ -61,12 +63,16 @@ async fn eight_permits_bound_active_grants_and_only_settlement_frees_one() {
         host.claim("right", "ninth").await.unwrap(),
         ClaimReply::Busy
     ));
+    clock.jump(1);
     let replay = grant(host.claim("left", "claim-3").await.unwrap());
     assert_eq!(
         (replay.permit, replay.generation),
         (3, grants[3].generation)
     );
     assert_eq!(replay.envelope, grants[3].envelope);
+    // A later replay does not extend the start window or the lease.
+    assert_eq!(replay.start_before, grants[3].start_before);
+    assert_eq!(replay.lease_expires_at, grants[3].lease_expires_at);
     let (unchanged, state) = authority(&host).await;
     assert_eq!(unchanged, revision);
     assert_eq!(state.permits, active);
@@ -125,10 +131,11 @@ async fn assert_receipts_full(host: &WorkerPull, request: &str) {
     assert_eq!(state.permits, vec![None; 8]);
 }
 
-/// Eight unfinished tasks saturate the receipt history, because every claim that
-/// expires before its start leaves a receipt. Seeding covers the middle of the
-/// history to keep the runtime small. The first eight receipts and the last eight
-/// before the ceiling come from public claims.
+/// Checks the last claims up to 1,024 receipts, the refusal there, and the first
+/// pruning. Eight claims that expired before their start and the last eight before
+/// the ceiling are public claims. The 1,008 between them are inserted directly as
+/// copies of an expired receipt, so this does not show a workload reaching the
+/// ceiling by itself.
 #[tokio::test]
 async fn receipt_ceiling_blocks_free_permits_until_the_retention_horizon() {
     let clock = ManualClock::new();
@@ -158,11 +165,12 @@ async fn receipt_ceiling_blocks_free_permits_until_the_retention_horizon() {
     drop(host);
 
     let since_early_settlement = 3_600 + 16;
-    clock.jump(DEDUP_HORIZON.num_seconds() - since_early_settlement - 1);
+    clock.jump(RETENTION_SECONDS - since_early_settlement - 1);
     let host = full_width_host(&storage, &clock);
     assert_receipts_full(&host, "refused").await;
     let (_, before) = authority(&host).await;
 
+    // Exactly 24 hours after the early receipts settled.
     clock.jump(1);
     let admitted = grant(host.claim("left", "refused").await.unwrap());
     let (_, after) = authority(&host).await;

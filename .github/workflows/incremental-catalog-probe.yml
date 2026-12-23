@@ -187,6 +187,38 @@ jobs:
           path: receipts/
           retention-days: 30
 
+  indexed-commit-sizes:
+    if: "!inputs.checked-schema-release"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+      - name: Install protobuf compiler
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Measure indexed commit sizes and sustained creates in memory
+        run: |
+          set -euo pipefail
+          mkdir -p receipts
+          cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture \
+            --lib -j 2 catalog_authority::indexed_schema::tests::commit_sizes \
+            -- --ignored --nocapture --test-threads=1 2>&1 | tee receipts/indexed-commit-sizes.log
+      - name: Retain commit size receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: indexed-commit-sizes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: receipts/
+          retention-days: 30
+
   checked-schema-al2023:
     if: inputs.checked-schema-release
     runs-on: ubuntu-24.04

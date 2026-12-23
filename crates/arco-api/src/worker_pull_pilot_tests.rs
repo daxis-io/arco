@@ -46,6 +46,10 @@ mod capacity_refusal;
 #[path = "worker_pull_pilot_tests/selected_terminal.rs"]
 mod selected_terminal;
 
+#[cfg(all(unix, feature = "test-utils"))]
+#[path = "worker_pull_pilot_tests/wake_process_restart.rs"]
+mod wake_process_restart;
+
 #[cfg(feature = "test-utils")]
 tokio::task_local! {
     pub(crate) static REPLAY_STATUS_LOOKUP: ();

@@ -7,10 +7,10 @@ use std::process::ExitCode;
 
 use arco_uc::s3_table_read::S3TableReadBinding;
 use chrono::{DateTime, Utc};
-use http::Uri;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use url::Url;
 use uuid::Uuid;
 
 const USAGE: &str =
@@ -68,11 +68,10 @@ impl Target {
         if self.environment != "staging" {
             return Err("staging_scope_required");
         }
-        let origin: Uri = self.origin.parse().map_err(|_| "invalid_target_origin")?;
-        if origin.scheme_str() != Some("https")
-            || origin.authority().is_none_or(|a| a.as_str().contains('@'))
-            || origin.query().is_some()
-            || !matches!(origin.path(), "" | "/")
+        let origin = Url::parse(&self.origin).map_err(|_| "invalid_target_origin")?;
+        if origin.scheme() != "https"
+            || self.origin.strip_suffix('/').unwrap_or(&self.origin)
+                != origin.origin().ascii_serialization()
         {
             return Err("invalid_target_origin");
         }
@@ -143,10 +142,19 @@ fn preflight(
         "schema_version": 1,
         "preflight": "passed",
         "qualification": "not_run",
-        "live_blocker": "catalog_sts_delta_rs_datafusion_adapter_required",
+        "live_blocker": "arco_authoritative_delta_pin_required",
         "approval_sha256": approval_sha256,
         "observed_target_sha256": sha256(observed_target_bytes),
         "binding_sha256": observed.binding_sha256,
+        "admitted_read": {
+            "origin": observed.origin,
+            "authorization_expires_at": approval.expires_at,
+            "tenant": binding.tenant,
+            "workspace": binding.workspace,
+            "table_id": binding.table_id,
+            "url": binding.url,
+            "region": binding.region,
+        },
         "expected_read": {
             "delta_version": fixture.expected_delta_version,
             "row_count": fixture.expected_row_count,

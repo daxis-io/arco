@@ -12,6 +12,8 @@ use super::*;
 const REGISTRY: &str = "example-registry";
 const CATALOG: &str = "example-catalog";
 const ALLOCATION: &str = "tenant=tenant-a/workspace=alpha/admin/catalog-storage-allocation.json";
+const ACTIVATION: &str =
+    "tenant=tenant-a/workspace=alpha/ledger/metastore-latest/protocol-activation.json";
 const CLAIM: &str = "tenant=tenant-a/workspace=alpha/manifests/storage-identity.json";
 
 #[derive(Clone, Deserialize)]
@@ -46,6 +48,9 @@ struct Registry {
     duplicate_key_at: Option<&'static str>,
     pretty_current: bool,
     raw_current: Option<String>,
+    ledger: Option<(Bytes, String)>,
+    next_put: Option<PutReply>,
+    pending: Option<Request>,
 }
 
 #[derive(Clone, Copy)]
@@ -53,10 +58,28 @@ enum PutReply {
     Acknowledge,
     LoseAfterApply,
     LoseBeforeApply,
+    LoseAndDefer,
+    ReplaceHoldBeforeApply,
 }
 
 impl Registry {
     fn reply(&self, bucket: &str, key: &str) -> Response {
+        if (bucket, key) == (CATALOG, ACTIVATION) {
+            return self.ledger.as_ref().map_or_else(
+                || StatusCode::NOT_FOUND.into_response(),
+                |(bytes, generation)| {
+                    (
+                        [
+                            ("etag", "\"constant\""),
+                            ("x-goog-generation", generation),
+                            ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+                        ],
+                        bytes.clone(),
+                    )
+                        .into_response()
+                },
+            );
+        }
         let (value, generation) = match (bucket, key) {
             (REGISTRY, CURRENT) => (&self.fixture.current, self.generation.as_deref()),
             (REGISTRY, ALLOCATION) => (&self.fixture.allocation, Some("41")),
@@ -121,7 +144,40 @@ impl Registry {
         }
         let generation = (generation + 1).to_string();
         self.fixture.current = record;
+        self.raw_current = None;
         self.generation = Some(generation.clone());
+        if matches!(reply, PutReply::LoseAfterApply) {
+            return StatusCode::GATEWAY_TIMEOUT.into_response();
+        }
+        (
+            [
+                ("etag", "\"constant\"".to_owned()),
+                ("x-goog-generation", generation),
+            ],
+            StatusCode::OK,
+        )
+            .into_response()
+    }
+    fn write(&mut self, request: &Request, reply: PutReply) -> Response {
+        let expected = request.generation_match.as_deref();
+        if (request.bucket.as_str(), request.key.as_str()) == (REGISTRY, CURRENT) {
+            return self.replace_current(expected, &request.body, reply);
+        }
+        let current = self
+            .ledger
+            .as_ref()
+            .map_or("0", |(_, generation)| generation);
+        if expected != Some(current) {
+            return StatusCode::PRECONDITION_FAILED.into_response();
+        }
+        if matches!(reply, PutReply::LoseBeforeApply) {
+            return StatusCode::GATEWAY_TIMEOUT.into_response();
+        }
+        let Ok(number) = current.parse::<u64>() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let generation = (number + 1).to_string();
+        self.ledger = Some((request.body.clone(), generation.clone()));
         if matches!(reply, PutReply::LoseAfterApply) {
             return StatusCode::GATEWAY_TIMEOUT.into_response();
         }
@@ -136,7 +192,7 @@ impl Registry {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Request {
     method: Method,
     query: Option<String>,
@@ -152,6 +208,16 @@ async fn trace_registry<T>(
     registry: Registry,
     reply: PutReply,
     run: impl AsyncFnOnce(SocketAddr) -> Result<T>,
+) -> Result<(Result<T>, Vec<Request>)> {
+    trace_registry_controlled(registry, reply, async |addr, _state| run(addr).await).await
+}
+
+type RegistryState = Arc<Mutex<(Registry, Vec<Request>)>>;
+
+async fn trace_registry_controlled<T>(
+    registry: Registry,
+    reply: PutReply,
+    run: impl AsyncFnOnce(SocketAddr, RegistryState) -> Result<T>,
 ) -> Result<(Result<T>, Vec<Request>)> {
     let state = Arc::new(Mutex::new((registry, Vec::new())));
     let server_state = Arc::clone(&state);
@@ -172,7 +238,7 @@ async fn trace_registry<T>(
                 let generation_match = headers
                     .get("x-goog-if-generation-match")
                     .and_then(|v| v.to_str().ok());
-                trace.push(Request {
+                let request = Request {
                     method: method.clone(),
                     query: uri.query().map(str::to_owned),
                     range: headers.contains_key(header::RANGE),
@@ -180,10 +246,21 @@ async fn trace_registry<T>(
                     key: key.to_owned(),
                     generation_match: generation_match.map(str::to_owned),
                     body: body.clone(),
-                });
+                };
+                trace.push(request.clone());
                 match method {
-                    Method::PUT if (bucket, key) == (REGISTRY, CURRENT) => {
-                        registry.replace_current(generation_match, &body, reply)
+                    Method::PUT
+                        if matches!((bucket, key), (REGISTRY, CURRENT) | (CATALOG, ACTIVATION)) =>
+                    {
+                        let reply = registry.next_put.take().unwrap_or(reply);
+                        if matches!(reply, PutReply::LoseAndDefer) {
+                            registry.pending = Some(request);
+                            return StatusCode::GATEWAY_TIMEOUT.into_response();
+                        }
+                        if matches!(reply, PutReply::ReplaceHoldBeforeApply) {
+                            registry.generation = Some("600".into());
+                        }
+                        registry.write(&request, reply)
                     }
                     Method::GET | Method::HEAD => registry.reply(bucket, key),
                     _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
@@ -194,7 +271,11 @@ async fn trace_registry<T>(
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), run(addr)).await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run(addr, Arc::clone(&state)),
+    )
+    .await;
     server.abort();
     let mut state = state
         .lock()
@@ -674,6 +755,9 @@ fn registry(fixture: Fixture) -> Registry {
         duplicate_key_at: None,
         pretty_current: false,
         raw_current: None,
+        ledger: None,
+        next_put: None,
+        pending: None,
     }
 }
 
@@ -1098,3 +1182,5 @@ async fn refuses_positional_structs_and_unknown_nested_fields() -> Result<()> {
 }
 
 mod activation_hold;
+
+mod lifecycle;

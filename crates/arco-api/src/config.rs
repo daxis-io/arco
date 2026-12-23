@@ -815,6 +815,10 @@ impl Config {
     /// - `ARCO_EVENT_STREAM_BINDINGS`
     /// - `ARCO_USAGE_TABLE_BINDINGS`
     /// - `ARCO_UNITY_CATALOG_MOUNT_PREFIX`
+    /// - `ARCO_UC_S3_TABLE_READ_BINDING`
+    /// - `ARCO_UC_R2_TABLE_READ_ENABLED`
+    /// - `ARCO_UC_R2_TABLE_READ_PARENT_ACCESS_KEY_ID` (or `_FILE`)
+    /// - `ARCO_UC_R2_TABLE_READ_PARENT_SECRET_ACCESS_KEY` (or `_FILE`)
     /// - `ARCO_GOVERNED_CATALOG_READ` (JSON object with `tenant_id`, `workspace_id` and `table_ids`)
     /// - `ARCO_CATALOG_CONTROL_V1_TENANT_ID`
     /// - `ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID`
@@ -1366,9 +1370,17 @@ fn env_secret(name: &str) -> Result<Option<String>> {
 }
 
 fn r2_parent_key(name: &str) -> Result<Option<Redacted<String>>> {
-    env_secret(name)
-        .map(|value| value.map(Redacted::new))
-        .map_err(|_| Error::InvalidInput(format!("invalid {name} or {name}_FILE")))
+    let has_inline = std::env::var_os(name).is_some();
+    let has_file = std::env::var_os(format!("{name}_FILE")).is_some();
+    let invalid = || Error::InvalidInput(format!("invalid {name} or {name}_FILE"));
+    if has_inline && has_file {
+        return Err(invalid());
+    }
+    let value = env_secret(name).map_err(|_| invalid())?;
+    if (has_inline || has_file) && value.is_none() {
+        return Err(invalid());
+    }
+    Ok(value.map(Redacted::new))
 }
 
 fn secret_from_sources(

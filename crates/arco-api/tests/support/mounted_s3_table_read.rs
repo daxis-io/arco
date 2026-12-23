@@ -414,3 +414,63 @@ async fn mounted_r2_startup_refuses_disabled_production_or_partial_configuration
         assert!(!error.contains(R2_KEY_ID));
     }
 }
+
+#[test]
+fn mounted_r2_loads_parent_credentials_separately_and_redacts_config_errors() {
+    const CASE: &str = "ARCO_TEST_R2_PARENT_CONFIG_CASE";
+    const ACCESS_KEY_ID: &str = "ARCO_UC_R2_TABLE_READ_PARENT_ACCESS_KEY_ID";
+    const SECRET_ACCESS_KEY: &str = "ARCO_UC_R2_TABLE_READ_PARENT_SECRET_ACCESS_KEY";
+    const SECRET_FILE: &str = "ARCO_UC_R2_TABLE_READ_PARENT_SECRET_ACCESS_KEY_FILE";
+
+    if let Ok(case) = std::env::var(CASE) {
+        let config = Config::from_env();
+        if case == "valid" {
+            let uc = config.unwrap().unity_catalog;
+            assert!(uc.r2_table_read_enabled);
+            let binding = uc.s3_table_read.unwrap();
+            assert!(matches!(binding.provider, S3TableReadProvider::R2(_)));
+            assert!(uc.r2_table_read_parent_access_key_id.unwrap().expose_str() == R2_KEY_ID);
+            assert!(
+                uc.r2_table_read_parent_secret_access_key
+                    .unwrap()
+                    .expose_str()
+                    == R2_SECRET
+            );
+        } else {
+            let error = config.unwrap_err().to_string();
+            assert!(error.contains("invalid ARCO_UC_R2_TABLE_READ_PARENT_SECRET_ACCESS_KEY"));
+            assert!(!error.contains(R2_SECRET));
+            assert!(!error.contains(R2_KEY_ID));
+        }
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("r2-parent-secret");
+    let url = format!("{STORAGE_ROOT}/tenant={TENANT}/workspace={WORKSPACE}/orders/");
+    let config = r2_config("019b2345-789a-7000-8000-0123456789ab", &url);
+    let binding = serde_json::to_string(&config.unity_catalog.s3_table_read.unwrap()).unwrap();
+    // Set environment variables in an isolated copy of this test process.
+    for case in ["valid", "both_sources", "empty_file"] {
+        std::fs::write(&file, if case == "empty_file" { "" } else { R2_SECRET }).unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .env_clear()
+            .env(CASE, case)
+            .env("ARCO_UC_S3_TABLE_READ_BINDING", &binding)
+            .env("ARCO_UC_R2_TABLE_READ_ENABLED", "true")
+            .env(ACCESS_KEY_ID, R2_KEY_ID)
+            .env(SECRET_FILE, &file)
+            .args([
+                "--exact",
+                "mounted_s3_table_read::mounted_r2_loads_parent_credentials_separately_and_redacts_config_errors",
+            ]);
+        if case == "both_sources" {
+            command.env(SECRET_ACCESS_KEY, R2_SECRET);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "R2 config fixture failed: {case}");
+        // An unmatched libtest filter exits successfully, so also require one test.
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+}

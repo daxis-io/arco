@@ -1,37 +1,42 @@
 //! Every valid command makes progress after bounded maintenance (section 12).
 //!
-//! [`attempt`] sends one identical command until it is published. It gives up at once
-//! when maintenance has nothing left to do and the command is still refused, so an
-//! engine that is stuck fails here with its numbers and not at a time limit.
-//!
-//! The largest commands need trees of 8 levels, which would hold millions of rows.
-//! [`Seed`] writes only the pages that a command can touch. All their other children
-//! are references with the counts and key lengths of a valid tree, and no test reads
-//! them.
+//! [`attempt`] sends one identical command until it is published. If a maintenance
+//! round leaves everything as it was that decides whether the command fits, and the
+//! command is refused again, it fails at once with its numbers and not at a time limit.
 
 use std::io::Write as _;
+use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
 use super::*;
-use crate::format::{
-    Cell, CheckpointWriter, MAX_CHECKPOINT_PACKS, MAX_HEAD_PAGES, MAX_KEY, MAX_LEVEL, MAX_PACK,
-    MAX_RECENT, WIDTH, WRITE_PAGE,
-};
+use crate::format::{MAX_CHECKPOINT_PACKS, MAX_KEY, MAX_LEVEL, MAX_RECENT, WIDTH, WRITE_PAGE};
+use crate::publish::HeadWrite;
 
-/// Without another writer at most two rounds change HEAD between two refusals of one
+mod seed;
+
+use seed::{ABSENT, ABSENT_REVISIONS, Case, Fill, Leaves, MAX_CELLS, Removal, edge, pad};
+
+/// Without another writer at most two rounds make room between two refusals of one
 /// command: the first packs all recent roots, and the second moves all packs into the
 /// checkpoint. The third finds nothing to do. Consolidation needs two packs in HEAD,
 /// so it has no work either by then.
 const MAX_ROUNDS: usize = 3;
+/// Operations of one maintenance round.
+const STEPS: usize = 3;
 /// Units and different keys of a largest command.
 const UNITS: usize = 16;
 const KEYS: usize = 32;
 /// Bytes that section 12 computes for the pages of a largest command.
 const LARGEST_COMMAND: u64 = 3_031_102;
+/// Recent and staged pages up to which section 12 lets another command join.
+const JOIN_BYTES: usize = 950_272;
+const JOIN_PAGES: usize = 670;
 
 /// One command that can be sent again without any difference.
 #[derive(Default)]
 struct Command {
+    /// Keys that earlier commands of the same revision insert.
+    earlier: Vec<Vec<String>>,
     gets: Vec<String>,
     removes: Vec<String>,
     puts: Vec<String>,
@@ -42,31 +47,31 @@ struct Command {
 impl Command {
     /// The largest command for these leaves. `place` is the cell of a full leaf after
     /// which it inserts, so commands with different places write different keys.
-    fn largest(seeded: &Leaves, place: &str) -> Self {
-        let puts: Vec<_> = seeded
+    fn largest(leaves: &Leaves, place: &str) -> Self {
+        let thin: Vec<_> = leaves.thin.iter().map(|(leaf, _)| leaf).collect();
+        let puts: Vec<_> = leaves
             .full
             .iter()
             .map(|leaf| pad(&format!("{leaf}{place}"), "n"))
             .collect();
-        let removes: Vec<_> = seeded
-            .thin
+        let removes: Vec<_> = thin
             .iter()
             .map(|leaf| pad(&format!("{leaf}0"), "m"))
             .collect();
         // Absent keys on the same paths use up the rest of the key limit.
-        let gets = ["1", "2"]
-            .iter()
-            .flat_map(|cell| {
-                let leaves = seeded.full.iter().chain(&seeded.thin);
-                leaves.map(move |leaf| pad(&format!("{leaf}{cell}"), "n"))
-            })
-            .take(KEYS - puts.len() - 2 * removes.len())
-            .collect();
+        let mut gets = Vec::new();
+        for cell in ["1", "2"] {
+            for leaf in leaves.full.iter().chain(thin.iter().copied()) {
+                gets.push(pad(&format!("{leaf}{cell}"), "n"));
+            }
+        }
+        gets.truncate(KEYS - puts.len() - 2 * removes.len());
         let command = Self {
             gets,
             removes,
             puts,
             value: MAX_VALUE,
+            ..Self::default()
         };
         assert_eq!((command.units(), command.keys()), (UNITS, KEYS));
         command
@@ -99,20 +104,91 @@ impl Command {
         let keys = self.gets.iter().chain(&self.removes).chain(&self.puts);
         keys.map(String::len).sum::<usize>() + self.puts.len() * self.value
     }
+}
 
-    async fn send(&self, authority: &Authority) -> Result<Token> {
-        let mut txn = authority.begin_points().await?;
-        for key in &self.gets {
+async fn insert(txn: &mut PointTxn, keys: &[String], value: usize) -> Result<()> {
+    for key in keys {
+        txn.put_with_expiry(key, vec![255; value], i64::MAX).await?;
+    }
+    Ok(())
+}
+
+/// What [`attempt`] needs from an engine.
+trait Engine {
+    fn authority(&self) -> &Authority;
+    async fn send(&self, command: &Command) -> Result<Token>;
+    /// One of the [`STEPS`] operations of a maintenance round.
+    async fn maintain(&self, step: usize) -> Result<()>;
+}
+
+impl Engine for Authority {
+    fn authority(&self) -> &Authority {
+        self
+    }
+
+    async fn send(&self, command: &Command) -> Result<Token> {
+        let mut txn = self.begin_points().await?;
+        for keys in &command.earlier {
+            insert(&mut txn, keys, command.value).await?;
+            txn.next_command()?;
+        }
+        for key in &command.gets {
             assert_eq!(txn.get(key).await?, None);
         }
-        for key in &self.removes {
+        for key in &command.removes {
             txn.remove(key).await?;
         }
-        for key in &self.puts {
-            txn.put_with_expiry(key, vec![255; self.value], i64::MAX)
-                .await?;
-        }
+        insert(&mut txn, &command.puts, command.value).await?;
         Ok(txn.publish().await?.0)
+    }
+
+    async fn maintain(&self, step: usize) -> Result<()> {
+        match step {
+            0 => self.pack_with_checkpoint().await?,
+            1 => self.checkpoint().await?,
+            _ => self.consolidate().await?,
+        };
+        Ok(())
+    }
+}
+
+/// Everything in HEAD that decides whether a command fits. A write that changes only
+/// the write counter, the attempt or the name of an object makes no room.
+#[derive(Debug, PartialEq)]
+struct Room {
+    /// Bytes of HEAD with a fixed write counter.
+    bytes: usize,
+    recent: Vec<u64>,
+    pages: BTreeMap<String, usize>,
+    /// Revisions and sizes of each pack.
+    packs: Vec<[u64; 4]>,
+    /// Level, packs, revisions and page size of the checkpoint.
+    checkpoint: Option<(u8, [u64; 4])>,
+}
+
+impl Room {
+    async fn of(authority: &Authority) -> Self {
+        let mut head = authority.pin().await.unwrap().head;
+        head.metadata.write.sequence = 1;
+        let bytes = head.encode().unwrap().len();
+        let pages = head.pages().iter();
+        let fields = &head.metadata;
+        Self {
+            bytes,
+            recent: fields.recent.iter().map(|root| root.revision).collect(),
+            pages: pages
+                .map(|(name, page)| (name.clone(), page.len()))
+                .collect(),
+            packs: fields
+                .packs
+                .iter()
+                .map(|pack| [pack.first, pack.last, pack.bytes, pack.index_bytes])
+                .collect(),
+            checkpoint: fields
+                .checkpoint
+                .as_ref()
+                .map(|top| (top.level, [top.count, top.first, top.last, top.bytes])),
+        }
     }
 }
 
@@ -126,25 +202,25 @@ enum Failure {
 /// Sends `command` until it is published. Returns its token and the number of
 /// maintenance rounds that it needed.
 async fn attempt(
-    authority: &Authority,
+    root: &impl Engine,
     command: &Command,
 ) -> std::result::Result<(Token, usize), Failure> {
     let mut rounds = 0;
     let mut changed = true;
     loop {
-        let refusal = match command.send(authority).await {
+        let refusal = match root.send(command).await {
             Ok(token) => return Ok((token, rounds)),
             Err(error @ Error::Backpressure(_)) => error,
             Err(error) => return Err(Failure::Refused(error)),
         };
         if !changed || rounds == MAX_ROUNDS {
-            let state = describe(authority, command).await;
+            let state = describe(root.authority(), command).await;
             return Err(Failure::Stuck(format!(
                 "no progress: \"{refusal}\" after {rounds} maintenance rounds, \
-                 last round changed HEAD: {changed}; {state}"
+                 last round made a change: {changed}; {state}"
             )));
         }
-        changed = maintain(authority).await;
+        changed = maintain(root).await;
         rounds += 1;
     }
 }
@@ -158,42 +234,33 @@ async fn progress(authority: &Authority, command: &Command) -> (Token, usize) {
     }
 }
 
-/// One maintenance round: the first operation that has something to do. Returns
-/// whether HEAD changed, which every HEAD write shows in its sequence.
-async fn maintain(authority: &Authority) -> bool {
-    let before = sequence(authority).await;
-    for step in 0..3 {
-        let done = match step {
-            0 => authority.pack_with_checkpoint().await,
-            1 => authority.checkpoint().await,
-            _ => authority.consolidate().await,
-        };
-        match done {
-            Ok(_) | Err(Error::Backpressure(_)) => {}
+/// One maintenance round: operations until one changes the [`Room`] of HEAD. Returns
+/// whether any did.
+async fn maintain(root: &impl Engine) -> bool {
+    let before = Room::of(root.authority()).await;
+    for step in 0..STEPS {
+        match root.maintain(step).await {
+            Ok(()) | Err(Error::Backpressure(_)) => {}
             Err(error) => panic!("maintenance failed: {error}"),
         }
-        if sequence(authority).await != before {
+        if Room::of(root.authority()).await != before {
             return true;
         }
     }
     false
 }
 
-async fn sequence(authority: &Authority) -> u64 {
-    let session = authority.pin().await.unwrap();
-    session.head.metadata.write.sequence
-}
-
 async fn describe(authority: &Authority, command: &Command) -> String {
     let head = authority.pin().await.unwrap().head;
     let fields = &head.metadata;
+    let packs: Vec<_> = fields.packs.iter().map(|pack| pack.bytes).collect();
     format!(
-        "HEAD {} of {MAX_HEAD} bytes, {} pages, {} recent roots, {} packs, \
+        "HEAD {} of {MAX_HEAD} bytes, {} pages, {} recent roots, {} packs of {packs:?} bytes, \
          {} packs in the checkpoint; command {} units, {} keys, {} bytes",
         head.encode().unwrap().len(),
         head.pages().len(),
         fields.recent.len(),
-        fields.packs.len(),
+        packs.len(),
         fields.checkpoint.as_ref().map_or(0, |top| top.count),
         command.units(),
         command.keys(),
@@ -201,309 +268,124 @@ async fn describe(authority: &Authority, command: &Command) -> String {
     )
 }
 
-/// A key of the greatest length that starts with `prefix`.
-fn pad(prefix: &str, fill: &str) -> String {
-    format!("{prefix}{}", fill.repeat(MAX_KEY - prefix.len()))
-}
-
-/// Key prefixes of the leaves that a largest command changes.
-#[derive(Default)]
-struct Leaves {
-    full: Vec<String>,
-    thin: Vec<String>,
-}
-
-/// Writes the pages of one crafted revision.
-struct Seed<'a> {
-    scope: &'a str,
-    revision: u64,
-    pages: Pages,
-    leaves: Leaves,
-}
-
-impl<'a> Seed<'a> {
-    fn new(scope: &'a str, revision: u64) -> Self {
-        Self {
-            scope,
-            revision,
-            pages: Pages::new(),
-            leaves: Leaves::default(),
-        }
-    }
-
-    fn page(&mut self, node: &Node) -> Ref {
-        let (page, bytes) = format::encode_page(self.scope, node, self.revision).unwrap();
-        self.pages.insert(page.digest.clone(), bytes);
-        page
-    }
-
-    fn cell(&self, value: usize) -> Cell {
-        Cell {
-            generation: self.revision,
-            expires_at_ms: None,
-            value: vec![7; value],
-            object: None,
-        }
-    }
-
-    /// A page that no command here reads, with the fewest cells of its level.
-    fn distant(&self, prefix: &str, level: u8) -> Ref {
-        Ref {
-            digest: format::digest(self.scope, "page", prefix.as_bytes()),
-            bytes: 20_000,
-            level,
-            count: 4 * 8_u64.pow(u32::from(level)),
-            revision: self.revision,
-            first: pad(prefix, "0"),
-            last: pad(prefix, "z"),
-        }
-    }
-
-    fn leaf(&self, prefix: &str, cells: usize, value: usize) -> Node {
-        Node::Leaf(
-            (0..cells)
-                .map(|at| (pad(&format!("{prefix}{at:x}"), "m"), self.cell(value)))
-                .collect(),
-        )
-    }
-
-    /// A page with no room at all, so that an insert below it cuts every level.
-    /// `paths` of its children are full pages too, and each of them has one path.
-    fn full(&mut self, prefix: &str, level: u8, paths: usize) -> Ref {
-        if level == 0 {
-            self.leaves.full.push(prefix.to_owned());
-            let room = WRITE_PAGE - encode(&self.leaf(prefix, WIDTH, 0)).unwrap().len();
-            let leaf = self.leaf(prefix, WIDTH, room / WIDTH / 4 * 3);
-            return self.page(&leaf);
-        }
-        let children = (0..WIDTH)
-            .map(|at| {
-                let child = format!("{prefix}{at:x}");
-                if at < paths {
-                    self.full(&child, level - 1, 1)
-                } else {
-                    self.distant(&child, level - 1)
-                }
-            })
-            .collect();
-        self.page(&Node::Branch(children))
-    }
-
-    /// A page with the fewest entries. A removal on its `path` joins two siblings on
-    /// every level, so the sibling on each level is written as well.
-    fn thin(&mut self, prefix: &str, level: u8, path: bool) -> Ref {
-        if level == 0 {
-            if path {
-                self.leaves.thin.push(prefix.to_owned());
-            }
-            let leaf = self.leaf(prefix, 4, MAX_VALUE);
-            return self.page(&leaf);
-        }
-        let children = (0..8)
-            .map(|at| {
-                let child = format!("{prefix}{at:x}");
-                if path && at < 2 {
-                    self.thin(&child, level - 1, at == 0)
-                } else {
-                    self.distant(&child, level - 1)
-                }
-            })
-            .collect();
-        self.page(&Node::Branch(children))
-    }
-
-    /// A root with `width` children and the paths of one tree.
-    fn tree(&mut self, prefix: &str, case: &Case) -> Ref {
-        let level = case.level - 1;
-        let full = case.inserts / 2;
-        let children = (0..case.width)
-            .map(|at| {
-                let child = format!("{prefix}{at:x}");
-                if at < full {
-                    self.full(&child, level, 2)
-                } else if at < full + 2 * case.removals {
-                    self.thin(&child, level, (at - full).is_multiple_of(2))
-                } else {
-                    self.distant(&child, level)
-                }
-            })
-            .collect();
-        let root = self.page(&Node::Branch(children));
-        assert!(root.count < 16_000_000 - UNITS as u64, "a valid tree");
-        root
-    }
-
-    /// One leaf with short keys.
-    fn filler(&mut self, prefix: &str, cells: usize, value: usize) -> Ref {
-        let cells = (0..cells)
-            .map(|at| (format!("{prefix}fill{at:02}"), self.cell(value)))
-            .collect();
-        self.page(&Node::Leaf(cells))
-    }
-
-    /// A tree of 511 small pages.
-    fn many_pages(&mut self) -> Ref {
-        let mut level: Vec<Ref> = (0..478)
-            .map(|leaf| {
-                let cells = (0..4)
-                    .map(|at| {
-                        let mut cell = self.cell(0);
-                        cell.generation = 0;
-                        (format!("kv/{:04x}", leaf * 4 + at), cell)
-                    })
-                    .collect();
-                self.page(&Node::Leaf(cells))
-            })
-            .collect();
-        while level.len() > 1 {
-            level = level
-                .chunks(WIDTH)
-                .map(|children| self.page(&Node::Branch(children.to_vec())))
-                .collect();
-        }
-        level.remove(0)
-    }
-}
-
-/// The limit of HEAD that the recent roots reach.
-#[derive(Clone, Copy, Debug)]
-enum Fill {
-    Bytes,
-    Roots,
-    Pages,
-}
-
-/// A root at the edge and the largest command on it.
-struct Case {
-    name: &'static str,
-    /// Level and children of both roots.
-    level: u8,
-    width: usize,
-    /// Changes in each tree.
-    inserts: usize,
-    removals: usize,
-    fill: Fill,
-    /// Packs in HEAD and in the checkpoint.
-    packs: usize,
-    checkpoint: usize,
-    /// Least bytes of the new pack, so that the command cannot become a small one.
-    least: u64,
-}
-
-fn next_root(scope: &str, before: &Root, catalog: &Ref, records: &Ref) -> Root {
-    let revision = before.revision + 1;
-    Root {
-        revision,
-        commit_id: format::digest(scope, "commit", &revision.to_be_bytes()),
-        committed_at_ms: before.committed_at_ms,
-        catalog: catalog.clone(),
-        records: records.clone(),
-    }
-}
-
-/// Adds recent roots until HEAD is at the limit. The last one selects the deep trees
-/// again, whose pages are in a pack. `tuned` sets the bytes of one page.
-fn fill_head(scope: &str, head: &mut Head, fill: Fill, tuned: usize) {
-    let deep = head.metadata.current.clone();
-    let mut last = deep.clone();
-    let mut roots = Vec::new();
-    let mut pages = Pages::new();
-    let fillers = match fill {
-        Fill::Bytes | Fill::Roots => MAX_RECENT - 1,
-        Fill::Pages => 1,
+/// Level and packs of the checkpoint, and the entries of its rightmost leaf.
+async fn checkpoint(authority: &Authority) -> (u8, u64, usize) {
+    let authority = authority.cold();
+    let mut session = authority.pin().await.unwrap();
+    let Some(top) = session.head.metadata.checkpoint.clone() else {
+        return (0, 0, 0);
     };
-    for number in 0..fillers {
-        let mut seed = Seed::new(scope, last.revision + 1);
-        let (catalog, records) = match fill {
-            Fill::Roots => (seed.filler("kv/", 1, 1), deep.records.clone()),
-            Fill::Pages => (seed.many_pages(), seed.filler("zz/", 1, 1)),
-            Fill::Bytes if number == 0 => {
-                (seed.filler("kv/", 11, 2_046), seed.filler("zz/", 11, tuned))
-            }
-            Fill::Bytes => (seed.filler("kv/", 11, 2_046), deep.records.clone()),
+    let mut next = top.clone();
+    loop {
+        let page = authority.checkpoint_page(&next, &mut session).await;
+        next = match page.unwrap().as_ref() {
+            CheckpointPage::Leaf(packs) => return (top.level, top.count, packs.len()),
+            CheckpointPage::Branch(children) => children.last().unwrap().clone(),
         };
-        last = next_root(scope, &last, &catalog, &records);
-        roots.push(last.clone());
-        pages.extend(seed.pages);
     }
-    last = next_root(scope, &last, &deep.catalog, &deep.records);
-    roots.push(last.clone());
-    head.metadata.recent = roots;
-    head.metadata.current = last;
-    head.set_pages(pages);
 }
 
-/// Builds the root of `case`. Packs and checkpoint come from real commits, except the
-/// last pack, which holds the deep trees.
-async fn edge(case: &Case) -> (Arc<Backend>, Authority, Leaves) {
-    let (backend, storage, authority) = open().await;
-    let scope = authority.scope();
-    for number in 1..=case.checkpoint {
-        put(&authority, "kv/a", &number.to_string()).await;
-        authority.pack().await.unwrap();
-        if number % 8 == 0 {
-            authority.checkpoint().await.unwrap();
+/// A cold session with room to read whole trees.
+async fn reader(authority: &Authority) -> (Authority, Session) {
+    let authority = authority.cold();
+    let mut session = authority.pin().await.unwrap();
+    session.budget = Budget {
+        reads: u64::MAX,
+        bytes: u64::MAX,
+    };
+    (authority, session)
+}
+
+/// Reads all pages of both trees and checks their size. References to the revisions
+/// before `absent` are left alone. Returns the number of pages.
+async fn walk(authority: &Authority, root: &Root, absent: u64) -> usize {
+    let (authority, mut session) = reader(authority).await;
+    let mut pages = 0;
+    for tree in root.trees() {
+        let mut open = vec![tree.clone()];
+        while let Some(page) = open.pop() {
+            if page.revision < absent {
+                continue;
+            }
+            pages += 1;
+            assert!(page.bytes <= WRITE_PAGE as u64);
+            let (entries, least) = match authority.page(&page, &mut session).await.unwrap().as_ref()
+            {
+                Node::Leaf(cells) => (cells.len(), 4),
+                Node::Branch(children) => {
+                    open.extend(children.iter().cloned());
+                    (children.len(), 8)
+                }
+            };
+            let least = if page == *tree { 2 } else { least };
+            assert!((least..=WIDTH).contains(&entries), "level {}", page.level);
         }
     }
-    for number in 1..case.packs {
-        put(&authority, "kv/a", &number.to_string()).await;
-        authority.pack().await.unwrap();
-    }
+    pages
+}
 
-    let mut head = authority.pin().await.unwrap().head;
-    let before = head.metadata.current.clone();
-    let mut seed = Seed::new(scope, before.revision + 1);
-    let catalog = seed.tree("kv/", case);
-    let records = seed.tree("zz/", case);
-    let root = next_root(scope, &before, &catalog, &records);
-    let (pack, _, object) = format::encode_pack(
-        scope,
-        &new_id(),
-        head.metadata.write.sequence,
-        (root.revision, root.revision),
-        vec![root.clone()],
-        &seed.pages,
-    )
-    .unwrap();
-    let leaves = seed.leaves;
-    let path = format::pack_path(&pack.object);
-    storage
-        .put_raw(&path, object, WritePrecondition::DoesNotExist)
-        .await
-        .unwrap();
-    head.metadata.packs.push(pack);
-    head.metadata.current = root;
-    head.begin_write(&new_id()).unwrap();
+/// Entries of each page on the path to `key`, from the leaf up.
+async fn path_sizes(authority: &Authority, tree: &Ref, key: &str) -> Vec<usize> {
+    let (authority, mut session) = reader(authority).await;
+    let mut sizes = Vec::new();
+    let mut page = tree.clone();
+    loop {
+        let node = authority.page(&page, &mut session).await.unwrap();
+        match node.as_ref() {
+            Node::Leaf(cells) => {
+                sizes.push(cells.len());
+                sizes.reverse();
+                return sizes;
+            }
+            Node::Branch(children) => {
+                sizes.push(children.len());
+                page = children[tree::child_for(children, key)].clone();
+            }
+        }
+    }
+}
 
-    let mut full = head.clone();
-    fill_head(scope, &mut full, case.fill, 0);
-    let mut bytes = full.encode().unwrap();
-    if matches!(case.fill, Fill::Bytes) {
-        // The page length has two more digits in its reference and in the directory.
-        let room = MAX_HEAD - bytes.len() - 8;
-        fill_head(scope, &mut head, case.fill, room / 11 / 4 * 3);
-        full = head;
-        bytes = full.encode().unwrap();
+/// Checks each page below the root on the path of one removal.
+fn check_removal(removal: Removal, sizes: &[usize]) {
+    for (level, size) in sizes[..sizes.len() - 1].iter().enumerate() {
+        let expected = match (removal.share.map(usize::from), level) {
+            // Nothing was lost below this page.
+            (Some(share), level) if share < level => 8..=8,
+            // 3 large cells and 16 smaller ones, cut where the bytes are closest.
+            (Some(0), 0) => 8..=9,
+            // 7 and 16 children, cut in the middle.
+            (Some(share), level) if share == level => 11..=12,
+            // 3 and 4 cells, or 7 and 8 children, in one page.
+            (_, 0) => 7..=7,
+            _ => 15..=15,
+        };
+        assert!(expected.contains(size), "{removal:?}: {sizes:?}");
     }
-    let fields = &full.metadata;
-    assert_eq!(fields.packs.len(), case.packs);
-    let count = fields.checkpoint.as_ref().map_or(0, |top| top.count);
-    assert_eq!(count, case.checkpoint as u64);
-    match case.fill {
-        Fill::Bytes => assert!(MAX_HEAD - bytes.len() < 64, "{} bytes", bytes.len()),
-        Fill::Roots => assert_eq!(fields.recent.len(), MAX_RECENT),
-        Fill::Pages => assert_eq!(full.pages().len(), MAX_HEAD_PAGES),
-    }
-    replace_head(&storage, bytes.to_vec()).await;
-    (backend, authority, leaves)
+}
+
+/// Writes past the capture of the test harness, so that a CI log has the numbers.
+fn note(line: &str) {
+    let line = format!("progress: {line}\n");
+    std::io::stderr().write_all(line.as_bytes()).unwrap();
+}
+
+/// No read may ask for an object that [`seed`] left out.
+fn check_reads(backend: &Backend) {
+    let ranges = std::mem::take(&mut *backend.ranges.lock().unwrap());
+    assert!(!ranges.is_empty());
+    assert!(ranges.iter().all(|(path, _)| !path.contains(ABSENT)));
 }
 
 /// Sends the largest command to the root of `case` and checks what was published.
 async fn check(case: Case) {
     let started = Instant::now();
     let (backend, authority, leaves) = edge(&case).await;
-    let command = Command::largest(&leaves, "8");
+    let mut command = Command::largest(&leaves, "8");
+    if case.extra {
+        command.earlier = earlier_commands(&authority, &leaves.extra).await;
+    }
     let before = authority.pin().await.unwrap().head.metadata.current;
+    let (level, listed, _) = checkpoint(&authority).await;
     let seeded = started.elapsed();
     backend.counts.reset();
     let (token, rounds) = progress(&authority, &command).await;
@@ -512,17 +394,21 @@ async fn check(case: Case) {
     // Only a commit that finds all 16 places used is refused, and one round is enough.
     let full = case.packs == MAX_PACKS;
     assert_eq!(rounds, usize::from(full));
-    let puts = backend.counts.snapshot()[4];
     // A pack and HEAD. The round before it wrote a checkpoint, a pack and HEAD.
-    assert_eq!(puts, if full { 5 } else { 2 });
+    assert_eq!(backend.counts.snapshot()[4], if full { 5 } else { 2 });
     let head = authority.pin().await.unwrap().head.metadata;
-    let moved = if full { MAX_PACKS } else { 0 };
-    let count = head.checkpoint.as_ref().map_or(0, |top| top.count);
-    assert_eq!(count, (case.checkpoint + moved) as u64);
     assert_eq!(head.packs.len(), if full { 2 } else { case.packs + 1 });
     assert!(head.recent.is_empty());
+    if full {
+        // A full checkpoint page stays, and a new one starts on its right.
+        let last = (case.tail + MAX_PACKS - 1) % 128 + 1;
+        let expected = (1, listed + MAX_PACKS as u64, last);
+        assert_eq!(checkpoint(&authority).await, expected);
+    } else {
+        assert_eq!(checkpoint(&authority).await, (level, listed, case.tail));
+    }
     let pack = head.packs.last().unwrap();
-    assert!((case.least..=MAX_PACK as u64).contains(&pack.bytes));
+    assert!(pack.bytes >= case.least, "{} bytes", pack.bytes);
     if full {
         // This pack has the pages of the command and nothing else.
         assert!(pack.bytes - pack.index_bytes <= LARGEST_COMMAND);
@@ -531,85 +417,136 @@ async fn check(case: Case) {
     // Every change was made, on every level.
     assert_eq!(token.revision(), before.revision + 1);
     let cells = |root: &Root| root.catalog.count + root.records.count;
+    let earlier: usize = command.earlier.iter().map(Vec::len).sum();
     assert_eq!(
         cells(&token.root) + command.removes.len() as u64,
-        cells(&before) + command.puts.len() as u64
+        cells(&before) + (command.puts.len() + earlier) as u64
     );
-    assert!(token.root.trees().iter().all(|t| t.level == MAX_LEVEL));
-    for key in &command.puts {
-        let value = read(&authority, &token, key).await;
-        assert_eq!(value.unwrap(), vec![255; MAX_VALUE]);
+    assert!(token.root.trees().iter().all(|t| t.level == case.after));
+    let changed = command.puts.iter().chain(&command.removes);
+    let keys: Vec<_> = changed.map(String::as_str).collect();
+    let cold = authority.cold();
+    let (values, _) = cold.get_many_at(&token, &keys).await.unwrap();
+    let (put, removed) = values.split_at(command.puts.len());
+    assert!(
+        put.iter()
+            .all(|v| v.as_ref() == Some(&vec![255; MAX_VALUE]))
+    );
+    assert!(removed.iter().all(Option::is_none));
+    for ((_, removal), key) in leaves.thin.iter().zip(&command.removes) {
+        let sizes = path_sizes(&authority, token.tree(key), key).await;
+        check_removal(*removal, &sizes);
     }
-    for key in &command.removes {
-        assert_eq!(read(&authority, &token, key).await, None);
-    }
+    let absent = if case.stored { 0 } else { ABSENT_REVISIONS };
+    let pages = walk(&authority, &token.root, absent).await;
 
-    if !full && !leaves.full.is_empty() {
+    if !full && !case.extra && !leaves.full.is_empty() {
         // The commit took the last place, so the next one meets 16 packs and no
         // recent roots. Then a checkpoint alone makes room.
         let next = Command::largest(&leaves, "4");
         assert_eq!(progress(&authority, &next).await.1, 1);
         let head = authority.pin().await.unwrap().head.metadata;
         assert_eq!(head.packs.len(), 1);
-        let count = head.checkpoint.unwrap().count;
-        assert_eq!(count, (case.checkpoint + MAX_PACKS) as u64);
+        // 128 full and 16 new entries.
+        let count = listed + MAX_PACKS as u64;
+        assert_eq!(checkpoint(&authority).await, (1, count, MAX_PACKS));
     }
-    // Written past the capture of the test harness, so that a CI log has the numbers.
-    let line = format!(
-        "progress: {}, {:?}, {} + {} packs: {rounds} rounds, pack {} bytes, \
-         seed {} ms, command {} ms, all {} ms\n",
+    check_reads(&backend);
+    let fill = if case.stored {
+        "real commits".to_owned()
+    } else {
+        format!("{:?}", case.fill)
+    };
+    note(&format!(
+        "{}, {}, {} packs, last checkpoint page {}: {rounds} rounds, pack {} bytes, \
+         {pages} pages read, seed {} ms, command {} ms, all {} ms",
         case.name,
-        case.fill,
-        case.checkpoint,
+        fill,
         case.packs,
+        case.tail,
         pack.bytes,
         seeded.as_millis(),
         sent.as_millis(),
         started.elapsed().as_millis(),
-    );
-    std::io::stderr().write_all(line.as_bytes()).unwrap();
+    ));
+}
+
+/// Commands for the start of a revision that leave room for only one more command.
+async fn earlier_commands(authority: &Authority, leaves: &[String]) -> Vec<Vec<String>> {
+    /// More than one insert adds, with the cuts that it can cause.
+    const INSERT: usize = 7_000;
+    let mut txn = authority.begin_points().await.unwrap();
+    let mut commands = Vec::new();
+    let mut number = 0;
+    loop {
+        let mut pages = authority.staged_pages(&txn.trees, &txn.session).unwrap();
+        pages.extend(txn.session.head.pages().clone());
+        assert!(pages.len() <= JOIN_PAGES);
+        let room = JOIN_BYTES - pages.values().map(Bytes::len).sum::<usize>();
+        let count = (room / INSERT).min(UNITS);
+        if count == 0 {
+            return commands;
+        }
+        let keys: Vec<_> = (number..number + count)
+            .map(|at| pad(&format!("{}8{at:03}", leaves[at % leaves.len()]), "n"))
+            .collect();
+        number += count;
+        insert(&mut txn, &keys, MAX_VALUE).await.unwrap();
+        txn.next_command().unwrap();
+        commands.push(keys);
+    }
+}
+
+const fn joined(last: bool) -> Removal {
+    Removal { share: None, last }
+}
+const fn shared(level: u8, last: bool) -> Removal {
+    Removal {
+        share: Some(level),
+        last,
+    }
 }
 
 /// Sixteen inserts that cut a full page on every level of trees of the last level.
 const INSERTS: Case = Case {
     name: "inserts",
     level: MAX_LEVEL,
+    after: MAX_LEVEL,
     width: 8,
-    inserts: 8,
-    removals: 0,
+    full: 4,
+    paths: 2,
+    removals: &[],
+    extra: false,
+    most_cells: false,
+    stored: false,
     fill: Fill::Bytes,
     packs: MAX_PACKS,
-    checkpoint: 0,
+    tail: 128,
     least: 2_500_000,
 };
 /// Eight removals that join two pages on every level.
 const REMOVALS: Case = Case {
-    name: "removals",
-    inserts: 0,
-    removals: 4,
+    name: "removals that join",
+    full: 0,
+    removals: &[joined(false); 4],
     least: 1_100_000,
-    ..INSERTS
-};
-/// Eight inserts and four removals.
-const MIXED: Case = Case {
-    name: "mixed",
-    inserts: 4,
-    removals: 2,
-    least: 1_800_000,
     ..INSERTS
 };
 
 #[tokio::test]
 async fn the_largest_inserts_pass_a_head_full_of_bytes_with_sixteen_packs() {
-    check(INSERTS).await;
+    // The next checkpoint fills its last page exactly.
+    check(Case {
+        tail: 112,
+        ..INSERTS
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn the_largest_inserts_take_the_last_place_and_pass_again_after_a_checkpoint() {
-    // The first checkpoint page is full, so the next checkpoint adds a level.
     check(Case {
         packs: MAX_PACKS - 1,
-        checkpoint: 128,
         ..INSERTS
     })
     .await;
@@ -623,8 +560,21 @@ async fn the_largest_inserts_that_raise_both_trees_pass_a_head_full_of_pages() {
         level: MAX_LEVEL - 1,
         width: WIDTH,
         fill: Fill::Pages,
-        checkpoint: 120,
+        tail: 120,
         least: 2_200_000,
+        ..INSERTS
+    })
+    .await;
+}
+
+/// The earlier commands of the revision use all the room that they may.
+#[tokio::test]
+async fn the_largest_inserts_still_fit_behind_a_revision_at_the_joining_limit() {
+    check(Case {
+        name: "inserts that join a revision",
+        extra: true,
+        packs: MAX_PACKS - 1,
+        least: 3_400_000,
         ..INSERTS
     })
     .await;
@@ -632,19 +582,56 @@ async fn the_largest_inserts_that_raise_both_trees_pass_a_head_full_of_pages() {
 
 #[tokio::test]
 async fn the_largest_removals_pass_a_head_full_of_pages_with_sixteen_packs() {
-    // The next checkpoint fills its page exactly.
     check(Case {
         fill: Fill::Pages,
-        checkpoint: 112,
         ..REMOVALS
     })
     .await;
 }
 
 #[tokio::test]
-async fn the_largest_removals_take_the_last_place_below_a_head_full_of_bytes() {
+async fn the_largest_removals_from_last_children_join_the_left_siblings() {
     check(Case {
+        name: "removals that join on the left",
+        removals: const { &[joined(true); 4] },
         packs: MAX_PACKS - 1,
+        ..REMOVALS
+    })
+    .await;
+}
+
+/// The union is too large for one page, so the two siblings share it: once for leaves,
+/// and for branches at the lowest, a middle and the highest level.
+#[tokio::test]
+async fn the_largest_removals_that_share_with_siblings_pass_eight_recent_roots() {
+    check(Case {
+        name: "removals that share",
+        removals: const {
+            &[
+                shared(0, false),
+                shared(1, true),
+                shared(3, false),
+                shared(6, true),
+            ]
+        },
+        fill: Fill::Roots,
+        least: 900_000,
+        ..REMOVALS
+    })
+    .await;
+    check(Case {
+        name: "removals that share leaves on the left",
+        removals: const {
+            &[
+                shared(0, true),
+                shared(1, false),
+                shared(5, true),
+                shared(6, false),
+            ]
+        },
+        fill: Fill::Roots,
+        packs: MAX_PACKS - 1,
+        least: 900_000,
         ..REMOVALS
     })
     .await;
@@ -653,19 +640,52 @@ async fn the_largest_removals_take_the_last_place_below_a_head_full_of_bytes() {
 #[tokio::test]
 async fn the_largest_mixed_command_passes_eight_recent_roots_with_sixteen_packs() {
     check(Case {
+        name: "8 inserts and 4 removals",
+        full: 2,
+        removals: const { &[joined(false); 2] },
         fill: Fill::Roots,
-        checkpoint: 128,
-        ..MIXED
+        least: 1_800_000,
+        ..INSERTS
     })
     .await;
 }
 
+/// Removals need no free cell. An insert into the same root is refused.
 #[tokio::test]
-async fn the_largest_mixed_command_takes_the_last_place_below_a_head_full_of_pages() {
+async fn the_largest_removals_pass_in_trees_with_the_most_cells() {
+    let case = Case {
+        name: "removals at the cell limit",
+        width: 9,
+        most_cells: true,
+        ..REMOVALS
+    };
+    let (_, authority, leaves) = edge(&case).await;
+    let root = authority.pin().await.unwrap().head.metadata.current;
+    assert!(root.trees().iter().all(|tree| tree.count == MAX_CELLS));
+    let mut txn = authority.begin_points().await.unwrap();
+    let key = pad(&format!("{}1", leaves.thin[0].0), "n");
+    assert!(matches!(
+        txn.put(&key, vec![1]).await,
+        Err(Error::Backpressure("the tree is full"))
+    ));
+    check(case).await;
+}
+
+/// Trees of 5 levels with every page stored, below 128 real packs in the checkpoint.
+/// The next checkpoint puts a new root above its full page.
+#[tokio::test]
+async fn the_largest_mixed_command_passes_on_a_root_that_is_stored_completely() {
     check(Case {
-        fill: Fill::Pages,
-        packs: MAX_PACKS - 1,
-        ..MIXED
+        name: "12 inserts and 2 removals, all stored",
+        level: 4,
+        after: 4,
+        width: 3,
+        full: 1,
+        paths: 6,
+        removals: const { &[joined(false)] },
+        stored: true,
+        least: 1_100_000,
+        ..INSERTS
     })
     .await;
 }
@@ -695,7 +715,7 @@ async fn a_command_above_a_limit_is_permanent_and_gets_no_maintenance() {
     // HEAD ends with 16 packs, so maintenance has work to do.
     let mut commits = 0;
     while !matches!(
-        Command::inserts(commits % 2).send(&authority).await,
+        authority.send(&Command::inserts(commits % 2)).await,
         Err(Error::Backpressure(_))
     ) {
         commits += 1;
@@ -746,48 +766,122 @@ async fn a_command_above_a_limit_is_permanent_and_gets_no_maintenance() {
     assert_eq!(rounds, 1, "maintenance had work to do all the time");
 }
 
-/// Shows that [`attempt`] itself works: with a full checkpoint no pack is admitted,
-/// so no maintenance can make room.
+/// What the maintenance of [`TooLarge`] does.
+#[derive(Clone, Copy, Debug)]
+enum Upkeep {
+    Nothing,
+    /// Writes HEAD with a new counter and attempt, and changes nothing else.
+    Counter,
+    /// Makes some change every time, which never helps.
+    Endless,
+}
+
+/// An engine that finds one command too large for a pack, whatever maintenance does.
+/// The real one has no such state, so only a double can show that the helper sees it.
+struct TooLarge {
+    authority: Authority,
+    upkeep: Upkeep,
+    sent: AtomicUsize,
+}
+
+impl Engine for TooLarge {
+    fn authority(&self) -> &Authority {
+        &self.authority
+    }
+
+    async fn send(&self, _: &Command) -> Result<Token> {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        Err(Error::Backpressure("pack is full"))
+    }
+
+    async fn maintain(&self, _: usize) -> Result<()> {
+        match self.upkeep {
+            Upkeep::Nothing => {}
+            Upkeep::Counter => {
+                let mut session = self.authority.pin().await?;
+                session.head.begin_write(&new_id())?;
+                let bytes = session.head.encode()?;
+                let version = session.version.clone();
+                let write = self
+                    .authority
+                    .write_head(bytes, &version, &mut session.work)
+                    .await;
+                assert!(matches!(write, HeadWrite::Selected(_)));
+            }
+            Upkeep::Endless => {
+                put(&self.authority, "kv/a", "again").await;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The owner's case: the identical command stays too large, and maintenance makes no
+/// room. A HEAD write by itself is no progress and does not end the round early.
 #[tokio::test]
-async fn a_root_without_any_way_forward_fails_at_once_with_its_numbers() {
+async fn a_command_that_stays_too_large_fails_as_soon_as_maintenance_makes_no_room() {
+    // (maintenance, commands sent, HEAD writes)
+    for (upkeep, sent, writes) in [
+        (Upkeep::Nothing, 2, 0),
+        (Upkeep::Counter, 2, STEPS as u64),
+        (Upkeep::Endless, MAX_ROUNDS + 1, MAX_ROUNDS as u64),
+    ] {
+        let (_, _, authority) = open().await;
+        put(&authority, "kv/a", "first").await;
+        let before = authority.pin().await.unwrap().head.metadata.write.sequence;
+        let root = TooLarge {
+            authority,
+            upkeep,
+            sent: AtomicUsize::new(0),
+        };
+        let Err(Failure::Stuck(report)) = attempt(&root, &Command::inserts(0)).await else {
+            panic!("{upkeep:?}: the helper did not notice");
+        };
+        assert_eq!(root.sent.load(Ordering::SeqCst), sent, "{upkeep:?}");
+        let head = root.authority.pin().await.unwrap().head;
+        assert_eq!(head.metadata.write.sequence, before + writes, "{upkeep:?}");
+        let rounds = sent - 1;
+        let changed = matches!(upkeep, Upkeep::Endless);
+        let size = UNITS * (MAX_KEY + MAX_VALUE);
+        for part in [
+            format!("no progress: \"backpressure: pack is full\" after {rounds} maintenance"),
+            format!("last round made a change: {changed}"),
+            format!("HEAD {} of 262144 bytes", head.encode().unwrap().len()),
+            format!("{} recent roots, 0 packs of []", head.metadata.recent.len()),
+            format!("command 16 units, 16 keys, {size} bytes"),
+        ] {
+            assert!(report.contains(&part), "{part} is not in: {report}");
+        }
+    }
+}
+
+/// The last place of the checkpoint can be used. After it the real engine has no way
+/// forward, and the helper must say so.
+///
+/// Only the right edge of this checkpoint is stored, which is all that a command or a
+/// new checkpoint reads: the current trees are newer than the absent packs.
+#[tokio::test]
+async fn the_last_checkpoint_place_is_used_and_then_the_root_fails_at_once() {
     let (backend, storage, authority) = open().await;
     let scope = authority.scope();
-    let mut head = authority.pin().await.unwrap().head;
-    let object = new_id();
-    let each = MAX_CHECKPOINT_PACKS / 128;
-    let children = (0..128)
-        .map(|at| Pointer {
-            object: new_id(),
-            offset: 100,
-            bytes: 30_000,
-            digest: format::digest(scope, "checkpoint-page", &[at as u8]),
-            level: 1,
-            count: each,
-            first: at * each,
-            last: (at + 1) * each - 1,
-        })
-        .collect();
-    let mut writer = CheckpointWriter::new(scope, &object, 1);
-    let top = writer.push(&CheckpointPage::Branch(children)).unwrap();
-    assert_eq!(top.count, MAX_CHECKPOINT_PACKS);
-    storage
-        .put_raw(
-            &format::checkpoint_path(&object),
-            writer.finish().unwrap(),
-            WritePrecondition::DoesNotExist,
-        )
-        .await
-        .unwrap();
-    // The two empty trees again, as the first revision after the checkpoint.
-    let root = &mut head.metadata.current;
-    root.revision = top.last + 1;
-    root.catalog.revision = root.revision;
-    root.records.revision = root.revision;
-    head.metadata.recent = vec![head.metadata.current.clone()];
-    head.metadata.checkpoint = Some(top);
-    replace_head(&storage, head.encode().unwrap().to_vec()).await;
+    seed::start_after(&storage, &authority, |push| {
+        let packs = (0..127).map(|at| seed::absent_pack(scope, MAX_CHECKPOINT_PACKS - 128 + at));
+        let mut edge = push(CheckpointPage::Leaf(packs.collect()));
+        for level in [0_u8, 1] {
+            let entries = 128_u64.pow(u32::from(level) + 1);
+            let left = (MAX_CHECKPOINT_PACKS / entries - 128..MAX_CHECKPOINT_PACKS / entries - 1)
+                .map(|at| seed::absent_pointer(scope, level, at));
+            let mut children: Vec<_> = left.collect();
+            children.push(edge);
+            edge = push(CheckpointPage::Branch(children));
+        }
+        edge
+    })
+    .await;
+    let last = (2, MAX_CHECKPOINT_PACKS - 1, 127);
+    assert_eq!(checkpoint(&authority).await, last);
 
-    // Commands pass while they fit in HEAD. The first that needs a pack is stuck.
+    // Commands pass while they fit in HEAD, and one of them can still use a pack.
     let mut sent = 0;
     let report = loop {
         backend.counts.reset();
@@ -799,20 +893,19 @@ async fn a_root_without_any_way_forward_fails_at_once_with_its_numbers() {
         sent += 1;
         assert!(sent < MAX_RECENT);
     };
-    assert!(sent > 0);
-    let [heads, .., puts, _, _] = backend.counts.snapshot();
-    // Two attempts, one round of three operations with four checks, and the report.
-    assert_eq!((heads, puts), (10, 0));
-    let bytes = authority.pin().await.unwrap().head.encode().unwrap().len();
-    let size = UNITS * (MAX_KEY + MAX_VALUE);
+    // The first round moved that pack into the checkpoint. The second found nothing.
+    assert_eq!(backend.counts.snapshot()[4], 2);
+    let expected = (2, MAX_CHECKPOINT_PACKS, 128);
+    assert_eq!(checkpoint(&authority).await, expected);
     for part in [
-        "no progress: \"backpressure: the checkpoint is full\" after 1 maintenance rounds",
-        "last round changed HEAD: false",
-        &format!("HEAD {bytes} of 262144 bytes"),
-        &format!("{} recent roots, 0 packs", sent + 1),
-        "2097152 packs in the checkpoint",
-        &format!("command 16 units, 16 keys, {size} bytes"),
+        "no progress: \"backpressure: the checkpoint is full\" after 2 maintenance rounds",
+        "last round made a change: false",
+        "0 packs of [] bytes, 2097152 packs in the checkpoint",
     ] {
         assert!(report.contains(part), "{part} is not in: {report}");
     }
+    let token = authority.capture_current().await.unwrap().token().clone();
+    let value = read(&authority, &token, &Command::inserts(0).puts[0]).await;
+    assert_eq!(value.unwrap(), vec![255; MAX_VALUE]);
+    check_reads(&backend);
 }

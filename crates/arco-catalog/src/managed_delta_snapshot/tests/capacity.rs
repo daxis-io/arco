@@ -1,16 +1,26 @@
 //! Capacity ceilings of the reader-hold metadata budget on the memory store.
 //!
-//! Production admission and release stamp records with the wall clock, and
-//! [`reader_hold_deadline`] never observes an instant before it. These tests
-//! therefore use fixed calendar instants: [`long_ago`] for holds that must have
-//! expired and [`far_ahead`] for holds that must still be live. [`admit_at`] and
-//! [`release_at`] run the production checks and record writers with such an
-//! instant. Admission through the production entry point is used only where the
-//! outcome does not depend on the timestamp it writes. The workspace lock keeps
-//! its own wall-clock lease, which no test can inject. A reopened handle is a
-//! fresh `ScopedStorage` over the same process-local store, not a restart.
+//! The operation each test is about runs through the production entry points.
+//! [`admit_at`] and [`release_at`] only seed first-wave state that must be
+//! expired or live at a chosen time: they run the production record writers with
+//! fixed instants, [`long_ago`] or [`far_ahead`], so no pause can expire it.
+//!
+//! What still depends on real time:
+//! - Production admission and release read `Utc::now` directly. The release test
+//!   must therefore finish its releases within the five-minute hold and without a
+//!   backward clock step, as must
+//!   `admitted_reader_holds_keep_metadata_charged_after_release_and_expiry`.
+//! - Each operation must finish within the 30-second workspace lock lease. With
+//!   the `test-utils` feature, which hosted CI enables, `FixedInputs` freezes that
+//!   lease. Without it these tests depend on the lease like the rest of the module,
+//!   for example `persisted_hold_limits_include_partial_publications_and_reserve_release`.
+//!
+//! A reopened handle is a fresh `ScopedStorage` over the same process-local
+//! store, not a restart.
 
 use super::*;
+#[cfg(feature = "test-utils")]
+use arco_core::test_inputs::FixedInputs;
 
 const PINS: &str = "retention/pins/";
 const TICK: TimeDelta = TimeDelta::nanoseconds(1);
@@ -70,6 +80,7 @@ fn plan(index: u128) -> String {
     Ulid::from(index).to_string()
 }
 
+/// Seeds one hold with a chosen creation time.
 async fn admit_at(
     storage: &ScopedStorage,
     descriptor: &Descriptor,
@@ -113,7 +124,8 @@ async fn admit_at(
     (plan.to_owned(), pin, until)
 }
 
-/// Selects the release revision that production release would, at a chosen instant.
+/// Seeds the release of a hold whose times are injected. Production release would
+/// refuse it, because the wall clock lies outside such a hold.
 async fn release_at(storage: &ScopedStorage, (_, pin, _): &ReaderHold, at: DateTime<Utc>) {
     let path = retention_pin_latest_path(pin).unwrap();
     let mut budget = WorkspaceIoBudget::new();
@@ -162,12 +174,21 @@ async fn assert_full(storage: &ScopedStorage, descriptor: &Descriptor) {
 
 #[tokio::test]
 async fn releases_shrink_the_room_left_after_one_hundred_admissions() {
+    #[cfg(feature = "test-utils")]
+    let _lock_lease = FixedInputs::scoped();
     for (released, room) in [(0, 28), (1, 27), (99, 0)] {
         let (storage, descriptor, _) = fixture().await;
         let s1 = reference(&storage, &descriptor);
         let holds = admit_pressure_holds(&storage, &descriptor, &s1, 1..=100).await;
-        for hold in &holds[..released] {
-            release_at(&storage, hold, hold.2 - TICK).await;
+        for (index, (plan, pin, _)) in holds[..released].iter().enumerate() {
+            release_reader_hold(&storage, plan, pin, &s1, None)
+                .await
+                .unwrap();
+            // An expired hold would make production release a silent no-op.
+            assert_eq!(
+                pin_inventory(&storage).await,
+                expected_inventory(100, index + 1)
+            );
         }
         assert_eq!(
             pin_inventory(&storage).await,
@@ -181,7 +202,7 @@ async fn releases_shrink_the_room_left_after_one_hundred_admissions() {
         assert_full(&storage, &descriptor).await;
         let full = pin_inventory(&storage).await;
         assert_eq!(full, expected_inventory(100 + room, released));
-        // Release has no budget check, so the charge can pass the 384 budget.
+        // Production release has no budget check, so the charge can pass 384.
         assert_eq!(
             full.charged,
             match released {
@@ -195,6 +216,8 @@ async fn releases_shrink_the_room_left_after_one_hundred_admissions() {
 
 #[tokio::test]
 async fn expired_holds_stay_charged_through_a_reopened_handle() {
+    #[cfg(feature = "test-utils")]
+    let _lock_lease = FixedInputs::scoped();
     let (storage, descriptor, _) = fixture().await;
     let s1 = reference(&storage, &descriptor);
     let mut holds = Vec::new();
@@ -249,6 +272,8 @@ async fn distinct_descriptor(
 
 #[tokio::test]
 async fn descriptor_ceiling_refuses_reuse_and_survives_pin_reclamation() {
+    #[cfg(feature = "test-utils")]
+    let _lock_lease = FixedInputs::scoped();
     let (storage, base, _) = fixture().await;
     let mut first = None;
     // Reclaiming each expired pin keeps its descriptor, so only descriptors fill up.
@@ -343,11 +368,15 @@ async fn live_holds(
 
 /// The survivor starts two minutes after the other 99 readers. Without that gap
 /// there is no instant at which they are reclaimable and it is still live; see
-/// [`readers_admitted_together_leave_no_reclamation_window`]. All time here is
-/// injected on one timeline that starts at [`far_ahead`], so this shows what an
-/// operator could do in that window, not a live cleanup.
+/// [`readers_admitted_together_leave_no_reclamation_window`]. The first wave and
+/// its reclamation use injected time that starts at [`far_ahead`], so this shows
+/// what an operator could do in that window, not a live cleanup. The survivor is
+/// therefore also live by the wall clock that production admission reads. The
+/// second snapshot is published, and all its readers admitted, by production.
 #[tokio::test]
 async fn reclaimed_pins_admit_one_hundred_readers_of_the_second_snapshot() {
+    #[cfg(feature = "test-utils")]
+    let _lock_lease = FixedInputs::scoped();
     let (storage, descriptor, paths) = fixture().await;
     let s1 = reference(&storage, &descriptor);
     let start = far_ahead();
@@ -403,16 +432,22 @@ async fn reclaimed_pins_admit_one_hundred_readers_of_the_second_snapshot() {
     }
     assert_eq!(pin_inventory(&storage).await, expected_inventory(1, 0));
 
-    for index in 101..=200 {
-        admit_at(&storage, &next, &plan(index), reclaim_at).await;
-    }
+    // The survivor is still pinned when production first publishes this snapshot.
+    assert_eq!(
+        stored_paths(&storage, DESCRIPTOR_PREFIX).await,
+        BTreeSet::from([s1_record.clone()])
+    );
+    let second = admit_pressure_holds(&storage, &next, &s2, 101..=200).await;
     assert_eq!(pin_inventory(&storage).await, expected_inventory(101, 0));
     assert_eq!(
         stored_paths(&storage, DESCRIPTOR_PREFIX).await,
         BTreeSet::from([s1_record, s2_record])
     );
+    // Just before the first second-wave deadline all 101 holds are live, whatever
+    // the wall clock did while they were admitted.
+    let all_live = second.iter().map(|(_, _, until)| *until).min().unwrap() - TICK;
     assert_eq!(
-        live_holds(&storage, reclaim_at, [(&s1, &s1_paths), (&s2, &s2_paths)]).await,
+        live_holds(&storage, all_live, [(&s1, &s1_paths), (&s2, &s2_paths)]).await,
         [1, 100]
     );
     assert_eq!(stored_identities(&storage, &survivor_paths).await, before);
@@ -420,14 +455,12 @@ async fn reclaimed_pins_admit_one_hundred_readers_of_the_second_snapshot() {
         &storage, &s1, &s2, &survivor, reclaim_at,
     ))
     .await;
-
-    // The production entry point accepts the second snapshot in the same state.
-    admit_pressure_holds(&storage, &next, &s2, 201..=201).await;
-    assert_eq!(pin_inventory(&storage).await, expected_inventory(102, 0));
 }
 
 #[tokio::test]
 async fn readers_admitted_together_leave_no_reclamation_window() {
+    #[cfg(feature = "test-utils")]
+    let _lock_lease = FixedInputs::scoped();
     let (storage, descriptor, _) = fixture().await;
     let s1 = reference(&storage, &descriptor);
     let together = far_ahead();

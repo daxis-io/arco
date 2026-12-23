@@ -585,7 +585,11 @@ mod tests {
             .unwrap();
         backend.counts.reset();
         assert!(store.dependency_paths("large").await.is_err());
-        assert!(backend.counts.snapshot()[1] <= 257);
+        // The capture record, and then one page read for each of the 256 pages that
+        // the engine visits. The pack indexes come with ranges of their own.
+        let reads = backend.counts.snapshot();
+        println!("inventory of a large source: {reads:?}");
+        assert!(reads[1] <= 257, "{reads:?}");
         assert_eq!(backend.counts.snapshot()[4], 0);
     }
 

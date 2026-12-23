@@ -373,6 +373,8 @@ impl CatalogStorageProvisioner {
             .map_err(|e| Error::storage(e.to_string()))?;
         Ok(IndexedHeadSnapshot {
             snapshot: (verified.bytes, verified.meta),
+            first_allocation: (verified.allocation.1 == arco_indexed_state::FIRST_INCARNATION)
+                .then_some(verified.allocation.0),
             inline_root: verified.root_inline,
         })
     }
@@ -527,7 +529,16 @@ impl CatalogStorageProvisioner {
                         failure("initialize_indexed_catalog", Error::storage(e.to_string()))
                     })?;
             }
-            self.verify_indexed_head(usize::MAX).await?;
+            let head = self.verify_indexed_head(usize::MAX).await?;
+            // A HEAD that was already here belongs to this claim only if it names
+            // this allocation. Another one in the same scope is left untouched.
+            let own = self.allocation.operation_id().to_string();
+            if head.first_allocation != Some(own) {
+                return Err(failure(
+                    "validate_pending_indexed_head",
+                    Error::storage("the indexed HEAD belongs to another allocation"),
+                ));
+            }
         } else {
             Tier1Writer::new(self.catalog.clone())
                 .initialize()
@@ -771,6 +782,8 @@ impl CatalogStorageProvisioner {
 
 struct IndexedHeadSnapshot {
     snapshot: (Bytes, ObjectMeta),
+    /// Allocation ID that this HEAD names, if it is in its first incarnation.
+    first_allocation: Option<String>,
     inline_root: bool,
 }
 

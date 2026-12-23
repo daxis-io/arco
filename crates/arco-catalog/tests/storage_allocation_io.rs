@@ -1123,6 +1123,46 @@ mod indexed {
     }
 
     #[tokio::test]
+    async fn a_pending_allocation_refuses_the_head_of_another_allocation() {
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let raw = fixture.storage(false);
+        let own = raw.get_raw(HEAD).await.unwrap();
+        // The state after a crash between the first HEAD and the ready record.
+        let pending = raw.get_raw(IDENTITY_CLAIM).await.unwrap();
+        let registry = fixture.storage(true);
+        registry
+            .put_raw(ALLOCATION_RECORD, pending.clone(), WritePrecondition::None)
+            .await
+            .unwrap();
+        raw.delete(HEAD).await.unwrap();
+        Authority::new(raw.clone())
+            .initialize_empty(&uuid::Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        let foreign = raw.get_raw(HEAD).await.unwrap();
+        // The same ID in a later incarnation is another allocation too.
+        let later =
+            String::from_utf8_lossy(&own).replacen("\"incarnation\":1", "\"incarnation\":2", 1);
+        assert_ne!(later.as_bytes(), own.as_ref());
+        for head in [foreign, Bytes::from(later.into_bytes())] {
+            raw.put_raw(HEAD, head.clone(), WritePrecondition::None)
+                .await
+                .unwrap();
+            assert!(fixture.owner().provision().await.is_err());
+            assert!(fixture.owner().open().await.is_err());
+            assert_eq!(raw.get_raw(HEAD).await.unwrap(), head);
+            assert_eq!(registry.get_raw(ALLOCATION_RECORD).await.unwrap(), pending);
+        }
+        raw.put_raw(HEAD, own.clone(), WritePrecondition::None)
+            .await
+            .unwrap();
+        fixture.owner().provision().await.unwrap();
+        fixture.owner().open().await.unwrap();
+        assert_eq!(raw.get_raw(HEAD).await.unwrap(), own);
+    }
+
+    #[tokio::test]
     async fn existing_authorities_are_rejected_before_registry_reservation() {
         let control = arco_catalog::state_store::control_mvp::ControlMvpPaths::new("catalog")
             .current_pointer();

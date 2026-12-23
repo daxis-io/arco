@@ -1032,46 +1032,102 @@ async fn hidden_and_absent_catalogs_give_the_same_answer() {
 async fn full_history_refuses_new_creates_and_still_serves_existing_ones() {
     let metastore = Metastore::ready().await;
     let server = metastore.server().await;
-    let mut created = 0;
+    let first = create(&server, ADMIN, "k0", "c0").await;
+    assert_eq!(first.status, StatusCode::CREATED);
+
+    // Takes 15 of the 16 places for packs. The server itself fills the last one.
+    let engine = Authority::new(metastore.indexed.clone());
+    for number in 0..15_u8 {
+        let mut txn = engine.begin_points().await.unwrap();
+        txn.put("seed", vec![number]).await.unwrap();
+        txn.publish().await.unwrap();
+        engine.pack().await.unwrap();
+    }
+    assert_eq!(engine.selected_pack_paths().await.unwrap().1.len(), 15);
+    let mut created = 1;
     let refused = loop {
-        let answer = create(
-            &server,
-            ADMIN,
-            &format!("k{created}"),
-            &format!("c{created}"),
-        )
-        .await;
+        let (label, name) = (format!("k{created}"), format!("c{created}"));
+        let answer = create(&server, ADMIN, &label, &name).await;
         if answer.status != StatusCode::CREATED {
             break answer;
         }
         created += 1;
-        assert!(
-            created <= 8,
-            "the engine keeps at most eight unpacked revisions"
-        );
+        assert!(created <= 17, "at most two times eight unpacked revisions");
     };
-    println!("creates before history was full: {created}");
+    println!("creates with one free place: {}", created - 1);
+    assert_eq!(engine.selected_pack_paths().await.unwrap().1.len(), 16);
     assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         refused.body["code"],
         "CATALOG_AUTHORITY_MAINTENANCE_BACKPRESSURE"
     );
     assert!(refused.retry_after);
+    let refused_name = format!("c{created}");
     assert_eq!(metastore.selected().await.0.len(), created);
     assert_eq!(get(&server, ADMIN, "c0").await.status, StatusCode::OK);
     assert_eq!(
-        create(&server, ADMIN, "k0", "c0").await.status,
-        StatusCode::CREATED
+        get(&server, ADMIN, &refused_name).await.status,
+        StatusCode::NOT_FOUND
     );
+    let head = metastore.head_version().await;
+    let replayed = create(&server, ADMIN, "k0", "c0").await;
+    assert_eq!(replayed.status, StatusCode::CREATED);
+    assert_eq!(replayed.body, first.body);
+    assert_eq!(metastore.head_version().await, head);
 
-    // Packing makes room again. The refused request then succeeds unchanged.
-    Authority::new(metastore.indexed.clone())
-        .pack()
-        .await
-        .unwrap();
-    let (label, name) = (format!("k{created}"), format!("c{created}"));
-    let retried = create(&server, ADMIN, &label, &name).await;
+    // A checkpoint frees the places. The refused request then succeeds unchanged,
+    // and the result of an old one is still known.
+    engine.checkpoint().await.unwrap();
+    let retried = create(&server, ADMIN, &format!("k{created}"), &refused_name).await;
     assert_eq!(retried.status, StatusCode::CREATED, "{}", retried.body);
+    for server in [&server, &metastore.server().await] {
+        let replayed = create(server, ADMIN, "k0", "c0").await;
+        assert_eq!(
+            (replayed.status, &replayed.body),
+            (StatusCode::CREATED, &first.body)
+        );
+        assert_eq!(metastore.selected().await.0.len(), created + 1);
+    }
+}
+
+#[tokio::test]
+async fn missing_history_is_never_reported_as_an_absent_catalog() {
+    let metastore = Metastore::ready().await;
+    let server = metastore.server().await;
+    let engine = Authority::new(metastore.indexed.clone());
+    let names: Vec<_> = (0..40).map(|number| format!("c{number}")).collect();
+    for (number, name) in names.iter().enumerate() {
+        let created = create(&server, ADMIN, &format!("k{number}"), name).await;
+        assert_eq!(created.status, StatusCode::CREATED);
+        if number == names.len() - 2 {
+            engine.pack_with_checkpoint().await.unwrap();
+        }
+    }
+    // The last create is in HEAD with both root pages. The rest is in packs.
+    for pack in engine.selected_pack_paths().await.unwrap().1 {
+        metastore.indexed.delete(&pack).await.unwrap();
+    }
+    let fresh = Authority::new(metastore.indexed.clone());
+    fresh.verify_current_root().await.unwrap();
+    let head = metastore.head_version().await;
+    let (reader, writer) = (metastore.server().await, metastore.server().await);
+    let mut damaged = (0, 0);
+    for (number, name) in names.iter().enumerate() {
+        let answer = get(&reader, ADMIN, name).await;
+        assert_ne!(answer.status, StatusCode::NOT_FOUND, "{name}");
+        damaged.0 += usize::from(answer.status.is_server_error());
+        // A new request for a taken name must not find that name free.
+        let label = format!("again-{number}");
+        let answer = create(&writer, ADMIN, &label, name).await;
+        assert!(
+            answer.status == StatusCode::CONFLICT || answer.status.is_server_error(),
+            "{name}: {}",
+            answer.status
+        );
+        damaged.1 += usize::from(answer.status.is_server_error());
+    }
+    assert!(damaged.0 > 0 && damaged.1 > 0, "{damaged:?}");
+    assert_eq!(metastore.head_version().await, head);
 }
 
 #[tokio::test]

@@ -707,6 +707,11 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
             outcome.work
         );
         assert!(
+            outcome.work.bytes_read <= 600_000 && outcome.work.bytes_hashed <= 60_000,
+            "read or hashed too much at {count}: {:?}",
+            outcome.work
+        );
+        assert!(
             outcome.work.rows_examined < 400,
             "unexpected catalog work at {count}: {:?}",
             outcome.work

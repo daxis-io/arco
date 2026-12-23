@@ -349,9 +349,10 @@ before to 23 hours after the time in the key. Outside that window the answer is
 409 with code `CATALOG_AUTHORITY_OUTCOME_UNAVAILABLE`. Check whether the catalog
 exists, then send a new key.
 
-No production packer runs yet. The engine keeps at most eight unpacked
-revisions, and each create adds one. After that, creates return a retryable
-503 with code `CATALOG_AUTHORITY_MAINTENANCE_BACKPRESSURE`. Reads and replays
+No maintenance worker runs yet. A create packs recent revisions by itself when
+HEAD is full, but only 16 packs have a place there. When all places are taken
+and HEAD is full again, creates return a retryable 503 until a checkpoint has
+run, with code `CATALOG_AUTHORITY_MAINTENANCE_BACKPRESSURE`. Reads and replays
 continue to work. Use this for evaluation only.
 
 The published OpenAPI document describes the default server, not this one. The

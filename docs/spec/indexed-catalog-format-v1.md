@@ -1007,7 +1007,7 @@ not encodings.
 | `allocation` | Writes the real operation ID of the allocation and incarnation 1 | PR B: every caller passes the identity it expects, and a mismatch is refused |
 | `mode`, `write` | Final | - |
 | `restore_generation` | Writes 0, carries any value | Restore (3.7) raises it |
-| `permissions` | Writes `null`, carries any value | PR B writes the settled prefix. From then on catalog routes refuse `null`. Until then only test code writes catalog commands |
+| `permissions` | Writes `null`, carries any value | PR B writes the settled prefix, and catalog routes refuse `null`. A request loads exactly the prefix of its pinned HEAD: later ledger entries grant nothing. The check that a running server never accepts an older HEAD follows in its own change |
 | Tenant identity check at admission, and again before the answer after a new HEAD pin (section 5) | Not implemented. The server has no loader for the tenant authority | 1.3 and 1.5 add both checks, before the indexed path becomes the default |
 | Two trees in each root | Final. The engine writes both and can select an earlier catalog tree | PR B puts each family in its tree. 3.0 and 3.7 build the other restore steps |
 | `history.oldest` | Writes 0, refuses reads of older revisions, carries any value | 1.1b raises it |

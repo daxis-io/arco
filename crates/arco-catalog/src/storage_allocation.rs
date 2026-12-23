@@ -759,7 +759,7 @@ impl CatalogStorageProvisioner {
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedSchemaWriter> {
         let allocation = self.indexed_allocation();
-        let (storage, reads) = self.open_indexed_root().await?;
+        let (_, storage, reads) = self.open_indexed_root().await?;
         Ok(crate::catalog_authority::IndexedSchemaWriter::new(
             storage,
             Some(reads),
@@ -779,16 +779,20 @@ impl CatalogStorageProvisioner {
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
         let allocation = self.indexed_allocation();
-        let (storage, reads) = self.open_indexed_root().await?;
+        let (scope, storage, reads) = self.open_indexed_root().await?;
         Ok(crate::catalog_authority::IndexedCatalog::new(
-            storage, reads, allocation,
+            scope, storage, reads, allocation,
         ))
     }
 
     #[cfg(feature = "experimental-indexed-capture")]
     async fn open_indexed_root(
         self,
-    ) -> crate::Result<(ScopedStorage, arco_core::ScopedAuthorityStore)> {
+    ) -> crate::Result<(
+        ControlPlaneScope,
+        ScopedStorage,
+        arco_core::ScopedAuthorityStore,
+    )> {
         let AllocationIdentity::Metastore {
             tenant, metastore, ..
         } = &self.allocation
@@ -805,7 +809,7 @@ impl CatalogStorageProvisioner {
         // page reader uses the inner handle after pinning through the checked one.
         let reads = arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone().into());
         let storage = ScopedStorage::new_metastore_scoped(Arc::new(checked), &scope)?;
-        Ok((storage, reads))
+        Ok((scope, storage, reads))
     }
 }
 

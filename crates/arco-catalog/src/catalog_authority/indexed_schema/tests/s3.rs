@@ -236,6 +236,7 @@ impl Arm {
         arm.owner().provision().await.unwrap();
         activate(&arm.raw).await;
         let authority = Authority::new(arm.raw.clone(), arm.allocation());
+        publish_position(&authority, position()).await;
         let rows: Vec<_> = indexed_rows(schemas).into_iter().collect();
         for batch in rows.chunks(112) {
             for chunk in batch.chunks(16) {

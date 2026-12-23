@@ -18,7 +18,7 @@ mod tree;
 pub use cache::CacheStats;
 pub use capture::{CapturedRevision, DependencyInventory, ObservedRead};
 pub use fixture::{FIXTURE_ALLOCATION, Outcome, Prepared, Schema};
-pub use format::Allocation;
+pub use format::{Allocation, Permissions};
 pub use points::{PointTxn, Successor};
 pub use publish::{Attempt, Resolution};
 pub use read_token::{ClockEvidence, ReadClaims, TokenKeys};

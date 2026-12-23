@@ -10,6 +10,7 @@ use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table
 use arco_core::{ControlPlaneScope, ScopedStorage};
 
 use arco_api::config::Config;
+use arco_api::indexed_permissions::PermissionPublisher;
 
 const USAGE: &str = "arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR [--metastore ID]
 arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR --reconcile-table-securables MAX_EVENTS";
@@ -68,6 +69,12 @@ The reconciliation mode processes 1 to 32 selected legacy workspace-alias events
     let bucket =
         std::env::var("ARCO_STORAGE_BUCKET").context("repair requires ARCO_STORAGE_BUCKET")?;
     let backend = arco_storage::from_bucket(&bucket)?;
+    let publisher = match mode {
+        Mode::Repair { metastore: None } => {
+            PermissionPublisher::from_env(tenant, workspace, &bucket, &backend).await?
+        }
+        _ => None,
+    };
     let storage = if let Mode::Repair {
         metastore: Some(id),
     } = mode
@@ -83,7 +90,8 @@ The reconciliation mode processes 1 to 32 selected legacy workspace-alias events
         }
         Mode::Repair { .. } => CatalogAuthorityBindings::default(),
     };
-    let (exit, report) = run_scoped(&storage, &bindings, operator, mode).await?;
+    let (exit, report) =
+        run_scoped(&storage, &bindings, operator, mode, publisher.as_ref()).await?;
     serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
     writeln!(io::stdout().lock())?;
     Ok(exit)
@@ -94,12 +102,17 @@ async fn run_scoped(
     bindings: &CatalogAuthorityBindings,
     operator: &str,
     mode: Mode<'_>,
+    publisher: Option<&PermissionPublisher>,
 ) -> Result<(ExitCode, serde_json::Value)> {
     if let Mode::ReconcileTableSecurables { max_events } = mode {
         let report = deliver_selected_table_securables(storage, bindings, max_events).await?;
         return Ok((ExitCode::SUCCESS, serde_json::to_value(report)?));
     }
-    let report = MetastoreLedger::new(storage.clone())?
+    let mut ledger = MetastoreLedger::new(storage.clone())?;
+    if publisher.is_some() {
+        ledger = ledger.published_by_caller();
+    }
+    let report = ledger
         .repair_slots(operator)
         .await
         .map_err(|error| match error {
@@ -109,6 +122,11 @@ async fn run_scoped(
             other => other.into(),
         })?;
     let exit = if report.outcome == MetastoreLedgerSlotRepairOutcome::Resolved {
+        if let Some(publisher) = publisher {
+            publisher.publish(&ledger).await.context(
+                "the ledger is repaired but its last entry is not in effect; run the repair again",
+            )?;
+        }
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

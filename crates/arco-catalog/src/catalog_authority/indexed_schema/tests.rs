@@ -20,6 +20,7 @@ use crate::catalog_authority::schema_point_txn::schema_fixture_rows;
 use crate::catalog_authority::{OBJECT_KEY_TAG, object_key};
 use crate::identity::memberships::IdentitySnapshot;
 use crate::metastore::events::{GrantRecord, LifecycleState, PrincipalKind, PrincipalRecord};
+use crate::metastore::ledger::MetastoreLedgerWatermark;
 use crate::metastore::replay::MetastoreState;
 use crate::state_store::indexed_capture::test_support::Backend;
 use crate::storage_allocation::{ALLOCATION_RECORD, CatalogStorageProvisioner, IDENTITY_CLAIM};
@@ -92,8 +93,29 @@ fn is_refused<T>(result: &Result<T>) -> bool {
     )
 }
 
+/// The position that HEAD names in every fixture.
+fn position() -> MetastoreLedgerWatermark {
+    MetastoreLedgerWatermark {
+        event_id: "granted".into(),
+        sequence: 1,
+    }
+}
+
+async fn publish_position(authority: &Authority, position: MetastoreLedgerWatermark) {
+    let txn = authority.begin_points().await.unwrap();
+    let position = arco_indexed_state::Permissions {
+        sequence: position.sequence,
+        event_id: position.event_id,
+    };
+    txn.publish_permissions(position).await.0.unwrap();
+}
+
 fn authorizer(allowed: bool) -> CatalogAuthorizer {
-    let watermark = if allowed { "granted" } else { "revoked" };
+    authorizer_at(&position(), allowed)
+}
+
+fn authorizer_at(position: &MetastoreLedgerWatermark, allowed: bool) -> CatalogAuthorizer {
+    let watermark = position.event_id.as_str();
     let mut metastore = MetastoreState::empty();
     for principal in ["alice", "bob"] {
         metastore.principals.insert(
@@ -147,15 +169,17 @@ fn authorizer(allowed: bool) -> CatalogAuthorizer {
     CatalogAuthorizer::new(
         PermissionView::new(scope(), Arc::new(legacy), Arc::new(typed))
             .unwrap()
-            .with_sequence(if allowed { 1 } else { 2 }),
+            .with_sequence(position.sequence),
         DecisionMode::Enforce,
         false,
     )
 }
 
-fn permitted() -> impl Fn(ControlPlaneScope) -> std::future::Ready<Result<CatalogAuthorizer>> {
-    |request| {
-        assert_eq!(request, scope());
+fn permitted()
+-> impl Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> std::future::Ready<Result<CatalogAuthorizer>>
+{
+    |request, named| {
+        assert_eq!((request, named), (scope(), position()));
         std::future::ready(Ok(authorizer(true)))
     }
 }
@@ -271,6 +295,7 @@ async fn assert_commit_records(
 async fn activate_and_seed_parent(storage: &ScopedStorage) {
     activate(storage).await;
     put_rows(storage, indexed_rows(0)).await;
+    publish_position(&Authority::new(storage.clone(), ALLOCATION), position()).await;
 }
 
 /// Replaces rows in one revision, as a later command would.
@@ -421,7 +446,7 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
             "sales",
             Some("first"),
             options("alice", "sale"),
-            |_| async { Ok(authorizer(false)) },
+            |_, _| async { Ok(authorizer(false)) },
         )
         .await;
     assert!(is_refused(&revoked));
@@ -525,7 +550,7 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
                 "blocked",
                 None,
                 options("alice", "blocked"),
-                |_| {
+                |_, _| {
                     let tamper = tamper.clone();
                     async move {
                         tamper
@@ -566,7 +591,7 @@ async fn packed_root_must_still_exist_before_publication() {
             "blocked",
             None,
             options("alice", "blocked"),
-            |_| {
+            |_, _| {
                 let storage = fixture.storage.clone();
                 async move {
                     storage.delete(pack.as_str()).await?;
@@ -600,6 +625,7 @@ async fn initialize_rows(authority: &Authority, count: usize) {
         .initialize_rows_fixture(indexed_rows(count))
         .await
         .unwrap();
+    publish_position(authority, position()).await;
 }
 
 #[tokio::test]
@@ -708,19 +734,25 @@ async fn packed_receipt_replay_rechecks_the_registry_before_returning() {
     fixture.catalog.counts.reset();
     let result = fixture
         .writer
-        .create_schema("parent", "sales", None, options("alice", "sales"), |_| {
-            let registry = registry.clone();
-            async move {
-                registry
-                    .put_raw(
-                        ALLOCATION_RECORD,
-                        Bytes::from_static(b"changed"),
-                        WritePrecondition::None,
-                    )
-                    .await?;
-                Ok(authorizer(true))
-            }
-        })
+        .create_schema(
+            "parent",
+            "sales",
+            None,
+            options("alice", "sales"),
+            |_, _| {
+                let registry = registry.clone();
+                async move {
+                    registry
+                        .put_raw(
+                            ALLOCATION_RECORD,
+                            Bytes::from_static(b"changed"),
+                            WritePrecondition::None,
+                        )
+                        .await?;
+                    Ok(authorizer(true))
+                }
+            },
+        )
         .await;
     assert!(result.is_err());
     assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
@@ -740,7 +772,7 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
     let calls = Arc::new(AtomicUsize::new(0));
     let load = {
         let (entered, resume, calls) = (entered.clone(), resume.clone(), calls.clone());
-        move |request: ControlPlaneScope| {
+        move |request: ControlPlaneScope, named: MetastoreLedgerWatermark| {
             let (entered, resume, calls) = (entered.clone(), resume.clone(), calls.clone());
             async move {
                 assert_eq!(request, scope());
@@ -749,7 +781,8 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
                     entered.add_permits(1);
                     resume.acquire().await.unwrap().forget();
                 }
-                Ok(authorizer(first))
+                assert_eq!(named.sequence, if first { 1 } else { 2 });
+                Ok(authorizer_at(&named, first))
             }
         }
     };
@@ -764,12 +797,12 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
         .unwrap()
         .unwrap()
         .forget();
-    let mut competitor = writer.authority.begin_points().await.unwrap();
-    competitor
-        .put("unrelated", b"advance".to_vec())
-        .await
-        .unwrap();
-    let (winner, _) = competitor.publish().await.unwrap();
+    let revoked = MetastoreLedgerWatermark {
+        event_id: "revoked".into(),
+        sequence: 2,
+    };
+    publish_position(&writer.authority, revoked).await;
+    let winner = writer.authority.capture_current().await.unwrap();
     resume.add_permits(1);
     let denied = task.await.unwrap();
     assert!(
@@ -787,11 +820,11 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
     assert_eq!(
         backend.counts.snapshot()[4],
         2,
-        "one winner and one stale CAS"
+        "one new position and one stale CAS"
     );
     assert_eq!(
         writer.authority.capture_current().await.unwrap().token(),
-        &winner
+        winner.token()
     );
 }
 
@@ -1170,7 +1203,7 @@ async fn the_guard_and_not_the_row_names_the_owner() {
         let writer = &fixture.writer;
         async move {
             writer
-                .create_schema("parent", name, None, options("alice", name), |_| async {
+                .create_schema("parent", name, None, options("alice", name), |_, _| async {
                     Ok(authorizer(false))
                 })
                 .await
@@ -1195,7 +1228,7 @@ async fn a_lost_reply_without_a_key_is_proved_by_the_commit() {
         let calls = AtomicUsize::new(0);
         async move {
             writer
-                .create_schema("parent", name, None, without_key("alice"), |_| {
+                .create_schema("parent", name, None, without_key("alice"), |_, _| {
                     // Permissions can end between the write and its recovery.
                     let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
                     async move { Ok(authorizer(first || allowed)) }
@@ -1307,4 +1340,34 @@ async fn a_result_above_the_row_limit_is_refused_only_with_a_key() {
         (parent, Some(description))
     );
     assert_eq!(fixture.catalog.counts.snapshot()[4], 1);
+}
+
+#[tokio::test]
+async fn only_the_position_that_head_names_can_admit_anyone() {
+    let fixture = allocated_command().await;
+    let create = |loaded: MetastoreLedgerWatermark| {
+        let writer = &fixture.writer;
+        async move {
+            writer
+                .create_schema("parent", "new", None, options("alice", "k"), |_, _| {
+                    let loaded = loaded.clone();
+                    async move { Ok(authorizer_at(&loaded, true)) }
+                })
+                .await
+        }
+    };
+    let entry = |event_id: &str, sequence| MetastoreLedgerWatermark {
+        event_id: event_id.into(),
+        sequence,
+    };
+    fixture.catalog.counts.reset();
+    for other in [entry("granted", 2), entry("other", 1), entry("other", 2)] {
+        let refused = create(other).await;
+        assert!(matches!(
+            refused,
+            Err(CatalogError::PreconditionFailed { .. })
+        ));
+    }
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
+    create(position()).await.unwrap();
 }

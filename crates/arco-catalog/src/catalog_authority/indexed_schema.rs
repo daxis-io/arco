@@ -9,6 +9,7 @@ use arco_indexed_state::{
 use serde::Serialize;
 use serde_json::value::RawValue;
 
+use super::indexed_permissions::pinned_permissions;
 use super::indexed_records::{
     Allow, Answer, Original, Request, SchemaBody, Source, check_caller, current_owner,
     engine_error, from_stored, stage_guard, to_stored,
@@ -23,6 +24,7 @@ use crate::authz::access::CatalogOperation;
 use crate::authz::enforce::{AccessRequest, CatalogAuthorizer, CatalogCaller};
 use crate::authz::securable::{ChainElement, SecurableChain, SecurableRef};
 use crate::authz::visibility::ResolvedPath;
+use crate::metastore::ledger::MetastoreLedgerWatermark;
 use crate::state_store::VersionedValue;
 use crate::write_options::IdempotencyKey;
 
@@ -124,10 +126,10 @@ impl IndexedSchemaWriter {
 
     /// Creates a schema, or returns the original result of the same request.
     ///
-    /// The trusted embedder must load the latest enforcing authorizer for the exact
-    /// caller metastore each time it is called. The command loads it after pinning
-    /// the parent and before replay or mutation, including after a stale CAS or
-    /// unknown write outcome. The schema and its records publish together.
+    /// The trusted embedder must load the enforcing authorizer for exactly the
+    /// given metastore and ledger position, which is the one that the pinned HEAD
+    /// names. The command loads it for every attempt before replay or mutation,
+    /// also after a stale CAS or an unknown write outcome. The schema and its records publish together.
     ///
     /// The idempotency key, if there is one, is the caller's canonical `UUIDv7`.
     /// Without a key there is no receipt, and a second request is a second create.
@@ -144,7 +146,7 @@ impl IndexedSchemaWriter {
         load: Load,
     ) -> Result<IndexedSchemaCommit>
     where
-        Load: Fn(ControlPlaneScope) -> LoadFuture + Send + Sync,
+        Load: Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
         validate_name(name, "schema")?;
@@ -240,7 +242,7 @@ impl IndexedSchemaWriter {
         mut work: Work,
     ) -> Option<IndexedSchemaCommit>
     where
-        Load: Fn(ControlPlaneScope) -> LoadFuture + Send + Sync,
+        Load: Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
         let found = self
@@ -271,7 +273,7 @@ impl IndexedSchemaWriter {
         work: &mut Work,
     ) -> Result<Admitted>
     where
-        Load: Fn(ControlPlaneScope) -> LoadFuture + Send + Sync,
+        Load: Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
         let mut txn = begin_points(&self.authority, self.immutable_reads.as_ref()).await?;
@@ -303,7 +305,7 @@ impl IndexedSchemaWriter {
         };
         // An absent parent loads permissions too, so that it costs the same
         // calls as a hidden one.
-        let authorizer = load(caller.scope().clone()).await?;
+        let authorizer = pinned_permissions(&txn, caller, load).await?;
         let (Some(catalog_id), Some(owner)) = (catalog_id, owner) else {
             return Err(refused());
         };

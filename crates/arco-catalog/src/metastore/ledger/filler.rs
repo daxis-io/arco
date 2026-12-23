@@ -122,6 +122,7 @@ impl MetastoreLedger {
                 message: "an operator identity is required".into(),
             });
         }
+        self.require_publication().await?;
         if matches!(
             crate::authz::formats::load_format_marker(&self.storage).await?,
             Some(marker) if matches!(marker.mode, crate::authz::formats::MarkerMode::Recovery { .. })

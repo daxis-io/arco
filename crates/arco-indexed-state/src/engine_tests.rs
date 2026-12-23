@@ -2265,3 +2265,82 @@ async fn one_operation_reads_a_limited_number_of_bytes_as_whole_packs() {
         "{whole}"
     );
 }
+
+fn position(sequence: u64, event_id: &str) -> Permissions {
+    Permissions {
+        sequence,
+        event_id: event_id.into(),
+    }
+}
+
+async fn publish_position(authority: &Authority, position: Permissions) -> Result<()> {
+    let txn = authority.begin_points().await.unwrap();
+    txn.publish_permissions(position).await.0
+}
+
+#[tokio::test]
+async fn a_position_changes_head_and_no_revision() {
+    let (backend, _, authority) = open().await;
+    assert!(
+        authority
+            .begin_points()
+            .await
+            .unwrap()
+            .permissions()
+            .is_none()
+    );
+    let token = put(&authority, "kv/a", "one").await;
+    backend.counts.reset();
+    let mut pending = authority.begin_points().await.unwrap();
+    pending.put("kv/b", vec![1]).await.unwrap();
+    publish_position(&authority, position(3, "c"))
+        .await
+        .unwrap();
+    let [reads, .., writes, _, _] = backend.counts.snapshot();
+    assert_eq!((reads, writes), (2, 1));
+    // Every writer that pinned the HEAD before it must start again.
+    assert!(matches!(pending.publish().await, Err(Error::Conflict)));
+
+    let cold = authority.cold();
+    let txn = cold.begin_points().await.unwrap();
+    assert_eq!(txn.permissions(), Some(&position(3, "c")));
+    assert_eq!(txn.base_token(), &token);
+    assert_eq!(read(&authority, &token, "kv/a").await.unwrap(), b"one");
+    // Commits, packing and a restore keep it.
+    put(&authority, "kv/a", "two").await;
+    authority.pack_with_checkpoint().await.unwrap();
+    let restore = authority.begin_restore(&token).await.unwrap();
+    restore.publish().await.unwrap();
+    let txn = authority.begin_points().await.unwrap();
+    assert_eq!(txn.permissions(), Some(&position(3, "c")));
+}
+
+#[tokio::test]
+async fn a_position_only_advances_and_is_published_alone() {
+    let (_, storage, authority) = open().await;
+    publish_position(&authority, position(3, "c"))
+        .await
+        .unwrap();
+    let head = storage.get_raw(HEAD).await.unwrap();
+    for (sequence, event_id) in [(2, "b"), (3, "c"), (3, "other")] {
+        let refused = publish_position(&authority, position(sequence, event_id)).await;
+        assert!(matches!(refused, Err(Error::Invalid(_))));
+    }
+    let mut txn = authority.begin_points().await.unwrap();
+    txn.put("kv/a", vec![1]).await.unwrap();
+    let refused = txn.publish_permissions(position(4, "d")).await.0;
+    assert!(matches!(refused, Err(Error::Invalid(_))));
+    assert_eq!(storage.get_raw(HEAD).await.unwrap(), head);
+}
+
+#[tokio::test]
+async fn a_lost_position_reply_is_unclear_and_head_settles_it() {
+    let (backend, _, authority) = open().await;
+    for (sequence, lands) in [(1, true), (2, false)] {
+        backend.lose(HEAD_NEEDLE, lands);
+        let lost = publish_position(&authority, position(sequence, "e")).await;
+        assert!(matches!(lost, Err(Error::Ambiguous)));
+        let txn = authority.begin_points().await.unwrap();
+        assert_eq!(txn.permissions(), Some(&position(1, "e")));
+    }
+}

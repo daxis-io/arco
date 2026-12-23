@@ -745,6 +745,17 @@ pub struct StorageConfig {
     pub managed_delta_root: Option<String>,
 }
 
+/// Reads the indexed metastore that `ARCO_INDEXED_CATALOG` names, if it is set.
+///
+/// # Errors
+///
+/// Returns an error if the value is not a valid binding.
+pub fn indexed_catalog_from_env() -> Result<Option<IndexedCatalogConfig>> {
+    std::env::var_os("ARCO_INDEXED_CATALOG")
+        .map(|value| parse_indexed_catalog(&value))
+        .transpose()
+}
+
 impl Config {
     /// Loads configuration from environment variables.
     ///
@@ -1055,9 +1066,7 @@ impl Config {
             }
         }
 
-        config.indexed_catalog = std::env::var_os("ARCO_INDEXED_CATALOG")
-            .map(|value| parse_indexed_catalog(&value))
-            .transpose()?;
+        config.indexed_catalog = Self::indexed_catalog_from_env()?;
 
         let control_tenant = env_string("ARCO_CATALOG_CONTROL_V1_TENANT_ID");
         let control_workspace = env_string("ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID");

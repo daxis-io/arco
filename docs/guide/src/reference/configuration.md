@@ -375,8 +375,14 @@ Both return `id`, `name`, `created_at` and `updated_at`. A 503 with code
 
 Know these limits:
 
-- A revoke can miss a create that checked permissions before the revoke. The
-  next request is refused, and the audit record names the permissions used.
+- A permission change takes effect when the indexed HEAD names its ledger entry,
+  not when the entry is written. A create that is pending at that moment is
+  authorized again. A request that already read HEAD still answers with the
+  permissions of that HEAD, and the audit record names them.
+- No route or command grants or revokes on an indexed metastore yet. The existing
+  ones of a default server answer 409 and change nothing. `bootstrap-metastore`
+  and `metastore-ledger-repair` work when `ARCO_INDEXED_CATALOG` is set as for the
+  server; they then also publish the permissions in HEAD.
 - The allow decision is stored in the same HEAD write as the catalog and its
   receipt. Refusals are only logged.
 - A caller who may create catalogs learns that a name is taken, even if the
@@ -390,11 +396,13 @@ Know these limits:
   A catalog without an active guard answers like an absent one.
 - A running server does not notice that the format marker of the indexed root,
   or a ledger event it already checked, was removed or replaced in storage.
-  A new permission change makes it check the whole ledger again, and a restart
-  makes it check both.
-- **Never restore permission ledger objects under a live root.** The server
-  accepts the position that the watermark objects name. If they are put back to
-  a time before a revoke, the revoked access returns, also after a restart.
+  After a permission change it reads only the later entries. A restart makes it
+  check everything again.
+- **Never restore permission ledger objects under a live root.** HEAD names the
+  last permission entry, so older ledger objects do not bring revoked access
+  back. Instead every new server refuses every caller until the entries are back.
+- **Never put an older indexed HEAD back.** A server does not detect that yet, and
+  the older HEAD names the older permissions.
 - A GET must find a catalog before it can decide who may see it. If storage
   fails while it reads a hidden catalog, the caller gets a 503 where an absent
   name gives a 404.

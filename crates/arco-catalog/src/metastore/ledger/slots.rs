@@ -542,6 +542,7 @@ impl MetastoreLedger {
                 ),
             }));
         }
+        self.require_publication().await?;
         if matches!(
             event.mutation,
             MetastoreMutation::AppendAborted

@@ -208,6 +208,7 @@ impl MetastoreLedger {
         operator: &str,
         approval: &OrphanRecovery,
     ) -> Result<OrphanRecoveryReport> {
+        self.require_publication().await?;
         let path = ORPHAN_RECOVERY_RECEIPT_PATH;
         // The orphan predicate is initiation-only. A restarted run may already have filled it.
         let existing = self.read_record::<RecoveryReceipt>(path).await?;

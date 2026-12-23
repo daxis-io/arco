@@ -262,15 +262,3 @@ pinning across metastores, and a stale owner decision with ownership
 transfer. Crash before and after saving the batch cursor, with its source
 revision at the trimming boundary. Qualify coherent reads and conditional writes
 on the target provider before enabling it.
-
-## Proposed ADR wording
-
-- **Section 8.** A data-write revoke is acknowledged only after HEAD covers
-  it and every affected format fence is verified. A request reads tenant
-  identity after it pins HEAD. Settling a commit reserved
-  before its fence closed completes that commit. It is not a newly selected
-  change.
-- **Section 7.** A root restore keeps each table's latest settled data.
-  Rolling data back is a separate format operation.
-- **Section 9.** A Delta fence settles its one reserved version before
-  acknowledgment.

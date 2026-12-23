@@ -107,8 +107,13 @@ no reader for earlier formats and no dual write.
   read from the same pinned revision and under current authorization.
 - The implementation must set and test a maximum payload size and a maximum
   number of object reads per operation.
-- A deleted key is stored as a cell without a value. Emptiness checks before a
-  drop must cover the whole child range, including deleted cells.
+- A delete removes the cell from the new root at once. Retained roots keep the
+  earlier value. An emptiness check before a drop is one lower-bound lookup in
+  the pinned tree, including the changes staged before it.
+- One cell is written by at most one command of a revision. A cell's version is
+  its revision, so a second writer would give the first command's receipt a
+  version that also names the second command's state. A later command that needs
+  the same cell moves to the next revision.
 - Every command within the declared limits for live catalog size, retained
   state and encoded command size can be published after bounded maintenance.
   HEAD and maintenance keep space in reserve for the largest command and its
@@ -120,8 +125,8 @@ no reader for earlier formats and no dual write.
   that HEAD references. Version 1 readers support both places. The object is
   durable before HEAD selects it, so this adds one upload in sequence, on those
   commits only.
-- The format has an authenticated index from page digest to location, with
-  bounded reads. Packing, checkpointing, restore and mode changes keep every
+- The format has an authenticated index from a page's creating revision and
+  digest to its location, with bounded reads. Packing, checkpointing, restore and mode changes keep every
   reachable page in a separate object, or move it atomically. Reclamation
   follows the same references.
 - The place of a page does not change its digest, the commit's identity or any
@@ -158,15 +163,18 @@ no reader for earlier formats and no dual write.
   Keeping the key form means shorter branch keys can be added in version 1 only
   if routing and absence checks are proved with them.
 - The present limits on frame metadata and decoded pages stay.
-- Keys keep the present order-preserving hexadecimal form. Object names in the
+- Catalog keys keep the present order-preserving hexadecimal form. Records use
+  bounded keys defined for each family. Keys for governed paths keep the byte
+  order of the canonical URI and its segment prefixes. Object names in the
   catalog are limited to 255 bytes.
 - Objects are not compressed in version 1.
 
 ### 5. History and expiry
 
 - HEAD records the oldest readable revision. This boundary only moves forward.
-- Revisions stay readable for 30 days by default. The period is policy, not
-  part of the format.
+- Revisions stay readable for 30 days by default. The length of the period is
+  policy. HEAD stores it, and it can only be raised, because issued tokens rely
+  on it.
 - A token is issued only for a committed root and carries an authenticated
   expiry. It fails cleanly after that time. Issuing a token for an old revision
   cannot extend the retention deadline without a durable pin. Validating or
@@ -174,11 +182,12 @@ no reader for earlier formats and no dual write.
 - History is kept longer while a live token, receipt, undelivered audit record
   or durable pin still needs it. Validation of retained history starts at the
   boundary, not at the first revision.
-- Expired receipts, delivered audit records and deleted cells leave the current
-  tree by an ordinary commit, so that they do not add to every later one. A
-  receipt leaves only after its retry obligation has ended and no attempt for it
-  is unresolved. An audit record leaves only after delivery of its exact
-  identity is confirmed. Retained roots keep what they need.
+- Expired receipts and delivered audit records leave the current tree by an
+  ordinary commit, so that they do not add to every later one. A receipt leaves
+  only after its retry obligation has ended and no attempt for it is unresolved.
+  An audit record leaves only after delivery of its exact identity is confirmed,
+  and not before the receipt it names. Both then leave in one commit. Retained
+  roots keep what they need.
 - Packing starts on bytes as well as on the number of roots and packs.
 - Packing and checkpointing are both required, because HEAD has a fixed number
   of recent roots and packs. They run before a limit is reached and resume
@@ -199,6 +208,13 @@ no reader for earlier formats and no dual write.
 
 - A root is restored by publishing earlier catalog content as a new revision,
   with a higher revision number, through an exact HEAD conditional write.
+- Each root has two trees. The catalog tree holds names and catalog metadata,
+  and a restore can put an earlier one back. The records tree holds ownership,
+  placement, table state, receipts and audit records, and never goes back.
+- A restore keeps each table's latest settled data, with the columns that belong
+  to it. Rolling data back is a separate operation of the table format.
+- A restore is rejected before any table is fenced if a table named in the
+  source revision has been released.
 - HEAD carries a restore generation. An admitted attempt keeps the generation
   it started under. It cannot pin a later root and publish.
 - A client retry is authorized first. It then resolves any retained outcome or
@@ -242,6 +258,7 @@ no reader for earlier formats and no dual write.
   are admitted against exactly that prefix, also when permissions are cached.
   If it cannot be loaded, the request is denied or retried. Ledger entries
   after the prefix grant no access.
+- A request reads tenant identity after it pins HEAD.
 - A writer pins HEAD before it loads permissions. A catalog write that is
   still pending when the prefix advances must be authorized again before it
   can publish.
@@ -249,7 +266,9 @@ no reader for earlier formats and no dual write.
   An interrupted change is recovered by finding that same ledger entry and
   advancing HEAD to a verified prefix that covers it. Concurrent publishers
   read again on conflict and never move the prefix back.
-- A grant or revoke is acknowledged only after HEAD is verified to cover it.
+- A grant or revoke is acknowledged only after HEAD is verified to cover it. A
+  revoke that removes data-write authority also waits until the fence of every
+  affected table format is verified (section 9).
 - Once the tenant identity authority selects a disable, every new admission
   and final disclosure check uses it, including retained reads. Stale or
   missing identity evidence is a denial. The disable is reported as in
@@ -259,6 +278,10 @@ no reader for earlier formats and no dual write.
   result or a receipt status is disclosed. A read makes its last check after
   resolving the data and directly before its response starts. A response that
   has already started may finish.
+- A successful HEAD write counts as the final HEAD check for the commands of its
+  revision, and for refusals checked against the same base. It never replaces
+  the final check of tenant identity, which comes after the outcome of the write
+  is known.
 - A retry is authorized again before it is replayed. An old decision never
   authorizes a retry, a later disclosure or a newly selected change.
 - The allow decision is stored with the change it allowed. Privileged
@@ -285,8 +308,12 @@ make their file writes atomic.
   fresh allow decision.
 - After that acknowledgement, an old allow decision cannot select a new Delta
   log version or Iceberg pointer through Arco. Recovery may still finish
-  bookkeeping for a version that was already selected. Direct storage
-  credentials issued earlier follow the provider's revocation and expiry.
+  bookkeeping for a version that was already selected.
+- A Delta fence settles its reserved version, if any, before the
+  acknowledgement. Settling a commit that was reserved before the fence closed
+  completes that commit. It is not a newly selected change.
+- Direct storage credentials issued earlier follow the provider's revocation
+  and expiry.
 - A read that promises an exact catalog and data cut selects the exact format
   version in that cut and retains what it depends on.
 

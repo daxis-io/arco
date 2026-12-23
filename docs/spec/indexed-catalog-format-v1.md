@@ -2,8 +2,10 @@
 
 > Status: Draft for review. Implements the format rules of
 > [ADR-049](../adr/adr-049-indexed-catalog-authority.md).
-> Implementation status: none. The engine on main still writes the experimental
-> format. Existing roots are recreated, not migrated.
+> Implementation status: the engine reads and writes this format. The rules for
+> servers are only partly implemented; section 13 lists what each step adds. In
+> particular, **no server checks the tenant identity yet**, neither at admission nor
+> before the answer. Existing roots are recreated, not migrated.
 
 "Must" is a rule of the format. "Writer rule" is a rule that version 1 writers
 follow but readers do not check. Section 14 lists where this text reads,
@@ -879,6 +881,7 @@ not encodings.
 | `mode`, `write` | Final | - |
 | `restore_generation` | Writes 0, carries any value | Restore (3.7) raises it |
 | `permissions` | Writes `null`, carries any value | PR B writes the settled prefix. From then on catalog routes refuse `null`. Until then only test code writes catalog commands |
+| Tenant identity check at admission and before the answer (section 5) | Not implemented. The server has no loader for the tenant authority | 1.3 and 1.5 add both checks, before the indexed path becomes the default |
 | Two trees in each root | Final. The engine writes both and can select an earlier catalog tree | PR B puts each family in its tree. 3.0 and 3.7 build the other restore steps |
 | `history.oldest` | Writes 0, refuses reads of older revisions, carries any value | 1.1b raises it |
 | `history.retention_ms` | Writes the default | 1.1b |

@@ -1274,7 +1274,9 @@ mod indexed {
             assert!(read.is_err());
             assert!(checked.head_raw("indexed/packs/any").await.is_err());
             assert!(running.get_at(&token, "key").await.is_err());
-            assert!(staged.publish().await.is_err());
+            // A stored HEAD of another allocation proves nothing about this write.
+            let unknown = staged.publish().await;
+            assert!(matches!(unknown, Err(arco_indexed_state::Error::Ambiguous)));
             // Someone who knows the other identity gets no access to this root either.
             let stranger = Authority::new(checked.clone(), other);
             assert!(stranger.verify_current_root().await.is_err());
@@ -1362,10 +1364,110 @@ mod indexed {
         assert!(calls.keys().all(|(verb, _)| verb != "put"), "{calls:?}");
         assert_eq!(raw.get_raw(HEAD).await.unwrap(), own);
 
+        // A commit on a copy of this root makes a real successor of its HEAD.
+        let copy = Fixture::new().storage(false);
+        let create = WritePrecondition::DoesNotExist;
+        copy.put_raw(HEAD, own, create).await.unwrap();
+        let writer = Authority::new(copy.clone(), fixture.allocation());
+        let mut txn = writer.begin_points().await.unwrap();
+        txn.put("key", b"value".to_vec()).await.unwrap();
+        let (token, _) = txn.publish().await.unwrap();
+        let successor = copy.get_raw(HEAD).await.unwrap();
         let current = WritePrecondition::MatchesVersion(version);
-        let write = checked.put_raw(HEAD, own, current).await.unwrap();
+        let write = checked.put_raw(HEAD, successor, current).await.unwrap();
         assert!(matches!(write, WriteResult::Success { .. }));
-        fixture.owner().open().await.unwrap();
+        let reader = Authority::new(checked, fixture.allocation());
+        let (value, _) = reader.get_at(&token, "key").await.unwrap();
+        assert_eq!(value, Some(b"value".to_vec()));
+    }
+
+    /// Reads one root and sends its HEAD writes to the checked handle of another.
+    struct MisdirectedHead {
+        root: Arc<ObservedBackend>,
+        checked: Arc<dyn StorageBackend>,
+    }
+
+    #[async_trait]
+    impl StorageBackend for MisdirectedHead {
+        async fn get(&self, path: &str) -> Result<Bytes> {
+            self.root.get(path).await
+        }
+        async fn get_bounded_with_meta(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> Result<(Bytes, ObjectMeta)> {
+            self.root.get_bounded_with_meta(path, max_bytes).await
+        }
+        async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
+            self.root.get_range(path, range).await
+        }
+        async fn put(
+            &self,
+            path: &str,
+            bytes: Bytes,
+            condition: WritePrecondition,
+        ) -> Result<WriteResult> {
+            if path.ends_with(HEAD) {
+                self.checked.put(path, bytes, condition).await
+            } else {
+                self.root.put(path, bytes, condition).await
+            }
+        }
+        async fn delete(&self, path: &str) -> Result<()> {
+            self.root.delete(path).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+            self.root.list(prefix).await
+        }
+        async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
+            self.root.head(path).await
+        }
+        async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
+            self.root.signed_url(path, expiry).await
+        }
+    }
+
+    /// The writer learns that its HEAD was refused before anything was sent.
+    #[tokio::test]
+    async fn a_refused_head_proposal_is_a_known_outcome() {
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let checked = fixture.owner().open().await.unwrap();
+        for other in [
+            Allocation::new(uuid::Uuid::new_v4(), FIRST_INCARNATION),
+            Allocation::new(fixture.operation, FIRST_INCARNATION + 1),
+        ] {
+            let elsewhere = Fixture::new();
+            let root = Authority::new(elsewhere.storage(false), other);
+            root.initialize_empty().await.unwrap();
+            let backend = Arc::new(MisdirectedHead {
+                root: elsewhere.data.clone(),
+                checked: checked.clone(),
+            });
+            let storage = ScopedStorage::new_metastore_scoped(backend, &fixture.scope).unwrap();
+            let writer = Authority::new(storage, other);
+            let refused = |error: Option<arco_indexed_state::Error>| {
+                assert!(
+                    matches!(error, Some(arco_indexed_state::Error::OtherAllocation)),
+                    "{error:?}"
+                );
+            };
+            fixture.data.take_calls();
+
+            refused(writer.initialize_empty().await.err());
+            let mut txn = writer.begin_points().await.unwrap();
+            txn.put("key", b"value".to_vec()).await.unwrap();
+            refused(txn.publish().await.err());
+            elsewhere.data.take_calls();
+            refused(writer.pack().await.err());
+
+            // Maintenance pinned HEAD once and did not look for an outcome.
+            let reads = elsewhere.data.take_calls();
+            assert_eq!(reads.get(&("snapshot".into(), "indexed".into())), Some(&1));
+            let calls = fixture.data.take_calls();
+            assert!(calls.keys().all(|(verb, _)| verb != "put"), "{calls:?}");
+        }
     }
 
     /// A HEAD that is replaced between its check and the operation is neither

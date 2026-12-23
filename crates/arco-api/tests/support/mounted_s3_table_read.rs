@@ -216,7 +216,7 @@ async fn seed_r2_authority(storage: &ScopedStorage, table: &arco_catalog::Table)
     let [(_, mut credential), ..] =
         table_read_storage_mutations(STORAGE_ROOT, storage.tenant_id(), storage.workspace_id());
     let MetastoreMutation::StorageCredentialUpserted(record) = &mut credential else {
-        panic!("expected storage credential fixture");
+        unreachable!("expected storage credential fixture");
     };
     record.cloud = "r2".into();
     let ledger = MetastoreLedger::new(storage.clone()).unwrap();
@@ -457,6 +457,8 @@ fn mounted_r2_loads_parent_credentials_separately_and_redacts_config_errors() {
         command
             .env_clear()
             .env(CASE, case)
+            .env("ARCO_ENVIRONMENT", "dev")
+            .env("ARCO_API_PUBLIC", "false")
             .env("ARCO_UC_S3_TABLE_READ_BINDING", &binding)
             .env("ARCO_UC_R2_TABLE_READ_ENABLED", "true")
             .env(ACCESS_KEY_ID, R2_KEY_ID)

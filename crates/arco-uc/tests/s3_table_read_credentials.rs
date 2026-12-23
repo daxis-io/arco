@@ -73,7 +73,7 @@ impl Issuer {
 
     fn r2(binding: &S3TableReadBinding, pause: bool) -> Arc<Self> {
         let S3TableReadProvider::R2(target) = &binding.provider else {
-            panic!("expected R2 binding");
+            unreachable!("expected R2 binding");
         };
         let signer =
             R2TableReadIssuer::new(target.clone(), R2_KEY_ID.into(), R2_SECRET.into()).unwrap();

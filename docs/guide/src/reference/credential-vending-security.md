@@ -196,8 +196,9 @@ for the operator approval, provenance, and live evidence requirements.
 ## UC Cloudflare R2 table READ (dev only)
 
 Set `unity_catalog.r2_table_read_enabled` or `ARCO_UC_R2_TABLE_READ_ENABLED=true`
-and use `posture=dev`, `debug=false`, and the authenticated UC facade. R2
-issuance defaults off. Startup refuses an R2 binding without explicit
+and use dev posture with `debug=false` and the authenticated UC facade. Set
+`ARCO_ENVIRONMENT=dev` and `ARCO_API_PUBLIC=false` for dev posture when configuring
+the server through the environment. R2 issuance defaults off. Startup refuses an R2 binding without explicit
 enablement, either deployed posture (`private` or `public`), and incomplete
 R2 settings. Cloudflare documents object-key scoping and the `ListObjectsV2`
 action. Its temporary credentials documentation leaves open whether

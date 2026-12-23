@@ -458,7 +458,7 @@ async fn a_dropped_refresh_does_not_block_or_answer_the_next_caller() {
 async fn a_moment_that_has_not_happened_is_refused_without_a_request() {
     let backend = Arc::new(TestBackend::default());
     let (reader, _) = warm(&backend).await;
-    let future = Instant::now() + Duration::from_secs(3600);
+    let future = Instant::now() + Duration::from_hours(1);
     assert!(reader.read_after(future).await.is_err());
     assert!(backend.reads().is_empty());
 }

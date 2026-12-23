@@ -9,16 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `MicroCompactor::compact_events_claimed_renewing_requiring` runs one ordinary
-  claimed push compaction while renewing its original lease, so a batch can
-  outlast the 30-second lock TTL under one acquisition. It is an opt-in
-  in-process API. No service calls it, and existing entry points keep their
-  fixed lease. `LockGuard::renew_confirmed` resolves a lost renewal reply by
-  reading back the exact record, and requires storage whose version tokens are
-  never reused. `LockGuard::extend` is unchanged.
+- A build with the default-off `experimental-indexed-catalog` feature can serve
+  catalog create and get from one indexed metastore. See
+  [configuration](docs/guide/src/reference/configuration.md#experimental-indexed-catalog-server).
 
 - The server can build an enforcing catalog authorizer from the metastore
-  ledger. No route uses it yet, so current routes keep their decisions.
+  ledger. Only the experimental indexed catalog server uses it, so other
+  routes keep their decisions.
   `arco-api bootstrap-metastore` now requires `--issuer` and
   `--principal-claim` on every run. On a new root that already has its format
   marker it binds the administrator to that identity. **Breaking:** `--recover`
@@ -27,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. On a scope with its format marker, existing routes refuse permissions
   while a bootstrap is unfinished. See
   [catalog authorization operations](docs/guide/src/reference/catalog-authorization-operations.md).
+
+- `MicroCompactor::compact_events_claimed_renewing_requiring` runs one ordinary
+  claimed push compaction while renewing its original lease, so a batch can
+  outlast the 30-second lock TTL under one acquisition. It is an opt-in
+  in-process API. No service calls it, and existing entry points keep their
+  fixed lease. `LockGuard::renew_confirmed` resolves a lost renewal reply by
+  reading back the exact record, and requires storage whose version tokens are
+  never reused. `LockGuard::extend` is unchanged.
 
 - ADR-045 P3a ships the slot-ownership ledger APIs and audited offline `arco-api metastore-ledger-repair` for an already active scope. New deployments stay on legacy settlement. P3d owns the offline cutover command for activation and pre-marker retirement. P3b owns bootstrap recovery for a pre-marker orphan. Neither administrative command ships in P3a. The API needs intent read access on every deployment and intent create access for governance writers. Runtime roles cannot write the activation record. See [metastore ledger head recovery](docs/runbooks/metastore-ledger-head.md).
 

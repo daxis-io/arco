@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "Experimental indexed catalog protocol, without production retention admission"
 
+[features]
+test-utils = []
+
 [dependencies]
 arco-core = { path = "../arco-core" }
 base64 = "0.22"

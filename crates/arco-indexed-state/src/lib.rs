@@ -592,20 +592,45 @@ impl Authority {
         if rows.len() > 200_002 {
             return Err(Error::Backpressure("fixture row bound"));
         }
+        self.initialize_fixture_cells(
+            rows.into_iter().map(|(key, value)| (key, (value, None))),
+            WIDTH,
+        )
+        .await
+    }
+
+    /// Bulk-loads catalog qualification rows and receipt expiry hints at a target page fill.
+    #[cfg(feature = "test-utils")]
+    pub async fn initialize_history_fixture(
+        &self,
+        rows: BTreeMap<String, (Vec<u8>, Option<i64>)>,
+        fill: usize,
+    ) -> Result<Token> {
+        if rows.len() > 400_004 || !(WIDTH / 2..=WIDTH).contains(&fill) {
+            return Err(Error::Backpressure("fixture history row or fill bound"));
+        }
+        self.initialize_fixture_cells(rows, fill).await
+    }
+
+    async fn initialize_fixture_cells(
+        &self,
+        rows: impl IntoIterator<Item = (String, (Vec<u8>, Option<i64>))>,
+        fill: usize,
+    ) -> Result<Token> {
         let rows = rows
             .into_iter()
-            .map(|(key, value)| {
+            .map(|(key, (value, expires_at_ms))| {
                 (
                     key,
                     Cell {
                         generation: 0,
-                        expires_at_ms: None,
+                        expires_at_ms,
                         value: Some(value),
                     },
                 )
             })
             .collect();
-        let (root, pages) = index::bulk(&self.context.scope, rows)?;
+        let (root, pages) = index::bulk_with_fill(&self.context.scope, rows, fill)?;
         for (digest, bytes) in pages {
             self.immutable(&page_path(&digest), bytes).await?;
         }

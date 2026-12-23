@@ -204,6 +204,7 @@ dependencies = [
  "arco-delta",
  "arco-flow",
  "arco-iceberg",
+ "arco-indexed-state",
  "arco-proto",
  "arco-storage",
  "arco-storage-gcs",

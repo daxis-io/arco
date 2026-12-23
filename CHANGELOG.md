@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The experimental direct Delta reader has an explicit `run-r2` mode. It reads
+  an operator-selected version from Cloudflare R2 with the session returned by
+  the UC temporary table credentials READ route. Only offline fixtures have
+  exercised it. See the
+  [experiment README](experiments/governed-delta-datafusion/README.md#cloudflare-r2).
+
 - A build with the default-off `experimental-indexed-catalog` feature can serve
   catalog create and get from one indexed metastore. See
   [configuration](docs/guide/src/reference/configuration.md#experimental-indexed-catalog-server).

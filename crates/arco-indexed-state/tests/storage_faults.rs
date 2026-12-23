@@ -493,6 +493,18 @@ async fn a_refusal_is_not_held_and_its_pause_says_so() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_write_abandoned_before_its_fault_leaves_the_rule_unfired() {
+    let inner = Arc::new(MemoryBackend::new());
+    let faults = Faults::new(inner.clone(), 1).with_delay(Kind::CreatePut, Delay::Fixed(ms(100)));
+    let mut pause = faults.pause_before_write("a", 1);
+    let reply = timeout(ms(25), create(&faults, "a", "1")).await;
+    assert!(reply.is_err());
+    assert!(pause.reached().await.is_err());
+    assert_eq!(faults.unfired(), ["pause_before_write(a, 1)"]);
+    assert!(inner.head("a").await.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_late_conditional_write_on_its_original_version_lands() {
     let (inner, faults) = wrapped();
     let base = version(create(&faults, "a", "1").await);

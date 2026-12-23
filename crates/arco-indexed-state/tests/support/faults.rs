@@ -23,6 +23,7 @@
 )]
 
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ use arco_core::storage::{
 use arco_core::{Error, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
 /// The kinds of request that have their own delays.
@@ -92,17 +93,18 @@ pub struct Request {
 /// Holds one write. Dropping it also lets the write go on.
 #[must_use]
 pub struct Pause {
-    reached: Option<oneshot::Receiver<()>>,
+    rule: String,
+    held: watch::Receiver<bool>,
     release: oneshot::Sender<()>,
 }
 
 impl Pause {
-    /// Waits until the chosen write is held.
+    /// Waits until the chosen write is held, or has been. The wait can be cancelled
+    /// and repeated. It fails if the chosen write ended without being held.
     pub async fn reached(&mut self) -> Result<()> {
-        if let Some(reached) = self.reached.take() {
-            reached.await.expect("the chosen write was not held");
-        }
-        Ok(())
+        let held = self.held.wait_for(|held| *held).await;
+        held.map(drop)
+            .map_err(|_| Error::storage(format!("{} held no write", self.rule)))
     }
 
     pub fn release(self) {
@@ -110,29 +112,39 @@ impl Pause {
     }
 }
 
-/// A write that its caller believes has failed. It lands only through [`Self::land`].
+type Landing = Pin<Box<dyn Future<Output = Result<WriteResult>> + Send>>;
+
+/// A write that its caller believes has failed. It lands only through [`Self::land`],
+/// and never if this is dropped.
 #[must_use]
-pub struct LateWrite(Option<oneshot::Receiver<Write>>);
+pub struct LateWrite(Option<Landing>);
 
 impl LateWrite {
-    /// Delivers the write with its original precondition, which the store checks
-    /// now, and returns the answer that nobody else sees. If the write was not sent
-    /// yet, this waits for it.
+    /// Delivers the write once, with its original precondition, which the store
+    /// checks now, and returns the answer that nobody else sees.
+    ///
+    /// This first waits until the caller was told of the failure or abandoned the
+    /// write. If this call is cancelled, the next one goes on from the same place,
+    /// also inside the store. It is an error if the write can no longer start or has
+    /// already been delivered.
     pub async fn land(&mut self) -> Result<WriteResult> {
-        let sent = self.0.take().expect("the late write is gone");
-        let write = sent.await.expect("the chosen write was never sent");
-        write.deliver().await
+        let Some(landing) = &mut self.0 else {
+            return Err(Error::storage("the late write was already delivered"));
+        };
+        let answer = landing.await;
+        self.0 = None;
+        answer
     }
 }
 
 struct Gate {
-    reached: oneshot::Sender<()>,
+    held: watch::Sender<bool>,
     release: oneshot::Receiver<()>,
 }
 
 impl Gate {
     async fn hold(self) {
-        let _ = self.reached.send(());
+        self.held.send_replace(true);
         let _ = self.release.await;
     }
 }
@@ -151,7 +163,10 @@ struct Rule {
     path: String,
     /// Matching writes up to and including the chosen one.
     left: usize,
-    fault: Fault,
+    /// Taken when the chosen write starts.
+    fault: Option<Fault>,
+    /// Whether the fault had its effect.
+    fired: bool,
 }
 
 #[derive(Default)]
@@ -170,6 +185,25 @@ impl State {
         self.order += 1;
         self.order
     }
+
+    /// Counts one write to `path`, and takes the fault that is for it.
+    fn choose(&mut self, path: &str) -> Option<(usize, Fault)> {
+        let mut chosen = None;
+        for (index, rule) in self.rules.iter_mut().enumerate() {
+            if rule.fault.is_none() || !path.contains(&rule.path) {
+                continue;
+            }
+            rule.left -= 1;
+            if rule.left == 0 {
+                assert!(
+                    chosen.is_none(),
+                    "two faults chose the same write to {path}"
+                );
+                chosen = rule.fault.take().map(|fault| (index, fault));
+            }
+        }
+        chosen
+    }
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -180,6 +214,7 @@ fn lock(state: &Shared) -> MutexGuard<'_, State> {
 }
 
 /// One write on its way to the store.
+#[derive(Clone)]
 struct Write {
     inner: Arc<dyn StorageBackend>,
     state: Shared,
@@ -209,6 +244,8 @@ struct Call {
     begun: Instant,
     delay: Duration,
     outcome: Outcome,
+    /// Handed over when the request has ended.
+    late: Option<(oneshot::Sender<Write>, Write)>,
 }
 
 impl Call {
@@ -234,6 +271,10 @@ impl Drop for Call {
         request.order.1 = order;
         request.end = Some(self.epoch.elapsed());
         request.outcome = Some(self.outcome.clone());
+        drop(state);
+        if let Some((late, write)) = self.late.take() {
+            let _ = late.send(write);
+        }
     }
 }
 
@@ -246,7 +287,12 @@ pub struct Faults {
 }
 
 /// Each fault below applies once, to the `nth` write from now, counted from 1, whose
-/// path contains `path`. Writes count in the order in which they start.
+/// path contains `path`. Writes count in the order in which the log has them. The
+/// choice is final: a rule never moves on to another write.
+///
+/// If the caller drops a request before the store has it, the store never sees it.
+/// After that the write stays. Only a write that lands later can still be delivered
+/// after it was dropped.
 impl Faults {
     pub fn new(inner: Arc<dyn StorageBackend>, seed: u64) -> Self {
         Self {
@@ -271,12 +317,13 @@ impl Faults {
         self.pause("pause_before_write", path, nth, Fault::PauseBefore)
     }
 
-    /// Holds the reply after the store has answered.
+    /// Holds the reply of a write that landed. Any other answer passes through.
     pub fn pause_after_write(&self, path: &str, nth: usize) -> Pause {
         self.pause("pause_after_write", path, nth, Fault::PauseAfter)
     }
 
-    /// The store handles the write, and the caller gets an error.
+    /// The caller gets an error for a write that landed. Any other answer passes
+    /// through.
     pub fn lose_reply(&self, path: &str, nth: usize) {
         self.add("lose_reply", path, nth, Fault::LoseReply);
     }
@@ -288,14 +335,19 @@ impl Faults {
 
     /// The caller gets an error now. The write lands when the test says so.
     pub fn fail_write_and_land_later(&self, path: &str, nth: usize) -> LateWrite {
-        let (send, sent) = oneshot::channel();
-        self.add(
+        let (send, sent) = oneshot::channel::<Write>();
+        let rule = self.add(
             "fail_write_and_land_later",
             path,
             nth,
             Fault::LandLater(send),
         );
-        LateWrite(Some(sent))
+        LateWrite(Some(Box::pin(async move {
+            match sent.await {
+                Ok(write) => write.deliver().await,
+                Err(_) => Err(Error::storage(format!("{rule} met no write"))),
+            }
+        })))
     }
 
     /// The store gets the write twice in a row, and the caller gets the second
@@ -304,10 +356,12 @@ impl Faults {
         self.add("deliver_twice", path, nth, Fault::DeliverTwice);
     }
 
-    /// The faults that have not met their write yet.
+    /// The faults that had no effect: their write has not come yet, was abandoned
+    /// too early, or was not one that landed where the fault needs that.
     pub fn unfired(&self) -> Vec<String> {
         let state = lock(&self.state);
-        state.rules.iter().map(|rule| rule.name.clone()).collect()
+        let unfired = state.rules.iter().filter(|rule| !rule.fired);
+        unfired.map(|rule| rule.name.clone()).collect()
     }
 
     /// Every request so far, in the order in which they started.
@@ -341,44 +395,51 @@ impl Faults {
     }
 
     fn pause(&self, name: &str, path: &str, nth: usize, fault: fn(Gate) -> Fault) -> Pause {
-        let (send_reached, reached) = oneshot::channel();
+        let (send_held, held) = watch::channel(false);
         let (release, wait_release) = oneshot::channel();
         let gate = Gate {
-            reached: send_reached,
+            held: send_held,
             release: wait_release,
         };
-        self.add(name, path, nth, fault(gate));
         Pause {
-            reached: Some(reached),
+            rule: self.add(name, path, nth, fault(gate)),
+            held,
             release,
         }
     }
 
-    fn add(&self, name: &str, path: &str, nth: usize, fault: Fault) {
+    /// Returns the name of the new rule.
+    fn add(&self, name: &str, path: &str, nth: usize, fault: Fault) -> String {
         assert!(nth > 0, "writes count from 1");
+        let name = format!("{name}({path}, {nth})");
         lock(&self.state).rules.push(Rule {
-            name: format!("{name}({path}, {nth})"),
+            name: name.clone(),
             path: path.into(),
             left: nth,
-            fault,
+            fault: Some(fault),
+            fired: false,
         });
+        name
     }
 
-    fn take_fault(&self, path: &str) -> Option<Fault> {
-        let rules = &mut lock(&self.state).rules;
-        for rule in rules.iter_mut().filter(|rule| path.contains(&rule.path)) {
-            rule.left -= 1;
-        }
-        let due = rules.iter().position(|rule| rule.left == 0)?;
-        let fault = rules.remove(due).fault;
-        let single = rules.iter().all(|rule| rule.left > 0);
-        assert!(single, "two faults chose the same write to {path}");
-        Some(fault)
+    fn fired(&self, rule: usize) {
+        lock(&self.state).rules[rule].fired = true;
     }
 
     fn start(&self, kind: Kind, path: &str) -> Call {
+        self.enter(&mut lock(&self.state), kind, path)
+    }
+
+    /// Logs the start of a write and chooses its fault as one step, so that the
+    /// order of the log is the order in which the rules count.
+    fn start_write(&self, kind: Kind, path: &str) -> (Call, Option<(usize, Fault)>) {
+        let state = &mut *lock(&self.state);
+        let fault = state.choose(path);
+        (self.enter(state, kind, path), fault)
+    }
+
+    fn enter(&self, state: &mut State, kind: Kind, path: &str) -> Call {
         let begun = Instant::now();
-        let mut state = lock(&self.state);
         let count = &mut state.counts[kind as usize];
         let nth = *count;
         *count += 1;
@@ -408,6 +469,7 @@ impl Faults {
             begun,
             delay,
             outcome: Outcome::Abandoned,
+            late: None,
         }
     }
 
@@ -518,8 +580,7 @@ impl StorageBackend for Faults {
             WritePrecondition::MatchesVersion(_) => Kind::ConditionalPut,
             WritePrecondition::None => Kind::Other,
         };
-        let call = self.start(kind, path);
-        let fault = self.take_fault(path);
+        let (mut call, mut fault) = self.start_write(kind, path);
         let write = Write {
             inner: self.inner.clone(),
             state: self.state.clone(),
@@ -528,31 +589,44 @@ impl StorageBackend for Faults {
             data,
             precondition,
         };
+        if let Some((rule, Fault::LandLater(late))) = fault {
+            // From here on it can land, whatever its caller does.
+            self.fired(rule);
+            call.late = Some((late, write.clone()));
+            fault = Some((rule, Fault::Fail));
+        }
         call.until(call.delay / 2).await;
         let reply = match fault {
-            None => write.deliver().await,
-            Some(Fault::PauseBefore(gate)) => {
+            Some((rule, Fault::Fail | Fault::LandLater(_))) => {
+                self.fired(rule);
+                Err(Error::storage("the request failed"))
+            }
+            Some((rule, Fault::PauseBefore(gate))) => {
+                self.fired(rule);
                 gate.hold().await;
                 write.deliver().await
             }
-            Some(Fault::PauseAfter(gate)) => {
+            Some((rule, Fault::DeliverTwice)) => {
+                let _ = write.deliver().await;
+                self.fired(rule);
+                write.deliver().await
+            }
+            Some((rule, Fault::PauseAfter(gate))) => {
                 let reply = write.deliver().await;
-                gate.hold().await;
+                if write_outcome(&reply) == Outcome::Ok {
+                    self.fired(rule);
+                    gate.hold().await;
+                }
                 reply
             }
-            Some(Fault::LoseReply) => {
-                let _ = write.deliver().await;
-                Err(Error::storage("the reply was lost"))
-            }
-            Some(Fault::Fail) => Err(Error::storage("the request failed")),
-            Some(Fault::LandLater(late)) => {
-                let _ = late.send(write);
-                Err(Error::storage("the request timed out"))
-            }
-            Some(Fault::DeliverTwice) => {
-                let _ = write.deliver().await;
-                write.deliver().await
-            }
+            Some((rule, Fault::LoseReply)) => match write.deliver().await {
+                Ok(WriteResult::Success { .. }) => {
+                    self.fired(rule);
+                    Err(Error::storage("the reply was lost"))
+                }
+                other => other,
+            },
+            None => write.deliver().await,
         };
         call.reply(write_outcome(&reply)).await;
         reply

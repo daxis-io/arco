@@ -19,6 +19,7 @@
     reason = "integration tests assert concrete JSON wire shapes and multi-step flows"
 )]
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -56,51 +57,56 @@ struct StorageRequest {
 
 const FOREIGN_WORKSPACE: &str = "workspace2";
 
-/// Whether a storage request could disclose table objects.
-///
-/// A listing matches keys by string prefix. It counts when its prefix is at or
-/// below a table root, or is any ancestor of one, the bucket root included.
-fn reads_table(operation: &str, key: &str) -> bool {
-    let mut roots = [WORKSPACE, FOREIGN_WORKSPACE]
-        .map(|workspace| format!("tenant={TENANT}/workspace={workspace}/tables/"))
-        .into_iter();
-    match operation {
-        "LIST" => roots.any(|root| root.starts_with(key) || key.starts_with(&root)),
-        "GET" | "HEAD" => roots.any(|root| key.starts_with(&root)),
-        _ => false,
-    }
+/// Exact `(method, key)` pairs a request may send to storage.
+type Allowed = BTreeSet<(String, String)>;
+
+/// Everything outside the allowlist. No request is dropped as irrelevant.
+fn unexplained(requests: Vec<StorageRequest>, allowed: &Allowed) -> Vec<StorageRequest> {
+    requests
+        .into_iter()
+        .filter(|request| !allowed.contains(&(request.operation.clone(), request.key.clone())))
+        .collect()
 }
 
 #[test]
-fn table_read_classifier_counts_ancestor_listings() {
+fn every_request_outside_the_exact_allowlist_is_unexplained() {
     let root = format!("tenant={TENANT}/workspace={WORKSPACE}");
-    let table = format!("{root}/tables/00000000-0000-4000-8000-000000000001");
-    for prefix in [
-        String::new(),
-        "tenant=".into(),
-        format!("tenant={TENANT}"),
-        format!("tenant={TENANT}/"),
-        root.clone(),
-        format!("{root}/"),
-        format!("{root}/tables"),
-        format!("{root}/tables/"),
-        table.clone(),
-        format!("{table}/_delta_log/"),
-        format!("tenant={TENANT}/workspace={FOREIGN_WORKSPACE}/tables"),
+    let ledger = format!("{root}/ledger/metastore/");
+    let event = format!("{ledger}event_1.json");
+    let allowed = Allowed::from([
+        ("LIST".into(), ledger.clone()),
+        ("GET".into(), event.clone()),
+    ]);
+    let find = |operation: &str, key: &str| {
+        let request = StorageRequest {
+            operation: operation.into(),
+            key: key.into(),
+            range: None,
+            if_match: None,
+            status: 200,
+            etag: None,
+        };
+        unexplained(vec![request], &allowed).len()
+    };
+    assert_eq!(find("LIST", &ledger), 0);
+    assert_eq!(find("GET", &event), 0);
+    for (operation, key) in [
+        ("LIST", String::new()),
+        ("LIST", "tenant=other/".into()),
+        ("LIST", format!("tenant={TENANT}")),
+        ("LIST", root.clone()),
+        ("LIST", format!("{root}/ledger/")),
+        ("LIST", format!("{ledger}event")),
+        ("LIST", format!("{root}/tables")),
+        ("GET", ledger.clone()),
+        ("GET", format!("{ledger}event_2.json")),
+        ("GET", format!("{root}/tables/id/orders-0.parquet")),
+        ("HEAD", event.clone()),
+        ("PUT", event),
+        ("POST", String::new()),
     ] {
-        assert!(reads_table("LIST", &prefix), "{prefix:?}");
+        assert_eq!(find(operation, &key), 1, "{operation} {key:?}");
     }
-    for prefix in [
-        format!("{root}/metastore/ledger/"),
-        format!("{root}/tables_index/"),
-        "tenant=other/".into(),
-    ] {
-        assert!(!reads_table("LIST", &prefix), "{prefix:?}");
-    }
-    let object = format!("{table}/orders-0.parquet");
-    assert!(reads_table("GET", &object) && reads_table("HEAD", &object));
-    assert!(!reads_table("PUT", &object));
-    assert!(!reads_table("GET", &format!("{root}/metastore/ledger/1")));
 }
 
 struct Lab {
@@ -209,10 +215,106 @@ impl Lab {
         requests.into_iter().skip(seen).collect()
     }
 
-    fn new_table_reads(&self) -> Vec<StorageRequest> {
-        self.new_requests()
+    async fn document(&self, path: &str) -> Value {
+        serde_json::from_slice(&self.fixture.storage.get_raw(path).await.unwrap()).unwrap()
+    }
+
+    /// The storage reads that deciding a principal's SELECT needs, derived from
+    /// the published state the server reads. A denied request sends no others.
+    async fn authorization_reads(&self) -> Allowed {
+        let watermark = self
+            .document("ledger/metastore-latest/watermark.json")
+            .await;
+        let latest = watermark["event_id"].as_str().unwrap();
+        let sequence = watermark["sequence"].as_u64().unwrap();
+        let mut allowed = Allowed::new();
+        let mut allow = |operations: &[&str], key: &str| {
+            for operation in operations {
+                let key = format!("tenant={TENANT}/workspace={WORKSPACE}/{key}");
+                allowed.insert(((*operation).to_owned(), key));
+            }
+        };
+        // An unfinished metastore bootstrap refuses every permission.
+        allow(&["HEAD"], "admin/metastore-bootstrap/initial.json");
+        // Freshness: which ledger event is the latest, and does it exist.
+        allow(&["HEAD", "GET"], "ledger/metastore-latest/pending.json");
+        allow(&["HEAD", "GET"], "ledger/metastore-latest/watermark.json");
+        allow(&["HEAD"], &format!("ledger/metastore/{latest}.json"));
+        // Grants are compiled by replaying the whole ledger.
+        allow(&["LIST"], "ledger/metastore/");
+        for event in self
+            .fixture
+            .storage
+            .list("ledger/metastore/")
+            .await
+            .unwrap()
+        {
+            allow(&["GET"], event.as_str());
+        }
+        // The storage-governance projection published for that ledger event.
+        allow(&["GET"], "manifests/metastore_projection.pointer.json");
+        allow(
+            &["GET"],
+            &format!("manifests/metastore_projection/{sequence:020}.json"),
+        );
+        allow(
+            &["HEAD", "GET"],
+            &format!("snapshots/metastore/v{sequence}/storage_governance.parquet"),
+        );
+        allowed
+    }
+
+    /// Adds the reads that resolve the table for a principal who has SELECT.
+    /// Table objects are deliberately absent.
+    async fn authorized_control_reads(&self) -> Allowed {
+        let mut allowed = self.authorization_reads().await;
+        let pointer = self.document("manifests/catalog.pointer.json").await;
+        let manifest_path = pointer["manifestPath"].as_str().unwrap();
+        let manifest = self.document(manifest_path).await;
+        let snapshot = manifest["snapshotPath"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches('/');
+        let mut allow = |operation: &str, key: &str| {
+            let key = format!("tenant={TENANT}/workspace={WORKSPACE}/{key}");
+            allowed.insert((operation.to_owned(), key));
+        };
+        // Which catalog authority format is active.
+        allow("HEAD", "manifests/format-capability-marker.json");
+        allow("HEAD", "manifests/root.manifest.json");
+        // The current catalog snapshot, which maps the UUID to its table.
+        allow("GET", "manifests/catalog.pointer.json");
+        allow("GET", manifest_path);
+        for file in ["catalogs", "namespaces", "tables", "columns"] {
+            allow("GET", &format!("{snapshot}/{file}.parquet"));
+        }
+        // Whether the table's data was placed in a separate bucket.
+        let table = &self.fixture.table_id;
+        allow("HEAD", &format!("delta/placements/{table}.json"));
+        allowed
+    }
+
+    /// Checks the full request log since the previous call.
+    fn assert_only(&self, allowed: &Allowed, context: &str) {
+        let requests = self.new_requests();
+        assert!(!requests.is_empty(), "{context}: authorization reads");
+        let extra = unexplained(requests, allowed);
+        if !extra.is_empty() {
+            let listed: Vec<_> = extra
+                .iter()
+                .map(|request| json!({"operation": request.operation, "key": request.key}))
+                .collect();
+            self.write_evidence("unexplained-requests.json", &json!(listed));
+        }
+        assert!(extra.is_empty(), "{context}: {extra:?}");
+    }
+
+    fn table_read_allows(&self) -> Vec<AuditEvent> {
+        // The JWT middleware also records an allow for each authenticated request.
+        self.sink
+            .find_by_action(AuditAction::AuthAllow)
             .into_iter()
-            .filter(|request| reads_table(&request.operation, &request.key))
+            .filter(|event| event.resource.starts_with("uc_table_read:"))
             .collect()
     }
 
@@ -229,11 +331,6 @@ impl Lab {
         } else {
             412
         }
-    }
-
-    fn assert_no_table_reads(&self, context: &str) {
-        let reads = self.new_table_reads();
-        assert!(reads.is_empty(), "{context}: {reads:?}");
     }
 
     /// Fails on a credential, token or URL in any audit event, without printing it.
@@ -402,7 +499,9 @@ async fn preparation_is_bound_to_tenant_workspace_and_table_uuid() {
         other["input_identity"]["snapshot_id"],
         identity["snapshot_id"]
     );
-    lab.new_table_reads();
+    let authorization = lab.authorization_reads().await;
+    let control = lab.authorized_control_reads().await;
+    lab.new_requests();
 
     // The same principal, table name and object path in another workspace.
     let (status, body) = prepare(&router, &foreign.table_id, &lab.reader).await;
@@ -422,11 +521,11 @@ async fn preparation_is_bound_to_tenant_workspace_and_table_uuid() {
             "table_read_snapshot_mismatch",
         );
     }
-    lab.assert_no_table_reads("cross-scope requests");
+    lab.assert_only(&authorization, "cross-scope requests");
 
     // All three tables hold `orders-0.parquet`. Only this table's bytes return.
     let expected = lab.object(DATA_V0).await;
-    lab.new_table_reads();
+    lab.new_requests();
     let (status, body) = objects(
         &router,
         table,
@@ -437,7 +536,7 @@ async fn preparation_is_bound_to_tenant_workspace_and_table_uuid() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(data(&body), expected);
-    let reads = lab.new_table_reads();
+    let reads = unexplained(lab.new_requests(), &control);
     assert_eq!(reads.len(), 1, "{reads:?}");
     assert!(reads[0].key.ends_with(&format!(
         "tenant={TENANT}/workspace={WORKSPACE}/{}",
@@ -461,7 +560,7 @@ async fn denied_principal_is_audited_and_reads_no_table_object() {
     let snapshot = preparation["input_identity"]["snapshot_id"]
         .as_str()
         .unwrap();
-    let allows = lab.sink.find_by_action(AuditAction::AuthAllow);
+    let allows = lab.table_read_allows();
     assert_eq!(allows.len(), 2, "one allow each for prepare and range");
     for event in &allows {
         assert_scope(event, READER);
@@ -472,8 +571,9 @@ async fn denied_principal_is_audited_and_reads_no_table_object() {
     lab.assert_audit_has_no_secret(&[&lab.reader, &denied]);
     let mut evidence = json!({"allow": lab.sink.events()});
 
+    let authorization = lab.authorization_reads().await;
     lab.sink.clear();
-    lab.new_table_reads();
+    lab.new_requests();
     let refused = prepare(&router, table, &denied).await;
     assert_denied(
         &refused,
@@ -487,13 +587,13 @@ async fn denied_principal_is_audited_and_reads_no_table_object() {
         StatusCode::FORBIDDEN,
         "delta_read_binding_scope_denied",
     );
-    lab.assert_no_table_reads("denied principal");
+    lab.assert_only(&authorization, "denied principal");
     let denials = lab.sink.find_by_action(AuditAction::CredVendDeny);
     assert_eq!(denials.len(), 1, "{denials:?}");
     assert_scope(&denials[0], DENIED);
     assert_eq!(denials[0].resource, table);
     assert_eq!(denials[0].decision_reason, NO_GRANT);
-    assert!(lab.sink.find_by_action(AuditAction::AuthAllow).is_empty());
+    assert!(lab.table_read_allows().is_empty());
     lab.assert_audit_has_no_secret(&[&lab.reader, &denied]);
     evidence["deny"] = json!(lab.sink.events());
     lab.write_evidence("audit.json", &evidence);
@@ -525,7 +625,7 @@ async fn delta_rs_and_datafusion_read_the_authorized_version_through_arco_ranges
             extra,
         )
     };
-    lab.new_table_reads();
+    lab.new_requests();
 
     // Ambient storage variables stop the reader before it contacts Arco or starts the engine.
     for extra in [
@@ -542,7 +642,7 @@ async fn delta_rs_and_datafusion_read_the_authorized_version_through_arco_ranges
     }
     assert_eq!(host.prepare_attempt_count(), 0);
     assert!(!Path::new(&variable("ARCO_R2_RANGE_ENGINE_ENV")).exists());
-    lab.assert_no_table_reads("ambient credentials");
+    assert!(lab.new_requests().is_empty(), "ambient credentials");
 
     // Commit v1 after v0 is prepared, before the engine reads anything.
     {
@@ -570,13 +670,12 @@ async fn delta_rs_and_datafusion_read_the_authorized_version_through_arco_ranges
 
     // Each range the engine asked Arco for is one conditional range on storage.
     let ranges: Vec<_> = lab
-        .new_table_reads()
+        .new_requests()
         .into_iter()
-        .filter(|read| read.if_match.is_some())
+        .filter(|read| read.operation == "GET" && read.if_match.is_some())
         .collect();
     assert_eq!(v0["range_request_count"], ranges.len());
     for read in &ranges {
-        assert_eq!(read.operation, "GET");
         assert_eq!(read.status, 206);
         assert!(read.range.is_some());
         assert!(!read.key.ends_with(LOG_V1) && !read.key.ends_with(DATA_V1));
@@ -589,7 +688,7 @@ async fn delta_rs_and_datafusion_read_the_authorized_version_through_arco_ranges
     // Every successful Arco call for this snapshot left one allow event.
     let snapshot = v0["input_identity"]["snapshot_id"].as_str().unwrap();
     let resource = format!("uc_table_read:{table}:{snapshot}");
-    let allows = lab.sink.find_by_action(AuditAction::AuthAllow);
+    let allows = lab.table_read_allows();
     assert_eq!(
         allows.iter().filter(|e| e.resource == resource).count(),
         host.prepare_ok_count() + host.objects_ok_count()
@@ -653,7 +752,8 @@ async fn replaced_objects_and_paths_outside_the_snapshot_are_denied() {
         .put_raw(&sibling, original.clone(), WritePrecondition::DoesNotExist)
         .await
         .unwrap();
-    lab.new_table_reads();
+    let control = lab.authorized_control_reads().await;
+    lab.new_requests();
     for path in [
         DATA_V1,
         LOG_V1,
@@ -689,7 +789,7 @@ async fn replaced_objects_and_paths_outside_the_snapshot_are_denied() {
         .map(|object| object["path"].as_str().unwrap())
         .collect();
     assert_eq!(members, [LOG_V0, DATA_V0]);
-    lab.assert_no_table_reads("paths outside the snapshot");
+    lab.assert_only(&control, "paths outside the snapshot");
 
     // Changed bytes are denied in every profile, whether or not the size changes.
     for path in [DATA_V0, LOG_V0] {
@@ -703,9 +803,9 @@ async fn replaced_objects_and_paths_outside_the_snapshot_are_denied() {
         longer.push(b'\n');
         for changed in [flipped(&original), longer.into()] {
             lab.overwrite(path, changed).await;
-            lab.new_table_reads();
+            lab.new_requests();
             assert_denied(&act(range(path, 4)).await, StatusCode::CONFLICT, MISMATCH);
-            let reads = lab.new_table_reads();
+            let reads = unexplained(lab.new_requests(), &control);
             assert_eq!(reads.len(), 1, "{reads:?}");
             assert_eq!(reads[0].if_match.as_ref(), Some(&prepared_etag));
             assert_eq!(reads[0].status, lab.stale_range_status());
@@ -782,14 +882,15 @@ async fn version_id_on_only_one_get_kind_denies_every_range() {
     let table = lab.fixture.table_id.as_str();
     let router = lab.router(&[table]);
     let preparation = prepared(&router, table, &lab.reader).await;
+    let control = lab.authorized_control_reads().await;
     for path in [DATA_V0, LOG_V0] {
         let etag = lab.etag(path).await;
-        lab.new_table_reads();
+        lab.new_requests();
         let action = range(path, 4);
         let result = objects(&router, table, &lab.reader, &preparation, action).await;
         assert_denied(&result, StatusCode::CONFLICT, MISMATCH);
         // The object is unchanged and the origin served it. Only the header differs.
-        let reads = lab.new_table_reads();
+        let reads = unexplained(lab.new_requests(), &control);
         assert_eq!(reads.len(), 1, "{reads:?}");
         assert_eq!(reads[0].status, 206);
         assert_eq!(reads[0].if_match.as_ref(), Some(&etag));
@@ -840,9 +941,14 @@ async fn object_replaced_while_a_range_is_in_flight_is_denied() {
         let (write, read) = (&requests[0], &requests[1]);
         assert_eq!(read.if_match.as_ref(), Some(&prepared_etag));
         assert_eq!(read.status, lab.stale_range_status());
-        assert_ne!(write.etag.as_ref(), Some(&prepared_etag));
+        let replacement_etag = write.etag.as_ref().expect("the write returns an ETag");
+        assert_ne!(replacement_etag, &prepared_etag);
         if read.status == 206 {
-            assert_eq!(read.etag, write.etag, "the origin served the new object");
+            assert_eq!(
+                read.etag.as_ref(),
+                Some(replacement_etag),
+                "the origin served the new object"
+            );
         }
         for name in ["held", "release"] {
             std::fs::remove_file(hold.join(name)).unwrap();
@@ -864,8 +970,9 @@ async fn select_revocation_denies_ranges_and_preparations_until_regrant() {
     assert_eq!(data(&body), expected);
 
     revoke_fixture_select(&lab.fixture, READER).await;
+    let authorization = lab.authorization_reads().await;
     lab.sink.clear();
-    lab.new_table_reads();
+    lab.new_requests();
     for action in [
         full(),
         json!({"action": "head", "path": DATA_V0}),
@@ -877,7 +984,7 @@ async fn select_revocation_denies_ranges_and_preparations_until_regrant() {
     }
     let (status, body) = prepare(&router, table, &lab.reader).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    lab.assert_no_table_reads("revoked SELECT");
+    lab.assert_only(&authorization, "revoked SELECT");
     let denials = lab.sink.find_by_action(AuditAction::CredVendDeny);
     assert_eq!(denials.len(), 4, "{denials:?}");
     for event in &denials {
@@ -885,7 +992,7 @@ async fn select_revocation_denies_ranges_and_preparations_until_regrant() {
         assert_eq!(event.resource, table);
         assert_eq!(event.decision_reason, NO_GRANT);
     }
-    assert!(lab.sink.find_by_action(AuditAction::AuthAllow).is_empty());
+    assert!(lab.table_read_allows().is_empty());
     lab.assert_audit_has_no_secret(&[&lab.reader]);
 
     governed_catalog_read::append_grant(&lab.fixture.storage, table, READER, "SELECT").await;

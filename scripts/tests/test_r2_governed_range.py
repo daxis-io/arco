@@ -1,14 +1,15 @@
 """Controls for the R2 emulation: each rewritten behaviour, and nothing else, differs from upstream."""
 
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "storage-emulators"))
 
@@ -153,90 +154,178 @@ class R2EmulationTest(unittest.TestCase):
         ])
 
 
-CANARY = "neutral-canary-value"
+NAMES = (*r2.acceptance.R2_GOVERNED_RANGE, r2.acceptance.R2_ASYMMETRIC_VERSION)
+TOTAL = sum(len(profile.cases) for profile in r2.PROFILES.values())
+CANARY_ID, CANARY = "neutral-canary-id", "neutral-canary-value"
 MARKED = {
     "fixture storage credential": CANARY,
     "JSON web token": "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.sig",
     "request signature": "https://host/key?X-Amz-Signature=1",
     "private key": "-----BEGIN PRIVATE KEY-----",
 }
+NOISE = "\n".join([CANARY_ID, *MARKED.values()])
+
+# Every command prints the noise to both streams, as a failing tool might.
+DOCKER = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+noise = {NOISE!r}
+command, fail = sys.argv[1], Path(__file__).with_name("fail").read_text()
+print(noise, file=sys.stderr)
+if command == "compose":
+    print(json.dumps({{"services": {{"minio": {{"image": "image", "command": [], "environment": {{
+        "MINIO_ROOT_USER": {CANARY_ID!r}, "MINIO_ROOT_PASSWORD": {CANARY!r}}}}}}}}}))
+elif command == "port":
+    print("127.0.0.1:9")
+elif command == "logs":
+    print(noise)
+sys.exit(3 if command == fail else 0)
+"""
+# Stands in for the Rust test binary.
+BINARY = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+names, noise = {NAMES!r}, {NOISE!r}
+if "--list" in sys.argv:
+    print("\\n".join(f"{{name}}: test" for name in names))
+    print(f"\\n{{len(names)}} tests, 0 benchmarks")
+    sys.exit()
+mode = Path(__file__).with_name("mode").read_text()
+name = sys.argv[sys.argv.index("--exact") + 1]
+raw = Path(os.environ["ARCO_R2_RANGE_EVIDENCE"])
+Path(os.environ["ARCO_R2_RANGE_STORAGE_LOG"]).write_text(json.dumps(
+    {{"operation": "GET", "key": "k", "range": None, "if_match": None, "status": 200, "etag": None,
+      "authorization": noise}}))
+print(noise)
+print("running 1 test")
+if mode == "fail":
+    (raw / "unexplained-requests.json").write_text(json.dumps(
+        {{"evidence": [{{"operation": "LIST", "key": "tenant=other/", "note": noise}}]}}))
+    print(f"thread '{{name}}' (7) panicked at crates/arco-api/tests/support/r2_governed_range.rs:12:5:")
+    print(noise)
+    sys.exit(101)
+event = {{"action": "AUTH_ALLOW", "resource": noise if mode == "marked" else "table", "note": noise}}
+if mode != "no-evidence":
+    (raw / "audit.json").write_text(json.dumps({{"evidence": {{"allow": [event], "deny": []}}}}))
+    (raw / "governed-read.json").write_text(json.dumps(
+        {{"evidence": {{"log_range_requests": 1, "read": {{"rows": [1], "preparation_ids": noise}}}}}}))
+print(f"test {{name}} ... ok")
+print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+"""
 
 
-class EvidenceTest(unittest.TestCase):
-    """The published directory and the job log get scanned files only, pass or fail."""
+class PublicationTest(unittest.TestCase):
+    """Drive the real command line and read its real console and output directory."""
 
-    def run_case(self, output, *, exit_code=0, container_log="ready"):
-        """Drive run_case with a stand-in executable. Return the published files and the error."""
-        name = "r2_governed_range::case"
-        passed = (f"running 1 test\ntest {name} ... ok\ntest result: ok. 1 passed; 0 failed; "
-                  "0 ignored; 0 measured; 0 filtered out")
+    SCENARIOS = {
+        "success": ("pass", ""),
+        "test failure": ("fail", ""),
+        "setup failure": ("pass", "create"),
+        "teardown failure": ("pass", "rm"),
+        "discovery failure": ("pass", "compose"),
+        "marked receipt": ("marked", ""),
+        "missing evidence": ("no-evidence", ""),
+        "existing directory": ("pass", ""),
+    }
+
+    @classmethod
+    def setUpClass(cls):
         temporary = TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name)
-        directory = root / "published"
-        executable = root / "case.py"
-        executable.write_text(
-            f"import os, sys\nopen(os.environ['ARCO_R2_RANGE_STORAGE_LOG'], 'w').write('{{}}')\n"
-            f"print({passed!r})\nprint({output!r})\nsys.exit({exit_code})\n")
-        real_run = r2.subprocess.run
+        cls.addClassCleanup(temporary.cleanup)
+        with ThreadPoolExecutor(2) as pool:
+            runs = pool.map(lambda name: cls.run_driver(Path(temporary.name) / name, name), cls.SCENARIOS)
+            cls.runs = dict(zip(cls.SCENARIOS, runs))
 
-        @contextmanager
-        def minio(_service, raw):
-            self.assertNotEqual(raw, directory)
-            try:
-                yield {}
-            finally:
-                # The real fixture writes this during teardown.
-                (raw / "minio.log").write_text(container_log)
+    @classmethod
+    def run_driver(cls, root, scenario):
+        mode, fail = cls.SCENARIOS[scenario]
+        root.mkdir()
+        for name, text in (("docker", DOCKER), ("case", BINARY), ("mode", mode), ("fail", fail), ("engine", "")):
+            (root / name).write_text(text)
+            (root / name).chmod(0o700)
+        (root / "build.jsonl").write_text(json.dumps({
+            "reason": "compiler-artifact", "executable": str(root / "case"),
+            "target": {"name": r2.acceptance.TARGET, "kind": ["test"]}}))
+        output = root / "output"
+        if scenario == "existing directory":
+            output.mkdir()
+            (output / "test.log").write_text(NOISE)
+        environment = {name: value for name, value in os.environ.items() if name != "GITHUB_STEP_SUMMARY"}
+        result = subprocess.run(
+            (sys.executable, r2.__file__, root / "build.jsonl", root / "engine", output),
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env={**environment, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"})
+        return result.returncode, result.stdout, {path.name: path.read_text() for path in output.iterdir()}
 
-        @contextmanager
-        def emulate(_s3, _profile, _log, _hold):
-            yield {}
+    def receipts(self, scenario):
+        return [json.loads(text) for name, text in self.runs[scenario][2].items() if name.endswith(".json")]
 
-        def run(command, **kwargs):
-            return real_run([sys.executable, *map(str, command)], **kwargs)
+    def test_no_scenario_discloses_raw_output(self):
+        for scenario, (_, console, files) in self.runs.items():
+            if scenario == "existing directory":
+                files = {}
+            for where, text in {"console": console, **files}.items():
+                with self.subTest(scenario=scenario, where=where):
+                    self.assertEqual(r2.findings(text, (CANARY_ID, CANARY)), [])
+            with self.subTest(scenario=scenario):
+                self.assertEqual({name for name in files if not name.endswith(".json")} - {"summary.md"}, set())
 
-        error = None
-        with patch.object(r2.acceptance, "minio", minio), patch.object(r2, "emulate_r2", emulate), \
-                patch.object(r2.subprocess, "run", run):
-            try:
-                r2.run_case(executable, root / "engine", name, "get-omits-version", directory,
-                            {"environment": {"MINIO_ROOT_PASSWORD": CANARY}})
-            except ValueError as raised:
-                error = str(raised)
-        return {path.name: path.read_text() for path in directory.iterdir()}, error
+    def test_success_publishes_one_receipt_and_one_line_per_case(self):
+        code, console, files = self.runs["success"]
+        self.assertEqual(code, 0, console)
+        self.assertEqual(len(files), TOTAL + 1)
+        for profile, settings in r2.PROFILES.items():
+            for name in settings.cases:
+                self.assertIn(f"PASS profile={profile} case={name} phase=complete exit=0 storage_requests=1",
+                              console)
+        for record in self.receipts("success"):
+            self.assertEqual((record["result"], record["exit_code"]), ("PASS", 0))
+            self.assertEqual(set(record["storage_requests"][0]), set(r2.REQUEST_FIELDS))
+            self.assertEqual(record["audit"]["allow"], [{"action": "AUTH_ALLOW", "resource": "table"}])
+            self.assertEqual(record["governed_read"], {"log_range_requests": 1, "rows": [1]})
 
-    def test_each_rule_reports_its_name_only(self):
-        self.assertEqual(r2.findings(b"ordinary output", (CANARY,)), [])
+    def test_a_failing_case_reports_its_location_and_unexplained_requests(self):
+        code, console, _ = self.runs["test failure"]
+        self.assertEqual(code, 1)
+        self.assertIn("phase=case exit=101", console)
+        self.assertIn(f"failed_test={NAMES[0]} "
+                      "failed_at=crates/arco-api/tests/support/r2_governed_range.rs:12:5", console)
+        self.assertIn('unexplained storage request: {"operation": "LIST", "key": "tenant=other/"}', console)
+        self.assertEqual({record["result"] for record in self.receipts("test failure")}, {"FAILED"})
+
+    def test_setup_and_teardown_failures_name_their_phase(self):
+        for scenario, phase in (("setup failure", "setup"), ("teardown failure", "teardown")):
+            with self.subTest(scenario=scenario):
+                self.assertEqual(self.runs[scenario][0], 1)
+                records = self.receipts(scenario)
+                self.assertEqual(len(records), TOTAL)
+                self.assertEqual({(r["result"], r["phase"]) for r in records}, {("FAILED", phase)})
+        code, console, files = self.runs["discovery failure"]
+        self.assertEqual((code, files), (1, {}))
+        self.assertEqual(console, "FAILED before the first case: CalledProcessError\n")
+
+    def test_a_marked_receipt_is_withheld_by_rule_name(self):
+        code, console, files = self.runs["marked receipt"]
+        self.assertEqual((code, set(files)), (1, {"summary.md"}))
+        self.assertIn(f"receipt=withheld rules={list(MARKED)}", console)
+
+    def test_cases_that_must_leave_evidence_fail_without_it(self):
+        self.assertEqual(self.runs["missing evidence"][0], 1)
+        missing = {record["case"]: record["missing_evidence"] for record in self.receipts("missing evidence")
+                   if record["result"] == "FAILED"}
+        self.assertEqual(missing, r2.REQUIRED_EVIDENCE)
+
+    def test_an_existing_output_directory_is_refused_and_left_alone(self):
+        code, console, files = self.runs["existing directory"]
+        self.assertEqual((code, console), (1, "refusing to use an existing output directory\n"))
+        self.assertEqual(files, {"test.log": NOISE})
+
+    def test_each_rule_is_reported_by_name(self):
+        self.assertEqual(r2.findings("ordinary output", (CANARY_ID, CANARY)), [])
+        self.assertEqual(r2.findings(CANARY_ID, (CANARY_ID, CANARY)), ["fixture storage credential"])
         for rule, marked in MARKED.items():
             with self.subTest(rule=rule):
-                self.assertEqual(r2.findings(f"before {marked} after".encode(), (CANARY,)), [rule])
-
-    def test_passing_and_failing_cases_publish_clean_files(self):
-        files, error = self.run_case("clean")
-        self.assertIsNone(error)
-        self.assertEqual(set(files), {"minio.log", "storage-requests.jsonl", "test.log"})
-        files, error = self.run_case("assertion failed", exit_code=101)
-        self.assertEqual(error, "case exited with status 101")
-        self.assertIn("assertion failed", files["test.log"])
-        self.assertIn("minio.log", files)
-
-    def test_marked_files_are_withheld_when_the_case_passes_or_fails(self):
-        for exit_code in (0, 101):
-            for rule, marked in MARKED.items():
-                with self.subTest(rule=rule, exit_code=exit_code):
-                    files, error = self.run_case(marked, exit_code=exit_code)
-                    self.assertEqual(error, f"withheld evidence files: test.log ({rule})")
-                    self.assertEqual(set(files), {"minio.log", "storage-requests.jsonl"})
-
-    def test_the_container_log_written_at_teardown_is_scanned(self):
-        files, error = self.run_case("clean", container_log=f"started with {CANARY}")
-        self.assertEqual(error, "withheld evidence files: minio.log (fixture storage credential)")
-        self.assertNotIn("minio.log", files)
-
-    def test_command_failures_are_described_without_their_arguments(self):
-        error = r2.subprocess.CalledProcessError(1, ("docker", "create", CANARY))
-        self.assertEqual(r2.failure(error), "CalledProcessError")
+                self.assertEqual(r2.findings(marked, (CANARY_ID, CANARY)), [rule])
 
 
 if __name__ == "__main__":

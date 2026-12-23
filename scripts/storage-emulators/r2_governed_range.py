@@ -14,8 +14,10 @@ with Range. Each profile below fixes one possible answer. If full and ranged
 GETs disagree about the header, no range can be served, and the asymmetric
 profiles check that Arco then denies every range.
 
-Raw case output stays in a private directory. Files are scanned after the case
-and its container have stopped, and only clean files are printed or published.
+Each case runs in a child process whose stdout and stderr, with those of Docker
+and the test binary, go to a private temporary directory that is then deleted.
+The console and the published directory get only JSON receipts, built from
+named fields and scanned for credentials.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -240,7 +242,27 @@ def engine_wrapper(provider, directory):
     return wrapper, names
 
 
-def findings(data, canaries):
+REQUEST_FIELDS = ("operation", "key", "range", "if_match", "status", "etag")
+AUDIT_FIELDS = ("eventId", "timestamp", "requestId", "actor", "tenantId", "workspaceId", "action",
+                "resource", "decisionReason", "policyVersion")
+READ_FIELDS = ("full_name", "table_id", "delta_version", "input_identity", "renewal_count",
+               "range_request_count", "log_files_read", "scan_files_read", "rows", "row_digest_sha256",
+               "physical_plan")
+PROOF_FIELDS = ("log_range_requests", "parquet_range_requests", "engine_environment_names")
+REQUIRED_EVIDENCE = {
+    "r2_governed_range::denied_principal_is_audited_and_reads_no_table_object": "audit.json",
+    "r2_governed_range::delta_rs_and_datafusion_read_the_authorized_version_through_arco_ranges":
+        "governed-read.json",
+}
+PANIC = re.compile(r"^thread '(r2_governed_range::[a-z0-9_]+)' .*panicked at "
+                   r"(crates/arco-api/tests/[a-z0-9_/]+\.rs:\d+:\d+):$", re.MULTILINE)
+
+
+def pick(value, fields):
+    return {field: value[field] for field in fields if field in value}
+
+
+def findings(text, canaries):
     """Name the rules that match. Never return the matching text."""
     rules = {
         "fixture storage credential": "|".join(map(re.escape, canaries)),
@@ -248,104 +270,153 @@ def findings(data, canaries):
         "request signature": r"X-Amz-Signature|AWS4-HMAC-SHA256 Credential",
         "private key": "PRIVATE KEY",
     }
-    return [rule for rule, pattern in rules.items() if re.search(pattern.encode(), data)]
+    return [rule for rule, pattern in rules.items() if re.search(pattern, text)]
 
 
-def publish(raw, directory, canaries):
-    """Copy only clean files, then fail if any file was withheld."""
-    directory.mkdir(parents=True)
-    withheld = []
-    for path in sorted(path for path in raw.rglob("*") if path.is_file()):
-        data = path.read_bytes()
-        if found := findings(data, canaries):
-            withheld.append(f"{path.name} ({', '.join(found)})")
-        else:
-            (directory / path.name).write_bytes(data)
-    if withheld:
-        raise ValueError(f"withheld evidence files: {'; '.join(withheld)}")
+def child(spec_path):
+    """Run one case. Everything this process prints is private to the parent."""
+    spec = json.loads(spec_path.read_text())
+    raw, scratch = spec_path.parent, spec_path.parent / "scratch"
+    hold = scratch / "hold"
+    hold.mkdir(parents=True)
+    log = raw / "storage-requests.jsonl"
+    wrapper, names = engine_wrapper(spec["engine"], scratch)
 
+    def outcome(phase, exit_code=None):
+        (raw / "outcome.json").write_text(json.dumps({"phase": phase, "exit_code": exit_code}))
 
-def execute(command, name, raw, env):
-    """Run one case with its output in a private file, and print nothing."""
-    log = raw / "test.log"
-    with log.open("w") as stream:
-        result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=180, env=env)
-    if result.returncode:
-        raise ValueError(f"case exited with status {result.returncode}")
-    acceptance.verify_execution(name, log.read_text(errors="replace"))
-
-
-def run_case(binary, provider, name, profile, directory, service):
-    canaries = (service["environment"]["MINIO_ROOT_PASSWORD"],)
-    with TemporaryDirectory() as private, TemporaryDirectory() as tmp:
-        raw, scratch = Path(private), Path(tmp)
-        log = raw / "storage-requests.jsonl"
-        wrapper, names = engine_wrapper(provider, scratch)
-        hold = scratch / "hold"
-        hold.mkdir()
-        try:
-            with acceptance.minio(service, raw) as s3, emulate_r2(s3, PROFILES[profile], log, hold) as r2:
-                execute(
-                    (binary, "--ignored", "--exact", name, "--color", "never", "--show-output"), name, raw,
-                    {"PATH": os.defpath, "RUST_BACKTRACE": "1", "AWS_EC2_METADATA_DISABLED": "true",
+    outcome("setup")
+    with acceptance.minio(spec["service"], raw) as s3, \
+            emulate_r2(s3, PROFILES[spec["profile"]], log, hold) as r2:
+        outcome("case")
+        with (raw / "test.log").open("w") as stream:
+            code = subprocess.run(
+                (spec["binary"], "--ignored", "--exact", spec["case"], "--color", "never", "--show-output"),
+                stdout=stream, stderr=subprocess.STDOUT, timeout=180,
+                env={"PATH": os.defpath, "RUST_BACKTRACE": "1", "AWS_EC2_METADATA_DISABLED": "true",
                      "ARCO_R2_RANGE_BUCKET": f"s3://{acceptance.BUCKETS[0]}",
-                     "ARCO_R2_RANGE_PROFILE": profile,
+                     "ARCO_R2_RANGE_PROFILE": spec["profile"],
                      "ARCO_R2_RANGE_STORAGE_LOG": str(log),
                      "ARCO_R2_RANGE_HOLD": str(hold),
                      "ARCO_R2_RANGE_ENGINE_ENV": str(names),
                      "ARCO_R2_RANGE_EVIDENCE": str(raw),
                      "ARCO_DATAFUSION_PROOF_PROVIDER": str(wrapper),
-                     "ARCO_DATAFUSION_PROOF_PYTHON": sys.executable, **r2})
-            if not log.stat().st_size:
-                raise ValueError("the case sent no request through the R2 emulation")
-        finally:
-            # The container has stopped, so its log is included in the scan.
-            publish(raw, directory, canaries)
+                     "ARCO_DATAFUSION_PROOF_PYTHON": sys.executable, **r2}).returncode
+        outcome("case", code)
+        if code:
+            return 1
+        acceptance.verify_execution(spec["case"], (raw / "test.log").read_text(errors="replace"))
+        outcome("teardown", code)
+    outcome("complete", code)
+    return 0
 
 
-def failure(error):
-    """Describe a failure without a command line, which can hold fixture credentials."""
-    return str(error) if isinstance(error, ValueError) else type(error).__name__
+def load(path):
+    return json.loads(path.read_text()) if path.is_file() else None
 
 
-def main(messages, provider, output):
-    output = output.resolve()
-    output.mkdir(parents=True)
-    provider = provider.resolve(strict=True)
+def receipt(raw, name, profile, child_code):
+    """Build the only published record of a case, from named fields."""
+    outcome = load(raw / "outcome.json") or {"phase": "start", "exit_code": None}
+    log = raw / "storage-requests.jsonl"
+    requests = [pick(json.loads(line), REQUEST_FIELDS)
+                for line in (log.read_text().splitlines() if log.is_file() else ())]
+    record = {"case": name, "profile": profile, "storage": "emulated R2 on loopback MinIO, not R2",
+              "phase": outcome["phase"], "exit_code": outcome["exit_code"], "storage_requests": requests}
+    test_log = raw / "test.log"
+    if panic := test_log.is_file() and PANIC.search(test_log.read_text(errors="replace")):
+        record["failed_test"], record["failed_at"] = panic[1], panic[2]
+    if unexplained := load(raw / "unexplained-requests.json"):
+        record["unexplained_requests"] = [pick(entry, ("operation", "key"))
+                                          for entry in unexplained["evidence"]]
+    if audit := load(raw / "audit.json"):
+        record["audit"] = {decision: [pick(event, AUDIT_FIELDS) for event in audit["evidence"][decision]]
+                           for decision in ("allow", "deny")}
+    if proof := load(raw / "governed-read.json"):
+        record["governed_read"] = {**pick(proof["evidence"], PROOF_FIELDS),
+                                   **pick(proof["evidence"]["read"], READ_FIELDS)}
+    passed = child_code == 0 and outcome["phase"] == "complete"
+    required = REQUIRED_EVIDENCE.get(name)
+    if passed and required and not load(raw / required):
+        passed, record["missing_evidence"] = False, required
+    if passed and not requests:
+        passed, record["missing_evidence"] = False, log.name
+    return {"result": "PASS" if passed else "FAILED", **record}
+
+
+def run_case(binary, engine, name, profile, output, service):
+    """Return the result and the console lines for one case."""
+    environment = service["environment"]
+    canaries = (environment["MINIO_ROOT_USER"], environment["MINIO_ROOT_PASSWORD"])
+    with TemporaryDirectory() as private:
+        raw = Path(private)
+        spec = raw / "spec.json"
+        spec.write_text(json.dumps({"binary": str(binary), "engine": str(engine), "case": name,
+                                    "profile": profile, "service": service}))
+        with (raw / "driver.log").open("w") as stream:
+            code = subprocess.run((sys.executable, __file__, "--case", str(spec)), stdin=subprocess.DEVNULL,
+                                  stdout=stream, stderr=subprocess.STDOUT).returncode
+        try:
+            record = receipt(raw, name, profile, code)
+        except (KeyError, TypeError, ValueError) as error:
+            return "FAILED", [f"FAILED profile={profile} case={name} receipt={type(error).__name__}"]
+    text = json.dumps(record, indent=1)
+    if found := findings(text, canaries):
+        return "FAILED", [f"FAILED profile={profile} case={name} receipt=withheld rules={found}"]
+    with (output / f"{profile}--{name.split('::')[-1]}.json").open("x") as stream:
+        stream.write(text + "\n")
+    line = [record["result"], f"profile={profile}", f"case={name}", f"phase={record['phase']}",
+            f"exit={record['exit_code']}", f"storage_requests={len(record['storage_requests'])}"]
+    line += [f"{field}={record[field]}" for field in ("failed_test", "failed_at", "missing_evidence")
+             if field in record]
+    return record["result"], [" ".join(line), *(
+        f"  unexplained storage request: {json.dumps(entry)}" for entry in record.get("unexplained_requests", ()))]
+
+
+def prepare(messages, engine):
+    """Resolve the inputs. Docker and test binary output is not shown."""
+    quiet = {"check": True, "stderr": subprocess.DEVNULL}
     binary = acceptance.executable(messages.read_text())
-    listing = acceptance.run(binary, "--ignored", "--list", "--color", "never", check=True)
+    listing = acceptance.run(binary, "--ignored", "--list", "--color", "never", **quiet)
     found = {name for name in acceptance.discover(listing) if name.startswith("r2_governed_range::")}
     if found != {*acceptance.R2_GOVERNED_RANGE, acceptance.R2_ASYMMETRIC_VERSION}:
-        raise ValueError(f"governed range cases differ from the declared set: {sorted(found)}")
-    config = acceptance.run("docker", "compose", "config", "--format", "json", check=True)
-    service = json.loads(config)["services"]["minio"]
-    report = ["## Governed Delta range reads on an R2 emulation", "",
-              "Loopback MinIO behind a header-rewriting TLS origin. This is not R2 and qualifies no provider.",
-              "", "| Profile | Case | Result |", "| --- | --- | --- |"]
+        raise ValueError("the binary's governed range cases differ from the declared set")
+    config = acceptance.run("docker", "compose", "config", "--format", "json", **quiet)
+    return binary, engine.resolve(strict=True), json.loads(config)["services"]["minio"]
+
+
+def main(messages, engine, output):
+    output = output.resolve()
+    try:
+        output.mkdir(parents=True)
+    except FileExistsError:
+        print("refusing to use an existing output directory", file=sys.stderr)
+        return 1
+    try:
+        binary, engine, service = prepare(messages, engine)
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+        # The message can quote a command line or raw output, so name the type only.
+        print(f"FAILED before the first case: {type(error).__name__}", file=sys.stderr)
+        return 1
 
     def run_profile(profile):
         results = []
         for name in PROFILES[profile].cases:
-            directory = output / profile / name.split("::")[-1]
-            result = "PASS"
-            try:
-                run_case(binary, provider, name, profile, directory, service)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                result = f"FAILED: {failure(error)}"
-            # Only a published log has been scanned. One print keeps concurrent cases apart.
-            log = directory / "test.log"
-            text = log.read_text(errors="replace").rstrip() if log.is_file() else "test.log was not published"
-            print(f"--- {profile} {name}: {result}\n{text}", flush=True)
+            result, lines = run_case(binary, engine, name, profile, output, service)
+            print("\n".join(lines), flush=True)
             results.append((profile, name, result))
         return results
 
     # Each case owns its container and origin, so the profiles can run side by side.
     with ThreadPoolExecutor(3) as pool:
         results = [row for rows in pool.map(run_profile, PROFILES) for row in rows]
-    report.extend(f"| `{profile}` | `{name}` | {result} |" for profile, name, result in results)
     failed = sum(result != "PASS" for *_, result in results)
-    total = len(results)
-    summary = "\n".join([*report, "", f"**Ran {total}, passed {total - failed}, failed {failed}**", ""])
+    summary = "\n".join([
+        "## Governed Delta range reads on an R2 emulation", "",
+        "Loopback MinIO behind a header-rewriting TLS origin. This is not R2 and qualifies no provider.",
+        "", "| Profile | Case | Result |", "| --- | --- | --- |",
+        *(f"| `{profile}` | `{name}` | {result} |" for profile, name, result in results),
+        "", f"**Ran {len(results)}, passed {len(results) - failed}, failed {failed}**", ""])
     print(summary, flush=True)
     (output / "summary.md").write_text(summary)
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -355,4 +426,6 @@ def main(messages, provider, output):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--case":
+        sys.exit(child(Path(sys.argv[2])))
     sys.exit(main(*map(Path, sys.argv[1:])))

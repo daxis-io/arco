@@ -96,9 +96,16 @@ returns no version ID, and denied when GET returns one. `prepare` checks the
 SHA-256 of each object. A range cannot, so on that path content identity rests
 on the provider's ETag.
 
-The job publishes only files that passed a scan for credentials, tokens and
-signatures. The scan runs after the container has stopped, whether the case
-passed or failed.
+**Denials.** While a denied or revoked principal calls the routes, the test
+compares every storage request with an exact list of control-plane reads that
+the authorization decision needs. Any other request fails the case and is
+reported by method and key.
+
+**Published evidence.** The job prints and uploads one JSON receipt per case,
+built from named fields: result, storage requests, audit fields and the
+governed read. Each receipt is scanned for the fixture credentials, tokens and
+signatures first. Raw output from the test, Docker and MinIO stays in a private
+temporary directory and is deleted.
 
 To reproduce, build `build.jsonl` as in the previous section, then:
 

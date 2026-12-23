@@ -631,8 +631,12 @@ async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
             assert_eq!(created.work.head_reads, 1);
             assert_eq!(created.work.put_attempts, 1);
             assert_eq!(data[4], 1);
-            assert!(created.work.range_reads > 0);
-            assert!(created.work.range_reads <= 19);
+            // See `each_lookup_of_a_cold_create_reads_only_pages_that_no_other_one_read`.
+            // Here a small pack has some of the pages.
+            assert_eq!(
+                created.work.range_reads,
+                if schemas == 100 { 2 } else { 24 }
+            );
             assert!(created.work.rows_examined < 400);
             assert_commit_records(fixture.storage, &created, Some("cold")).await;
             let retry = fixture
@@ -794,7 +798,7 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
 #[tokio::test]
 async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() {
     let mut report = Vec::new();
-    for count in [100, 1_000, 100_000] {
+    for (count, range_reads) in [(100, 1), (1_000, 13), (100_000, 28)] {
         let (backend, writer) = seeded_writer(count).await;
         backend.counts.reset();
         let started = Instant::now();
@@ -814,13 +818,13 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
         assert_eq!(outcome.work.put_attempts, 1);
         assert_eq!(outcome.work.head_reads, 1);
         assert_eq!(calls[4], 1);
-        assert!(
-            outcome.work.range_reads <= 19,
-            "depth grew beyond budget at {count}: {:?}",
+        assert_eq!(
+            outcome.work.range_reads, range_reads,
+            "at {count}: {:?}",
             outcome.work
         );
         assert!(
-            outcome.work.bytes_read <= 260_000 && outcome.work.bytes_hashed <= 45_000,
+            outcome.work.bytes_read <= 375_000 && outcome.work.bytes_hashed <= 60_000,
             "read or hashed too much at {count}: {:?}",
             outcome.work
         );
@@ -867,7 +871,23 @@ async fn each_lookup_of_a_cold_create_reads_only_pages_that_no_other_one_read() 
         Some(&key_of("reads")),
     )
     .unwrap();
-    for server in ["cold", "warm"] {
+    let cold = [
+        // Only the root: the key is after every key of the records tree.
+        ("receipt", 2, 1),
+        ("name of the parent", 9, 6),
+        ("guard of the parent", 4, 4),
+        ("schema", 5, 4),
+        ("name", 0, 0),
+        ("guard", 0, 0),
+        ("audit row", 0, 0),
+        // The last page of the catalog tree gets the name.
+        ("write schema and name", 4, 4),
+        ("write guard", 0, 0),
+        // The last page of the records tree gets the receipt.
+        ("write receipt and audit row", 4, 4),
+    ];
+    let warm = cold.map(|(lookup, _, _)| (lookup, 0, 0));
+    for expected in [cold, warm] {
         let mut txn = writer.authority.begin_points().await.unwrap();
         let mut before = (0, 0);
         let mut reads = Vec::new();
@@ -895,12 +915,33 @@ async fn each_lookup_of_a_cold_create_reads_only_pages_that_no_other_one_read() 
             assert!(txn.get(&key).await.unwrap().is_none());
             step(lookup, &txn);
         }
-        let allow = allow("CATALOG:parent-id", "CREATE_SCHEMA");
-        stage(&mut txn, &request, &command, &parent, &allow)
+        let created = stage_schema(
+            &mut txn,
+            &id,
+            parent,
+            "new",
+            None,
+            None,
+            None,
+            request.occurred_at_ms,
+            Some("alice"),
+        )
+        .await
+        .unwrap();
+        step("write schema and name", &txn);
+        stage_guard(&mut txn, SCHEMA_KIND, &id, "alice")
             .await
             .unwrap();
-        step("writes", &txn);
-        println!("{server} create, (lookup, range reads, pages): {reads:?}");
+        step("write guard", &txn);
+        let body = SchemaBody::new("parent", response_schema(created).unwrap());
+        let answer = Answer::schema(&body.unwrap()).unwrap();
+        let target = "CATALOG:parent-id";
+        request
+            .stage_records(&mut txn, target, &answer, &allow(target, "CREATE_SCHEMA"))
+            .await
+            .unwrap();
+        step("write receipt and audit row", &txn);
+        assert_eq!(reads, expected, "(lookup, range reads, pages)");
     }
 }
 

@@ -58,6 +58,20 @@ impl ReadGate {
     }
 }
 
+/// The name under which the object-store adapter finds `path`.
+fn stored(path: &str) -> String {
+    object_store::path::Path::from(path).to_string()
+}
+
+/// Repeated, leading and trailing separators in the relative part of a path.
+fn separator_variants(root: &str, relative: &str) -> [String; 3] {
+    [
+        format!("{root}/{}", relative.replacen('/', "//", 1)),
+        format!("{root}//{relative}"),
+        format!("{root}/{relative}/"),
+    ]
+}
+
 /// Serializes all access so bounded reads return bytes and metadata from one snapshot.
 #[derive(Default)]
 struct ObservedBackend {
@@ -131,7 +145,7 @@ impl ObservedBackend {
 impl StorageBackend for ObservedBackend {
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.read("get", path).await?;
-        self.inner.lock().await.get(path).await
+        self.inner.lock().await.get(&stored(path)).await
     }
 
     async fn get_bounded_with_meta(
@@ -146,12 +160,12 @@ impl StorageBackend for ObservedBackend {
         }
         self.read("snapshot", path).await?;
         let inner = self.inner.lock().await;
-        let bytes = inner.get(path).await?;
+        let bytes = inner.get(&stored(path)).await?;
         if bytes.len() > max_bytes {
             return Err(Error::storage("object exceeds bounded read limit"));
         }
         let meta = inner
-            .head(path)
+            .head(&stored(path))
             .await?
             .ok_or_else(|| Error::NotFound(path.into()))?;
         let next = self
@@ -160,7 +174,9 @@ impl StorageBackend for ObservedBackend {
             .unwrap()
             .take_if(|next| next.0 == path);
         if let Some((_, next)) = next {
-            inner.put(path, next, WritePrecondition::None).await?;
+            inner
+                .put(&stored(path), next, WritePrecondition::None)
+                .await?;
         }
         drop(inner);
         Ok((bytes, meta))
@@ -168,7 +184,11 @@ impl StorageBackend for ObservedBackend {
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
         self.read("range", path).await?;
-        self.inner.lock().await.get_range(path, range).await
+        self.inner
+            .lock()
+            .await
+            .get_range(&stored(path), range)
+            .await
     }
 
     async fn put(
@@ -201,7 +221,12 @@ impl StorageBackend for ObservedBackend {
                     return Err(Error::storage("timed out with write still in flight"));
                 }
                 Some(WriteFault::ApplyThenReadUnavailable) => {
-                    let result = self.inner.lock().await.put(path, bytes, condition).await?;
+                    let result = self
+                        .inner
+                        .lock()
+                        .await
+                        .put(&stored(path), bytes, condition)
+                        .await?;
                     if matches!(result, WriteResult::Success { .. }) {
                         self.unavailable.store(true, Ordering::SeqCst);
                     }
@@ -210,7 +235,12 @@ impl StorageBackend for ObservedBackend {
                 None => {}
             }
         }
-        let result = self.inner.lock().await.put(path, bytes, condition).await?;
+        let result = self
+            .inner
+            .lock()
+            .await
+            .put(&stored(path), bytes, condition)
+            .await?;
         let lose = {
             let mut selected = self.lost_response_path.lock().unwrap();
             if selected.as_deref() == Some(path) {
@@ -231,7 +261,7 @@ impl StorageBackend for ObservedBackend {
     async fn delete(&self, path: &str) -> Result<()> {
         self.record("delete", path);
         self.writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.lock().await.delete(path).await
+        self.inner.lock().await.delete(&stored(path)).await
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
@@ -241,11 +271,15 @@ impl StorageBackend for ObservedBackend {
 
     async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
         self.read("head", path).await?;
-        self.inner.lock().await.head(path).await
+        self.inner.lock().await.head(&stored(path)).await
     }
 
     async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
-        self.inner.lock().await.signed_url(path, expiry).await
+        self.inner
+            .lock()
+            .await
+            .signed_url(&stored(path), expiry)
+            .await
     }
 }
 
@@ -263,6 +297,28 @@ async fn enrolled(
     let owner = CatalogStorageProvisioner::new(registry, data, allocation).unwrap();
     owner.provision().await.unwrap();
     owner.open().await.unwrap()
+}
+
+#[tokio::test]
+async fn protected_records_have_no_second_name_in_an_object_store() {
+    let registry = Arc::new(ObservedBackend::default());
+    let data = Arc::new(ObservedBackend::default());
+    let checked = enrolled(registry, data.clone()).await;
+    let root = "tenant=acme/workspace=production";
+    for relative in [
+        "manifests/storage-identity.json",
+        "manifests/bootstrap.json",
+    ] {
+        for path in separator_variants(root, relative) {
+            let before = data.head(&path).await.unwrap().unwrap().version;
+            let write = checked.put(&path, Bytes::new(), WritePrecondition::None);
+            assert!(write.await.is_err(), "{path}");
+            assert!(checked.delete(&path).await.is_err(), "{path}");
+            assert!(checked.get(&path).await.is_err(), "{path}");
+            let after = data.head(&path).await.unwrap().unwrap().version;
+            assert_eq!(after, before, "{path}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1233,6 +1289,83 @@ mod indexed {
                 Some(b"value".to_vec())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_indexed_head_has_no_second_name_in_an_object_store() {
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let checked = fixture.owner().open().await.unwrap();
+        let raw = fixture.storage(false);
+        let root = raw.scope().prefix();
+        let own = raw.get_raw(HEAD).await.unwrap();
+        let version = raw.head_raw(HEAD).await.unwrap().unwrap().version;
+        let mut paths = separator_variants(&root, HEAD).to_vec();
+        paths.push(format!("/{root}/{HEAD}"));
+        for path in paths {
+            let reached = fixture.data.head(&path).await.unwrap().unwrap();
+            assert_eq!(reached.version, version, "{path} is HEAD to the store");
+            assert!(checked.get(&path).await.is_err());
+            assert!(checked.get_bounded_with_meta(&path, 1 << 20).await.is_err());
+            assert!(checked.get_range(&path, 0..8).await.is_err());
+            assert!(checked.get_range_with_ownership(&path, 0..8).await.is_err());
+            assert!(checked.head(&path).await.is_err());
+            let expiry = Duration::from_secs(1);
+            assert!(checked.signed_url(&path, expiry).await.is_err());
+            assert!(checked.delete(&path).await.is_err());
+            for condition in [
+                WritePrecondition::None,
+                WritePrecondition::MatchesVersion(version.clone()),
+            ] {
+                let write = checked.put(&path, own.clone(), condition).await;
+                assert!(write.is_err(), "{path}");
+            }
+            let kept = raw.head_raw(HEAD).await.unwrap().unwrap().version;
+            assert_eq!(kept, version, "{path}");
+        }
+        // A listing prefix keeps its trailing separator.
+        let prefix = format!("{root}/indexed/");
+        let listed = checked.list(&prefix).await.unwrap();
+        assert_eq!(listed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_general_handle_installs_only_a_head_of_its_own_allocation() {
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let checked = ScopedStorage::new_metastore_scoped(
+            fixture.owner().open().await.unwrap(),
+            &fixture.scope,
+        )
+        .unwrap();
+        let raw = fixture.storage(false);
+        let own = raw.get_raw(HEAD).await.unwrap();
+        let version = raw.head_raw(HEAD).await.unwrap().unwrap().version;
+        let mut refused = vec![Bytes::from_static(b"{}")];
+        for other in [
+            Allocation::new(uuid::Uuid::new_v4(), FIRST_INCARNATION),
+            Allocation::new(fixture.operation, FIRST_INCARNATION + 1),
+        ] {
+            // The same scope in another store, so that only the allocation differs.
+            let elsewhere = Fixture::new().storage(false);
+            assert_eq!(elsewhere.scope().prefix(), raw.scope().prefix());
+            let foreign = Authority::new(elsewhere.clone(), other);
+            foreign.initialize_empty().await.unwrap();
+            refused.push(elsewhere.get_raw(HEAD).await.unwrap());
+        }
+        fixture.data.take_calls();
+        for bytes in refused {
+            let current = WritePrecondition::MatchesVersion(version.clone());
+            assert!(checked.put_raw(HEAD, bytes, current).await.is_err());
+        }
+        let calls = fixture.data.take_calls();
+        assert!(calls.keys().all(|(verb, _)| verb != "put"), "{calls:?}");
+        assert_eq!(raw.get_raw(HEAD).await.unwrap(), own);
+
+        let current = WritePrecondition::MatchesVersion(version);
+        let write = checked.put_raw(HEAD, own, current).await.unwrap();
+        assert!(matches!(write, WriteResult::Success { .. }));
+        fixture.owner().open().await.unwrap();
     }
 
     /// A HEAD that is replaced between its check and the operation is neither

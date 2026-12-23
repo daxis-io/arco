@@ -401,6 +401,19 @@ impl CatalogStorageProvisioner {
         std::future::ready(Err(refusal()))
     }
 
+    #[cfg(feature = "experimental-indexed-capture")]
+    fn check_proposed_indexed_head(&self, bytes: &Bytes) -> Result<()> {
+        self.indexed_authority()
+            .check_proposed_head(bytes)
+            .map_err(|e| Error::storage(e.to_string()))
+    }
+
+    #[cfg(not(feature = "experimental-indexed-capture"))]
+    #[allow(clippy::unused_self)]
+    fn check_proposed_indexed_head(&self, _bytes: &Bytes) -> Result<()> {
+        Err(refusal())
+    }
+
     /// Provisions or enrolls one root under the deployment's exclusive fence.
     ///
     /// The caller must close serving, maintenance, and restore writers before
@@ -804,37 +817,56 @@ struct CheckedCatalogBackend {
 }
 
 impl CheckedCatalogBackend {
+    /// Path inside the root. A listing prefix may end with a separator.
+    fn relative<'a>(&self, path: &'a str) -> Result<&'a str> {
+        path.strip_prefix(self.owner.catalog.scope().prefix().as_str())
+            .and_then(|path| path.strip_prefix('/'))
+            .filter(|path| !path.split('/').any(|part| part == "." || part == ".."))
+            .ok_or_else(refusal)
+    }
+
+    /// Path of one object inside the root. Object stores drop empty segments, so a
+    /// path with one would name an object that the rules below do not recognize.
+    fn object<'a>(&self, path: &'a str) -> Result<&'a str> {
+        self.relative(path)
+            .ok()
+            .filter(|path| !path.split('/').any(str::is_empty))
+            .ok_or_else(refusal)
+    }
+
     /// Admits an operation that does not return what the check verified.
     ///
     /// The indexed HEAD is refused here, because it could be another one by the time
     /// of the operation. It is read as a verified snapshot with
     /// `get_bounded_with_meta` and changed only from an exact verified version.
     async fn check(&self, path: &str, mutation: bool) -> Result<()> {
-        if self.owner.layout.is_some()
-            && path
-                .strip_prefix(self.owner.catalog.scope().prefix().as_str())
-                .and_then(|path| path.strip_prefix('/'))
-                == Some(INDEXED_HEAD)
-        {
+        let relative = self.object(path)?;
+        if self.is_indexed_head(relative) {
             return Err(refusal());
         }
-        self.check_with_head_snapshot(path, mutation, None, None)
+        self.check_with_head_snapshot(relative, mutation, None, None)
             .await
             .map(|_| ())
     }
 
+    async fn check_listing(&self, prefix: &str) -> Result<()> {
+        self.check_with_head_snapshot(self.relative(prefix)?, false, None, None)
+            .await
+            .map(|_| ())
+    }
+
+    fn is_indexed_head(&self, relative: &str) -> bool {
+        self.owner.layout.is_some() && relative == INDEXED_HEAD
+    }
+
     async fn check_with_head_snapshot(
         &self,
-        path: &str,
+        relative: &str,
         mutation: bool,
         max_bytes: Option<usize>,
         precondition: Option<&WritePrecondition>,
     ) -> Result<Option<(Bytes, ObjectMeta)>> {
-        let prefix = format!("{}/", self.owner.catalog.scope().prefix());
-        let relative = path.strip_prefix(&prefix).ok_or_else(refusal)?;
-        if relative.split('/').any(|part| part == "." || part == "..")
-            || (mutation && matches!(relative, IDENTITY_CLAIM | CatalogPaths::BOOTSTRAP))
-        {
+        if mutation && matches!(relative, IDENTITY_CLAIM | CatalogPaths::BOOTSTRAP) {
             return Err(refusal());
         }
         let (current, _) = read(&self.owner.registry, ALLOCATION_RECORD).await?;
@@ -937,7 +969,7 @@ impl StorageBackend for CheckedCatalogBackend {
         max_bytes: usize,
     ) -> Result<(Bytes, ObjectMeta)> {
         if let Some(snapshot) = self
-            .check_with_head_snapshot(path, false, Some(max_bytes), None)
+            .check_with_head_snapshot(self.object(path)?, false, Some(max_bytes), None)
             .await?
         {
             return Ok(snapshot);
@@ -970,9 +1002,13 @@ impl StorageBackend for CheckedCatalogBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> Result<WriteResult> {
+        let relative = self.object(path)?;
         let verified = self
-            .check_with_head_snapshot(path, true, Some(usize::MAX), Some(&precondition))
+            .check_with_head_snapshot(relative, true, Some(usize::MAX), Some(&precondition))
             .await?;
+        if self.is_indexed_head(relative) {
+            self.owner.check_proposed_indexed_head(&data)?;
+        }
         if let Some((_, meta)) = verified {
             match &precondition {
                 WritePrecondition::MatchesVersion(version) if *version == meta.version => {}
@@ -995,7 +1031,7 @@ impl StorageBackend for CheckedCatalogBackend {
         self.owner.catalog.backend().delete(path).await
     }
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
-        self.check(prefix, false).await?;
+        self.check_listing(prefix).await?;
         self.owner.catalog.backend().list(prefix).await
     }
     async fn list_page(
@@ -1004,7 +1040,7 @@ impl StorageBackend for CheckedCatalogBackend {
         start_after: Option<&str>,
         limit: usize,
     ) -> Result<ListPage> {
-        self.check(prefix, false).await?;
+        self.check_listing(prefix).await?;
         self.owner
             .catalog
             .backend()

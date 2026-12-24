@@ -28,7 +28,8 @@ use arco_catalog::delta_replay_index::{
 };
 use arco_catalog::idempotency::canonical_request_hash;
 use arco_catalog::managed_delta::{self, ManagedDeltaAllocation};
-use arco_core::storage::WritePrecondition;
+use arco_catalog::storage_governance::path_normalization::GovernedPath;
+use arco_core::storage::{AzureAuthority, WritePrecondition};
 use arco_core::{DeltaPaths, Redacted, ScopedStorage, TableFormat};
 use arco_uc::is_event_stream_table;
 
@@ -36,7 +37,7 @@ use crate::context::RequestContext;
 use crate::error::{ApiError, ApiErrorBody};
 use crate::redaction::redact_diagnostic;
 use crate::routes::catalog_authority;
-use crate::server::AppState;
+use crate::server::{AppState, table_read_storage_root};
 
 const MAX_DELTA_STAGE_BYTES: usize = 5 * 1024 * 1024;
 
@@ -274,6 +275,7 @@ pub(crate) async fn stage_commit_payload(
     let coordinator = bind_delta_table(&state, &ctx, storage, &table, table_id)
         .await?
         .coordinator;
+    require_native_ownership(&state, &ctx, &table)?;
     let staged = coordinator
         .stage_commit_payload(Bytes::from(req.payload))
         .await
@@ -310,6 +312,16 @@ pub(crate) struct CommitResponse {
     /// read authorization can admit the protected fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<String>,
+}
+
+impl From<arco_delta::CommitDeltaResponse> for CommitResponse {
+    fn from(committed: arco_delta::CommitDeltaResponse) -> Self {
+        Self {
+            version: committed.version,
+            delta_log_path: Some(committed.delta_log_path),
+            status: None,
+        }
+    }
 }
 
 /// Commit a staged Delta payload with current table MODIFY.
@@ -403,10 +415,17 @@ pub(crate) async fn commit_staged(
                     return Err(error);
                 }
             };
+        coordinator.validate_commit_request(&commit_request)?;
+        if let Err(refusal) = require_native_ownership(&state, &ctx, &table) {
+            let committed = replay
+                .finalized_receipt(&coordinator, &commit_request)
+                .await?
+                .ok_or(refusal)?;
+            return Ok((StatusCode::OK, Json(committed.into())));
+        }
         if let Some(record) = &replay.bindings.record {
             coordinator = coordinator.with_new_format_permit(record.permit())?;
         }
-        coordinator.validate_commit_request(&commit_request)?;
         // The binding is durable before any result can be committed or
         // replayed: a key reserved by another request is refused here.
         let reserved = replay.reserve().await?;
@@ -454,14 +473,7 @@ pub(crate) async fn commit_staged(
             .ok_or_else(not_found)?
     };
 
-    Ok((
-        StatusCode::OK,
-        Json(CommitResponse {
-            version: committed.version,
-            delta_log_path: Some(committed.delta_log_path),
-            status: None,
-        }),
-    ))
+    Ok((StatusCode::OK, Json(committed.into())))
 }
 
 /// Replays the key's commit receipt, or commits.
@@ -635,6 +647,34 @@ impl DeltaReplayBinding {
             Some(DeltaReplayEntryState::Aborted { .. }) => Ok(Some(IndexAnswer::Aborted)),
             None => Ok(None),
         }
+    }
+
+    /// The key's commit on a table this coordinator may no longer write:
+    /// only a finalized receipt that matches this request answers, and nothing
+    /// is recovered, completed or written. The answer is the Arco log version
+    /// that commit produced; it says nothing about an external table's log.
+    /// A reservation, an index entry without its receipt or with another
+    /// version, or a receipt that cannot be verified is no answer.
+    ///
+    /// Callers are admitted as when the table is gone: an index entry answers
+    /// only its own binding, and a receipt without one, from before the
+    /// marker, answers any principal with `MODIFY`.
+    async fn finalized_receipt(
+        &self,
+        coordinator: &arco_delta::DeltaCommitCoordinator,
+        request: &arco_delta::CommitDeltaRequest,
+    ) -> Result<Option<arco_delta::CommitDeltaResponse>, ApiError> {
+        let entry = self.lookup().await?;
+        let replayed = match coordinator.replay_finalized_commit(request).await {
+            Err(error) if is_refusal(&error) => None,
+            replayed => replayed?,
+        };
+        Ok(replayed.filter(|receipt| match entry {
+            Some(DeltaReplayEntryState::Completed { committed_version }) => {
+                committed_version == receipt.version
+            }
+            _ => true,
+        }))
     }
 
     /// Completes the reservation with the committed version. The commit is
@@ -858,6 +898,111 @@ async fn resolve_delta_table(
     }
 
     Ok(Some(table))
+}
+
+/// Requires a table whose Delta log Arco owns, since the native coordinator
+/// writes the log in Arco storage whatever the registered location names.
+///
+/// As on the Unity Catalog commit route, `MANAGED` is owned and any other
+/// type is not. Native registration records no type but accepts any location,
+/// so an untyped table is owned only when the registered location and the
+/// coordinator's log are the same place ([`is_workspace_location`]).
+///
+/// This is an admission check, not a fence. The catalog publishes under its
+/// own lock and manifest, and the coordinator under its state object's
+/// version, and neither reads the other. A location patch or a drop that is
+/// published after this read does not stop the admitted request, which still
+/// writes only at the root it was admitted for: the coordinator's durable root
+/// binding refuses any other. No catalog operation changes a table's type, and
+/// a recreated table has a new ID, so a race never makes the coordinator write
+/// for a table registered as external.
+fn require_native_ownership(
+    state: &AppState,
+    ctx: &RequestContext,
+    table: &arco_catalog::writer::Table,
+) -> Result<(), ApiError> {
+    if let Some(kind) = table.table_type.as_deref() {
+        return if kind.eq_ignore_ascii_case("managed") {
+            Ok(())
+        } else {
+            Err(ApiError::conflict(format!(
+                "native Delta commits require a managed Delta table: {} is registered as {kind}",
+                table.id
+            )))
+        };
+    }
+    let owned = match table.location.as_deref() {
+        Some(location) => is_workspace_location(state, ctx, location.trim())?,
+        None => true,
+    };
+    if owned {
+        Ok(())
+    } else {
+        Err(ApiError::conflict(format!(
+            "table {} has no table type and its location is not in this workspace's Arco storage; \
+             native Delta commits require a managed Delta table",
+            table.id
+        )))
+    }
+}
+
+/// Whether a registered location names a table root inside this workspace of
+/// the configured Arco storage: a workspace-relative path, a path scoped to
+/// this workspace, or a URI under this workspace's prefix of the Arco bucket
+/// or container.
+fn is_workspace_location(
+    state: &AppState,
+    ctx: &RequestContext,
+    location: &str,
+) -> Result<bool, ApiError> {
+    let scope = format!("tenant={}/workspace={}/", ctx.tenant, ctx.workspace);
+    let Some((scheme, rest)) = location.split_once("://") else {
+        // A scoped path that is not this workspace's would nest under it.
+        return Ok(!location.trim_start_matches('/').starts_with("tenant=")
+            || location
+                .strip_prefix(&scope)
+                .is_some_and(|table| !table.trim_matches('/').is_empty()));
+    };
+    let backend = state.storage_backend()?;
+    let (root, location) = if let Some(arco) = backend.azure_authority() {
+        let Some(authority) = verified_azure_authority(arco, scheme, rest) else {
+            return Ok(false);
+        };
+        // The governed form of every Azure scheme.
+        (format!("abfss://{authority}"), format!("abfss://{rest}"))
+    } else {
+        let Some(root) = table_read_storage_root(state.config.storage.bucket.as_deref()) else {
+            return Ok(false);
+        };
+        (root, location.to_string())
+    };
+    let workspace = GovernedPath::parse(&format!("{root}/{scope}"))?;
+    Ok(GovernedPath::parse(&location)
+        .is_ok_and(|table| workspace.contains(&table) && workspace != table))
+}
+
+/// The authority of an Azure location, when it names the adapter's own
+/// container: alone, which the adapter resolves in its configured account, or
+/// as `container@account.dfs.core.windows.net` with that exact account.
+fn verified_azure_authority<'a>(
+    arco: AzureAuthority<'_>,
+    scheme: &str,
+    rest: &'a str,
+) -> Option<&'a str> {
+    if !["az", "azure", "abfs", "abfss"]
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+    {
+        return None;
+    }
+    let authority = rest.split('/').next()?;
+    let Some((container, host)) = authority.split_once('@') else {
+        return (authority == arco.container).then_some(authority);
+    };
+    let account = host
+        .strip_suffix(".dfs.core.windows.net")
+        .or_else(|| host.strip_suffix(".blob.core.windows.net"))?;
+    (container == arco.container && Some(account) == arco.account).then_some(authority)
 }
 
 pub(crate) struct BoundDeltaTable {

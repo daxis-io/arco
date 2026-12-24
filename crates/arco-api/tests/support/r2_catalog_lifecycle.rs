@@ -1307,8 +1307,7 @@ async fn audit_evidence_covers_allow_deny_create_and_drop_without_secrets() {
     assert_eq!(unauthenticated.len(), 1, "{unauthenticated:?}");
     assert_eq!(unauthenticated[0].resource, table_path);
 
-    // Create and drop are durable: one catalog event each. The create names its owner. The drop
-    // route records only the tenant, so the principal is in the allow event checked above.
+    // Create and drop are durable: one catalog event each, naming its principal.
     let creates = catalog_events(&table.catalog, "table_registered").await;
     let drops = catalog_events(&table.catalog, "table_dropped").await;
     assert_eq!((creates.len(), drops.len()), (1, 1));
@@ -1317,7 +1316,7 @@ async fn audit_evidence_covers_allow_deny_create_and_drop_without_secrets() {
     assert_eq!(create.1["source"], READER);
     assert_eq!(removal.1["payload"]["table_id"], table.id);
     assert_eq!(removal.0, dropped.to_string());
-    assert_eq!(removal.1["source"], format!("uc:{TENANT}"));
+    assert_eq!(removal.1["source"], READER);
 
     let tokens = [table.token.as_str(), &intruder];
     let events = serde_json::to_string(&r2.sink.events()).unwrap();

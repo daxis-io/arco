@@ -412,6 +412,10 @@ impl FixtureBackend {
 
 #[async_trait]
 impl StorageBackend for FixtureBackend {
+    fn is_r2(&self) -> bool {
+        self.s3.is_r2()
+    }
+
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.charge(false)?;
         let result = self.s3.get(&self.physical(path)).await;

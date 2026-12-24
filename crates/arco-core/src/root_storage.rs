@@ -209,6 +209,10 @@ impl From<IdentityStorage> for RootStorage {
 
 #[async_trait]
 impl StorageBackend for RootStorage {
+    fn is_r2(&self) -> bool {
+        self.storage().is_r2()
+    }
+
     fn verifies_put_body(&self) -> bool {
         self.storage().verifies_put_body()
     }

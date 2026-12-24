@@ -75,6 +75,7 @@ fn separator_variants(root: &str, relative: &str) -> [String; 3] {
 /// Serializes all access so bounded reads return bytes and metadata from one snapshot.
 #[derive(Default)]
 struct ObservedBackend {
+    r2: bool,
     inner: Mutex<MemoryBackend>,
     gates: StdMutex<BTreeMap<String, Arc<ReadGate>>>,
     reads: AtomicUsize,
@@ -143,6 +144,10 @@ impl ObservedBackend {
 
 #[async_trait]
 impl StorageBackend for ObservedBackend {
+    fn is_r2(&self) -> bool {
+        self.r2
+    }
+
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.read("get", path).await?;
         self.inner.lock().await.get(&stored(path)).await
@@ -340,6 +345,20 @@ async fn enrollment_reads_identity_records_once_per_operation() {
             4,
             "claim, bootstrap, root, delegated HEAD"
         );
+    }
+}
+
+#[tokio::test]
+async fn checked_catalog_forwards_the_data_profile_even_when_the_registry_differs() {
+    let backend = |r2| {
+        Arc::new(ObservedBackend {
+            r2,
+            ..ObservedBackend::default()
+        })
+    };
+    for r2 in [false, true] {
+        let checked = enrolled(backend(!r2), backend(r2)).await;
+        assert_eq!(checked.is_r2(), r2);
     }
 }
 

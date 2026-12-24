@@ -70,6 +70,7 @@ struct RunKeyCreateGate {
 
 #[derive(Default)]
 struct PointerFaultBackend {
+    r2: bool,
     inner: MemoryBackend,
     fault: AtomicU8,
     pointer_reply_dropped: AtomicBool,
@@ -131,6 +132,10 @@ impl PointerFaultBackend {
 
 #[async_trait::async_trait]
 impl StorageBackend for PointerFaultBackend {
+    fn is_r2(&self) -> bool {
+        self.r2
+    }
+
     async fn get_bounded_with_meta(
         &self,
         path: &str,
@@ -318,6 +323,25 @@ fn pilot_config_file() -> tempfile::NamedTempFile {
     )
     .unwrap();
     file
+}
+
+#[test]
+fn pilot_prefix_forwards_the_backing_r2_profile() {
+    let file = pilot_config_file();
+    for r2 in [false, true] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(PointerFaultBackend {
+            r2,
+            ..PointerFaultBackend::default()
+        });
+        let (prefixed, _) = crate::worker_pull_pilot::WorkerPullPilot::load(
+            file.path(),
+            backend.clone(),
+            &Config::default(),
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&prefixed, &backend));
+        assert_eq!(prefixed.is_r2(), r2);
+    }
 }
 
 fn pilot_server(path: Option<&std::path::Path>, backend: Arc<dyn StorageBackend>) -> Server {

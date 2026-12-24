@@ -394,6 +394,10 @@ impl PrefixedStorage {
 
 #[async_trait::async_trait]
 impl StorageBackend for PrefixedStorage {
+    fn is_r2(&self) -> bool {
+        self.backend.is_r2()
+    }
+
     async fn get_bounded_with_meta(
         &self,
         path: &str,

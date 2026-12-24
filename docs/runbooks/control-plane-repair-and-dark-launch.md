@@ -360,8 +360,8 @@ older and the walk did not reach them: either the last hop's link was rewritten,
 published without a pointer while they existed, for example after the pointer was lost. They, and
 the directories only they reference, may be live history.
 
-- If object versioning or a backup shows that the last hop's link was rewritten, restore that
-  snapshot's original content.
+- If a backup or a provider's object version history shows that the last hop's link was
+  rewritten, restore that snapshot's original content. On R2 use the backup.
 - If the older snapshots are history from before a lost pointer and you decide that nothing needs
   them, move them out of `state/orchestration/manifests/` instead of deleting them. The directories
   that only they reference are then reported as orphans, and an enforcing repair with an aged
@@ -386,8 +386,14 @@ rewritten snapshot from the ids in the paths, not only the `manifest_id` fields:
 - Otherwise, the first hop whose link names a path with an id that is not smaller than the id in
   its own path holds the rewritten link. That is usually the looping hop, the last one named.
 
-Restore that snapshot's original content, for example from object versioning or a backup, then
-rerun the dry-run reconcile command above and confirm the check passes.
+Restore that snapshot's original content from a backup or a provider's object version history,
+then rerun the dry-run reconcile command above and confirm the check passes.
+
+**R2 recovery requires a tested backup.** R2 lacks object versioning, and an
+ordinary delete is permanent. Only a backup can restore an object after control
+GC or reconciler repair deletes it on R2. Use the same backup to recover overwritten
+snapshots. See [R2 S3 API compatibility](https://developers.cloudflare.com/r2/api/s3/api/#bucket-level-operations)
+and [Delete objects](https://developers.cloudflare.com/r2/objects/delete-objects/).
 
 ## Retention Mutation Epoch Recovery
 

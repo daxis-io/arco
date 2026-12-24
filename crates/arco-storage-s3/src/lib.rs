@@ -343,7 +343,15 @@ fn is_r2_host(host: &str) -> bool {
 
 /// Returns the R2 account origin in the form that the client sends to: lowercase,
 /// without trailing slashes or the default port.
-fn r2_origin(builder: &AmazonS3Builder) -> Result<Option<String>> {
+///
+/// This only classifies the builder's effective endpoint. It builds no client,
+/// reads no credentials, and performs no I/O. Other builder settings are caller
+/// concerns.
+///
+/// # Errors
+///
+/// Returns an error for an R2 host that is not a supported account origin.
+pub fn r2_origin(builder: &AmazonS3Builder) -> Result<Option<String>> {
     let Some(endpoint) = effective_endpoint(builder) else {
         return Ok(None);
     };

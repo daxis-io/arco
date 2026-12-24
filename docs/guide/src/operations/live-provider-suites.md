@@ -96,6 +96,68 @@ cargo test --locked -p arco-storage-azure --test live_conformance \
 
 ## Cloudflare R2
 
+### Offline R2 storage preflight
+
+Run the [R2 storage preflight](https://github.com/daxis-io/arco/blob/main/crates/arco-storage-s3/examples/r2_storage_preflight.rs)
+with a local JSON file before qualifying an Arco R2 bucket:
+
+```bash
+cargo run --locked -p arco-storage-s3 --example r2_storage_preflight -- r2-preflight.json
+```
+
+```json
+{
+  "account_id": "0123456789abcdef0123456789abcdef",
+  "jurisdiction": "default",
+  "endpoint": "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+  "bucket": "arco-example",
+  "region": "auto",
+  "path_style": true,
+  "validate_certificates": true,
+  "endpoint_override": null,
+  "tested_backup": true,
+  "no_expiring_lifecycle_rules": true,
+  "no_locks_on_mutable_prefixes": true
+}
+```
+
+Supply the intended deployment's values. Set `jurisdiction` to `default`, `eu`,
+`us` or `fedramp` and use the matching HTTPS account origin. Set
+`endpoint_override` to `null` if there is no override. Otherwise supply the
+effective override, which must resolve to the same account origin. When
+inventorying the deployment, check `AWS_ENDPOINT_URL_S3` as well as the general
+endpoint setting. The S3-specific override takes precedence, even if blank.
+The example reads only the JSON file. It takes no credentials and reads no
+provider settings from the environment. See [R2 jurisdictions](https://developers.cloudflare.com/r2/reference/data-location/#jurisdictional-restrictions)
+and [bucket name requirements](https://developers.cloudflare.com/r2/buckets/create-buckets/#bucket-level-operations).
+
+Set each attestation to `true` only after checking the corresponding condition:
+
+- `tested_backup`: A backup for this bucket exists and you have tested a
+  restore. R2 lacks object versioning, so backup is the recovery path after an
+  ordinary delete. See [R2 S3 API compatibility](https://developers.cloudflare.com/r2/api/s3/api/#bucket-level-operations)
+  and [Delete objects](https://developers.cloudflare.com/r2/objects/delete-objects/).
+- `no_expiring_lifecycle_rules`: No lifecycle rule expires or deletes Arco
+  objects, including rules whose scope is the entire bucket. See
+  [Object lifecycles](https://developers.cloudflare.com/r2/buckets/object-lifecycles/).
+- `no_locks_on_mutable_prefixes`: No bucket lock matches an Arco key that it
+  overwrites or deletes. Include bucket-wide rules and rules at ancestor
+  prefixes. In each `tenant={tenant}/workspace={workspace}/` root, review
+  `control/` (control heads and GC), `state/orchestration/` (Flow pointer
+  publication and reconciler repair), `snapshots/` and `state/executions/`
+  (catalog repair), plus other writable keys such as `manifests/`, `locks/`
+  and `retention/`. Include bucket-root locks such as
+  `locks/orchestration.compaction.lock.json` and any additional roots used by your
+  deployment. The storage access contract lists key families and operations.
+  See the [storage access contract](../reference/storage-access-contract.md)
+  and [Bucket locks](https://developers.cloudflare.com/r2/buckets/bucket-locks/).
+
+A successful invocation prints one JSON receipt. The attestation values record
+operator claims, and `qualification` is always `not_run`. Live qualification
+uses the suites below.
+
+### Live R2 suites
+
 The R2 tests use the S3 adapter with R2-specific configuration. They reject
 inherited `AWS_PROFILE`, `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`,
 `AWS_ENDPOINT_URL_S3` and `AWS_DEFAULT_REGION` before any traffic.

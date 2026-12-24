@@ -303,7 +303,7 @@ impl Component {
             Self::Bootstrap => (
                 API_BOOTSTRAP,
                 "run",
-                "let ledger = MetastoreLedger::new(storage)?;",
+                "let mut ledger = MetastoreLedger::new(storage)?;",
             ),
             Self::CatalogProvisioner => (
                 "crates/arco-api/src/catalog_storage.rs",

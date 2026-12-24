@@ -1,12 +1,14 @@
 use super::*;
 use crate::boundary_tests::{STAGING_HOST, tls_fixture};
-use crate::tests::{BUCKET, FixtureS3, LOG, PREFIX};
+use crate::tests::{BUCKET, FixtureS3, LATER_LOG, LOG, PREFIX};
+use futures::TryStreamExt;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use object_store::ObjectStoreExt;
 use object_store::client::HttpRequestBody;
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::sync::atomic::AtomicUsize;
 use tokio::net::TcpListener;
@@ -15,6 +17,9 @@ const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
 const HOST: &str = "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
 const BEARER: &str = "fixture-bearer";
 const LONG_MS: i64 = 600_000;
+// The issuer reuses its parent access key ID for every session.
+const KEY_ID: &str = "fixture-r2-key";
+const CONTINUATION: &str = "fixture page/2+=";
 
 fn table_url() -> String {
     format!("s3://{BUCKET}/{PREFIX}")
@@ -39,22 +44,42 @@ fn parse(value: &Value) -> ProofResult<Target> {
     parse_target(value.to_string().as_bytes())
 }
 
+fn r2_envelope(claims: &str) -> String {
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(claims);
+    let signature = URL_SAFE_NO_PAD.encode("fixture-signature");
+    STANDARD.encode(format!("jwt/{header}.{payload}.{signature}"))
+}
+
+/// Mirrors the claims Arco's R2 issuer signs. The times are fixed so a test can
+/// rebuild a token. The reader takes expiry from the UC response.
 fn r2_token(scope: &Scope, number: usize) -> String {
     let claims = json!({
-        "aud": scope.host,
         "bucket": scope.bucket,
+        "actions": ["GetObject", "HeadObject", "ListObjectsV2"],
         "paths": {"prefixPaths": [scope.prefix], "objectPaths": []},
-        "jti": number,
+        "sub": ACCOUNT,
+        "iss": KEY_ID,
+        "aud": scope.host,
+        "iat": 1_800_000_000,
+        "exp": 1_800_000_900,
+        "jti": format!("fixture-jti-{number}"),
     });
-    let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
-    STANDARD.encode(format!("jwt/header.{payload}.signature"))
+    r2_envelope(&claims.to_string())
+}
+
+/// The issuer derives each secret from the token's JWT.
+fn r2_secret(token: &str) -> String {
+    let decoded = STANDARD.decode(token).unwrap_or_default();
+    let jwt = decoded.strip_prefix(b"jwt/").unwrap_or(&decoded);
+    format!("{:x}", Sha256::digest(jwt))
 }
 
 /// One scripted UC response. Requests past the script are denied.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Reply {
     R2 { lifetime_ms: i64 },
-    AwsShaped,
+    Token(String),
     Denied,
 }
 
@@ -100,7 +125,7 @@ impl Harness {
                     let socket = tls.accept(socket).await.unwrap();
                     let service = service_fn(move |request| {
                         let number = calls.fetch_add(1, Relaxed) + 1;
-                        let reply = replies.get(number - 1).copied().unwrap_or(Reply::Denied);
+                        let reply = replies.get(number - 1).cloned().unwrap_or(Reply::Denied);
                         uc_reply(request, reply, number, scope.clone(), url.clone())
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
@@ -120,6 +145,7 @@ impl Harness {
             http: HttpClient::new(FixtureR2 {
                 s3: FixtureS3::new(),
                 delay_first,
+                paged: false,
                 seen: Arc::clone(&seen),
             }),
             target,
@@ -169,7 +195,7 @@ async fn uc_reply(
     assert_eq!(body["operation"], "READ");
     let (lifetime_ms, token) = match reply {
         Reply::R2 { lifetime_ms } => (lifetime_ms, r2_token(&scope, number)),
-        Reply::AwsShaped => (LONG_MS, "fixture-aws-session-token".to_owned()),
+        Reply::Token(token) => (LONG_MS, token),
         Reply::Denied => {
             return Ok(http::Response::builder()
                 .status(403)
@@ -179,8 +205,8 @@ async fn uc_reply(
     };
     let body = json!({
         "aws_temp_credentials": {
-            "access_key_id": format!("fixture-r2-key-{number}"),
-            "secret_access_key": format!("fixture-r2-secret-{number}"),
+            "access_key_id": KEY_ID,
+            "secret_access_key": r2_secret(&token),
             "session_token": token,
         },
         "expiration_time": Utc::now().timestamp_millis() + lifetime_ms,
@@ -207,6 +233,7 @@ struct Seen {
 struct FixtureR2 {
     s3: FixtureS3,
     delay_first: Duration,
+    paged: bool,
     seen: Arc<std::sync::Mutex<Vec<Seen>>>,
 }
 
@@ -236,8 +263,24 @@ impl HttpService for FixtureR2 {
         }
         let path = request.uri().path().to_owned();
         let (_, key) = path[1..].split_once('/').unwrap_or_default();
+        if self.paged && key.is_empty() {
+            let second = list_param(&request.uri().to_string(), "continuation-token").is_some();
+            let page = if second {
+                self.s3.list_page(1..2, None)
+            } else {
+                self.s3.list_page(0..1, Some(CONTINUATION))
+            };
+            return Ok(http::Response::new(page.into()));
+        }
         self.s3.serve(&request, key)
     }
+}
+
+fn list_param(uri: &str, name: &str) -> Option<String> {
+    let url = Url::parse(uri).unwrap();
+    url.query_pairs()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
 }
 
 fn request(method: Method, url: &str, token: &str) -> HttpRequest {
@@ -279,10 +322,69 @@ async fn pinned_version_returns_expected_rows_through_the_delta_provider() {
     assert!(got(format!("{base}/{PREFIX}{LOG}")));
     assert!(got(format!("{base}/{PREFIX}part.parquet")));
 
-    // The later version exists and removes the rows, so the pin matters.
+    // Version 1 loads and scans, and its aggregate differs because its commit
+    // removes the rows. So the pin selected version 0 above.
     harness.target.expected_read.delta_version = 1;
-    let later = harness.read().await.err();
-    assert!(later.is_some() && later != Some("delta_load_failed"));
+    assert_eq!(
+        harness.read().await.err(),
+        Some("fixture_aggregate_mismatch")
+    );
+    let later_log = format!("{base}/{PREFIX}{LATER_LOG}");
+    assert!(
+        harness.seen()[seen.len()..]
+            .iter()
+            .any(|request| request.uri == later_log)
+    );
+}
+
+#[tokio::test]
+async fn paged_log_list_keeps_the_exact_prefix_on_the_continuation() {
+    let mut harness = Harness::new(
+        target_json(&table_url()),
+        &[Reply::R2 {
+            lifetime_ms: LONG_MS,
+        }],
+    )
+    .await;
+    harness.http = HttpClient::new(FixtureR2 {
+        s3: FixtureS3::new(),
+        delay_first: Duration::ZERO,
+        paged: true,
+        seen: harness.seen.clone(),
+    });
+    let store = store(
+        harness.sessions.clone(),
+        harness.http.clone(),
+        Arc::default(),
+    )
+    .unwrap();
+    let logs: Vec<_> = store
+        .list(Some(&Path::from("_delta_log")))
+        .try_collect()
+        .await
+        .unwrap();
+    let names: Vec<_> = logs.iter().map(|log| log.location.as_ref()).collect();
+    assert_eq!(names, [LOG, LATER_LOG]);
+    let log_prefix = format!("{PREFIX}_delta_log/");
+    let seen = harness.seen();
+    assert_eq!(seen.len(), 2);
+    for (request, continuation) in seen.iter().zip([None, Some(CONTINUATION)]) {
+        assert_eq!(
+            list_param(&request.uri, "prefix").as_deref(),
+            Some(log_prefix.as_str())
+        );
+        assert_eq!(
+            list_param(&request.uri, "continuation-token").as_deref(),
+            continuation
+        );
+    }
+
+    // Version 1 exists only on the second page, so delta-rs must follow it.
+    harness.target.expected_read.delta_version = 1;
+    assert_eq!(
+        harness.read().await.err(),
+        Some("fixture_aggregate_mismatch")
+    );
 }
 
 #[tokio::test]
@@ -311,7 +413,7 @@ async fn requests_carry_the_session_token_and_sign_region_auto_on_the_r2_host() 
             assert_eq!(request.host, host);
             assert_eq!(request.token, harness.token(1));
             let auth = &request.authorization;
-            assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=fixture-r2-key-1/"));
+            assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=fixture-r2-key/"));
             assert!(auth.contains("/auto/s3/aws4_request, SignedHeaders="));
             let signed = auth.split("SignedHeaders=").nth(1).unwrap();
             let signed = signed.split(',').next().unwrap();
@@ -355,6 +457,14 @@ async fn client_boundary_refuses_out_of_scope_requests_before_network_io() {
         transport.classify(&request(Method::GET, &list, &token)),
         Some(ReadKind::LogList)
     ));
+
+    // The transport would resolve this accepted URI to the sibling table.
+    let sibling = format!(r"{base}/tables/a/..\ab/part.parquet");
+    let uri = request(Method::GET, &sibling, &token).uri().to_string();
+    assert_eq!(
+        Url::parse(&uri).unwrap().path(),
+        "/fixture-bucket/tables/ab/part.parquet"
+    );
 
     for method in [Method::PUT, Method::POST, Method::DELETE, Method::PATCH] {
         assert!(
@@ -412,6 +522,13 @@ async fn client_boundary_refuses_out_of_scope_requests_before_network_io() {
         format!("{base}/tables/%61/part.parquet"),
         format!("{base}/tables/a%62/part.parquet"),
         format!("{base}/tables/a/bad%zz"),
+        // Literal backslashes, which URL parsing turns into separators.
+        sibling,
+        format!(r"{base}/tables/a\..\ab/part.parquet"),
+        format!(r"{base}/tables/a/\..\..\ab/part.parquet"),
+        format!(r"{base}/tables/a/x\part.parquet"),
+        format!(r"{base}/tables\a/part.parquet"),
+        format!(r"{base}\..\other-bucket/tables/a/part.parquet"),
     ] {
         assert!(
             transport
@@ -485,9 +602,15 @@ async fn renewal_uses_a_newly_issued_session() {
     for (index, request) in seen.iter().enumerate() {
         let number = if index < renewed_at { 1 } else { 2 };
         assert_eq!(request.token, harness.token(number));
-        let key = format!("Credential=fixture-r2-key-{number}/");
+        let key = format!("Credential={KEY_ID}/");
         assert!(request.authorization.contains(&key));
     }
+    let state = harness.sessions.state.lock().await;
+    let [old, new] = state.issued.as_slice() else {
+        panic!("expected two sessions");
+    };
+    assert_eq!(old.credential.key_id, new.credential.key_id);
+    assert!(old.credential.secret_key != new.credential.secret_key);
 }
 
 #[tokio::test]
@@ -604,7 +727,11 @@ fn ambient_provider_and_proxy_settings_are_ignored() {
 
 #[tokio::test]
 async fn aws_session_in_r2_mode_and_r2_session_in_aws_mode_fail_closed() {
-    let harness = Harness::new(target_json(&table_url()), &[Reply::AwsShaped]).await;
+    let harness = Harness::new(
+        target_json(&table_url()),
+        &[Reply::Token("fixture-aws-session-token".into())],
+    )
+    .await;
     assert_eq!(
         harness.read().await.err(),
         Some("session_provider_mismatch")
@@ -625,7 +752,14 @@ async fn aws_session_in_r2_mode_and_r2_session_in_aws_mode_fail_closed() {
         )
         .err()
     };
-    assert_eq!(aws_store("fixture-aws-session-token".into()), None);
+    for token in [
+        "fixture-aws-session-token".to_owned(),
+        // Opaque values that only resemble the R2 envelope stay usable.
+        STANDARD.encode("jwt/opaque"),
+        STANDARD.encode("jwt/not.a.token"),
+    ] {
+        assert_eq!(aws_store(token), None);
+    }
     assert_eq!(
         aws_store(harness.token(1)),
         Some("session_provider_mismatch")
@@ -728,8 +862,8 @@ async fn receipt_names_the_read_and_its_limits_without_secrets() {
     let text = receipt.to_string();
     let token = harness.token(1);
     for secret in [
-        "fixture-r2-key",
-        "fixture-r2-secret",
+        KEY_ID,
+        r2_secret(&token).as_str(),
         token.as_str(),
         BEARER,
         "https://",
@@ -739,4 +873,28 @@ async fn receipt_names_the_read_and_its_limits_without_secrets() {
         assert!(!text.contains(secret), "{secret}");
     }
     assert!(!format!("{:?}", harness.sessions).contains(BEARER));
+}
+
+#[tokio::test]
+async fn malformed_token_diagnostics_hold_only_the_static_reason() {
+    const SENTINEL: &str = "SENTINELtokenvalue";
+    const REASON: &str = "session_provider_mismatch";
+    for token in [
+        SENTINEL.to_owned(),
+        STANDARD.encode(SENTINEL),
+        STANDARD.encode(format!("jwt/{SENTINEL}")),
+        STANDARD.encode(format!("jwt/{SENTINEL}.{SENTINEL}.{SENTINEL}")),
+        r2_envelope(SENTINEL),
+        r2_envelope(&json!(SENTINEL).to_string()),
+    ] {
+        let harness = Harness::new(target_json(&table_url()), &[Reply::Token(token.clone())]).await;
+        assert_eq!(harness.read().await.err(), Some(REASON));
+        assert!(harness.seen().is_empty());
+        let error = harness.sessions.get_credential().await.unwrap_err();
+        assert!(error.to_string().contains(REASON));
+        let diagnostics = format!("{error} {error:?} {:?}", harness.sessions);
+        for secret in [SENTINEL, token.as_str(), &r2_secret(&token), KEY_ID, BEARER] {
+            assert!(!diagnostics.contains(secret));
+        }
+    }
 }

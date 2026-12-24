@@ -34,7 +34,9 @@ The `catalog-direct-s3` binary (feature `direct-s3`) reads an external Delta tab
 
 The fixture table needs a signed 64-bit integer `amount` column. `jurisdiction` is optional and accepts the [documented values](https://developers.cloudflare.com/r2/reference/data-location/#available-jurisdictions) `eu`, `fedramp` and `us`. The reader derives `https://<account>[.<jurisdiction>].r2.cloudflarestorage.com`, signs for region `auto`, and uses path-style requests. There is no endpoint option, and environment credentials, endpoints and proxies are ignored.
 
-The client allows only GET and HEAD under the table prefix and LIST of its `_delta_log/`. It refuses anything else before network I/O. It also refuses a session whose token is not in R2's [documented format](https://developers.cloudflare.com/r2/api/s3/temporary-credentials/) or names another host, bucket or prefix. The token's signature is left for R2 to verify. The AWS mode refuses R2 tokens.
+The client allows only GET and HEAD under the table prefix and LIST of its `_delta_log/`. It refuses anything else before network I/O. It also refuses a session token that is not in R2's [documented format](https://developers.cloudflare.com/r2/api/s3/temporary-credentials/), a base64 `jwt/` prefix and a three-part JWT.
+
+Three claims must match the target exactly: `aud` (the R2 host), `bucket` and `paths.prefixPaths` (the table prefix alone). The reader does not verify the token's signature, and it does not check `actions`, `paths.objectPaths` or any other claim, including `exp`. Session expiry comes from `expiration_time` in the authenticated UC response. The AWS mode refuses R2 tokens.
 
 The reader requests a new session 60 seconds before expiry. The first failed renewal ends the read. Revoking a grant in Arco stops renewal, but a session already issued stays valid at R2 until it expires.
 

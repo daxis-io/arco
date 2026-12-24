@@ -142,33 +142,37 @@ pub(super) fn admit(args: &[OsString]) -> ProofResult<Target> {
     parse_target(&bytes)
 }
 
-// R2 session tokens are base64("jwt/" + JWT):
-// https://developers.cloudflare.com/r2/api/s3/temporary-credentials/
-fn r2_jwt(token: &str) -> Option<String> {
+/// Reads the unverified claims of an R2 session token, `base64("jwt/" + JWT)`:
+/// <https://developers.cloudflare.com/r2/api/s3/temporary-credentials/>.
+fn r2_claims(token: &str) -> Option<Value> {
     let decoded = String::from_utf8(STANDARD.decode(token).ok()?).ok()?;
-    decoded.strip_prefix("jwt/").map(str::to_owned)
-}
-
-pub(super) fn is_r2_token(token: &str) -> bool {
-    r2_jwt(token).is_some()
-}
-
-fn claims(jwt: &str) -> Option<Value> {
-    let mut parts = jwt.split('.');
-    let (Some(_), Some(payload), Some(_), None) =
+    let mut parts = decoded.strip_prefix("jwt/")?.split('.');
+    let (Some(header), Some(payload), Some(signature), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return None;
     };
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
+    let object = |part: &str| {
+        serde_json::from_slice::<Value>(&URL_SAFE_NO_PAD.decode(part).ok()?)
+            .ok()
+            .filter(Value::is_object)
+    };
+    object(header)?;
+    if URL_SAFE_NO_PAD.decode(signature).ok()?.is_empty() {
+        return None;
+    }
+    object(payload)
 }
 
-/// Refuses a session for another provider or target. The signature is R2's to
-/// verify, so this is a consistency check on the unverified claims.
+pub(super) fn is_r2_token(token: &str) -> bool {
+    r2_claims(token).is_some()
+}
+
+/// Refuses a session for another provider or target. Only `aud`, `bucket` and
+/// `paths.prefixPaths` are compared. The signature is R2's to verify.
 fn check_session(scope: &Scope, session: &Session) -> ProofResult<()> {
-    let jwt =
-        r2_jwt(&session.aws_temp_credentials.session_token).ok_or("session_provider_mismatch")?;
-    let claims = claims(&jwt).ok_or("session_scope_mismatch")?;
+    let claims = r2_claims(&session.aws_temp_credentials.session_token)
+        .ok_or("session_provider_mismatch")?;
     if claims["aud"] != scope.host
         || claims["bucket"] != scope.bucket
         || claims["paths"]["prefixPaths"] != json!([scope.prefix])
@@ -298,7 +302,7 @@ impl CredentialProvider for Sessions {
 
 /// Decodes one object key and refuses any spelling the S3 client never emits.
 fn decode_key(raw: &str) -> Option<String> {
-    if raw.starts_with('/') || raw.ends_with('/') {
+    if raw.starts_with('/') || raw.ends_with('/') || raw.contains('\\') {
         return None;
     }
     for (index, _) in raw.match_indices('%') {
@@ -344,6 +348,11 @@ impl R2Transport {
                 .is_some_and(|host| host.as_bytes() != scope.host.as_bytes())
             || !matches!(*request.method(), Method::GET | Method::HEAD)
         {
+            return None;
+        }
+        // The transport parses this URI again. `http` accepts literal backslashes,
+        // which `url` treats as separators, so refuse any path it would rewrite.
+        if Url::parse(&uri.to_string()).ok()?.path() != uri.path() {
             return None;
         }
         let log_prefix = format!("{}_delta_log/", scope.prefix);

@@ -9,7 +9,7 @@ const HOST: &str = "arco-test-fixtures.s3.us-east-2.amazonaws.com";
 pub(super) const PREFIX: &str =
     "arco-qualification/catalog-sts/019b2345-789a-7000-8000-0123456789ab/table/";
 pub(super) const LOG: &str = "_delta_log/00000000000000000000.json";
-const LATER_LOG: &str = "_delta_log/00000000000000000001.json";
+pub(super) const LATER_LOG: &str = "_delta_log/00000000000000000001.json";
 const REMOVE: &[u8] =
     br#"{"remove":{"path":"part.parquet","deletionTimestamp":0,"dataChange":true}}"#;
 
@@ -126,6 +126,25 @@ impl FixtureS3 {
         Self { log, parquet }
     }
 
+    pub(super) fn list_page(&self, logs: std::ops::Range<usize>, next: Option<&str>) -> Vec<u8> {
+        let mut result = format!(
+            "<ListBucketResult><IsTruncated>{}</IsTruncated>",
+            next.is_some()
+        );
+        for (log, size) in &[(LOG, self.log.len()), (LATER_LOG, REMOVE.len())][logs] {
+            result.push_str(&format!(
+                "<Contents><Key>{PREFIX}{log}</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>fixture</ETag><Size>{size}</Size></Contents>"
+            ));
+        }
+        if let Some(token) = next {
+            result.push_str(&format!(
+                "<NextContinuationToken>{token}</NextContinuationToken>"
+            ));
+        }
+        result.push_str("</ListBucketResult>");
+        result.into_bytes()
+    }
+
     pub(super) fn serve(
         &self,
         request: &HttpRequest,
@@ -134,19 +153,12 @@ impl FixtureS3 {
         let mut response = http::Response::builder();
         let body = if key.is_empty() {
             let url = Url::parse(&request.uri().to_string()).unwrap();
+            let log_prefix = format!("{PREFIX}_delta_log/");
             assert!(
-                url.query_pairs().any(
-                    |(name, value)| name == "prefix" && value == format!("{PREFIX}_delta_log/")
-                )
+                url.query_pairs()
+                    .any(|(name, value)| name == "prefix" && value == log_prefix)
             );
-            let mut result = "<ListBucketResult><IsTruncated>false</IsTruncated>".to_owned();
-            for (log, size) in [(LOG, self.log.len()), (LATER_LOG, REMOVE.len())] {
-                result.push_str(&format!(
-                    "<Contents><Key>{PREFIX}{log}</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>fixture</ETag><Size>{size}</Size></Contents>"
-                ));
-            }
-            result.push_str("</ListBucketResult>");
-            result.into_bytes()
+            self.list_page(0..2, None)
         } else {
             let data: &[u8] = match key.strip_prefix(PREFIX) {
                 Some(LOG) => &self.log,

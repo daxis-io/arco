@@ -144,6 +144,8 @@ holds one entry: the temporary object of the managed storage probe.
 - An audit event for a refused catalog create or drop. The routes return 403
   and emit no deny event for it. The deny evidence here comes from a refused
   table read and a rejected token.
+- The principal in the durable drop event. The route records only the tenant
+  there. The request's allow event holds a digest of the principal.
 
 To reproduce, build `build.jsonl` as in the previous section, then:
 

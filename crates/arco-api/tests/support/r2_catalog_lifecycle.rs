@@ -179,9 +179,9 @@ impl R2 {
     ) -> (T, U) {
         self.arm("park", key);
         let release = self.hold.join("release");
-        let result = tokio::join!(work, async {
+        let result = tokio::join!(Box::pin(work), async {
             self.appears("fault-taken").await;
-            let result = other.await;
+            let result = Box::pin(other).await;
             std::fs::write(&release, "").unwrap();
             result
         });
@@ -550,14 +550,14 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
     assert_ne!(new, old);
     let head = ledger_head(&storage).await;
     let expect = || TableExpectation::Existing(old.clone());
-    let patch = TablePatch {
+    let stale_patch = TablePatch {
         description: Some(Some("stale".into())),
         ..TablePatch::default()
     };
     let opts = WriteOptions::default;
     let refusals = [
         authority
-            .update_native_table_expecting("analytics", "orders", patch, expect(), opts())
+            .update_native_table_expecting("analytics", "orders", stale_patch, expect(), opts())
             .await
             .map(|_| ()),
         authority
@@ -591,7 +591,7 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
         "a refused grant writes nothing"
     );
     let mut refused = vec![status.as_u16()];
-    assert_eq!(table_ids(&storage, "orders").await, [new.clone()]);
+    assert_eq!(table_ids(&storage, "orders").await, [new.as_str()]);
     let (status, hidden) = read().await;
     assert_eq!(
         status,
@@ -627,7 +627,7 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
         assert_ne!(replacement, current, "{what}");
         assert_eq!(
             table_ids(&storage, "orders").await,
-            [replacement.clone()],
+            [replacement.as_str()],
             "{what}"
         );
         let table = authority
@@ -921,11 +921,11 @@ async fn managed_commits_are_fenced_by_etag_and_lost_responses_are_recovered() {
     // Both writers read version 0. The slower one sends its reservation after the other committed.
     let (_, stale) = table.stage(0, 1).await;
     let (winning_log, winner) = table.stage(0, 2).await;
-    let state = key_in(&table.catalog, &table.paths.coordinator_state());
+    let coordinator = key_in(&table.catalog, &table.paths.coordinator_state());
     let (router, stale_key, winner_key) = (r2.router(), new_key(), new_key());
     let (lost, won) = r2
         .overtake(
-            &state,
+            &coordinator,
             table.commit(&router, &stale_key, &stale),
             table.commit(&router, &winner_key, &winner),
         )
@@ -936,7 +936,7 @@ async fn managed_commits_are_fenced_by_etag_and_lost_responses_are_recovered() {
     let fenced: Vec<_> = requests
         .iter()
         .filter(|request| {
-            request.operation == "PUT" && request.key == state && request.status == Some(412)
+            request.operation == "PUT" && request.key == coordinator && request.status == Some(412)
         })
         .collect();
     assert_eq!(fenced.len(), 1, "{fenced:?}");
@@ -956,7 +956,7 @@ async fn managed_commits_are_fenced_by_etag_and_lost_responses_are_recovered() {
         let receipt = key_in(&table.catalog, &table.paths.idempotency_marker(&key));
         let commit = table.commit(&router, &key, &body);
         match step {
-            "reservation" => r2.crash("cut-after", &state, commit).await,
+            "reservation" => r2.crash("cut-after", &coordinator, commit).await,
             "log" => r2.crash("cut-after", &table.log_key(version), commit).await,
             "receipt" => r2.crash("cut-after", &receipt, commit).await,
             _ => drop(commit.await),
@@ -1275,13 +1275,19 @@ async fn audit_evidence_covers_allow_deny_create_and_drop_without_secrets() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     let dropped = table.drop_table().await;
 
+    // Every authenticated request leaves an allow with its path below the mount, and half the
+    // actor digest. A table read decision has the whole digest.
     let actor = |principal: &str| format!("user:{}", hex::encode(Sha256::digest(principal)));
+    let route_actor = actor(READER)[.."user:".len() + 32].to_owned();
+    let below = |path: &str, mount: &str| path.strip_prefix(mount).unwrap().to_owned();
+    let ensure = below(managed::ENSURE, "/api/v1");
+    let table_path = below(&path, "/api/2.1/unity-catalog");
     let allowed = r2.sink.find_by_action(AuditAction::AuthAllow);
-    for resource in [managed::ENSURE, path.as_str()] {
+    for resource in [&ensure, &table_path] {
         assert!(
             allowed
                 .iter()
-                .any(|event| event.resource == resource && event.actor == actor(READER)),
+                .any(|event| event.resource == *resource && event.actor == route_actor),
             "no allow event for {resource}"
         );
     }
@@ -1301,9 +1307,10 @@ async fn audit_evidence_covers_allow_deny_create_and_drop_without_secrets() {
     assert_eq!(deny[0].actor, actor(INTRUDER));
     let unauthenticated = r2.sink.find_by_action(AuditAction::AuthDeny);
     assert_eq!(unauthenticated.len(), 1, "{unauthenticated:?}");
-    assert_eq!(unauthenticated[0].resource, path);
+    assert_eq!(unauthenticated[0].resource, table_path);
 
-    // Create and drop are durable: one catalog event each, with its actor.
+    // Create and drop are durable: one catalog event each. The create names its owner. The drop
+    // route records only the tenant, so the principal is in the allow event checked above.
     let creates = catalog_events(&table.catalog, "table_registered").await;
     let drops = catalog_events(&table.catalog, "table_dropped").await;
     assert_eq!((creates.len(), drops.len()), (1, 1));
@@ -1312,8 +1319,7 @@ async fn audit_evidence_covers_allow_deny_create_and_drop_without_secrets() {
     assert_eq!(create.1["source"], READER);
     assert_eq!(removal.1["payload"]["table_id"], table.id);
     assert_eq!(removal.0, dropped.to_string());
-    let source = removal.1["source"].as_str().unwrap();
-    assert!(!source.is_empty());
+    assert_eq!(removal.1["source"], format!("uc:{TENANT}"));
 
     let tokens = [table.token.as_str(), &intruder];
     let events = serde_json::to_string(&r2.sink.events()).unwrap();

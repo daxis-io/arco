@@ -40,13 +40,13 @@ const DENIED: &str = "user_unrelated";
 const NO_GRANT: &str = "authz_absence_of_allow";
 const MISMATCH: &str = "delta_read_object_identity_mismatch";
 
-pub(super) fn variable(name: &str) -> String {
+pub fn variable(name: &str) -> String {
     std::env::var(name).expect(name)
 }
 
 /// One storage request as the emulated R2 origin saw it.
 #[derive(Debug, serde::Deserialize)]
-pub(super) struct StorageRequest {
+pub struct StorageRequest {
     id: usize,
     pub(super) operation: String,
     pub(super) bucket: String,
@@ -61,7 +61,7 @@ pub(super) struct StorageRequest {
 }
 
 /// Opens the real adapter on the synthetic R2 hostname.
-pub(super) fn open_r2(root: &str) -> Arc<dyn StorageBackend> {
+pub fn open_r2(root: &str) -> Arc<dyn StorageBackend> {
     let endpoint = format!("https://{SYNTHETIC_R2_ACCOUNT}.r2.cloudflarestorage.com");
     let proxy: axum::http::Uri = variable("AWS_PROXY_URL").parse().unwrap();
     assert_eq!(variable("AWS_ENDPOINT"), endpoint);
@@ -81,7 +81,7 @@ pub(super) fn open_r2(root: &str) -> Arc<dyn StorageBackend> {
 
 /// Requests logged after the first `seen` lines, in completion order, and the new line count.
 /// The origin logs each one on arrival and again with its response.
-pub(super) fn storage_requests(log: &Path, seen: usize) -> (Vec<StorageRequest>, usize) {
+pub fn storage_requests(log: &Path, seen: usize) -> (Vec<StorageRequest>, usize) {
     let log = std::fs::read_to_string(log).unwrap();
     let mut requests: Vec<StorageRequest> = Vec::new();
     for line in log.lines().skip(seen) {
@@ -95,7 +95,7 @@ pub(super) fn storage_requests(log: &Path, seen: usize) -> (Vec<StorageRequest>,
 }
 
 /// Fails on a credential, token or URL in audit evidence, without printing it.
-pub(super) fn assert_has_no_secret(evidence: &str, tokens: &[&str]) {
+pub fn assert_has_no_secret(evidence: &str, tokens: &[&str]) {
     let secret_key = variable("AWS_SECRET_ACCESS_KEY");
     let key_id = variable("AWS_ACCESS_KEY_ID");
     let markers = ["Bearer", "X-Amz-", "http://", "https://", "PRIVATE KEY"];
@@ -109,7 +109,7 @@ pub(super) fn assert_has_no_secret(evidence: &str, tokens: &[&str]) {
     }
 }
 
-pub(super) fn write_case_evidence(profile: &str, name: &str, content: &Value) {
+pub fn write_case_evidence(profile: &str, name: &str, content: &Value) {
     let directory = variable("ARCO_R2_RANGE_EVIDENCE");
     let content = json!({
         "storage": "emulated R2 on loopback MinIO, not R2",

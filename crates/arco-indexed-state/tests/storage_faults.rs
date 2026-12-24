@@ -61,7 +61,10 @@ async fn held(faults: &Faults, pause: &mut Pause) {
 async fn land(faults: &Faults, late: &mut LateWrite) -> Result<WriteResult> {
     match timeout(ms(60_000), late.land()).await {
         Ok(landing) => landing,
-        Err(_) => panic!("no write landed, unmatched: {:?}", faults.unfired()),
+        Err(_) => panic!(
+            "timed out waiting for the late write, unmatched: {:?}",
+            faults.unfired()
+        ),
     }
 }
 

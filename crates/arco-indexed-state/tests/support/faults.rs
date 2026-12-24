@@ -96,7 +96,7 @@ pub struct Request {
 pub struct Pause {
     rule: String,
     held: watch::Receiver<bool>,
-    release: oneshot::Sender<()>,
+    release: Option<oneshot::Sender<()>>,
 }
 
 impl Pause {
@@ -108,8 +108,14 @@ impl Pause {
             .map_err(|_| Error::storage(format!("{} held no write", self.rule)))
     }
 
-    pub fn release(self) {
-        let _ = self.release.send(());
+    pub fn release(self) {}
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        // This lock puts the release before or after the decision in `Gate::hold`.
+        let _decided = self.held.borrow();
+        self.release = None;
     }
 }
 
@@ -151,14 +157,19 @@ struct Gate {
 }
 
 impl Gate {
-    /// Whether the test still wants to hold the write.
-    fn is_wanted(&mut self) -> bool {
-        matches!(self.release.try_recv(), Err(TryRecvError::Empty))
-    }
-
-    async fn hold(self) {
-        self.held.send_replace(true);
-        let _ = self.release.await;
+    /// Holds the write and calls `fired`, unless the pause was released before. That
+    /// is one decision under the lock of `held`, which a release takes too.
+    async fn hold(mut self, fired: impl FnOnce()) {
+        let is_held = self.held.send_if_modified(|held| {
+            *held = matches!(self.release.try_recv(), Err(TryRecvError::Empty));
+            if *held {
+                fired();
+            }
+            *held
+        });
+        if is_held {
+            let _ = self.release.await;
+        }
     }
 }
 
@@ -424,7 +435,7 @@ impl Faults {
         Pause {
             rule: self.add(name, path, nth, fault(gate)),
             held,
-            release,
+            release: Some(release),
         }
     }
 
@@ -623,11 +634,8 @@ impl StorageBackend for Faults {
                 }
                 Err(Error::storage("the request failed"))
             }
-            Some((rule, Fault::PauseBefore(mut gate))) => {
-                if gate.is_wanted() {
-                    self.fired(rule);
-                    gate.hold().await;
-                }
+            Some((rule, Fault::PauseBefore(gate))) => {
+                gate.hold(|| self.fired(rule)).await;
                 write.deliver().await
             }
             Some((rule, Fault::DeliverTwice)) => {
@@ -635,11 +643,10 @@ impl StorageBackend for Faults {
                 self.fired(rule);
                 write.deliver().await
             }
-            Some((rule, Fault::PauseAfter(mut gate))) => {
+            Some((rule, Fault::PauseAfter(gate))) => {
                 let reply = write.deliver().await;
-                if write_outcome(&reply) == Outcome::Ok && gate.is_wanted() {
-                    self.fired(rule);
-                    gate.hold().await;
+                if write_outcome(&reply) == Outcome::Ok {
+                    gate.hold(|| self.fired(rule)).await;
                 }
                 reply
             }

@@ -5,7 +5,7 @@ use std::time::Duration;
 use arco_core::Error;
 use arco_core::storage::StorageBackend;
 use object_store::ClientOptions;
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use reqwest::Url;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -15,7 +15,7 @@ use tokio::time::timeout;
 
 use crate::{
     ExactDeleteOutcome, S3ObjectIncarnation, S3StorageBackend, build_s3_clients,
-    supports_exact_delete,
+    reaches_regional_s3,
 };
 
 use super::read_request;
@@ -183,7 +183,7 @@ fn exact_delete_version(endpoint: &str, target: &str, request: &str) -> String {
 fn loopback_backend(builder: &AmazonS3Builder) -> S3StorageBackend {
     // Loopback supplies the endpoint exception only. The production bounded read,
     // target validation, configured signing, transport, and outcome mapping run below.
-    assert!(!supports_exact_delete(BUCKET, builder));
+    assert!(!reaches_regional_s3(BUCKET, builder));
     let (s3, conditional) = build_s3_clients(builder.clone(), builder.clone(), BUCKET).unwrap();
     let mut backend = S3StorageBackend::from_clients(BUCKET, s3, conditional.clone(), false);
     backend.exact_delete_client = Some(conditional);
@@ -300,8 +300,20 @@ async fn foreign_authority_and_unsupported_profiles_send_no_delete() {
             .await,
         Err(Error::InvalidInput(_))
     ));
+    let endpoint = builder
+        .get_config_value(&AmazonS3ConfigKey::Endpoint)
+        .unwrap();
+    let only_s3_specific = AmazonS3Builder::new()
+        .with_bucket_name(BUCKET)
+        .with_region(REGION)
+        .with_access_key_id("test-access-key")
+        .with_secret_access_key("test-secret-key")
+        .with_allow_http(true)
+        .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint);
     for profile in [
         builder.clone(),
+        only_s3_specific.clone(),
+        only_s3_specific.with_config(AmazonS3ConfigKey::S3Endpoint, ""),
         builder
             .clone()
             .with_endpoint("https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com")
@@ -333,27 +345,28 @@ fn exact_delete_requires_the_standard_signed_general_purpose_profile() {
     let aws = AmazonS3Builder::new()
         .with_region(REGION)
         .with_bucket_name(BUCKET);
-    assert!(supports_exact_delete(BUCKET, &aws));
-    assert!(!supports_exact_delete(
+    assert!(reaches_regional_s3(BUCKET, &aws));
+    assert!(!reaches_regional_s3(
         BUCKET,
         &aws.clone().with_skip_signature(true)
     ));
-    assert!(!supports_exact_delete(
+    assert!(!reaches_regional_s3(
         BUCKET,
         &aws.clone().with_s3_express(true)
     ));
-    assert!(!supports_exact_delete(
+    assert!(!reaches_regional_s3(
         BUCKET,
         &aws.clone().with_region("auto")
     ));
     for bucket in [
         "proof--usw2-az1--x-s3",
+        "proof--usw2-az1--xa-s3",
         "proof-s3alias",
         "proof.mrap",
         "proof--table-s3",
         "proof--ol-s3",
     ] {
-        assert!(!supports_exact_delete(bucket, &aws));
+        assert!(!reaches_regional_s3(bucket, &aws));
     }
 }
 

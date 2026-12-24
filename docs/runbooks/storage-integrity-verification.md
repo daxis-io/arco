@@ -151,8 +151,12 @@ Errors:
 1. Inspect the missing or mismatched immutable manifest
    (`.../manifests/catalog/00000000000000000041.json` under the workspace root)
 2. Verify the current pointer target (`.../manifests/catalog.pointer.json`)
-3. If an intermediate immutable manifest is missing, check object-store versioning and repair
-   from a known-good predecessor or rebuild path before resuming writes
+3. If an intermediate immutable manifest is missing, check object-store versioning
+   where supported and repair from a known-good predecessor or rebuild path before
+   resuming writes. R2 has no object versioning and deletes are irreversible.
+   Restore the missing object from a tested backup on R2. See
+   [R2 S3 API compatibility](https://developers.cloudflare.com/r2/api/s3/api/#bucket-level-operations)
+   and [Delete objects](https://developers.cloudflare.com/r2/objects/delete-objects/).
 
 #### 3. Snapshot Checksum Mismatch
 

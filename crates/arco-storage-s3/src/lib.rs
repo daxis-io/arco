@@ -16,8 +16,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::path::Path;
-use object_store::signer::Signer as ObjectStoreSigner;
+use object_store::signer::{Signer as ObjectStoreSigner, Url};
 use object_store::{ClientConfigKey, DynObjectStore};
+
+/// Name suffixes of S3 directory buckets and their access points. These list
+/// objects in no fixed order.
+const DIRECTORY_BUCKET_SUFFIXES: [&str; 2] = ["--x-s3", "--xa-s3"];
 
 /// Exact data version observed by a bounded read of one key on one S3 adapter.
 #[derive(Debug)]
@@ -67,10 +71,13 @@ impl S3StorageBackend {
     }
 
     fn from_builder(bucket: &str, builder: AmazonS3Builder) -> Result<Self> {
-        let etag_version_tokens = uses_r2_version_tokens(&builder);
-        let r2_authority = r2_account_endpoint(&builder).map(|endpoint| (endpoint, bucket.into()));
-        let supports_exact_delete = supports_exact_delete(bucket, &builder);
-        let verifies_put_body = signs_put_body(&builder);
+        let origin = r2_origin(&builder)?;
+        let etag_version_tokens = origin.is_some();
+        let r2_authority = origin
+            .filter(|_| supports_r2_reader(&builder))
+            .map(|endpoint| (endpoint, bucket.into()));
+        let supports_exact_delete = reaches_regional_s3(bucket, &builder);
+        let verifies_put_body = signs_put_body(bucket, &builder);
         let (s3, conditional_s3) = build_s3_clients(builder.clone(), builder, bucket)?;
         let mut backend =
             Self::from_clients(bucket, s3, conditional_s3.clone(), etag_version_tokens);
@@ -180,7 +187,7 @@ impl S3StorageBackend {
                     ..Default::default()
                 })
         };
-        let etag_version_tokens = uses_r2_version_tokens(&builder());
+        let etag_version_tokens = r2_origin(&builder())?.is_some();
         let (s3, conditional_s3) = build_s3_clients(builder(), builder(), &bucket)?;
         let mut headers = http::HeaderMap::new();
         headers.insert(
@@ -263,11 +270,30 @@ impl S3StorageBackend {
     }
 }
 
-fn supports_exact_delete(bucket: &str, builder: &AmazonS3Builder) -> bool {
-    // Only the standard regional AWS endpoint derived by the signed S3 builder qualifies.
+/// Returns the configured endpoint override that the S3 client will use. `None`
+/// means that the client generates an AWS endpoint: the regional one, or the
+/// zonal one for S3 Express.
+///
+/// This is the client's own rule: the S3-specific setting wins over the general
+/// one, and a blank value counts as set. The client reads no endpoint from a
+/// profile file and does not know `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`.
+fn effective_endpoint(builder: &AmazonS3Builder) -> Option<String> {
     builder
-        .get_config_value(&AmazonS3ConfigKey::Endpoint)
-        .is_none()
+        .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+        .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint))
+}
+
+/// Whether signed requests go to, and are answered by, the standard regional AWS
+/// endpoint. The client puts the region and bucket into the URL unescaped, so
+/// other characters there could change the host. A proxy with its own trusted CA
+/// can end TLS and answer for S3.
+fn reaches_regional_s3(bucket: &str, builder: &AmazonS3Builder) -> bool {
+    effective_endpoint(builder).is_none()
+        && builder
+            .get_config_value(&AmazonS3ConfigKey::Client(
+                ClientConfigKey::ProxyCaCertificate,
+            ))
+            .is_none()
         && [
             AmazonS3ConfigKey::SkipSignature,
             AmazonS3ConfigKey::S3Express,
@@ -289,61 +315,103 @@ fn supports_exact_delete(bucket: &str, builder: &AmazonS3Builder) -> bool {
                     .bytes()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
         })
-        && !["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"]
+        && !["-s3alias", "--ol-s3", ".mrap", "--table-s3"]
             .iter()
+            .chain(&DIRECTORY_BUCKET_SUFFIXES)
             .any(|suffix| bucket.ends_with(suffix))
 }
 
-/// S3 rejects a body that differs from its signed hash. Other providers behind a
-/// configured endpoint may not check it, so they are not trusted here. The client
-/// takes an endpoint from two settings, and the S3-specific one wins.
-fn signs_put_body(builder: &AmazonS3Builder) -> bool {
-    [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint]
-        .into_iter()
-        .all(|key| builder.get_config_value(&key).is_none())
-        && [
-            AmazonS3ConfigKey::UnsignedPayload,
-            AmazonS3ConfigKey::SkipSignature,
-            AmazonS3ConfigKey::S3Express,
-            AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
-        ]
-        .into_iter()
-        .all(|key| builder.get_config_value(&key).as_deref() == Some("false"))
+/// S3 rejects a body that differs from its signed hash. Other responders may not
+/// check it, so they are not trusted here.
+fn signs_put_body(bucket: &str, builder: &AmazonS3Builder) -> bool {
+    reaches_regional_s3(bucket, builder)
+        && builder
+            .get_config_value(&AmazonS3ConfigKey::UnsignedPayload)
+            .as_deref()
+            == Some("false")
 }
 
-fn uses_r2_version_tokens(builder: &AmazonS3Builder) -> bool {
-    builder
-        .get_config_value(&AmazonS3ConfigKey::Endpoint)
-        .is_some_and(|endpoint| {
-            endpoint
-                .trim_end_matches('/')
-                .strip_prefix("https://")
-                .and_then(|host| host.strip_suffix(".r2.cloudflarestorage.com"))
-                .is_some_and(|account| {
-                    account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-        })
+const R2_SUFFIX: &str = ".r2.cloudflarestorage.com";
+const INVALID_R2_ENDPOINT: &str = "invalid R2 endpoint: use the bare account origin \
+    https://<32-hex-account>[.<eu|us|fedramp>].r2.cloudflarestorage.com with path-style addressing, \
+    without a bucket prefix, path, userinfo, query, fragment, trailing dot or non-default port";
+
+fn is_r2_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host == "r2.cloudflarestorage.com" || host.ends_with(R2_SUFFIX)
 }
 
-fn r2_account_endpoint(builder: &AmazonS3Builder) -> Option<String> {
+/// Returns the R2 account origin in the form that the client sends to: lowercase,
+/// without trailing slashes or the default port.
+///
+/// This only classifies the builder's effective endpoint. It builds no client,
+/// reads no credentials, and performs no I/O. Other builder settings are caller
+/// concerns.
+///
+/// # Errors
+///
+/// Returns an error for an R2 host that is not a supported account origin.
+pub fn r2_origin(builder: &AmazonS3Builder) -> Result<Option<String>> {
+    let Some(endpoint) = effective_endpoint(builder) else {
+        return Ok(None);
+    };
+    let endpoint = endpoint.to_ascii_lowercase();
+    let origin = endpoint.trim_end_matches('/');
+    let origin = origin.strip_suffix(":443").unwrap_or(origin);
+    if let Some(prefix) = origin
+        .strip_prefix("https://")
+        .and_then(|host| host.strip_suffix(R2_SUFFIX))
+    {
+        let account = match prefix.split_once('.') {
+            Some((account, "eu" | "us" | "fedramp")) => account,
+            _ => prefix,
+        };
+        if account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(Some(origin.to_owned()));
+        }
+    }
+
+    // Check the actual host even with userinfo, a path or a trailing DNS dot.
+    let url = Url::parse(&endpoint).ok();
+    let host = url.as_ref().and_then(Url::host_str).unwrap_or_else(|| {
+        // A missing scheme or invalid port prevents URL parsing.
+        let authority = endpoint
+            .split_once("://")
+            .map_or(endpoint.as_str(), |(_, rest)| rest)
+            .trim_start_matches('/')
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        let host_port = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        host_port
+            .split_once(':')
+            .map_or(host_port, |(host, _)| host)
+    });
+    if is_r2_host(host) {
+        return Err(Error::InvalidInput(INVALID_R2_ENDPOINT.into()));
+    }
+    Ok(None)
+}
+
+fn supports_r2_reader(builder: &AmazonS3Builder) -> bool {
     // In virtual-host mode the configured endpoint is the entire bucket URL,
     // so matching the account host would not identify the requested bucket.
     for key in [
         AmazonS3ConfigKey::VirtualHostedStyleRequest,
         AmazonS3ConfigKey::S3Express,
         AmazonS3ConfigKey::SkipSignature,
+        AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
     ] {
         if builder.get_config_value(&key).as_deref() != Some("false") {
-            return None;
+            return false;
         }
     }
-    let endpoint = builder.get_config_value(&AmazonS3ConfigKey::Endpoint)?;
-    (builder
+    builder
         .get_config_value(&AmazonS3ConfigKey::Region)
         .as_deref()
         == Some("auto")
-        && uses_r2_version_tokens(builder))
-    .then_some(endpoint)
 }
 
 fn configured_s3_builder(bucket: &str) -> AmazonS3Builder {
@@ -393,7 +461,9 @@ fn normalize_bucket(raw: &str) -> Result<String> {
 }
 
 fn supports_ordered_listing(bucket: &str) -> bool {
-    !bucket.ends_with("--x-s3")
+    !DIRECTORY_BUCKET_SUFFIXES
+        .iter()
+        .any(|suffix| bucket.ends_with(suffix))
 }
 
 #[async_trait]
@@ -492,6 +562,7 @@ impl StorageBackend for S3StorageBackend {
 
 #[cfg(test)]
 mod tests {
+    mod effective_endpoint;
     mod exact_version_delete;
 
     use std::fmt::Write as _;
@@ -510,26 +581,36 @@ mod tests {
 
     use super::{
         AmazonS3Builder, AmazonS3ConfigKey, S3StorageBackend, build_s3_clients,
-        configured_s3_builder, normalize_bucket, r2_account_endpoint, signs_put_body,
-        supports_ordered_listing, uses_r2_version_tokens,
+        configured_s3_builder, normalize_bucket, r2_origin, signs_put_body,
+        supports_ordered_listing, supports_r2_reader,
     };
 
     #[test]
     fn only_a_signed_body_sent_to_s3_itself_counts_as_verified() {
         let base = || AmazonS3Builder::new().with_bucket_name("body-probe");
-        assert!(signs_put_body(&base()));
-        assert!(!signs_put_body(&base().with_unsigned_payload(true)));
-        assert!(!signs_put_body(&base().with_skip_signature(true)));
+        assert!(signs_put_body("body-probe", &base()));
         assert!(!signs_put_body(
+            "body-probe",
+            &base().with_unsigned_payload(true)
+        ));
+        assert!(!signs_put_body(
+            "body-probe",
+            &base().with_skip_signature(true)
+        ));
+        assert!(!signs_put_body(
+            "body-probe",
             &base().with_endpoint("https://storage.example")
         ));
         // The setting that `AWS_ENDPOINT_URL_S3` fills.
         let key: AmazonS3ConfigKey = "aws_endpoint_url_s3".parse().unwrap();
         let elsewhere = base().with_config(key, "https://storage.example");
-        assert!(!signs_put_body(&elsewhere));
-        assert!(!signs_put_body(&base().with_client_options(
-            object_store::ClientOptions::new().with_allow_invalid_certificates(true)
-        )));
+        assert!(!signs_put_body("body-probe", &elsewhere));
+        assert!(!signs_put_body(
+            "body-probe",
+            &base().with_client_options(
+                object_store::ClientOptions::new().with_allow_invalid_certificates(true)
+            )
+        ));
     }
 
     #[derive(Debug, Default)]
@@ -769,6 +850,7 @@ mod tests {
     fn directory_buckets_disable_ordered_listing() {
         assert!(supports_ordered_listing("ordinary-bucket"));
         assert!(!supports_ordered_listing("events--usw2-az1--x-s3"));
+        assert!(!supports_ordered_listing("events--usw2-az1--xa-s3"));
     }
 
     #[test]
@@ -778,40 +860,38 @@ mod tests {
             format!("https://{account}.r2.cloudflarestorage.com"),
             format!("https://{account}.r2.cloudflarestorage.com/"),
         ] {
-            assert!(uses_r2_version_tokens(
-                &configured_s3_builder("probe").with_endpoint(endpoint)
-            ));
+            assert!(
+                r2_origin(&AmazonS3Builder::new().with_endpoint(endpoint))
+                    .unwrap()
+                    .is_some()
+            );
         }
         for endpoint in [
             "https://s3.us-east-1.amazonaws.com",
             "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com.example.com",
-            "https://example.r2.cloudflarestorage.com",
             "http://127.0.0.1:9000",
         ] {
-            assert!(!uses_r2_version_tokens(
-                &configured_s3_builder("probe").with_endpoint(endpoint)
-            ));
+            assert!(
+                r2_origin(&AmazonS3Builder::new().with_endpoint(endpoint))
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
     #[test]
     fn r2_reader_profile_requires_signed_path_style_and_auto_region() {
-        let endpoint = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
-        let builder = AmazonS3Builder::new()
-            .with_endpoint(endpoint)
-            .with_region("auto");
-        assert_eq!(r2_account_endpoint(&builder).as_deref(), Some(endpoint));
+        let builder = AmazonS3Builder::new().with_region("auto");
+        assert!(supports_r2_reader(&builder));
         for (key, value) in [
             (AmazonS3ConfigKey::VirtualHostedStyleRequest, "true"),
             (AmazonS3ConfigKey::S3Express, "true"),
             (AmazonS3ConfigKey::SkipSignature, "true"),
             (AmazonS3ConfigKey::Region, "us-east-1"),
-            (
-                AmazonS3ConfigKey::Endpoint,
-                "https://s3.us-east-1.amazonaws.com",
-            ),
         ] {
-            assert!(r2_account_endpoint(&builder.clone().with_config(key, value)).is_none());
+            assert!(!supports_r2_reader(
+                &builder.clone().with_config(key, value)
+            ));
         }
     }
 

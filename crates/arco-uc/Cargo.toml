@@ -75,3 +75,4 @@ aws-sdk-sts = { version = "1.134.0", default-features = false, features = ["defa
 [dev-dependencies]
 tokio-test = { workspace = true }
 serde_yaml = { workspace = true }
+url = { workspace = true }

@@ -58,7 +58,7 @@ fn before(
         .lock()
         .unwrap_or_else(|_| std::process::exit(2))
         .clone();
-    if method == "PUT" && path.ends_with("/head.json") && phase != "initialize" && !if_match {
+    if method == "PUT" && path.ends_with("/indexed/head") && phase != "initialize" && !if_match {
         std::process::exit(2);
     }
     let mut active = ACTIVE.lock().unwrap_or_else(|_| std::process::exit(2));
@@ -83,7 +83,7 @@ fn after(method: &str, retry: usize, status: Option<u16>, deleted: bool) {
         phase.as_str(),
         "maintenance-lost" | "checkpoint-lost" | "combined-lost"
     ) && method == "PUT"
-        && path.ends_with("/head.json")
+        && path.ends_with("/indexed/head")
         && status == Some(200);
     TRACE.lock().unwrap_or_else(|_|std::process::exit(2)).push(json!({"phase":phase,"method":method,"path":path,"retry":retry,"status":status,"headers_ns":start.elapsed().as_nanos()}));
     if lose {

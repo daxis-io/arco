@@ -433,6 +433,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
+ "uuid",
 ]
 
 [[package]]
@@ -480,10 +481,12 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "hex",
+ "hmac 0.12.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -672,6 +675,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "ulid",
+ "url",
  "utoipa",
  "uuid",
 ]

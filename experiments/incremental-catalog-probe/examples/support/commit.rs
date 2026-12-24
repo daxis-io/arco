@@ -174,6 +174,8 @@ impl Pending {
             return Err(Error::Invalid("replay needs fresh execution"));
         }
         let (token, work, successor) = self.txn.publish_successor().await?;
+        let successor =
+            successor.ok_or(Error::Invalid("published, but the reply has no version"))?;
         if token.logical_id() != self.source.manifest_id || token.revision() != self.source.sequence
         {
             return Err(Error::Invalid(

@@ -23,6 +23,8 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod lifecycle;
+
 const CURRENT: &str = "admin/authz-deployment/current.json";
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 
@@ -282,11 +284,15 @@ impl RegistryCas {
     /// `PreconditionFailed` means this attempt did not apply. An error from
     /// storage leaves the outcome unconfirmed.
     pub(super) async fn compare_and_swap(self) -> Result<WriteResult> {
+        self.write(self.bytes.clone()).await
+    }
+
+    async fn write(&self, bytes: Bytes) -> Result<WriteResult> {
         self.writer
             .put(
                 CURRENT,
-                self.bytes,
-                WritePrecondition::MatchesVersion(self.token),
+                bytes,
+                WritePrecondition::MatchesVersion(self.token.clone()),
             )
             .await
             .context("deployment registry CAS could not be confirmed")
@@ -488,16 +494,26 @@ impl ReviewedDeployment {
         let (_, bytes, token) = self
             .read_evidence(scope, binding, registry, catalog)
             .await?;
+        self.verify_hold(binding, expected, &bytes, &token)
+    }
+
+    fn verify_hold(
+        &self,
+        binding: &ScopeBinding,
+        expected: ExpectedGeneration,
+        bytes: &[u8],
+        token: &str,
+    ) -> Result<HeldUnverified> {
         ensure!(
             bytes.len() <= MAX_RECORD_BYTES,
             "activation hold is oversized"
         );
         let record: ActivationHoldRecord =
-            decode_wire(&bytes).context("invalid activation hold record")?;
+            decode_wire(bytes).context("invalid activation hold record")?;
         ensure!(record.version == 4, "unsupported activation hold version");
         // This comparison also covers the exact nested v3 bytes and array order.
         ensure!(
-            to_canonical_bytes(&record)?.as_slice() == bytes.as_ref(),
+            to_canonical_bytes(&record)?.as_slice() == bytes,
             "activation hold is not canonical JSON"
         );
         self.verify_steady(&record.steady, binding, expected)?;
@@ -513,7 +529,7 @@ impl ReviewedDeployment {
             &hold.target.binding == binding && hold.target.generation == expected.generation,
             "activation hold targets a different workspace binding or generation"
         );
-        let held_registry_generation = GcsStorageBackend::observed_generation(&token)
+        let held_registry_generation = GcsStorageBackend::observed_generation(token)
             .context("missing observed hold generation")?;
         ensure!(
             positive_decimal(&hold.base_registry_generation)

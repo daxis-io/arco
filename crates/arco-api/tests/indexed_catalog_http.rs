@@ -119,8 +119,8 @@ struct Backend {
     inner: MemoryBackend,
     counts: Mutex<Counts>,
     fault: Mutex<Option<Fault>>,
-    /// A pause after the next read of HEAD.
-    head_read: Mutex<Option<Pause>>,
+    /// A pause in the first read after a request pinned HEAD.
+    after_pin: Mutex<Option<Pause>>,
     steps: Arc<Steps>,
     fail_readiness: AtomicBool,
 }
@@ -148,17 +148,17 @@ impl Backend {
         (reached, resume)
     }
 
-    /// Pauses after the next read of HEAD.
-    fn pause_after_head_read(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    /// Pauses the next request that has pinned HEAD and loads its permissions.
+    fn pause_after_pin(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (arrived, reached) = oneshot::channel();
         let (resume, release) = oneshot::channel();
-        *self.head_read.lock().unwrap() = Some(Pause { arrived, release });
+        *self.after_pin.lock().unwrap() = Some(Pause { arrived, release });
         (reached, resume)
     }
 
     async fn after_read(&self, path: &str) {
-        let pause = if path.ends_with(HEAD) {
-            self.head_read.lock().unwrap().take()
+        let pause = if path.ends_with("/manifests/format-capability-marker.json") {
+            self.after_pin.lock().unwrap().take()
         } else {
             None
         };
@@ -932,7 +932,7 @@ async fn a_request_uses_exactly_the_permissions_of_its_pinned_head() {
         (true, StatusCode::CREATED, StatusCode::FORBIDDEN),
     ] {
         // Pinned before the revoke. Another request loads the newer position first.
-        let (reached, resume) = metastore.data.pause_after_head_read();
+        let (reached, resume) = metastore.data.pause_after_pin();
         let task = tokio::spawn(request(replay));
         reached.await.unwrap();
         metastore.principal("bob", LifecycleState::Disabled).await;
@@ -942,7 +942,7 @@ async fn a_request_uses_exactly_the_permissions_of_its_pinned_head() {
         assert_eq!((answer.status, &answer.raw), (allowed, &created.raw));
 
         // Pinned before the grant. The newer position grants it nothing.
-        let (reached, resume) = metastore.data.pause_after_head_read();
+        let (reached, resume) = metastore.data.pause_after_pin();
         let task = tokio::spawn(request(replay));
         reached.await.unwrap();
         metastore.principal("bob", LifecycleState::Active).await;
@@ -1203,15 +1203,14 @@ async fn a_bootstrap_of_an_indexed_metastore_must_be_published() {
     );
 }
 
-/// Writes one command with `size` bytes of values, in up to 16 rows.
-async fn fill(engine: &Authority, round: usize, size: usize) {
+/// Rewrites the same 16 rows with `size` bytes of values in all, so that the
+/// size alone decides how much longer HEAD gets.
+async fn fill(engine: &Authority, round: u8, size: usize) {
     let mut txn = engine.begin_points().await.unwrap();
     for row in 0..16 {
         let bytes = size.saturating_sub(row * 2_000).min(2_000);
-        if row == 0 || bytes > 0 {
-            let key = format!("fill/{round:02}/{row:02}");
-            txn.put(&key, vec![7; bytes]).await.unwrap();
-        }
+        let key = format!("fill/{row:02}");
+        txn.put(&key, vec![round; bytes]).await.unwrap();
     }
     txn.publish().await.unwrap();
 }
@@ -1231,7 +1230,7 @@ async fn a_full_head_is_packed_before_its_first_position() {
     // the room in HEAD and not by the size of a command.
     let largest = 32_000;
     let mut limited = false;
-    for round in 0..8 {
+    for round in 1..=8 {
         let before = metastore.data.contents(&root).await;
         let (mut fits, mut too_large) = (0, largest + 1);
         while too_large - fits > 1 {
@@ -1250,7 +1249,7 @@ async fn a_full_head_is_packed_before_its_first_position() {
             metastore.data.put_back(&root, &before).await;
         }
         fill(&metastore.engine(), round, fits).await;
-        assert_eq!(packs().await, 0, "not even an empty row fits");
+        assert_eq!(packs().await, 0, "not even empty rows fit");
         limited = fits < largest;
         if limited {
             break;

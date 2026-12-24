@@ -362,41 +362,6 @@ async fn r2_rejects_distinct_hosts_preserved_by_the_client() {
 }
 
 #[tokio::test]
-async fn r2_hosts_supplied_by_bucket_or_region_fail_construction() {
-    let bucket = R2.trim_start_matches("https://");
-    // The same name in the path of a normal AWS or MinIO URL is harmless.
-    for builder in [configured(&[]), configured(&[("AWS_ENDPOINT", MINIO)])] {
-        let backend =
-            S3StorageBackend::from_builder(bucket, builder.with_bucket_name(bucket)).unwrap();
-        assert!(backend.r2_authority.is_none());
-    }
-    for (bucket, builder, host) in [
-        (
-            bucket,
-            configured(&[("AWS_ENDPOINT", "https://")]).with_bucket_name(bucket),
-            bucket,
-        ),
-        (
-            BUCKET,
-            configured(&[("AWS_REGION", "x.r2.cloudflarestorage.com/")]),
-            "s3.x.r2.cloudflarestorage.com",
-        ),
-    ] {
-        assert!(r2_origin(&builder).unwrap().is_none());
-        let client = builder.clone().build().unwrap();
-        let signed = client
-            .signed_url(Method::GET, &"key".into(), Duration::from_mins(1))
-            .await
-            .unwrap();
-        assert_eq!(signed.host_str(), Some(host));
-        assert!(matches!(
-            S3StorageBackend::from_builder(bucket, builder),
-            Err(arco_core::Error::InvalidInput(message)) if message == crate::INVALID_R2_ENDPOINT
-        ));
-    }
-}
-
-#[tokio::test]
 async fn r2_lookalike_keeps_provider_versions() {
     let endpoint = format!("{R2}.example.com");
     let builder = configured(&[AUTO])

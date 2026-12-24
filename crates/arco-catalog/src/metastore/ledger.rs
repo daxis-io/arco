@@ -197,7 +197,9 @@ impl MetastoreLedger {
     }
 
     /// Refuses a writer that would report an entry which HEAD does not cover.
-    /// Every path that adds entries calls this before its first write.
+    /// Every path that adds entries calls this before its first write, and a
+    /// command that can be resumed calls it on every run: its entries may already
+    /// be there without a publication.
     async fn require_publication(&self) -> Result<()> {
         if self.published_by_caller {
             return Ok(());
@@ -213,7 +215,9 @@ impl MetastoreLedger {
         Err(CatalogError::RequestFailed {
             http_status: 409,
             message: "this metastore has an indexed root, where a permission or governance \
-                      change through this operation would have no effect; nothing was changed"
+                      change needs publication, which this operation does not do; nothing was \
+                      changed. For bootstrap-metastore and metastore-ledger-repair, set \
+                      ARCO_INDEXED_CATALOG as for the server and run the command again"
                 .into(),
         })
     }

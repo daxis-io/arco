@@ -331,6 +331,7 @@ impl MetastoreLedger {
     /// then enforcing authorization refuses the administrator.
     ///
     /// # Errors
+    /// Refuses an indexed metastore unless the caller publishes the entries, in every phase.
     /// Refuses a missing identity configuration, inactive protocols, changed receipts, inactive
     /// principals, any other principal or identity than the receipt's, another writer's event in a
     /// binding run, unresolved slots, and unacknowledged audit or storage effects.
@@ -340,6 +341,7 @@ impl MetastoreLedger {
         operator: &str,
         recover: bool,
     ) -> Result<BootstrapReport> {
+        self.require_publication().await?;
         if self.orphan_recovery_pending().await?
             || self
                 .read_bootstrap_scope_evidence()

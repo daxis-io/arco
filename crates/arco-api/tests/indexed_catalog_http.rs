@@ -324,6 +324,43 @@ fn grant(id: &str, lifecycle_state: LifecycleState) -> MetastoreMutation {
     })
 }
 
+/// An empty permission ledger that is ready for its bootstrap.
+async fn activate(data: &Arc<Backend>) {
+    let workspace = ScopedStorage::new(data.clone(), TENANT, WORKSPACE).unwrap();
+    activate_ledger_protocol(
+        &workspace,
+        LedgerDrainAttestation {
+            attested_by: "operator".into(),
+            deployment_id: "deployment-1".into(),
+            statement: "new root without writers".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .await
+    .unwrap();
+    mark(&workspace).await;
+}
+
+/// The ledger as the commands open it without `ARCO_INDEXED_CATALOG`.
+fn ledger_without_publisher(data: &Arc<Backend>) -> MetastoreLedger {
+    let workspace = ScopedStorage::new(data.clone(), TENANT, WORKSPACE).unwrap();
+    MetastoreLedger::new(workspace).unwrap()
+}
+
+/// Bootstraps one bound administrator, or resumes that run.
+async fn run_bootstrap(ledger: &MetastoreLedger, recover: bool) -> arco_catalog::Result<()> {
+    let spec = BootstrapSpec {
+        principal: ADMIN.into(),
+        break_glass: Vec::new(),
+        probe_principals: Vec::new(),
+        starter_grants: Vec::new(),
+        identity_cut: None,
+        binding: Some(IdentityBinding::new(ISSUER, "sub")),
+    };
+    let run = ledger.bootstrap_metastore(&spec, "operator", recover);
+    run.await.map(|_| ())
+}
+
 struct Metastore {
     data: Arc<Backend>,
     registry: Arc<Backend>,
@@ -427,34 +464,8 @@ impl Metastore {
     }
 
     async fn bootstrap_ledger(&self) {
-        let workspace = ScopedStorage::new(self.data.clone(), TENANT, WORKSPACE).unwrap();
-        activate_ledger_protocol(
-            &workspace,
-            LedgerDrainAttestation {
-                attested_by: "operator".into(),
-                deployment_id: "deployment-1".into(),
-                statement: "new root without writers".into(),
-                attested_at_ms: 1,
-            },
-        )
-        .await
-        .unwrap();
-        mark(&workspace).await;
-        self.ledger
-            .bootstrap_metastore(
-                &BootstrapSpec {
-                    principal: ADMIN.into(),
-                    break_glass: Vec::new(),
-                    probe_principals: Vec::new(),
-                    starter_grants: Vec::new(),
-                    identity_cut: None,
-                    binding: Some(IdentityBinding::new(ISSUER, "sub")),
-                },
-                "operator",
-                false,
-            )
-            .await
-            .unwrap();
+        activate(&self.data).await;
+        run_bootstrap(&self.ledger, false).await.unwrap();
     }
 
     async fn ready() -> Self {
@@ -1288,6 +1299,100 @@ async fn a_bootstrap_of_an_indexed_metastore_must_be_published() {
         create(&server, ADMIN, "k1", "sales").await.status,
         StatusCode::CREATED
     );
+}
+
+/// Without a publisher the first request finds the indexed root, and the run ends.
+async fn assert_bootstrap_needs_a_publisher(metastore: &Metastore, recover: bool) {
+    let before = metastore.data.contents("").await;
+    metastore.data.take_counts();
+    let ledger = ledger_without_publisher(&metastore.data);
+    let error = run_bootstrap(&ledger, recover).await.unwrap_err();
+    let one_request = Counts {
+        head: 1,
+        ..Counts::default()
+    };
+    assert_eq!(metastore.data.take_counts(), one_request);
+    assert!(
+        error.to_string().contains("ARCO_INDEXED_CATALOG"),
+        "{error}"
+    );
+    assert_eq!(metastore.data.contents("").await, before);
+    assert_eq!(metastore.position().await, None);
+}
+
+#[tokio::test]
+async fn a_finished_bootstrap_is_not_reported_before_it_is_published() {
+    for phase in ["committed", "events_committed"] {
+        let metastore = Metastore::provisioned().await;
+        mark(&metastore.indexed).await;
+        metastore.bootstrap_ledger().await;
+        if phase == "events_committed" {
+            // The state after a crash before the last write of the receipt.
+            let ledger = format!("tenant={TENANT}/workspace={WORKSPACE}/");
+            let mut contents = metastore.data.contents(&ledger).await;
+            let mut changed = 0;
+            for (path, bytes) in &mut contents {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                if path.contains("bootstrap") && text.contains(r#""phase":"committed""#) {
+                    let earlier =
+                        text.replacen(r#""phase":"committed""#, r#""phase":"events_committed""#, 1);
+                    *bytes = Bytes::from(earlier.into_bytes());
+                    changed += 1;
+                }
+            }
+            assert_eq!(changed, 1, "one receipt");
+            metastore.data.put_back(&ledger, &contents).await;
+            assert!(metastore.ledger.bootstrap_unfinished().await.unwrap());
+        }
+        assert_bootstrap_needs_a_publisher(&metastore, true).await;
+
+        run_bootstrap(&metastore.ledger, true).await.unwrap();
+        let published = metastore.publish().await.unwrap();
+        assert_eq!(
+            metastore.position().await,
+            Some((published.sequence, published.event_id))
+        );
+        let created = create(&metastore.server().await, ADMIN, "k1", "sales").await;
+        assert_eq!(created.status, StatusCode::CREATED, "{phase}");
+    }
+}
+
+#[tokio::test]
+async fn a_first_bootstrap_without_a_publisher_writes_nothing() {
+    let metastore = Metastore::provisioned().await;
+    mark(&metastore.indexed).await;
+    activate(&metastore.data).await;
+    // The whole storage stays the same: no receipt, no audit attempt, no event.
+    assert_bootstrap_needs_a_publisher(&metastore, false).await;
+    run_bootstrap(&metastore.ledger, false).await.unwrap();
+    metastore.publish().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_metastore_without_an_indexed_root_bootstraps_without_a_publisher() {
+    let mut runs = Vec::new();
+    for checked in [false, true] {
+        let data = Arc::new(Backend::default());
+        activate(&data).await;
+        let mut ledger = ledger_without_publisher(&data);
+        if !checked {
+            ledger = ledger.published_by_caller();
+        }
+        let mut counts = Vec::new();
+        for recover in [false, true] {
+            data.take_counts();
+            run_bootstrap(&ledger, recover).await.unwrap();
+            counts.push(data.take_counts());
+        }
+        assert!(!ledger.bootstrap_unfinished().await.unwrap());
+        println!("bootstrap and repeated run, checked {checked}: {counts:?}");
+        runs.push(counts);
+    }
+    // A repeated run appends nothing, so it has only the check at the start.
+    let (unchecked, checked) = (runs[0][1], runs[1][1]);
+    assert_eq!(checked.head, unchecked.head + 1);
+    assert_eq!(checked.get, unchecked.get);
+    assert_eq!(checked.put, unchecked.put);
 }
 
 /// Rewrites the same 16 rows with `size` bytes of values in all, so that the

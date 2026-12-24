@@ -158,7 +158,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     if args.as_slice() == ["--help"] {
         writeln!(
             io::stdout().lock(),
-            "{USAGE}\n\nRequires an active slot protocol and offline operator storage credentials. --recover only resumes the existing receipt with the same principal and identity; it never replaces an administrator. Orphaned-slot recovery is forward-only below release 1 and does not open the scope. For an indexed metastore, set ARCO_INDEXED_CATALOG as for its server: the command then also publishes the permissions, and without it the command refuses."
+            "{USAGE}\n\nRequires an active slot protocol and offline operator storage credentials. --recover only resumes the existing receipt with the same principal and identity; it never replaces an administrator. Orphaned-slot recovery is forward-only below release 1 and does not open the scope. For an indexed metastore, set ARCO_INDEXED_CATALOG as for its server: the command then also publishes the permissions. Without it the command refuses before it changes anything, also with --recover."
         )?;
         return Ok(ExitCode::SUCCESS);
     }

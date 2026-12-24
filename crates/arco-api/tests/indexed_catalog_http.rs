@@ -1203,6 +1203,75 @@ async fn a_bootstrap_of_an_indexed_metastore_must_be_published() {
     );
 }
 
+/// Writes one command with `size` bytes of values, in up to 16 rows.
+async fn fill(engine: &Authority, round: usize, size: usize) {
+    let mut txn = engine.begin_points().await.unwrap();
+    for row in 0..16 {
+        let bytes = size.saturating_sub(row * 2_000).min(2_000);
+        if row == 0 || bytes > 0 {
+            let key = format!("fill/{round:02}/{row:02}");
+            txn.put(&key, vec![7; bytes]).await.unwrap();
+        }
+    }
+    txn.publish().await.unwrap();
+}
+
+/// The first position makes HEAD longer. If it does not fit, the publisher packs.
+#[tokio::test]
+async fn a_full_head_is_packed_before_its_first_position() {
+    let metastore = Metastore::provisioned().await;
+    mark(&metastore.indexed).await;
+    metastore.bootstrap_ledger().await;
+    let root = format!("tenant={TENANT}/metastore={WORKSPACE}/indexed/");
+    let packs = async || {
+        let paths = metastore.engine().selected_pack_paths().await;
+        paths.unwrap().1.len()
+    };
+    // Each commit is the largest one that does not pack, until one is limited by
+    // the room in HEAD and not by the size of a command.
+    let largest = 32_000;
+    let mut limited = false;
+    for round in 0..8 {
+        let before = metastore.data.contents(&root).await;
+        let (mut fits, mut too_large) = (0, largest + 1);
+        while too_large - fits > 1 {
+            // The largest command first, because it fits in most rounds.
+            let size = if too_large > largest {
+                largest
+            } else {
+                usize::midpoint(fits, too_large)
+            };
+            fill(&metastore.engine(), round, size).await;
+            if packs().await == 0 {
+                fits = size;
+            } else {
+                too_large = size;
+            }
+            metastore.data.put_back(&root, &before).await;
+        }
+        fill(&metastore.engine(), round, fits).await;
+        assert_eq!(packs().await, 0, "not even an empty row fits");
+        limited = fits < largest;
+        if limited {
+            break;
+        }
+    }
+    assert!(limited, "HEAD is not full");
+
+    let published = metastore.publish().await.unwrap();
+    assert_eq!(packs().await, 1);
+    assert_eq!(
+        metastore.position().await,
+        Some((published.sequence, published.event_id))
+    );
+    assert_eq!(
+        create(&metastore.server().await, ADMIN, "k1", "sales")
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+}
+
 /// Requests for the permission ledger: from nothing, and after one more entry.
 #[tokio::test]
 async fn only_later_entries_are_read_after_a_change() {

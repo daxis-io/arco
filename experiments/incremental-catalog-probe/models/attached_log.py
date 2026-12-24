@@ -16,9 +16,27 @@ may pass on the old position, and no write approved under it may commit.
 A group's results must equal running its commands one at a time in arrival
 order, all taking effect at one publication. A separate serial oracle decides.
 
-Not modelled: liveness, clocks, retry windows, real object-store behaviour,
-byte formats, size limits and content digests (identities are assumed unique).
-Caller identity is part of each receipt; how a caller proves it is not modelled.
+A permission change is a slot of its own and makes no revision. Slot numbers and
+revisions count separately. A position is the number of a permission ledger
+entry; it stands for the whole settled prefix up to that entry. The position in
+HEAD belongs to the last folded slot.
+
+Not modelled: liveness beyond the goals below, clocks, retry windows, real
+object-store behaviour, byte formats, size limits and content digests
+(identities are assumed unique). Caller identity is part of each receipt; how a
+caller proves it is not modelled. For permission changes, also not modelled:
+- Who may make a change, the audit record, and how the ledger prefix is proven.
+  The ledger is one list, so two entries can never share a position, and a slot
+  that names another entry at the same position cannot occur.
+- Table data fences. Settling or blocking every admitted commit is one step, and
+  so is the check that admits one. A write revoke also denies the ordinary
+  callers of the catalog here, which is stricter than the design.
+- How a tenant disable stops earlier attempts. The model takes over in log mode
+  and writes HEAD in direct mode; the design only says that it must be done.
+- That a waiting revoke gets the first free place before ordinary commits, and
+  the owner's cheaper check of its next slot alone. Checks here are full reads.
+- A slot that names the wrong slot before it: no case shows the harm. The
+  restore generation in a slot, and packing HEAD's own revisions at attach.
 """
 from collections import deque
 from functools import lru_cache
@@ -39,13 +57,33 @@ class Commit(NamedTuple):
     prev: Any  # digest of the slot before it
     parent: Any  # root this revision was built on
     cmds: tuple
+    perm: int  # permission position after this slot
+    num: int = 0  # slot number inside its epoch
+
+
+class Perm(NamedTuple):  # a permission change; it makes no revision
+    rev: int  # the unchanged revision and root it leaves as current
+    root: Any
+    digest: tuple
+    prev: Any
+    old: int
     perm: int
+    num: int = 0
+    cmds: tuple = ()  # always empty
 
 
 class Seal(NamedTuple):  # its name gives the allocation, epoch and claim it closes
-    last: int  # number of the last commit slot, -1 if there is none
+    last: int  # number of the last slot, -1 if there is none
     digest: Any
     rev: int
+    root: Any
+    perm: int
+
+
+class End(NamedTuple):  # one end of the log, as a process knows it
+    num: int  # the number the next slot takes
+    rev: int
+    digest: Any
     root: Any
     perm: int
 
@@ -59,14 +97,15 @@ class Head(NamedTuple):
     inc: int = 0  # allocation and incarnation, one identity here
     epoch: int = 0
     claim: Any = None
-    base: int = 0
-    hist: tuple = ()  # folded history; packs and archive are one sequence here
-    root: Any = None  # root and digest of the last folded revision
-    digest: Any = None
-    tip: tuple = (None, None)  # digest and root the active epoch starts from
+    base: int = 0  # revision the active epoch began from
+    done: int = 0  # slots folded in the oldest epoch that is not fully folded
+    hist: tuple = ()  # folded revisions; packs and archive are one sequence here
+    root: Any = None  # root of the last folded revision
+    digest: Any = None  # digest of the last folded slot, of either kind
+    tip: tuple = (None, None, 0)  # digest, root and position the active epoch starts from
     packs: tuple = ()  # names of the packs that hold folded slots
-    closed: tuple = ()  # (epoch, claim, base, end) not yet folded
-    perm: int = 0
+    closed: tuple = ()  # (epoch, claim, slots) not yet folded
+    perm: int = 0  # permission position after the last folded slot
 
 
 class Put(NamedTuple):  # create only if the name is empty
@@ -94,6 +133,12 @@ class Cas(NamedTuple):  # replace HEAD only if its bytes equal `expected`
     kind: str
 
 
+class Append(NamedTuple):  # add a permission ledger entry if its place is empty
+    seq: int
+    entry: tuple
+    by: tuple
+
+
 class Actor(NamedTuple):
     role: str
     phase: str = "idle"
@@ -114,7 +159,12 @@ class Actor(NamedTuple):
     attempt: int = 0
     began: int = 0
     perm: int = 0
-    check: int = 0  # checker's note: revokes confirmed when the last check began
+    check: bool = False  # checker's note: a revoke was confirmed when the check began
+    entry: int = 0  # ledger place this process believes its request has
+    seen: Any = None  # last tenant identity sequence this process read
+    blocked: bool = False  # this process has settled or blocked the table data commits
+    pin: Any = None  # log end pinned by a final check
+    joint: bool = False  # checker's note: once in this check, everything allowed the answer
     looked: bool = False
     runs: int = 0  # restarts, folds or reads still allowed
     limit: int = 0  # raises the scenario's cap on ownership attempts
@@ -127,12 +177,16 @@ class State(NamedTuple):
     net: frozenset = frozenset()
     actors: tuple = ()
     # Everything below is known to the checker, never to an actor.
-    truth: tuple = ()  # commits in the order storage accepted them
+    ledger: tuple = ()  # settled permission entries (request, kind); part of storage
+    tenant: int = 0  # tenant identity sequence, disabled when odd
+    truth: tuple = ()  # commits and permission changes in the order storage accepted them
     acks: tuple = ()
     granted: tuple = ()
     gone: tuple = ()  # used slot names that are empty again
     version: int = 0
-    confirmed: int = 0
+    confirmed: int = 0  # highest ledger entry whose change was confirmed
+    fenced: bool = False  # a write revoke was confirmed
+    stopped: bool = False  # the tenant disable was reported complete
     bad: tuple = ()
 
 
@@ -160,6 +214,26 @@ class Rules(NamedTuple):
     fold_keeps_digest: bool = True
     fold_keeps_perm: bool = True
     takeover_reads_perm: bool = True
+    attach_reads_perm: bool = True
+    claim_keeps_perm: bool = True
+    detach_folds_perm: bool = True
+    perm_makes_revision: bool = False
+    slot_checks: tuple = ("num", "rev", "root", "digest", "perm")
+    seal_counts_perm: bool = True
+    perm_fold_needs_pack: bool = False
+    confirm_perm: bool = True
+    ledger_lookup: bool = True
+    prefix_proof: str = "entry"  # or "number", or "none"
+    intents: str = "passed"  # or "own", or "none"
+    wait_for_blocking: bool = True
+    completion_blocks: bool = True
+    identity: str = "after"  # or "unconfirmed", "first", or "cached"
+    disable_settles: bool = True
+    token_slot: str = "commit"  # or "newest", or "formula"
+    commits_stop_early: bool = True
+    perm_limit: bool = True
+    seal_always: bool = True
+    owner_folds: bool = True
     final_check: str = "fresh"  # or "cached", or "none"
     token_check: bool = True
     staged_receipts: bool = True
@@ -169,7 +243,7 @@ class Rules(NamedTuple):
     folder_makes_room: bool = True
     takeover_makes_room: bool = True
     merge_keeps: tuple = ("root", "digest", "perm")
-    drop_empty: bool = True
+    drop_empty: str = "no-slots"  # or "never", or "no-commits"
     arrival_order: bool = True
     clean_refusal: bool = True
     read_after_arrival: bool = True
@@ -192,8 +266,12 @@ class Scenario(NamedTuple):
     closed_limit: int = 4
     pack_limit: int = 2
     confirmed: int = 0
+    ledger: tuple = ()
+    tenant: Any = None  # first identity sequence, None if the case ignores tenants
+    slot_limit: int = 99  # places for unfolded slots and closed epochs
+    commit_limit: int = 99  # where ordinary commits stop
     parallel: int = 0
-    goal: bool = False  # confirming the revoke must stay reachable
+    goal: int = 0  # confirming this ledger entry must stay reachable
     must_see: tuple = ()
     never: tuple = ()
 
@@ -202,11 +280,28 @@ def identity(head):
     return head.inc, head.epoch, head.claim
 
 
-def locate(head, rev):
-    for epoch, claim, base, end in head.closed:
-        if rev <= end:
-            return head.inc, epoch, claim, rev - base - 1
-    return head.inc, head.epoch, head.claim, rev - head.base - 1
+def locate(head, count):
+    """Name of the slot that follows `count` slots HEAD has not folded."""
+    number = head.done + count
+    for epoch, claim, slots in head.closed:
+        if number < slots:
+            return head.inc, epoch, claim, number
+        number -= slots
+    return head.inc, head.epoch, head.claim, number
+
+
+def next_name(head, hist):
+    return locate(head, len(hist) - len(head.hist))
+
+
+def is_folded(head, name):
+    """HEAD no longer needs this slot: it is folded, or a seal of a finished epoch."""
+    epochs = [(epoch, claim) for epoch, claim, _ in head.closed]
+    if head.mode == "log":
+        epochs.append((head.epoch, head.claim))
+    if name[0] != head.inc or name[1:3] not in epochs:
+        return True
+    return name[1:3] == epochs[0] and name[3] < head.done
 
 
 def get(slots, name):
@@ -221,34 +316,57 @@ def put(slots, name, value):
                         key=lambda item: repr(item[0])))
 
 
-def tail(head, hist):
-    """Digest and root of the last revision in `hist`, as this process knows them."""
-    if len(hist) == head.base:
-        return head.tip
-    if len(hist) > len(head.hist):
-        return hist[-1].digest, hist[-1].root
-    return head.digest, head.root
+def end_of(head, hist):
+    """The log end after `hist`: folded revisions, then checked unfolded slots."""
+    if head.mode == "direct":
+        return End(0, len(head.hist), head.digest, head.root, head.perm)
+    unfolded = hist[len(head.hist):]
+    number = head.done + len(unfolded) - sum(slots for _, _, slots in head.closed)
+    if number == 0:
+        return End(0, head.base, *head.tip)
+    if unfolded:
+        last = unfolded[-1]
+        return End(last.num + 1, last.rev, last.digest, last.root, last.perm)
+    return End(number, len(head.hist), head.digest, head.root, head.perm)
 
 
-def position(head, hist):
-    """Highest permission position in HEAD or in a slot HEAD has not folded."""
-    return max([head.perm] + [c.perm for c in hist[len(head.hist):]])
+def follows(head, hist, slot, rules):
+    """Check what a slot states against its name and the slot before it."""
+    end, commit = end_of(head, hist), isinstance(slot, Commit)
+    right = {
+        "num": slot.num == next_name(head, hist)[3],
+        "rev": slot.rev == end.rev + commit,
+        "root": (slot.parent if commit else slot.root) == end.root,
+        "digest": slot.prev == end.digest,
+        "perm": slot.perm >= end.perm if commit else slot.old == end.perm < slot.perm}
+    return all(right[field] for field in rules.slot_checks)
+
+
+def denied(ledger, perm):
+    """Does this ledger prefix deny the ordinary callers?"""
+    kinds = [kind for _, kind in ledger[:perm] if kind != "other"]
+    return bool(kinds) and kinds[-1] != "grant"
+
+
+def has_mark(hist, mark, seq):
+    """Did a commit save the blocking intent, or its completion, for this entry?"""
+    return any(cmd[1] == f"{mark}-{seq}" for commit in hist for cmd in commit.cmds)
 
 
 @lru_cache(maxsize=4096)
 def resolve(head, slots):
-    """The one history that storage now selects, or why it cannot be read."""
+    """Folded revisions and unfolded slots that storage selects, or what is wrong."""
     hist = head.hist
     if head.mode == "direct":
         return hist
-    end = head.closed[-1][3] if head.closed else head.base
+    needed = sum(slots for _, _, slots in head.closed) - head.done
     while True:
-        value = get(slots, locate(head, len(hist) + 1))
-        if isinstance(value, Commit):
+        value = get(slots, next_name(head, hist))
+        if isinstance(value, (Commit, Perm)):
             hist += (value,)
         elif value == MARKER:
             return "P5 a slot still needed by HEAD was replaced"
-        elif len(hist) < end:
+        elif len(hist) - len(head.hist) < needed or (hist[-1].rev if hist else 0) < head.base:
             return "P1 HEAD no longer reaches a saved write"
         else:
             return hist
@@ -303,8 +421,10 @@ def plan_group(hist, group, rules, looked):
     return tuple((group[k], results[k]) for k in order), staged
 
 
-def serial(commits, group):
+def serial(commits, group, refuse=False):
     """The oracle: one command at a time. Shares no code with the planner."""
+    if refuse:
+        return ["denied"] * len(group), []
     present, done, answers, effects = {}, {}, [], []
     for commit in commits:
         for caller, key, op, name in commit.cmds:
@@ -343,46 +463,103 @@ def audit(s):
     kept = {cmd[:2] for commit in selected for cmd in commit.cmds}
     if any(key not in kept for key, _, _ in s.acks):
         return fail(s, "P1 an acknowledged write was lost")
-    if [(c.rev, c.cmds) for c in selected] != [(c.rev, c.cmds) for c in s.truth]:
+    if ([(c.rev, c.cmds) for c in selected if isinstance(c, Commit)]
+            != [(c.rev, c.cmds) for c in s.truth if isinstance(c, Commit)]):
         return fail(s, "P2 two writers committed: a landed write is outside the history")
     keys = [cmd[:2] for commit in s.truth for cmd in commit.cmds]
     if len(keys) != len(set(keys)):
         return fail(s, "P1 one command took effect twice")
-    if s.head.hist and (s.head.digest, s.head.root) != s.head.hist[-1][2:0:-1]:
+    # HEAD must describe exactly its folded slot. The rest is still in the log.
+    unfolded = selected[len(s.head.hist):]
+    cut = len(s.truth) - len(unfolded)
+    folded_end = standing(s.truth[:max(cut, 0)])
+    if s.head.perm != folded_end.perm:
+        return fail(s, "P9 HEAD's permission position is not that of its folded slot")
+    if (s.head.digest, s.head.root) != (folded_end.digest, folded_end.root):
         return fail(s, "P9 HEAD lost the digest or root of the folded log")
-    if position(s.head, selected) < max([s.confirmed] + [c.perm for c in s.truth]):
-        return fail(s, "P9 HEAD lost the permission position of the folded log")
+    if [slot.digest for slot in unfolded] != [slot.digest for slot in s.truth[max(cut, 0):]]:
+        return fail(s, "P9 a saved permission change is outside the log")
     return s
 
 
-def within_limits(s, cfg):
-    """Every list in HEAD that the design limits."""
+def standing(truth):
+    """What is really current after these landed changes."""
+    if not truth:
+        return End(0, 0, None, None, 0)
+    last = truth[-1]
+    return End(0, last.rev, last.digest, last.root, last.perm)
+
+
+def within_limits(s, cfg, before=None):
+    """Every list in HEAD that the design limits, and the places in the log."""
     if len(s.head.packs) > cfg.pack_limit:
         s = fail(s, "P9 the pack list in HEAD is longer than its limit")
+    if any(low == high for low, high, _ in s.head.packs):
+        s = fail(s, "P9 HEAD selects a pack that holds no revision")
     if len(s.head.closed) > cfg.closed_limit:
         s = fail(s, "P9 the closed list in HEAD is longer than its limit")
+    # A seal, and so a takeover, may pass the limit. Only a new slot may not.
+    if before and s.head.mode == "log" and len(s.truth) > len(before.truth):
+        selected = resolve(s.head, s.slots)
+        used = 0 if isinstance(selected, str) else places(s.head, selected)
+        if used > cfg.slot_limit:
+            s = fail(s, "P9 the log holds more unfolded slots than its limit")
+        if used > cfg.commit_limit and is_ordinary(s.truth[-1]):
+            s = fail(s, "P9 an ordinary commit used a place kept for permission changes")
     return s
 
 
-def commit_lands(s, commit):
-    before = s.truth[-1] if s.truth else Commit(0, None, None, None, None, (), 0)
-    if commit.parent != before.root:
+def places(head, hist):
+    return len(hist) - len(head.hist) + len(head.closed)
+
+
+def is_ordinary(slot):
+    return any(cmd[0] != "admin" for cmd in slot.cmds)
+
+
+def change_lands(s, slot):
+    """A commit or a permission change took effect, in a slot or in direct HEAD."""
+    before, commit = standing(s.truth), isinstance(slot, Commit)
+    if (slot.parent if commit else slot.root) != before.root:
         s = fail(s, "P1 a write was built on a root that is not the one before it")
-    if commit.prev != before.digest:
+    if slot.prev != before.digest:
         s = fail(s, "P1 a saved slot does not chain to the slot before it")
-    s = s._replace(truth=s.truth + (commit,))
+    if slot.rev != before.rev + commit:
+        s = fail(s, "P1 a slot states a revision that does not follow the one before it"
+                 if commit else "P1 a permission slot made a revision")
     # Moving the position itself is the revoker's own authority.
-    if commit.perm < s.confirmed:
-        s = fail(s, "P7 a write approved before a confirmed revoke committed")
-    if s.confirmed and any(cmd[0] != "admin" for cmd in commit.cmds):
-        s = fail(s, "P7 a revoked caller's write committed")
-    return s
+    if is_ordinary(slot):
+        if slot.perm < s.confirmed or denied(s.ledger, before.perm):
+            s = fail(s, "P7 a write approved before a revoke committed after it")
+        if s.stopped:
+            s = fail(s, "P7 a write of a disabled tenant committed after the disable was complete")
+    if slot.perm < before.perm or not commit and slot.perm == before.perm:
+        s = fail(s, "P7 a permission slot did not move the position forward")
+    if slot.perm > len(s.ledger):
+        s = fail(s, "P7 a slot names a ledger entry that is not settled")
+    for seq in range(before.perm + 1, slot.perm + 1):
+        if s.ledger[seq - 1:seq] and s.ledger[seq - 1][1] == "write-revoke" and not has_mark(
+                (slot,), "intent", seq):
+            s = fail(s, "P7 the position passed a write revoke without its blocking intent")
+    return s._replace(truth=s.truth + (slot,))
+
+
+def confirm(s, seq, request):
+    """The caller of a permission change is told that it is in force."""
+    if standing(s.truth).perm < seq or s.ledger[seq - 1:seq] != (request,):
+        s = fail(s, "P7 a permission change was confirmed that the position does not cover")
+    if request[1] == "write-revoke" and not has_mark(s.truth, "done", seq):
+        s = fail(s, "P7 a write revoke was confirmed before its blocking was complete")
+    return s._replace(confirmed=max(s.confirmed, seq),
+                      fenced=s.fenced or request[1] == "write-revoke")
 
 
 def accepts(s, req, rules):
     """Storage's own condition for one request."""
     if isinstance(req, Pack):
         return req.name not in s.packs
+    if isinstance(req, Append):
+        return req.seq == len(s.ledger) + 1
     if isinstance(req, Mark):
         value = get(s.slots, req.name)
         return value == req.seen if rules.marker_exact else value != MARKER
@@ -399,6 +576,10 @@ def land(s, req, rules):
         return None
     if isinstance(req, Pack):
         return s._replace(packs=tuple(sorted(s.packs + (req.name,), key=repr)))
+    if isinstance(req, Append):
+        if req.entry in s.ledger:
+            s = fail(s, "P7 one permission request has two ledger entries")
+        return s._replace(ledger=s.ledger + (req.entry,))
     if isinstance(req, Mark):
         if rules.used_names == "delete":
             return s._replace(slots=tuple(item for item in s.slots if item[0] != req.name),
@@ -407,9 +588,13 @@ def land(s, req, rules):
     if isinstance(req, Put):
         if req.name in s.gone:
             s = fail(s, "P5 a delayed create landed in a used slot name")
+        number = req.name[3]
+        stated = req.value.last + 1 if isinstance(req.value, Seal) else req.value.num
+        if stated != number or number and get(s.slots, req.name[:3] + (number - 1,)) is None:
+            s = fail(s, "P1 a slot number does not follow the slot before it")
         s = s._replace(slots=put(s.slots, req.name, req.value))
-        if isinstance(req.value, Commit):
-            s = commit_lands(s, req.value)
+        if not isinstance(req.value, Seal):
+            s = change_lands(s, req.value)
         return audit(s)
     if req.version != s.version and rules.fold_conditional:
         s = fail(s, "P2 a superseded HEAD request took effect")
@@ -417,11 +602,14 @@ def land(s, req, rules):
     if req.kind == "direct":
         if req.expected.mode != "direct":
             s = fail(s, "P2 a direct commit replaced a log mode HEAD")
-        s = commit_lands(s, req.new.hist[-1])
+        s = change_lands(s, req.new.hist[-1])
+    if req.kind == "position":
+        s = change_lands(s, Perm(len(req.new.hist), req.new.root, req.new.digest,
+                                 req.new.digest, req.expected.perm, req.new.perm))
     if req.kind in ("takeover", "attach"):
         kept = tuple(g for g in s.granted if g[0] != identity(req.new)[:2])
         s = s._replace(granted=kept + ((identity(req.new)[:2], req.by),))
-        if req.new.base != len(s.truth):
+        if req.new.base != standing(s.truth).rev:
             s = fail(s, "P3 a stale seal chose where the new epoch begins")
     return audit(s)
 
@@ -435,7 +623,7 @@ def prune(s, rules):
     head_final = rules.counter and rules.fold_conditional
     name_final = rules.used_names != "delete"
     live = frozenset(req for req in s.net if accepts(s, req, rules) or not (
-        head_final if isinstance(req, Cas) else name_final))
+        isinstance(req, Append) or (head_final if isinstance(req, Cas) else name_final)))
     return s if len(live) == len(s.net) else s._replace(net=live)
 
 
@@ -449,15 +637,19 @@ def acknowledge(s, a):
     if not group:
         return s
     answers = ["saved" if not refused(outcome) else outcome for _, outcome in a.results]
+
+    def oracle(count):
+        return serial(s.truth[:count], group, denied(s.ledger, standing(s.truth[:count]).perm))
+
     if a.published:
-        if len(s.truth) < a.published:
+        at = [n for n, slot in enumerate(s.truth)
+              if isinstance(slot, Commit) and slot.rev == a.published]
+        if not at:
             return fail(s, "P1 an acknowledged write was lost")
-        effects = list(s.truth[a.published - 1].cmds)
-        if serial(s.truth[:a.published - 1], group) != (answers, effects):
+        if oracle(at[0]) != (answers, list(s.truth[at[0]].cmds)):
             s = fail(s, "P8 results differ from running the group in arrival order")
     else:
-        fits = [n for n in range(len(s.truth) + 1)
-                if serial(s.truth[:n], group) == (answers, [])]
+        fits = [n for n in range(len(s.truth) + 1) if oracle(n) == (answers, [])]
         if not fits:
             s = fail(s, "P8 results differ from running the group in arrival order")
         elif fits[-1] < a.began:
@@ -482,17 +674,23 @@ def successor_head(head, rules, **changes):
 
 
 def folded(head, hist, rules):
-    kept = hist
+    new = hist[len(head.hist):]
+    commits = tuple(c for c in new if isinstance(c, Commit))
     if not rules.fold_keeps_root:
-        kept = head.hist + tuple(c._replace(root=("refolded", c.rev))
-                                 for c in hist[len(head.hist):])
-    closed = tuple(c for c in head.closed
-                   if c[3] > len(hist) or (not rules.drop_empty and c[2] == c[3]))
+        commits = tuple(c._replace(root=("refolded", c.rev)) for c in commits)
+    kept, number, closed = head.hist + commits, head.done + len(new), []
+    for epoch in head.closed:
+        if epoch[2] and number >= epoch[2] and not any(slots for _, _, slots in closed):
+            number -= epoch[2]
+        else:
+            closed.append(epoch)
+    root = commits[-1].root if commits else head.root
+    # A permission slot adds nothing to a pack.
+    packs = ((len(head.hist), len(kept), root),) if commits or rules.perm_fold_needs_pack else ()
     return successor_head(
-        head, rules, hist=kept, closed=closed, root=kept[-1].root,
-        digest=kept[-1].digest if rules.fold_keeps_digest else None,
-        packs=head.packs + ((len(head.hist), len(hist), kept[-1].root),),
-        perm=position(head, hist) if rules.fold_keeps_perm else head.perm)
+        head, rules, hist=kept, done=number, closed=tuple(closed), root=root,
+        digest=new[-1].digest if rules.fold_keeps_digest else None, packs=head.packs + packs,
+        perm=new[-1].perm if rules.fold_keeps_perm else head.perm)
 
 
 def next_fold(head, hist, rules, cfg):
@@ -500,14 +698,34 @@ def next_fold(head, hist, rules, cfg):
 
     Returns (kind, new HEAD), or None if the design cannot make room.
     """
-    if len(head.packs) < cfg.pack_limit:
-        return "fold", folded(head, hist, rules)
+    new = folded(head, hist, rules)
+    if len(new.packs) <= max(cfg.pack_limit, len(head.packs)):
+        return "fold", new
     if not rules.compact_packs:
         return None
     lost = {"root": None, "digest": None, "perm": 0}
     return "merge", successor_head(
         head, rules, packs=((0, len(head.hist), head.root),),
         **{field: lost[field] for field in lost if field not in rules.merge_keeps})
+
+
+def fold_all(s, i, a, cfg, rules, why):
+    """Fold everything this process has checked, in up to three steps."""
+    step = next_fold(a.head, a.hist, rules, cfg)
+    if step is None:
+        return
+    kind, new = step
+    why = why if kind == "fold" else "merge the full pack list"
+    request = request_head(a, i, new, "room" if kind == "fold" else kind)
+    # A fold of permission slots alone selects no new pack.
+    if new.packs == a.head.packs or a.pack == new.packs[-1] or rules.pack_first == "never":
+        yield send(s, i, a, request, why)
+    elif rules.pack_first == "assumed":
+        label, nxt = send(s, i, a, request, why)
+        yield label, nxt._replace(net=nxt.net | {Pack(new.packs[-1], (i, 0))})
+    else:
+        yield "send a pack", swap(s, i, a._replace(phase="pack-check", pack=new.packs[-1]),
+                                  net=s.net | {Pack(new.packs[-1], (i, 0))})
 
 
 def new_epoch(i, a, h, rules, **changes):
@@ -523,7 +741,8 @@ def finish(a):
         return Actor(a.role, "done")
     phase = "own" if a.mine else "head"
     return a._replace(todo=todo, phase=phase, req=None,
-                      results=(), then="", lhead=None, lhist=(), looked=False, perm=0, check=0,
+                      results=(), then="", lhead=None, lhist=(), looked=False, perm=0,
+                      check=False, entry=0, blocked=False, pin=None, joint=False,
                       seal=None, pack=None, published=0)
 
 
@@ -532,7 +751,7 @@ def send(s, i, a, req, label):
 
 
 def server(s, i, a, cfg, rules):
-    """Owner, direct writer, claimer, detacher, revoker: one process, by task."""
+    """Owner, direct writer, claimer, detacher, permission changer: one process, by task."""
     if not a.todo:
         return
     kind, body = a.todo[0]
@@ -552,15 +771,24 @@ def server(s, i, a, cfg, rules):
         if early and a.head and a.head.mode == "direct":
             following = "direct"
         yield "command arrives", swap(s, i, a._replace(began=len(s.truth), phase=following))
+    elif phase == "head" and kind == "disable" and s.tenant % 2 == 0:
+        if rules.disable_settles:
+            yield "tenant authority records the disable", s._replace(tenant=s.tenant + 1)
+        else:
+            yield "disable reported complete at once", swap(
+                s, i, finish(a), tenant=s.tenant + 1, stopped=True)
     elif phase == "head":
         yield "read HEAD", swap(s, i, enter(s, a))
     elif phase == "walk":
-        name = locate(h, len(a.hist) + 1)
-        value = get(s.slots, name)
-        if isinstance(value, Commit):
-            yield "read slot: commit", swap(s, i, a._replace(hist=a.hist + (value,)))
+        value = get(s.slots, next_name(h, a.hist))
+        if isinstance(value, (Commit, Perm)):
+            if follows(h, a.hist, value, rules):
+                what = "commit" if isinstance(value, Commit) else "permission change"
+                yield f"read slot: {what}", swap(s, i, a._replace(hist=a.hist + (value,)))
+            else:
+                yield "refuse the slot", swap(s, i, a._replace(phase="stuck", mine=None))
         elif isinstance(value, Seal):
-            own = make_seal(h, a.hist)
+            own = make_seal(h, a.hist, rules)
             if all(getattr(value, f) == getattr(own, f) for f in rules.seal_checks):
                 yield "read slot: seal", swap(s, i, a._replace(
                     phase="sealed", mine=None, seal=value))
@@ -578,12 +806,15 @@ def server(s, i, a, cfg, rules):
     elif phase == "seal":
         if kind == "attach":
             yield "already attached", swap(s, i, finish(a))
+        elif not rules.seal_always and places(h, a.hist) >= cfg.slot_limit:
+            if s.head != h:
+                yield "log is full: read HEAD again", swap(s, i, a._replace(phase="head"))
         elif not (rules.seal and (rules.detach_seals or kind != "detach")):
             yield "skip the seal", swap(s, i, a._replace(
-                phase="sealed", mine=None, seal=make_seal(h, a.hist)))
+                phase="sealed", mine=None, seal=make_seal(h, a.hist, rules)))
         else:
-            seal = make_seal(h, a.hist)
-            yield send(s, i, a, Put(locate(h, len(a.hist) + 1), seal, (i, 0)), "send seal")
+            seal = make_seal(h, a.hist, rules)
+            yield send(s, i, a, Put(next_name(h, a.hist), seal, (i, 0)), "send seal")
     elif phase == "sealed":
         yield from after_seal(s, i, a, cfg, rules, kind)
     elif phase in ("own", "direct"):
@@ -600,7 +831,7 @@ def server(s, i, a, cfg, rules):
                 s, i, a._replace(phase="wait"), net=s.net | {a.req})
         elif value is None:
             inc, epoch, claim, number = a.req.name
-            commit = a.req.value
+            commit = a.req.value._replace(num=number + 1)
             yield send(s, i, a, Put((inc, epoch, claim, number + 1), commit, a.req.by),
                        "read back: empty, move to the next slot")
         else:
@@ -608,28 +839,34 @@ def server(s, i, a, cfg, rules):
             yield "read back: seal or marker", swap(s, i, a._replace(phase="head"))
     elif phase == "pack-check":
         if a.pack in s.packs:
-            yield "pack is stored", swap(s, i, a._replace(phase="sealed"))
+            yield "pack is stored", swap(s, i, a._replace(phase="own" if a.mine else "sealed"))
     elif phase == "adopt":
         yield from adopt(s, i, a, cfg, rules)
     elif phase == "saved":
-        if kind == "revoke":
-            yield "revoke is saved", swap(s, i, a._replace(phase="confirm-revoke"))
-        elif cfg.perms and rules.final_check != "none":
+        if kind in CHANGES:
+            yield "change is saved", swap(s, i, a._replace(phase="own" if a.mine else "direct"))
+        elif cfg.perms and rules.final_check != "none" and not is_denial(a):
             yield "check permission before answering", swap(
-                s, i, a._replace(phase="L-head", then="send"))
+                s, i, begin_check(a, cfg, rules))
         else:
             yield answer(s, i, a, cfg)
     elif phase == "send":
         yield answer(s, i, a, cfg)
-    elif phase == "confirm-revoke":
-        yield "revoke confirmed", swap(s, i, finish(a), confirmed=1)
+    elif phase == "confirm-change":
+        yield "change confirmed", confirm(swap(s, i, finish(a)), a.entry, body)
     elif phase.startswith("L-"):
         yield from latest(s, i, a, cfg, rules)
 
 
-def make_seal(h, hist):
-    digest, root = tail(h, hist)
-    return Seal(len(hist) - h.base - 1, digest, len(hist), root, position(h, hist))
+CHANGES = ("change", "recover")
+
+
+def make_seal(h, hist, rules=Rules()):
+    end = end_of(h, hist)
+    while not rules.seal_counts_perm and hist and isinstance(hist[-1], Perm):
+        hist = hist[:-1]
+        end = end_of(h, hist)
+    return Seal(end.num - 1, end.digest, end.rev, end.root, end.perm)
 
 
 def enter(s, a):
@@ -640,11 +877,25 @@ def enter(s, a):
                       mine=a.mine if a.mine == identity(head) else None)
 
 
+def is_denial(a):
+    """The whole group was denied, which tells the caller nothing about the catalog."""
+    return a.role == "server" and any(outcome == "denied" for _, outcome in a.results)
+
+
+def begin_check(a, cfg, rules):
+    """The last check: log end, tenant identity, and the same end again if needed."""
+    first = cfg.tenant is not None and rules.identity == "first"
+    return a._replace(phase="L-id" if first else "L-head", then="send", joint=False)
+
+
 def answer(s, i, a, cfg):
     nxt = swap(s, i, finish(a))
-    if cfg.perms and s.confirmed:
-        nxt = fail(nxt, "LIMIT an answer checked before the revoke was sent after it"
-                   if a.phase == "send" else "P7 an answer was sent without a final check")
+    if cfg.perms and not is_denial(a):
+        if denied(s.ledger, s.confirmed):
+            nxt = fail(nxt, "LIMIT an answer checked before the revoke was sent after it"
+                       if a.phase == "send" else "P7 an answer was sent without a final check")
+        if cfg.tenant is not None and not a.joint:
+            nxt = fail(nxt, "P7 permission and tenant never allowed the answer at one moment")
     return "answer the caller", acknowledge(nxt, a)
 
 
@@ -655,62 +906,55 @@ def request_head(a, i, new, kind):
 def after_seal(s, i, a, cfg, rules, kind):
     """The epoch is sealed. What follows is taken from the seal, not recomputed."""
     h, seal = a.head, a.seal
-    end = h.base + seal.last + 1
     unfolded = len(a.hist) > len(h.hist)
-
-    def fold(why):
-        step = next_fold(h, a.hist, rules, cfg)
-        if step is None:
-            return
-        kind, new = step
-        why = why if kind == "fold" else "merge the full pack list"
-        request = request_head(a, i, new, "room" if kind == "fold" else kind)
-        if a.pack == new.packs[-1] or rules.pack_first == "never":
-            yield send(s, i, a, request, why)
-        elif rules.pack_first == "assumed":
-            label, nxt = send(s, i, a, request, why)
-            yield label, nxt._replace(net=nxt.net | {Pack(new.packs[-1], (i, 0))})
-        else:
-            yield "send a pack", swap(s, i, a._replace(phase="pack-check", pack=new.packs[-1]),
-                                      net=s.net | {Pack(new.packs[-1], (i, 0))})
-
     if kind == "detach":
+        if not rules.detach_folds_perm:
+            unfolded = any(isinstance(slot, Commit) for slot in a.hist[len(h.hist):])
         if unfolded:
-            yield from fold("fold everything before detach")
+            yield from fold_all(s, i, a, cfg, rules, "fold everything before detach")
         else:
-            new = successor_head(h, rules, mode="direct", epoch=0, claim=None, base=0,
-                                 closed=(), tip=(None, None))
+            new = successor_head(h, rules, mode="direct", epoch=0, claim=None, base=0, done=0,
+                                 closed=(), tip=Head().tip)
             yield send(s, i, a, request_head(a, i, new, "detach"), "send detach")
         return
     if kind == "attach":
         yield "already attached", swap(s, i, finish(a))
         return
-    closed = h.closed
-    if end > max(h.base, len(h.hist)) or seal.last < 0 and not rules.drop_empty:
-        closed += ((h.epoch, h.claim, h.base, end),)
+    # An epoch that is empty, or already folded to its end, is dropped at once.
+    slots, closed, done = seal.last + 1, h.closed, h.done
+    empty = slots <= (0 if closed else done)
+    if rules.drop_empty == "no-commits":
+        empty = seal.rev <= max(h.base, len(h.hist))
+    if not empty or not slots and rules.drop_empty == "never":
+        closed += ((h.epoch, h.claim, slots),)
+    elif not closed:
+        done = 0
     if len(closed) > cfg.closed_limit and rules.takeover_makes_room:
         if rules.make_room and unfolded:
-            yield from fold("fold to make room")
+            yield from fold_all(s, i, a, cfg, rules, "fold to make room")
         return
     if a.attempt >= max(cfg.attempts, a.limit):
         return  # bound: servers may otherwise replace each other for ever
     a = a._replace(attempt=a.attempt + 1)
-    perm = max(h.perm, seal.perm) if rules.takeover_reads_perm else h.perm
-    if kind == "revoke":
-        perm = 1
-    new = new_epoch(i, a, h, rules, base=seal.rev, closed=closed, perm=perm,
-                    tip=(seal.digest, seal.root))
+    # The claim leaves HEAD's position alone; the epoch starts from the seal's.
+    tip = seal.digest, seal.root, seal.perm if rules.takeover_reads_perm else h.perm
+    perm = h.perm
+    if kind in CHANGES and not rules.claim_keeps_perm:
+        perm, tip = len(s.ledger), tip[:2] + (len(s.ledger),)
+    new = new_epoch(i, a, h, rules, base=seal.rev, closed=closed, done=done, perm=perm, tip=tip)
     yield send(s, i, a, request_head(a, i, new, "takeover"), "send takeover")
 
 
 def why_blocked(s, cfg):
-    """Explain a revoker that has a seal but no next step."""
+    """Explain a process that must save a permission change but has no next step."""
     for a in s.actors:
-        if a.phase == "sealed" and a.todo[0][0] == "revoke":
+        if a.phase in ("seal", "sealed", "own") and a.todo[0][0] in CHANGES:
             h = a.head
-            text = (f"takeover blocked: closed list holds {len(h.closed)} of"
-                    f" {cfg.closed_limit}, pack list {len(h.packs)} of {cfg.pack_limit}")
-            return text + f", {len(a.hist) - len(h.hist)} slots left to fold"
+            what = "takeover" if a.phase != "own" else "permission change"
+            return (f"{what} blocked: closed list holds {len(h.closed)} of"
+                    f" {cfg.closed_limit}, pack list {len(h.packs)} of {cfg.pack_limit},"
+                    f" log {places(h, a.hist)} of {cfg.slot_limit} places,"
+                    f" {len(a.hist) - len(h.hist)} slots left to fold")
     return ""
 
 
@@ -751,14 +995,14 @@ def owns(s, i, a):
 
 def decide(s, i, a, cfg, rules, kind, body):
     h, own = a.head, a.phase == "own"
-    # A new owner starts from the position its takeover put in HEAD.
-    perm = max([h.perm] + [c.perm for c in a.hist[max(h.base, len(h.hist)):]])
+    end = end_of(h, a.hist)
     if kind == "attach":
         if own:
             yield "attached", swap(s, i, finish(a))
         elif a.attempt < cfg.attempts:
             a = a._replace(attempt=a.attempt + 1)
-            new = new_epoch(i, a, h, rules, base=len(a.hist), tip=tail(h, a.hist))
+            tip = end[2:] if rules.attach_reads_perm else end[2:4] + (0,)
+            new = new_epoch(i, a, h, rules, base=end.rev, tip=tip)
             yield send(s, i, a, request_head(a, i, new, "attach"), "send attach")
         return
     if kind == "detach":
@@ -773,53 +1017,137 @@ def decide(s, i, a, cfg, rules, kind, body):
             yield send(s, i, a, request_head(a, i, new._replace(inc=new.n), "restore"),
                        "send restore")
         return
-    if kind == "revoke":
-        if perm >= 1:
-            yield "revoke is saved", swap(s, i, a._replace(phase="confirm-revoke"))
+    if kind == "disable":
+        if own:  # a seal stopped every earlier attempt
+            yield "disable is complete", swap(s, i, finish(a), stopped=True)
+        elif a.attempt < cfg.attempts:
+            a = a._replace(attempt=a.attempt + 1)
+            yield send(s, i, a, request_head(a, i, successor_head(h, rules), "fence"),
+                       "send HEAD write that stops earlier attempts")
+        return
+    results = ()
+    if kind in CHANGES:
+        seq = len(s.ledger) if kind == "recover" else ledger_place(s, a, end, rules, body)
+        if not seq:
+            seq = len(s.ledger) + 1
+            yield send(s, i, a._replace(entry=seq), Append(seq, body, (i, 0)),
+                       "send ledger entry")
             return
-        results, staged, perm = (), (("admin", "revoke", "write", ""),), 1
+        a, perm = a._replace(entry=seq), max(seq, end.perm)
+        if end.perm >= seq and rules.prefix_proof != "none":
+            if kind == "recover":
+                yield "position recovered", swap(s, i, finish(a))
+                return
+            if body[1] != "write-revoke" or not rules.wait_for_blocking or has_mark(
+                    a.hist, "done", seq):
+                yield "position covers the entry", swap(s, i, a._replace(phase="confirm-change"))
+                return
+            if not a.blocked:
+                stop = "blocked" if rules.completion_blocks else "admitted"
+                yield "table data commits are settled or blocked", swap(
+                    s._replace(actors=tuple(b._replace(phase=stop) if b.phase == "admitted"
+                                            else b for b in s.actors)),
+                    i, a._replace(blocked=True))
+                return
+            staged = (("admin", f"done-{seq}", "write", ""),)
+        else:
+            # Every write revoke that the position passes needs its own intent.
+            perm = seq
+            passed = [k for k in range(end.perm + 1, seq + 1) if s.ledger[k - 1][1] == (
+                "write-revoke") and (rules.intents == "passed" or k == seq)]
+            staged = tuple(("admin", f"intent-{k}", "write", "") for k in passed
+                           if rules.intents != "none")
     else:
-        if perm >= 1:
-            yield "refuse: permission revoked", swap(s, i, finish(a))
-            return
-        results, staged = plan_group(a.hist, body, rules, a.looked)
+        if cfg.tenant is not None:
+            a = a._replace(seen=s.tenant)
+            if s.tenant % 2:
+                yield "refuse: tenant disabled", swap(s, i, finish(a))
+                return
+        perm = end.perm
+        if denied(s.ledger, perm):
+            results, staged = tuple((cmd, "denied") for cmd in body), ()
+        else:
+            results, staged = plan_group(a.hist, body, rules, a.looked)
     a = a._replace(results=results, perm=perm)
-    if not staged:
+    if kind == "group" and not staged:
         errors = [refused(outcome) for _, outcome in results]
         needed = {"any-refusal": any(errors), "all-refused": all(errors), "none": False}
         if own and needed[rules.confirm]:
-            yield "nothing saved: confirm the revision", swap(
+            yield "nothing saved: confirm the log end", swap(
                 s, i, a._replace(phase="L-head", then="confirm"))
         else:
-            yield "nothing to save", swap(s, i, a._replace(phase="saved"))
+            yield ("refuse: permission revoked" if is_denial(a) else "nothing to save",
+                   swap(s, i, a._replace(phase="saved")))
         return
-    rev = len(a.hist) + 1
+    if own and not has_place(a, cfg, rules, kind):
+        if s.head != h:  # reading an unchanged HEAD again would change nothing
+            yield "log is full: read HEAD again", swap(s, i, a._replace(phase="head"))
+        elif kind != "group" and rules.owner_folds:
+            yield from fold_all(s, i, a, cfg, rules, "owner folds a full log")
+        return
+    name = h.inc, h.epoch, h.claim, end.num
+    if not staged:
+        slot = Perm(end.rev + rules.perm_makes_revision, end.root,
+                    ("perm", end.rev, end.perm, perm, i, a.attempt),
+                    end.digest, end.perm, perm, end.num)
+        if own:
+            yield send(s, i, a, Put(name, slot, (i, a.attempt)), "send permission slot")
+        else:
+            yield send(s, i, a, request_head(a, i, successor_head(h, rules, perm=perm),
+                                             "position"), "send direct permission change")
+        return
+    rev = end.rev + 1
     a = a._replace(published=rev)
     root = (rev, i, a.attempt) + tuple(c[1] for c in staged)
-    commit = Commit(rev, root, ("digest",) + root, *tail(h, a.hist), staged, perm)
+    commit = Commit(rev, root, ("digest",) + root, end.digest, end.root, staged, perm, end.num)
     if own:
-        yield send(s, i, a, Put(locate(h, rev), commit, (i, a.attempt)), "send slot")
+        yield send(s, i, a, Put(name, commit, (i, a.attempt)), "send slot")
     else:
         new = successor_head(h, rules, hist=a.hist + (commit,), root=commit.root,
                              digest=commit.digest, perm=perm)
         yield send(s, i, a, request_head(a, i, new, "direct"), "send direct commit")
 
 
+def ledger_place(s, a, end, rules, request):
+    """Where the ledger holds this exact request; 0 if the server must add it."""
+    if rules.prefix_proof == "number" and 0 < a.entry <= end.perm:
+        return a.entry  # broken: a higher position is taken as proof
+    if a.entry and s.ledger[a.entry - 1:a.entry] == (request,):
+        return a.entry
+    return s.ledger.index(request) + 1 if rules.ledger_lookup and request in s.ledger else 0
+
+
+def has_place(a, cfg, rules, kind):
+    """Ordinary commits stop first; the last places are for permission changes."""
+    limit = cfg.slot_limit
+    if kind == "group" and rules.commits_stop_early:
+        limit = cfg.commit_limit
+    if kind != "group" and not rules.perm_limit:
+        return True
+    return places(a.head, a.hist) < limit
+
+
 def waiting(s, i, a, cfg, rules, kind):
     req = a.req
     if isinstance(req, Put):
-        fallback = "check" if isinstance(req.value, Commit) else "walk"
+        fallback = "walk" if isinstance(req.value, Seal) else "check"
+    elif isinstance(req, Append):
+        fallback = "head"  # look the entry up again, against the current position
     else:
         fallback = "adopt" if req.kind in ("takeover", "attach") else "head"
-    beaten = isinstance(req, Put) and isinstance(req.value, Seal) and isinstance(
-        get(s.slots, req.name), Commit)
-    yield ("a commit beat the seal" if beaten else "conflict, timeout or lost reply",
+    beaten = isinstance(req, Put) and isinstance(req.value, Seal) and get(
+        s.slots, req.name)
+    names = {Commit: "a commit beat the seal", Perm: "a permission change beat the seal"}
+    yield (names[type(beaten)] if type(beaten) in names else "conflict, timeout or lost reply",
            swap(s, i, a._replace(phase=fallback)))
     landed = land(s, req, rules)
     if landed is None:
         return
-    if isinstance(req, Put):
-        if isinstance(req.value, Commit):
+    if isinstance(req, Append):
+        yield "ledger entry saved, reply arrives", swap(
+            landed, i, a._replace(phase="own" if a.mine else "direct"))
+    elif isinstance(req, Put):
+        if not isinstance(req.value, Seal):
             b = a._replace(phase="saved", hist=a.hist + (req.value,))
             yield "slot saved, reply arrives", swap(landed, i, b)
         else:
@@ -827,12 +1155,15 @@ def waiting(s, i, a, cfg, rules, kind):
                 phase="sealed", mine=None, seal=req.value))
     elif req.kind in ("takeover", "attach"):
         yield f"{req.kind} saved, reply arrives", owns(landed, i, a)
-    elif req.kind == "direct":
+    elif req.kind == "fence":
+        yield "disable is complete", swap(landed, i, finish(a), stopped=True)
+    elif req.kind in ("direct", "position"):
         yield "direct commit saved, reply arrives", swap(landed, i, a._replace(
             phase="saved", head=req.new, version=landed.version, hist=req.new.hist))
     elif req.kind in ("room", "merge"):
         yield f"{req.kind} saved, reply arrives", swap(landed, i, a._replace(
-            phase="sealed", head=req.new, version=landed.version, pack=None))
+            phase="own" if a.mine else "sealed", head=req.new, version=landed.version,
+            hist=req.new.hist if req.kind == "room" else a.hist, pack=None))
     else:
         yield f"{req.kind} saved, reply arrives", swap(landed, i, finish(a))
 
@@ -841,7 +1172,9 @@ def latest(s, i, a, cfg, rules):
     """Latest read, used by readers and by every final check."""
     if a.phase == "L-head":
         h = s.head
-        a = a._replace(check=s.confirmed if a.then == "send" else 0)
+        if a.then != "same":
+            a = a._replace(check=a.then == "send" and denied(s.ledger, s.confirmed),
+                           joint=False, pin=None)
         if a.then == "send" and rules.final_check == "cached":
             yield "final check: cached position", checked(s, i, a, a.perm, cfg)
             return
@@ -849,23 +1182,35 @@ def latest(s, i, a, cfg, rules):
             h = cfg.cached or cfg.head
         b = a._replace(lhead=h, lhist=h.hist, saw=(None,) * cfg.parallel, phase="L-walk")
         yield ("latest: read HEAD", swap(s, i, b) if h.mode == "log"
-               else found(s, i, b, cfg))
+               else found(s, i, b, cfg, rules))
+    elif a.phase == "L-id":
+        if s.tenant % 2:
+            yield "identity: tenant disabled, withhold", swap(s, i, finish(a))
+        elif rules.identity == "first":
+            yield "identity: read before the log end", swap(s, i, a._replace(phase="L-head"))
+        elif s.tenant == a.seen or rules.identity == "unconfirmed":
+            yield "identity: seen before, the pair is safe", checked(s, i, a, a.pin.perm, cfg)
+        else:
+            yield "identity: new, confirm the same end", swap(
+                s, i, a._replace(phase="L-head", then="same", seen=s.tenant))
     elif a.phase == "L-seal":
         h = s.head if rules.fresh_head or a.role != "reader" else cfg.cached or cfg.head
         if identity(h) == identity(a.lhead) and h.mode == a.lhead.mode:
-            yield "latest: sealed, same HEAD", found(s, i, a, cfg)
+            yield "latest: sealed, same HEAD", found(s, i, a, cfg, rules)
         else:
             yield "latest: sealed, HEAD moved", swap(s, i, a._replace(phase="L-head"))
     elif cfg.parallel and a.role == "reader":
         for k, value in enumerate(a.saw):
             if value is None:
-                read = get(s.slots, locate(a.lhead, len(a.lhist) + k + 1)) or "missing"
+                read = get(s.slots, locate(
+                    a.lhead, len(a.lhist) - len(a.lhead.hist) + k)) or "missing"
                 order = "after" if any(a.saw[k + 1:]) else "before"
                 yield f"latest: slot read completes {order} a higher one", swap(
                     s, i, a._replace(saw=a.saw[:k] + (read,) + a.saw[k + 1:]))
         prefix = ()
         for value in a.saw:
-            if not isinstance(value, Commit):
+            if not isinstance(value, (Commit, Perm)) or not follows(
+                    a.lhead, a.lhist + prefix, value, rules):
                 break
             prefix += (value,)
         stop = None if len(prefix) == len(a.saw) else a.saw[len(prefix)]
@@ -877,9 +1222,11 @@ def latest(s, i, a, cfg, rules):
         elif stop is not None:
             yield stopped(s, i, b, stop, cfg, rules)
     else:
-        value = get(s.slots, locate(a.lhead, len(a.lhist) + 1))
-        if isinstance(value, Commit):
-            yield "latest: commit", swap(s, i, a._replace(lhist=a.lhist + (value,)))
+        value = get(s.slots, next_name(a.lhead, a.lhist))
+        if isinstance(value, (Commit, Perm)):
+            if follows(a.lhead, a.lhist, value, rules):
+                what = "commit" if isinstance(value, Commit) else "permission change"
+                yield f"latest: {what}", swap(s, i, a._replace(lhist=a.lhist + (value,)))
         else:
             yield stopped(s, i, a, value or "missing", cfg, rules)
 
@@ -889,33 +1236,47 @@ def stopped(s, i, a, value, cfg, rules):
         return "latest: seal", swap(s, i, a._replace(phase="L-seal"))
     if value == MARKER and rules.marker_restarts:
         return "latest: marker, restart", swap(s, i, a._replace(phase="L-head"))
-    return "latest: end", found(s, i, a, cfg)
+    return "latest: end", found(s, i, a, cfg, rules)
 
 
 def checked(s, i, a, perm, cfg):
     """The final check ended with `perm` as the latest position it saw."""
-    if perm > a.perm:
+    if denied(s.ledger, perm):
         return swap(s, i, finish(a))  # withheld; the caller learns nothing
-    nxt = swap(s, i, a._replace(phase="send"))
-    if a.check:
+    nxt = swap(s, i, a._replace(phase="send", pin=None, then="", check=False))
+    if a.check and denied(s.ledger, standing(s.truth).perm):
         nxt = fail(nxt, "P7 a check begun after the revoke passed")
     return nxt
 
 
-def found(s, i, a, cfg):
+def same_end(one, other, rules):
+    """The same log end: revision and permission position."""
+    return one[1:4:2] == other[1:4:2] and (one.perm == other.perm or not rules.confirm_perm)
+
+
+def found(s, i, a, cfg, rules):
     """A latest read finished with a.lhist."""
-    perm = position(a.lhead, a.lhist)
+    end = end_of(a.lhead, a.lhist)
     b = a._replace(lhead=None, lhist=(), saw=(), then="")
     if a.then == "confirm":
-        same = tail(a.lhead, a.lhist)[1] == tail(a.head, a.hist)[1]
+        same = same_end(end, end_of(a.head, a.hist), rules)
         return swap(s, i, b._replace(phase="saved") if same else b._replace(
             phase="head", results=()))
+    if a.then == "same":
+        return (checked(s, i, b, a.pin.perm, cfg) if same_end(end, a.pin, rules)
+                else swap(s, i, b._replace(phase="L-head", then="send")))
     if a.then == "send":
-        return checked(s, i, b, perm, cfg)
-    if len(a.lhist) < a.began or a.lhist != s.truth[:len(a.lhist)]:
+        if cfg.tenant is None or rules.identity in ("first", "cached"):
+            return checked(s, i, b, end.perm, cfg)
+        return swap(s, i, b._replace(phase="L-id", then="send", pin=end))
+    commits = [slot.digest for slot in a.lhist if isinstance(slot, Commit)]
+    landed = [n for n in range(a.began, len(s.truth) + 1)
+              if standing(s.truth[:n])[1:] == end[1:] and commits == [
+                  slot.digest for slot in s.truth[:n] if isinstance(slot, Commit)]]
+    if not landed:
         return fail(swap(s, i, b), "P4 a latest read missed a write that landed before it began")
-    if cfg.perms and perm == 0:
-        return swap(s, i, b._replace(phase="L-head", then="send"))
+    if cfg.perms and not denied(s.ledger, end.perm):
+        return swap(s, i, begin_check(b, cfg, rules))
     return swap(s, i, finish(b))
 
 
@@ -928,6 +1289,28 @@ def reader(s, i, a, cfg, rules):
         yield "answer the reader", answer(s, i, a, cfg)[1]
     elif a.phase.startswith("L-"):
         yield from latest(s, i, a, cfg, rules)
+
+
+def find_commit(s, head, rev, rules):
+    """The slot that made this revision, found from the slots before it.
+
+    One step can read them all. They were all saved before the token was made,
+    so each holds its slot or a marker. A slow reader that meets no marker sees
+    what it would have seen at its first read, and one that meets a marker starts
+    again, as it would if it had read everything at that moment.
+    """
+    if rules.token_slot == "formula" and rev > head.base:
+        return get(s.slots, (head.inc, head.epoch, head.claim, rev - head.base - 1))
+    match, count = None, 0
+    while (value := get(s.slots, locate(head, count))) and not isinstance(value, Seal):
+        if value == MARKER:
+            return match or MARKER
+        if value.rev == rev and (isinstance(value, Commit) or rules.token_slot == "newest"):
+            match = value
+            if rules.token_slot == "commit":
+                break
+        count += 1
+    return match
 
 
 def token_reader(s, i, a, cfg, rules):
@@ -951,14 +1334,14 @@ def token_reader(s, i, a, cfg, rules):
         commit = s.head.hist[rev - 1] if rev <= len(s.head.hist) else None
         where = "token: found in folded history"
     else:
-        commit = get(s.slots, locate(a.head, rev))
+        commit = find_commit(s, a.head, rev, rules)
         where = "token: read slot"
         if commit == MARKER and rules.marker_restarts:
             yield "token: marker, restart", swap(s, i, a._replace(phase="head", head=None))
             return
     nxt = swap(s, i, Actor(a.role, "done"))
     if cfg.perms:
-        nxt = swap(s, i, Actor(a.role, "L-head", then="send") if rules.token_check
+        nxt = swap(s, i, begin_check(Actor(a.role), cfg, rules) if rules.token_check
                    else Actor(a.role, "unchecked"))
     if not isinstance(commit, Commit) or (commit.rev, commit.root) != (rev, root):
         nxt = fail(nxt, "P6 a token no longer names the same revision and root")
@@ -976,7 +1359,8 @@ def folder(s, i, a, cfg, rules):
     elif a.phase == "slots":
         # Slots never change, except into markers, so one step can read them all.
         hist = a.head.hist
-        while isinstance(value := get(s.slots, locate(a.head, len(hist) + 1)), Commit):
+        while isinstance(value := get(s.slots, next_name(a.head, hist)), (Commit, Perm)) and (
+                follows(a.head, hist, value, rules)):
             hist += (value,)
         if value == MARKER or len(hist) == len(a.head.hist):
             yield "nothing to fold here", swap(s, i, a._replace(
@@ -989,6 +1373,11 @@ def folder(s, i, a, cfg, rules):
             if step is None:
                 return
             kind, new = step
+            if new.packs == a.head.packs:
+                yield "send fold of permission slots alone", swap(
+                    s, i, Actor(a.role, runs=a.runs - 1, limit=a.limit),
+                    net=s.net | {request_head(a, i, new, kind)})
+                continue
             wanted = {Pack(new.packs[-1], (i, 0))} if rules.pack_first != "never" else set()
             yield "send a pack", swap(s, i, a._replace(
                 phase="pack-check", req=request_head(a, i, new, kind)), net=s.net | wanted)
@@ -1001,21 +1390,40 @@ def folder(s, i, a, cfg, rules):
 
 def clean(s, rules):
     """Inspect a slot and send its replacement; the write may land late or never."""
-    done = [len(s.head.hist)]
+    heads = [s.head]
     if not rules.marker_after_fold:
-        done += [len(r.new.hist) for r in s.net if isinstance(r, Cas) and r.kind == "fold"]
+        heads += [r.new for r in s.net if isinstance(r, Cas) and r.kind == "fold"]
     for name, value in s.slots:
-        if isinstance(value, Commit):
-            ready = value.rev <= max(done)
-        else:
-            ready = value != MARKER and name[:3] != identity(s.head) and (
-                value.rev <= len(s.head.hist))
+        ready = value != MARKER and any(is_folded(head, name) for head in heads)
         request = Mark(name, value, ("cleaner", 0))
         if ready and request not in s.net:
             yield "inspect a folded slot, send its replacement", s._replace(net=s.net | {request})
 
 
-ROLES = {"server": server, "reader": reader, "token": token_reader, "folder": folder}
+def engine(s, i, a, cfg, rules):
+    """One table data commit outside the catalog, for example to a Delta table.
+
+    Its fence is one flag here: a process settles or blocks every admitted commit
+    in one step. Admission reads the current position in one step too.
+    """
+    if a.phase == "idle" and not denied(s.ledger, standing(s.truth).perm):
+        yield "table data commit admitted", swap(s, i, a._replace(phase="admitted"))
+    elif a.phase == "admitted":
+        nxt = swap(s, i, Actor(a.role, "done"))
+        if s.fenced:
+            nxt = fail(nxt, "P7 a table data commit landed after its revoke was confirmed")
+        yield "table data commit lands", nxt
+
+
+def authority(s, i, a, cfg, rules):
+    """The tenant identity authority disables or enables the tenant."""
+    if a.runs:
+        yield "tenant identity changes", swap(s, i, a._replace(runs=a.runs - 1),
+                                              tenant=s.tenant + 1)
+
+
+ROLES = {"server": server, "reader": reader, "token": token_reader, "folder": folder,
+         "engine": engine, "authority": authority}
 
 
 def successors(s, cfg, rules):
@@ -1029,6 +1437,15 @@ def successors(s, cfg, rules):
     if cfg.clean:
         for label, nxt in clean(s, rules):
             yield f"cleaner: {label}", nxt
+
+
+def witness(s):
+    """Note for each running final check that everything allows its answer now."""
+    if s.tenant % 2 or denied(s.ledger, standing(s.truth).perm):
+        return s
+    return s._replace(actors=tuple(
+        a._replace(joint=True) if a.phase.startswith("L-") and a.then in ("send", "same") else a
+        for a in s.actors))
 
 
 # --- Search ----------------------------------------------------------------
@@ -1048,7 +1465,8 @@ def explore(cfg, rules=Rules(), only=None, head_writes=None):
     initial = State(cfg.head, cfg.slots, actors=cfg.actors, truth=cfg.truth,
                     acks=tuple((c[:2], t.rev, t.root) for t in cfg.truth for c in t.cmds
                                if cfg.acked), packs=cfg.packs,
-                    version=cfg.head.n, confirmed=cfg.confirmed)
+                    version=cfg.head.n, confirmed=cfg.confirmed,
+                    ledger=cfg.ledger, tenant=cfg.tenant or 0)
     start = within_limits(audit(initial), cfg).bad
     assert not start, f"{cfg.name} starts broken: {start}"
     paths, queue = {initial: None}, deque([initial])
@@ -1070,7 +1488,9 @@ def explore(cfg, rules=Rules(), only=None, head_writes=None):
         for label, nxt in successors(state, cfg, rules):
             edges += 1
             labels.add(label.split(": ", 1)[-1])
-            nxt = within_limits(nxt, cfg)
+            nxt = within_limits(nxt, cfg, state)
+            if cfg.tenant is not None:
+                nxt = witness(nxt)
             if nxt.bad:
                 nxt = nxt._replace(bad=tuple(m for m in nxt.bad if (
                     m.startswith(only) if only else not m.startswith("LIMIT"))))
@@ -1087,7 +1507,7 @@ def explore(cfg, rules=Rules(), only=None, head_writes=None):
         if len(paths) > STATE_LIMIT:
             raise RuntimeError(f"{cfg.name}: state budget exceeded")
     if cfg.goal:
-        able = [s for s in order if s.confirmed]
+        able = [s for s in order if s.confirmed >= cfg.goal]
         reached = set(able)
         while able:
             for before in backward.get(able.pop(), ()):
@@ -1097,10 +1517,10 @@ def explore(cfg, rules=Rules(), only=None, head_writes=None):
         unable = [state for state in order if state not in reached]
         for state in unable:
             if why_blocked(state, cfg) and not any(successors(state, cfg, rules)):
-                stop(state, "P9 the revoke can no longer be confirmed; "
+                stop(state, "P9 the change can no longer be confirmed; "
                      + why_blocked(state, cfg))
         if unable:
-            stop(unable[0], "P9 the revoke can no longer be confirmed")
+            stop(unable[0], "P9 the change can no longer be confirmed")
     missing = [want for want in cfg.must_see if want not in labels and rules == Rules()]
     assert not missing, f"{cfg.name} never reached {missing}"
     assert not labels & set(cfg.never), f"{cfg.name} reached {labels & set(cfg.never)}"
@@ -1127,39 +1547,65 @@ def process(*todo, errors=False):
     return Actor("server", "idle" if errors else "head", todo)
 
 
-def saved(rev, before=None, key="", op="write", arg="", perm=0):
+def saved(rev, before=None, key="", op="write", arg="", perm=0, num=0):
     root = (rev, "setup")
     return Commit(rev, root, ("digest",) + root, before.digest if before else None,
-                  before.root if before else None, (("amy", key or f"s{rev}", op, arg),), perm)
+                  before.root if before else None, (("amy", key or f"s{rev}", op, arg),), perm, num)
+
+
+def moved(before, perm, num=0):
+    """A permission slot of the setup, one ledger entry after `before`."""
+    if not before:
+        return Perm(0, None, None, None, perm - 1, perm, num)
+    return Perm(before.rev, before.root, ("perm", perm, "setup"), before.digest,
+                before.perm, perm, num)
+
+
+def in_log(*slots):
+    """These slots, saved in the epoch of the first owner and not yet folded."""
+    return {"slots": tuple(((0, 1, "old", k), slot) for k, slot in enumerate(slots)),
+            "truth": slots}
 
 
 READER, TOKEN, FOLDER = Actor("reader"), Actor("token"), Actor("folder", runs=1)
-ATTACH, DETACH, RESTORE, REVOKE = (("attach", ()), ("detach", ()), ("restore", ()), ("revoke", ()))
+ENGINE, AUTHORITY = Actor("engine"), Actor("authority", runs=1)
+ATTACH, DETACH, RESTORE, RECOVER, DISABLE = (
+    (kind, ()) for kind in ("attach", "detach", "restore", "recover", "disable"))
+# Permission requests: "other" changes nothing for the callers of this model.
+R, G, O, W = ("r", "revoke"), ("g", "grant"), ("o", "other"), ("w", "write-revoke")
+REVOKE, GRANT, OTHER, FENCE = (("change", request) for request in (R, G, O, W))
 
 X, Y, Z = write("x"), write("y"), write("z")
 
 
-def full_head(perm=0, revoked_by_takeover=False):
+def full_head(perm=0, folded_perm=0):
     """Two packs, two closed epochs and an active epoch with one slot each.
 
-    After a revoke by takeover only HEAD holds the new position, so the active
-    epoch has no slot yet.
+    The revoke is in the last closed epoch, or already folded into HEAD, or absent.
     """
     first = saved(1)
-    second = saved(2, first)
-    third = saved(3, second)
-    fourth = saved(4, third, perm=perm)
-    fifth = saved(5, fourth, perm=perm)
+    second = saved(2, first, perm=folded_perm)
+    third = saved(3, second, perm=folded_perm)
+    fourth = saved(4, third, perm=max(perm, folded_perm))
+    fifth = saved(5, fourth, perm=max(perm, folded_perm))
     packs = ((0, 1, first.root), (1, 2, second.root))
     head = log_head(n=9, epoch=9, base=4, hist=(first, second), root=second.root,
-                    digest=second.digest, tip=(fourth.digest, fourth.root), packs=packs,
-                    perm=int(revoked_by_takeover), closed=((7, "a", 2, 3), (8, "b", 3, 4)))
+                    digest=second.digest, tip=(fourth.digest, fourth.root, fourth.perm),
+                    packs=packs, perm=folded_perm, closed=((7, "a", 1), (8, "b", 1)))
     slots = (((0, 7, "a", 0), third), ((0, 8, "b", 0), fourth), ((0, 9, "old", 0), fifth))
-    truth = (first, second, third, fourth, fifth)
-    if revoked_by_takeover:
-        slots, truth = slots[:-1], truth[:-1]
-    return {"head": head, "slots": slots, "truth": truth,
-            "packs": packs, "closed_limit": 2, "pack_limit": 2}
+    return {"head": head, "slots": slots, "truth": (first, second, third, fourth, fifth),
+            "packs": packs, "closed_limit": 2, "pack_limit": 2, "ledger": (R,)}
+
+
+def full_packs():
+    """A full pack list, and a log that holds one permission slot and nothing else."""
+    full = full_head()
+    first, second = full["truth"][:2]
+    head = log_head(n=2, base=2, hist=(first, second), root=second.root, digest=second.digest,
+                    tip=(second.digest, second.root, 0), packs=full["packs"])
+    slot = moved(second, 1)
+    return {"head": head, "slots": (((0, 1, "old", 0), slot),), "packs": full["packs"],
+            "truth": (first, second, slot), "ledger": (R,)}
 
 
 def bad_seal(field, wrong):
@@ -1167,10 +1613,25 @@ def bad_seal(field, wrong):
     perm = 1 if field == "perm" else 0
     first = saved(1, perm=perm)
     seal = make_seal(log_head(), (first,))._replace(**{field: wrong})
-    return Scenario(f"bad-seal-{field}", (process(Y),), log_head(),
+    return Scenario(f"bad-seal-{field}", (process(Y),), log_head(), ledger=(R,),
                     slots=(((0, 1, "old", 0), first), ((0, 1, "old", 1), seal)),
                     truth=(first,), perms=bool(perm), confirmed=perm,
                     must_see=("refuse the seal",), never=("send takeover",))
+
+
+def bad_slot(field):
+    """A stored slot that states one wrong thing; storage's truth has it right."""
+    first = saved(1)
+    slot, change = moved(first, 1, 1), {"num": 2, "rev": 2, "root": "wrong"}
+    ledger = (O,)
+    if field == "perm":  # a commit that moves the position back over a revoke
+        first, ledger = moved(None, 1), (R,)
+        slot, change = saved(1, perm=1, num=1), {"perm": 0}
+    log = in_log(first, slot)
+    wrong = slot._replace(**{field: change[field]})
+    log["slots"] = log["slots"][:1] + (((0, 1, "old", 1), wrong),)
+    return Scenario(f"bad-slot-{field}", (process(Y),), log_head(), ledger=ledger, **log,
+                    must_see=("refuse the slot",), never=("send seal",))
 
 
 SCENARIOS = {cfg.name: cfg for cfg in (
@@ -1223,24 +1684,27 @@ SCENARIOS = {cfg.name: cfg for cfg in (
     # The folder may stop between any two of its steps and start again.
     Scenario("fold-crash", (owner(X, Y), process(Z), FOLDER._replace(limit=1)), log_head(),
              must_see=("crash and return", "send fold")),
-    Scenario("revoke-token", (owner(X, REVOKE), TOKEN, FOLDER), log_head(), perms=True,
-             must_see=("revoke confirmed", "token: read slot",
+    Scenario("revoke-token", (owner(X, REVOKE), TOKEN, FOLDER), log_head(), ledger=(R,), perms=True,
+             must_see=("change confirmed", "token: read slot",
                        "token: found in folded history")),
     # The revoke is a slot; another server may take over straight after it.
-    Scenario("revoke-slot", (owner(X, REVOKE, Y), process(Z), FOLDER), log_head(), perms=True,
-             must_see=("refuse: permission revoked", "revoke confirmed")),
-    # The revoke is a takeover; the old owner still has answers in memory.
-    Scenario("revoke-takeover", (owner(X, Y), process(REVOKE), READER), log_head(), perms=True,
-             must_see=("revoke confirmed", "answer the reader")),
+    Scenario("revoke-slot", (owner(X, REVOKE, Y), process(Z), FOLDER), log_head(),
+             ledger=(R,), perms=True,
+             must_see=("nothing saved: confirm the log end", "change confirmed")),
+    # Another server saves the revoke; the old owner still has answers in memory.
+    Scenario("revoke-takeover", (owner(X, Y), process(REVOKE), READER), log_head(),
+             ledger=(R,), perms=True,
+             must_see=("change confirmed", "answer the reader")),
     # No reader: only the replaced owner, answering from memory, can fail here.
-    Scenario("revoke-old-owner", (owner(X), process(REVOKE)), log_head(), perms=True,
-             must_see=("revoke confirmed", "answer the caller")),
-    Scenario("revoke-direct", (process(X), process(REVOKE), READER), Head(), perms=True,
-             must_see=("revoke confirmed", "refuse: permission revoked",
+    Scenario("revoke-old-owner", (owner(X), process(REVOKE)), log_head(), ledger=(R,), perms=True,
+             must_see=("change confirmed", "answer the caller")),
+    Scenario("revoke-direct", (process(X), process(REVOKE), READER), Head(),
+             ledger=(R,), perms=True,
+             must_see=("change confirmed", "refuse: permission revoked",
                        "answer the reader")),
     Scenario("full-lists", (owner(X, head=full_head()["head"], hist=full_head()["truth"]),
-                            process(REVOKE)._replace(limit=3)),
-             goal=True, must_see=("merge the full pack list", "fold to make room"), **full_head()),
+                            process(REVOKE)._replace(limit=4)),
+             goal=1, must_see=("merge the full pack list", "fold to make room"), **full_head()),
     Scenario("full-lists-revoked", (process(Y),), perms=True, confirmed=1, **full_head(1)),
     # The background folder alone on the same full lists, with a crash allowed.
     Scenario("folder-full", (FOLDER._replace(runs=2, limit=1), TOKEN), clean=True,
@@ -1248,17 +1712,85 @@ SCENARIOS = {cfg.name: cfg for cfg in (
                        "token: marker, restart"), **full_head()),
     Scenario("folder-full-revoked", (FOLDER._replace(runs=2), process(Y)), perms=True,
              confirmed=1, must_see=("merge the full pack list", "send fold"),
-             **full_head(revoked_by_takeover=True)),
+             **full_head(folded_perm=1)),
     # Folder and takeover race for the same full lists.
     Scenario("folder-takeover", (FOLDER._replace(runs=2), process(REVOKE)._replace(limit=4)),
-             goal=True, must_see=("merge the full pack list", "send fold", "send takeover",
-                                  "fold to make room", "revoke confirmed"), **full_head()),
-    Scenario("empty-epochs", (process(Y), process(REVOKE)._replace(limit=3)), log_head(),
-             closed_limit=1, goal=True),
+             goal=1, must_see=("merge the full pack list", "send fold", "send takeover",
+                                  "fold to make room", "change confirmed"), **full_head()),
+    Scenario("empty-epochs", (process(Y), process(REVOKE)._replace(limit=4)), log_head(),
+             ledger=(R,), closed_limit=1, goal=1),
     # The revoker's HEAD is old and the slot it needs is already a marker.
-    Scenario("revoke-markers", (process(REVOKE)._replace(limit=3), FOLDER), log_head(),
-             slots=(((0, 1, "old", 0), saved(1)),), truth=(saved(1),), clean=True, goal=True,
+    Scenario("revoke-markers", (process(REVOKE)._replace(limit=3), FOLDER), log_head(), ledger=(R,),
+             slots=(((0, 1, "old", 0), saved(1)),), truth=(saved(1),), clean=True, goal=1,
              must_see=("read slot: marker",)),
+    # Permission slots between commits, with a takeover, folding and cleaning.
+    Scenario("permission-slots", (owner(X, OTHER, Y), process(Z), FOLDER), log_head(),
+             ledger=(O,), must_see=("a permission change beat the seal", "send fold")),
+    Scenario("token-slots", (owner(X, OTHER, Y), TOKEN, FOLDER._replace(runs=2)), log_head(),
+             ledger=(O,), clean=True, must_see=("token: read slot", "token: marker, restart",
+                                                "send fold of permission slots alone")),
+    # An epoch that holds the revoke and nothing else, taken over twice.
+    Scenario("permission-epoch", (process(Y), process(Z), FOLDER), log_head(), ledger=(R,),
+             clean=True, **in_log(moved(None, 1)),
+             must_see=("send fold of permission slots alone",)),
+    Scenario("permission-race", (owner(REVOKE), process(Y), FOLDER), log_head(), ledger=(R,),
+             must_see=("a permission change beat the seal", "change confirmed")),
+    Scenario("permission-detach", (owner(REVOKE), process(DETACH), process(X)), log_head(),
+             ledger=(R,), must_see=("detach saved, reply arrives", "send direct commit")),
+    Scenario("permission-attach", (process(REVOKE), process(ATTACH, X)), Head(), ledger=(R,),
+             must_see=("send direct permission change", "send permission slot", "attached")),
+    # The pack list is full, and stays as it is.
+    Scenario("permission-fold", (process(DETACH), FOLDER), never=("merge the full pack list",),
+             must_see=("send fold of permission slots alone", "send detach"), **full_packs()),
+    # The owner denies the caller from memory while another server grants access.
+    Scenario("regrant", (owner(X, errors=True, head=log_head(perm=1, tip=(None, None, 1))),
+                         process(GRANT)), log_head(perm=1, tip=(None, None, 1)),
+             truth=(moved(None, 1),), ledger=(R, G), errors=True,
+             must_see=("nothing saved: confirm the log end", "answer the caller", "send slot")),
+    # The same request on two servers, and another request that wants its ledger place.
+    Scenario("change-retry", (owner(REVOKE, runs=1), process(REVOKE)), log_head(),
+             must_see=("crash and return", "position covers the entry", "change confirmed")),
+    Scenario("change-place", (owner(REVOKE), process(OTHER)), log_head(),
+             must_see=("send ledger entry", "position covers the entry")),
+    Scenario("change-behind", (owner(OTHER), process(REVOKE)), log_head(), ledger=(R, O)),
+    # A write revoke, and other changes that pass over it.
+    Scenario("write-revoke", (owner(FENCE, runs=1), process(FENCE), ENGINE), log_head(),
+             ledger=(W,), must_see=("table data commits are settled or blocked",
+                                    "table data commit lands", "change confirmed")),
+    Scenario("pass-grant", (owner(OTHER), process(FENCE), ENGINE), log_head(), ledger=(W, O),
+             must_see=("change confirmed", "table data commit lands")),
+    Scenario("pass-recover", (process(RECOVER), process(FENCE), ENGINE), log_head(),
+             ledger=(W, O), must_see=("position recovered", "change confirmed")),
+    Scenario("pass-direct", (process(OTHER), process(FENCE), ENGINE), Head(), ledger=(W, O),
+             must_see=("change confirmed", "table data commit lands")),
+    # The caller is revoked while the tenant is disabled, then the tenant returns.
+    Scenario("identity-enable", (owner(REVOKE), AUTHORITY, READER), log_head(), ledger=(R,),
+             perms=True, tenant=1, must_see=("identity: new, confirm the same end",
+                                             "answer the reader")),
+    # The caller gets access only after the tenant is disabled.
+    Scenario("identity-disable", (owner(GRANT, hist=(saved(1), moved(saved(1), 1, 1))),
+                                  AUTHORITY, TOKEN), log_head(), ledger=(R, G), perms=True,
+             tenant=0, **in_log(saved(1), moved(saved(1), 1, 1)),
+             must_see=("identity: tenant disabled, withhold", "answer the caller")),
+    Scenario("identity-owner", (owner(X), process(REVOKE), AUTHORITY), log_head(), ledger=(R,),
+             perms=True, tenant=0, must_see=("identity: seen before, the pair is safe",
+                                             "identity: tenant disabled, withhold")),
+    Scenario("tenant-disable", (owner(X), process(DISABLE), process(Y)), log_head(), tenant=0,
+             must_see=("disable is complete", "refuse: tenant disabled")),
+    Scenario("tenant-direct", (process(X), process(DISABLE)), Head(), tenant=0,
+             must_see=("disable is complete", "refuse: tenant disabled")),
+    # One place for ordinary commits and one more for a permission change.
+    Scenario("log-limit", (owner(X, Y, OTHER, REVOKE), FOLDER), log_head(), ledger=(O, R),
+             commit_limit=1, slot_limit=2, goal=2,
+             must_see=("log is full: read HEAD again", "owner folds a full log")),
+    Scenario("log-limit-takeover", (owner(X, Y), process(REVOKE)._replace(limit=5), FOLDER),
+             log_head(), ledger=(R,), commit_limit=1, slot_limit=2, goal=1,
+             must_see=("log is full: read HEAD again", "owner folds a full log")),
+    # The owner is gone and every place is used.
+    Scenario("log-full", (process(REVOKE),), log_head(), ledger=(O, R), commit_limit=1,
+             slot_limit=2, goal=2, **in_log(saved(1), moved(saved(1), 1, 1)),
+             must_see=("owner folds a full log",)),
+    *(bad_slot(field) for field in ("num", "rev", "root", "perm")),
     bad_seal("last", -1), bad_seal("digest", "wrong"), bad_seal("rev", 0),
     bad_seal("root", "wrong"), bad_seal("perm", 0),
 )}
@@ -1275,7 +1807,7 @@ def group_scenario(group, truth, mode, rival=None):
     actors = (process(task, errors=True),)
     if mode == "log":
         head = head._replace(n=1, mode="log", epoch=1, claim="old", base=len(truth),
-                             tip=(head.digest, head.root))
+                             tip=(head.digest, head.root, 0))
         actors = (owner(task, head=head, errors=True),)
     name = f"{mode} group " + " ".join(f"{c}/{k}:{op}" for c, k, op, _ in group)
     name += f" saved={len(truth)}"
@@ -1344,7 +1876,7 @@ BROKEN = (
     ("slot-names", {"marker_after_fold": False}, "P5 a slot still needed"),
     ("token-takeover", {"fold_keeps_root": False}, "P6"),
     ("token-takeover", {"marker_restarts": False}, "P6"),
-    ("revoke-slot", {"takeover_reads_perm": False}, "P7 a write"),
+    ("revoke-slot", {"takeover_reads_perm": False}, "P7 a write approved"),
     ("revoke-slot", {"fold_keeps_perm": False}, "P7 a write"),
     ("revoke-takeover", {"final_check": "none"}, "P7 an answer was sent without"),
     ("revoke-takeover", {"final_check": "cached"}, "P7 a check begun after"),
@@ -1362,26 +1894,74 @@ BROKEN = (
     ("direct-groups", {"clean_refusal": False}, "P8 results differ"),
     ("log-groups", {"receipt_caller": False}, "P8 results differ"),
     ("log-groups", {"staged_receipts": False}, "P1 one command took effect twice"),
-    ("full-lists", {"make_room": False}, "P9 the revoke can no longer"),
-    ("full-lists", {"compact_packs": False}, "P9 the revoke can no longer"),
+    ("full-lists", {"make_room": False}, "P9 the change can no longer"),
+    ("full-lists", {"compact_packs": False}, "P9 the change can no longer"),
     ("full-lists", {"fold_keeps_digest": False}, "P9 HEAD lost the digest or root"),
     ("full-lists", {"takeover_makes_room": False}, "P9 the closed list in HEAD is longer"),
     ("folder-full", {"folder_makes_room": False}, "P9 the pack list in HEAD is longer"),
     ("folder-takeover", {"folder_makes_room": False}, "P9 the pack list in HEAD is longer"),
     ("folder-full", {"merge_keeps": ("digest", "perm")}, "P9 HEAD lost the digest or root"),
     ("folder-full", {"merge_keeps": ("root", "perm")}, "P9 HEAD lost the digest or root"),
-    ("folder-full-revoked", {"merge_keeps": ("root", "digest")}, "P9 HEAD lost the permission"),
-    ("full-lists-revoked", {"fold_keeps_perm": False}, "P9 HEAD lost the permission"),
-    ("empty-epochs", {"drop_empty": False}, "P9 the revoke can no longer"),
+    ("folder-full-revoked", {"merge_keeps": ("root", "digest")}, "P9 HEAD's permission"),
+    ("full-lists-revoked", {"fold_keeps_perm": False}, "P9 HEAD's permission"),
+    ("empty-epochs", {"drop_empty": "never"}, "P9 the change can no longer"),
     ("fold-crash", {"pack_first": "never"}, "P1 HEAD selects a pack"),
     ("fold-crash", {"pack_first": "assumed"}, "P1 HEAD selects a pack"),
     ("full-lists", {"pack_first": "assumed"}, "P1 HEAD selects a pack"),
+    # 1. A permission change has its own slot and makes no revision.
+    ("permission-slots", {"perm_makes_revision": True}, "P1 a permission slot made a revision"),
+    # 2. A claim never changes the position; only folding moves the one in HEAD.
+    ("revoke-takeover", {"claim_keeps_perm": False}, "P9 HEAD's permission"),
+    ("permission-race", {"takeover_reads_perm": False}, "P7 a write approved"),
+    ("permission-attach", {"attach_reads_perm": False}, "P7 a write approved"),
+    ("permission-detach", {"detach_folds_perm": False}, "P9 HEAD's permission"),
+    # 3. Permission slots count for seals and closed epochs, but not for packs.
+    ("permission-race", {"seal_counts_perm": False}, "P9 HEAD's permission"),
+    ("permission-epoch", {"drop_empty": "no-commits"}, "P9 HEAD's permission"),
+    ("permission-fold", {"perm_fold_needs_pack": True}, "P9 HEAD selects a pack that holds no"),
+    # 4. A group that saved nothing confirms revision and position.
+    ("regrant", {"confirm_perm": False}, "P8 a refusal rests on state older"),
+    # 5. A lost reply never adds a ledger entry, and a higher number is no proof.
+    ("change-retry", {"ledger_lookup": False}, "P7 one permission request has two"),
+    ("change-place", {"prefix_proof": "number"}, "P7 a permission change was confirmed"),
+    ("change-behind", {"prefix_proof": "none"}, "P7 a permission slot did not move"),
+    ("permission-race", {"compare_bytes": False}, "P7 a permission change was confirmed"),
+    ("change-retry", {"same_slot": False}, "P1 a slot number does not follow"),
+    # 6. A write revoke needs its intent and its completion, also when passed over.
+    ("write-revoke", {"intents": "none"}, "P7 the position passed a write revoke"),
+    ("pass-grant", {"intents": "own"}, "P7 the position passed a write revoke"),
+    ("pass-recover", {"intents": "own"}, "P7 the position passed a write revoke"),
+    ("pass-direct", {"intents": "own"}, "P7 the position passed a write revoke"),
+    ("write-revoke", {"wait_for_blocking": False}, "P7 a write revoke was confirmed before"),
+    ("write-revoke", {"completion_blocks": False}, "P7 a table data commit landed"),
+    # 7. Log end, then identity, then the same end again. A disable stops old attempts.
+    ("identity-enable", {"identity": "unconfirmed"}, "P7 permission and tenant never"),
+    ("identity-enable", {"confirm_perm": False}, "P7 permission and tenant never"),
+    ("identity-enable", {"identity": "cached"}, "P7 permission and tenant never"),
+    ("identity-disable", {"identity": "first"}, "P7 permission and tenant never"),
+    ("tenant-disable", {"disable_settles": False}, "P7 a write of a disabled tenant"),
+    ("tenant-direct", {"disable_settles": False}, "P7 a write of a disabled tenant"),
+    # 8. A token means the commit slot of its revision.
+    ("token-slots", {"token_slot": "newest"}, "P6"),
+    ("token-slots", {"token_slot": "formula"}, "P6"),
+    # 9. Places are kept for permission changes, and a seal needs none.
+    ("log-limit", {"commits_stop_early": False}, "P9 an ordinary commit used a place"),
+    ("log-limit", {"perm_limit": False}, "P9 the log holds more unfolded slots"),
+    ("log-full", {"seal_always": False}, "P9 the change can no longer"),
+    ("log-full", {"owner_folds": False}, "P9 the change can no longer"),
 ) + tuple(
     (f"bad-seal-{field}", {"seal_checks": tuple(f for f in Seal._fields if f != field)}, message)
     for field, message in (
         ("last", "P1 HEAD no longer reaches a saved write"),
         ("digest", "P1 a saved slot does not chain"),
         ("rev", "P3 a stale seal"),
+        ("root", "P1 a write was built on a root"),
+        ("perm", "P7 a write approved before"))
+) + tuple(
+    (f"bad-slot-{field}", {"slot_checks": tuple(f for f in Rules().slot_checks if f != field)},
+     message) for field, message in (
+        ("num", "P1 a slot number does not follow"),
+        ("rev", "P1 a slot states a revision"),
         ("root", "P1 a write was built on a root"),
         ("perm", "P7 a write approved before"))
 )
@@ -1430,7 +2010,7 @@ class Contract(unittest.TestCase):
                     run(name, only="LIMIT")
                 trace = str(caught.exception)
                 steps = trace.splitlines()
-                confirmed = next(k for k, step in enumerate(steps) if "revoke confirmed" in step)
+                confirmed = next(k for k, step in enumerate(steps) if "change confirmed" in step)
                 sender = steps[-1].split(". ", 1)[1].split(": ", 1)[0]
                 before = [step for step in steps[1:-1] if sender in step]
                 self.assertIn("answer the reader", steps[-1])
@@ -1450,7 +2030,7 @@ class Contract(unittest.TestCase):
     def test_a_refused_group_is_answered_after_the_confirming_read(self):
         truth = (saved(1, key="k0", op="create", arg="A"),)
         explore(group_scenario((("amy", "k1", "create", "A"),), truth, "log")._replace(
-            must_see=("nothing saved: confirm the revision", "answer the caller")))
+            must_see=("nothing saved: confirm the log end", "answer the caller")))
 
     def test_a_late_marker_write_is_harmless_without_its_condition(self):
         # Used names never empty, contents only turn into markers, and a folded
@@ -1476,7 +2056,7 @@ if __name__ == "__main__":
     for trace in Contract.limits:
         print("KNOWN LIMIT,", trace, file=sys.stderr)
     print(json.dumps({
-        "model": "attached-log-bounded-v4",
+        "model": "attached-log-bounded-v5",
         "scope": "abstract atomic store; no liveness, clocks, real storage or digests",
         "exploration": Contract.reports, "broken_variants_caught": Contract.caught,
         "known_limits": [trace.splitlines()[0] for trace in Contract.limits],

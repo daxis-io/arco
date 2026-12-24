@@ -115,10 +115,35 @@ fn ci_runs_deterministic_user_acceptance_uat_after_merge() {
         .iter()
         .take_while(|step| !step_run(step).contains("cargo test"))
         .collect();
+    // The API job may check out another revision, so compare only the action.
+    let (checkout, setup) = setup
+        .split_first()
+        .expect("the acceptance job should start with a checkout");
+    let (api_checkout, api_setup) = api_setup
+        .split_first()
+        .expect("the API job should start with a checkout");
+    let action = yaml_str(checkout, "uses");
+    assert!(
+        action.starts_with("actions/checkout@"),
+        "the acceptance job should start with a checkout, not `{action}`"
+    );
+    assert_eq!(
+        action,
+        yaml_str(api_checkout, "uses"),
+        "both jobs should use the same checkout version"
+    );
+    assert!(
+        checkout.get("with").is_none(),
+        "the acceptance job should check out the whole pushed revision, without inputs"
+    );
+    assert!(
+        checkout.get("if").is_none(),
+        "the acceptance job must not skip its checkout"
+    );
     assert_eq!(
         setup.iter().collect::<Vec<_>>(),
         api_setup,
-        "the acceptance job should have the API job's setup steps, in order"
+        "the acceptance job should have the API job's setup steps after the checkout, in order"
     );
 
     for value in [acceptance, step] {

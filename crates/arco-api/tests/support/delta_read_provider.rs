@@ -32,9 +32,9 @@ async fn set_cloud(fixture: &TableReadFixture, cloud: &str) {
 
 fn range_request(prepared: &Value) -> Value {
     json!({
-        "preparation_id": prepared["preparation_id"],
+        "preparation_id": prepared.get("preparation_id").expect("preparation ID"),
         "delta_version": 0,
-        "expected_snapshot_id": prepared["input_identity"]["snapshot_id"],
+        "expected_snapshot_id": prepared.pointer("/input_identity/snapshot_id").expect("snapshot ID"),
         "request": {"action": "range", "path": "orders-0.parquet", "start": 0, "end": 4},
     })
 }

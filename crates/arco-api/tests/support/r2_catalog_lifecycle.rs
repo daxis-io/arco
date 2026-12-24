@@ -25,6 +25,7 @@
 use std::path::PathBuf;
 
 use arco_catalog::catalog_authority::CatalogAuthorityBindings;
+use arco_catalog::idempotency::{CATALOG_IDEMPOTENCY_PREFIX, CatalogIdempotencyMarker};
 use arco_catalog::managed_delta::retirement::{
     HoldObservations, RetirementEvidence, UnresolvedRetirementEvidence, collect_retirement_evidence,
 };
@@ -34,7 +35,7 @@ use arco_catalog::managed_delta::{
 use arco_catalog::managed_delta_snapshot::{
     R2DeletionBoundaryAttestation, R2ReaderHoldProfile, retain_verified_snapshot,
 };
-use arco_catalog::metastore::slot_intent::metastore_slot_intent_path;
+use arco_catalog::metastore::slot_intent::{MetastoreSlotIntentV1, metastore_slot_intent_path};
 use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
 use arco_catalog::{CatalogError, CatalogReader, TableExpectation, TablePatch};
 use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
@@ -57,6 +58,8 @@ use super::*;
 const TABLES: &str = "/api/v1/namespaces/analytics/tables";
 const ORDERS: &str = "/api/v1/namespaces/analytics/tables/orders";
 const UC_ORDERS: &str = "/api/2.1/unity-catalog/tables/default.analytics.orders";
+/// Holds MANAGE on one table ID and on nothing above it.
+const TABLE_MANAGER: &str = "user_table_manager";
 const WATERMARK: &str = "ledger/metastore-latest/watermark.json";
 
 /// Every object of one scope: path, `ETag` and size.
@@ -158,6 +161,10 @@ impl R2 {
     /// Runs `work` until storage is cut off at the PUT of `key`, then drops it.
     async fn crash<T>(&self, action: &str, key: &str, work: impl Future<Output = T>) {
         self.arm(action, key);
+        self.until_cut(key, work).await;
+    }
+
+    async fn until_cut<T>(&self, key: &str, work: impl Future<Output = T>) {
         tokio::select! {
             _ = work => {}
             () = self.appears("cut") => {}
@@ -167,6 +174,44 @@ impl R2 {
             "the work ended without a PUT of {key}"
         );
         self.clear(&["cut", "fault-taken"]);
+    }
+
+    /// Runs `work` until its ledger event for `slot` has landed and nothing after it, then
+    /// drops it. Returns the slot's intent, which names the event.
+    ///
+    /// The writer picks the event ID itself. Its reservation PUT is held, because the durable
+    /// intent already names the event by then. The cut is armed at that exact event key, and
+    /// the reservation is let through.
+    async fn crash_after_event<T>(
+        &self,
+        storage: &ScopedStorage,
+        slot: u64,
+        work: impl Future<Output = T>,
+    ) -> MetastoreSlotIntentV1 {
+        let mut work = Box::pin(work);
+        let head = storage.get_raw(WATERMARK).await.unwrap();
+        self.arm("park", &key_in(storage, &reservation_path(slot)));
+        tokio::select! {
+            _ = &mut work => panic!("the work ended without reserving slot {slot}"),
+            () = self.appears("fault-taken") => {}
+        }
+        let intent = storage
+            .get_raw(&metastore_slot_intent_path(slot))
+            .await
+            .unwrap();
+        let intent = MetastoreSlotIntentV1::decode(&intent, storage.scope(), slot).unwrap();
+        let event = event_path(&intent.event_id);
+        assert!(storage.head_raw(&event).await.unwrap().is_none());
+        let event_key = key_in(storage, &event);
+        self.arm("cut-after", &event_key);
+        std::fs::write(self.hold.join("release"), "").unwrap();
+        self.until_cut(&event_key, work).await;
+        self.clear(&["release"]);
+
+        // The markers are read as bytes: the ledger's own reader would settle the slot.
+        assert_eq!(storage.get_raw(&event).await.unwrap(), intent.event_json);
+        assert_eq!(storage.get_raw(WATERMARK).await.unwrap(), head);
+        intent
     }
 
     /// Runs `work`, holds its first PUT of `key` at the origin while `other`
@@ -224,6 +269,26 @@ impl R2 {
 
 fn key_in(storage: &ScopedStorage, path: &str) -> String {
     format!("{}/{path}", storage.scope().prefix())
+}
+
+fn reservation_path(slot: u64) -> String {
+    format!("ledger/metastore-sequences/{slot:020}.event_id")
+}
+
+fn event_path(event_id: &str) -> String {
+    format!("ledger/metastore/{event_id}.json")
+}
+
+/// The one durable claim of an idempotency key.
+async fn key_claim(storage: &ScopedStorage, key: &str) -> Value {
+    let name = format!("/{}.json", CatalogIdempotencyMarker::hash_key(key));
+    let claims = storage.list(CATALOG_IDEMPOTENCY_PREFIX).await.unwrap();
+    let paths: Vec<_> = claims
+        .iter()
+        .filter(|path| path.as_str().ends_with(&name))
+        .collect();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    serde_json::from_slice(&storage.get_raw(paths[0].as_str()).await.unwrap()).unwrap()
 }
 
 fn new_key() -> String {
@@ -289,7 +354,7 @@ async fn publish(storage: &ScopedStorage) {
 }
 
 /// `default.analytics` with an owned ledger. `ADMIN` administers the metastore.
-/// `READER` may use the schema and has no table.
+/// `READER` and `TABLE_MANAGER` may use the schema and have no table.
 async fn native_scope(r2: &R2) -> ScopedStorage {
     let storage = r2.catalog();
     activate_owned_ledger(&storage).await;
@@ -299,12 +364,15 @@ async fn native_scope(r2: &R2) -> ScopedStorage {
         [
             principal(ADMIN),
             principal(READER),
+            principal(TABLE_MANAGER),
             managed::object(WORKSPACE, "METASTORE", WORKSPACE),
             managed::object("default", "CATALOG", "default"),
             managed::object("default.analytics", "SCHEMA", "default.analytics"),
             explicit_grant(WORKSPACE, "METASTORE", ADMIN, "MANAGE"),
             explicit_grant("default", "CATALOG", READER, "USE_CATALOG"),
             explicit_grant("default.analytics", "SCHEMA", READER, "USE_SCHEMA"),
+            explicit_grant("default", "CATALOG", TABLE_MANAGER, "USE_CATALOG"),
+            explicit_grant("default.analytics", "SCHEMA", TABLE_MANAGER, "USE_SCHEMA"),
         ],
     )
     .await;
@@ -405,46 +473,68 @@ async fn keyed_create_replays_one_table_and_refuses_a_changed_body() {
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
     }
 
-    // Three servers race. A loser may find the key in progress or the lock busy.
-    let servers = [r2.router(), r2.router(), r2.router()];
-    let race = async |keys: [&str; 3], body: &Value| {
-        let [a, b, c] = &servers;
-        let results: [_; 3] = tokio::join!(
-            send(a, post.clone(), &admin, Some(keys[0]), Some(body)),
-            send(b, post.clone(), &admin, Some(keys[1]), Some(body)),
-            send(c, post.clone(), &admin, Some(keys[2]), Some(body)),
-        )
-        .into();
-        for (status, error) in &results {
-            assert!(
-                [201, 409, 503].contains(&status.as_u16()),
-                "{status} {error}"
-            );
-        }
-        results
+    // The first request is held at the catalog lock, after its key claim is durable. Every
+    // contender gets its answer before the first request goes on.
+    let lock = key_in(&storage, &CatalogPaths::domain_lock(CatalogDomain::Catalog));
+    let (first, second, third) = (r2.router(), r2.router(), r2.router());
+    let claimed = async |key: &str, name: &str| {
+        let claim = key_claim(&storage, key).await;
+        assert_eq!(claim["status"], "IN_PROGRESS", "{claim}");
+        assert!(table_ids(&storage, name).await.is_empty());
+        claim["entity_id"].as_str().unwrap().to_owned()
     };
+
     let same = new_key();
     let body = table_body("same_key", "raced");
-    let same_key = race([same.as_str(); 3], &body).await;
-    let (status, settled) = send(&router, post.clone(), &admin, Some(&same), Some(&body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{settled}");
-    for (status, result) in &same_key {
-        assert!(*status != StatusCode::CREATED || result["id"] == settled["id"]);
+    let (holder, (reserved, contenders)) = Box::pin(r2.overtake(
+        &lock,
+        send(&first, post.clone(), &admin, Some(&same), Some(&body)),
+        async {
+            let reserved = claimed(&same, "same_key").await;
+            let contenders: [_; 2] = tokio::join!(
+                send(&second, post.clone(), &admin, Some(&same), Some(&body)),
+                send(&third, post.clone(), &admin, Some(&same), Some(&body)),
+            )
+            .into();
+            assert!(table_ids(&storage, "same_key").await.is_empty());
+            (reserved, contenders)
+        },
+    ))
+    .await;
+    for (status, error) in &contenders {
+        assert_eq!(*status, StatusCode::CONFLICT, "{error}");
     }
+    // The held request itself creates the table that its claim reserved.
+    assert_eq!(holder.0, StatusCode::CREATED, "{}", holder.1);
+    assert_eq!(holder.1["id"], reserved);
+    let (status, replay) = send(&second, post.clone(), &admin, Some(&same), Some(&body)).await;
+    assert_eq!(
+        (status, &replay["id"]),
+        (StatusCode::CREATED, &holder.1["id"])
+    );
 
-    let (first, second, third) = (new_key(), new_key(), new_key());
-    let own_keys = race([&first, &second, &third], &table_body("own_keys", "raced")).await;
-    let winners: Vec<_> = own_keys
-        .iter()
-        .filter(|(status, _)| *status == 201)
-        .collect();
-    assert_eq!(winners.len(), 1, "{own_keys:?}");
+    // With keys of their own, the overtaking request creates the table and the held one loses.
+    let (slow, fast) = (new_key(), new_key());
+    let body = table_body("own_keys", "raced");
+    let (loser, (unused, winner)) = Box::pin(r2.overtake(
+        &lock,
+        send(&first, post.clone(), &admin, Some(&slow), Some(&body)),
+        async {
+            let unused = claimed(&slow, "own_keys").await;
+            let winner = send(&second, post.clone(), &admin, Some(&fast), Some(&body)).await;
+            (unused, winner)
+        },
+    ))
+    .await;
+    assert_eq!(winner.0, StatusCode::CREATED, "{}", winner.1);
+    assert_eq!(loser.0, StatusCode::CONFLICT, "{}", loser.1);
+    assert_ne!(winner.1["id"], unused);
 
     let registered = catalog_events(&storage, "table_registered").await;
     for (name, id) in [
         ("orders", &created["id"]),
-        ("same_key", &settled["id"]),
-        ("own_keys", &winners[0].1["id"]),
+        ("same_key", &holder.1["id"]),
+        ("own_keys", &winner.1["id"]),
     ] {
         assert_eq!(table_ids(&r2.catalog(), name).await, [id.as_str().unwrap()]);
         let events = registered
@@ -453,19 +543,16 @@ async fn keyed_create_replays_one_table_and_refuses_a_changed_body() {
         assert_eq!(events.count(), 1, "{name}");
     }
     assert!(table_ids(&storage, "other").await.is_empty());
-    let statuses = |results: &[(StatusCode, Value); 3]| {
-        results
-            .iter()
-            .map(|(status, _)| status.as_u16())
-            .collect::<Vec<_>>()
-    };
     r2.finish(
         &[],
         json!({
             "table_id": table_id,
             "refused_statuses": [409, 409, 409],
             "concurrent_statuses": {
-                "same_key": statuses(&same_key), "own_keys": statuses(&own_keys),
+                "same_key": [
+                    holder.0.as_u16(), contenders[0].0.as_u16(), contenders[1].0.as_u16(),
+                ],
+                "own_keys": [loser.0.as_u16(), winner.0.as_u16()],
             },
         }),
     );
@@ -479,6 +566,7 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
     let authority = open(&storage);
     let admin = table_read_rs256_jwt(TENANT, WORKSPACE, ADMIN);
     let reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let manager = table_read_rs256_jwt(TENANT, WORKSPACE, TABLE_MANAGER);
     let router = r2.router();
     let grant_path = |id: &str| format!("{}/{READER}", extension_path("table-select-grants", id));
     let read = async || send(&router, (Method::GET, ORDERS), &reader, None, None).await;
@@ -522,7 +610,24 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
         (&json!(old), &json!("changed"))
     );
 
-    let (status, error) = send(&router, (Method::DELETE, ORDERS), &admin, None, None).await;
+    // MANAGE on this table ID alone is enough to grant, update and drop the table.
+    append(
+        &storage,
+        [explicit_grant(&old, "TABLE", TABLE_MANAGER, "MANAGE")],
+    )
+    .await;
+    publish(&storage).await;
+    let mine = json!({"description": "managed"});
+    let (status, updated) = send(&router, (Method::PUT, ORDERS), &manager, None, Some(&mine)).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(
+        (&updated["id"], &updated["description"]),
+        (&json!(old), &json!("managed"))
+    );
+    let path = grant_path(&old);
+    let (status, error) = send(&router, (Method::PUT, &path), &manager, None, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
+    let (status, error) = send(&router, (Method::DELETE, ORDERS), &manager, None, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
     let head = ledger_head(&storage).await;
     let (status, error) = send(
@@ -539,15 +644,57 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
         head,
         "a refused grant writes nothing"
     );
+
+    // The name now belongs to another table. New requests of the old table's manager resolve to
+    // it and are refused: while the old grant is still active, after the old table is retired,
+    // and once the new table has grants of its own.
+    let new = create_orders().await;
+    assert_ne!(new, old);
+    let new_grant = grant_path(&new);
+    let manager_is_refused = async |when: &str| {
+        let table = async || {
+            let table = authority.get_native_table("analytics", "orders").await;
+            format!("{:?}", table.unwrap().unwrap())
+        };
+        let before = (table().await, ledger_head(&storage).await);
+        for (method, uri, body) in [
+            (Method::PUT, ORDERS, Some(&mine)),
+            (Method::DELETE, ORDERS, None),
+            (Method::DELETE, UC_ORDERS, None),
+            (Method::PUT, new_grant.as_str(), None),
+        ] {
+            let what = format!("{when}: {method} {uri}");
+            let (status, error) = send(&router, (method, uri), &manager, None, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {error}");
+            let after = (table().await, ledger_head(&storage).await);
+            assert_eq!(after, before, "{what}");
+        }
+        assert_eq!(
+            table_ids(&storage, "orders").await,
+            [new.as_str()],
+            "{when}"
+        );
+    };
+    let state = MetastoreLedger::new(storage.clone()).unwrap();
+    let state = state.replay().await.unwrap();
+    assert!(
+        state.grants.values().any(|grant| {
+            grant.object_id == old
+                && grant.principal_id == TABLE_MANAGER
+                && grant.lifecycle_state == LifecycleState::Active
+        }) && !state.table_securables[&old].retired
+    );
+    Box::pin(manager_is_refused("before retirement")).await;
     let report =
         deliver_selected_table_securables(&storage, &CatalogAuthorityBindings::default(), 32)
             .await
             .unwrap();
     assert_eq!(report.retired, 1);
+    Box::pin(manager_is_refused("after retirement")).await;
+    table_manage(&new).await;
+    Box::pin(manager_is_refused("after registration")).await;
 
-    // The name now belongs to another table. Everything that still names the old ID is refused.
-    let new = create_orders().await;
-    assert_ne!(new, old);
+    // Everything that still names the old ID is refused.
     let head = ledger_head(&storage).await;
     let expect = || TableExpectation::Existing(old.clone());
     let stale_patch = TablePatch {
@@ -657,7 +804,9 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
 
     r2.finish(
         &[],
-        json!({"table_id": old, "replacement_table_id": new, "refused_statuses": refused}),
+        json!({
+            "table_id": old, "replacement_table_id": new, "refused_statuses": refused,
+        }),
     );
 }
 
@@ -690,13 +839,13 @@ async fn interrupted_registration_and_retirement_recover_once_after_a_restart() 
         ("cut-after", "watermark"),
     ] {
         let what = format!("{action} {step}");
-        let key = |slot: u64, event: Option<&str>| {
-            let path = match (step, event) {
-                ("intent", _) => metastore_slot_intent_path(slot),
-                ("event", Some(event)) => format!("ledger/metastore/catalog-table-{event}.json"),
-                ("watermark", _) => WATERMARK.to_owned(),
-                // The route picks a grant event's ID itself, so its slot stands in for it.
-                _ => format!("ledger/metastore-sequences/{slot:020}.event_id"),
+        let key = |slot: u64, securable: &str| {
+            let path = match step {
+                "intent" => metastore_slot_intent_path(slot),
+                "reservation" => reservation_path(slot),
+                "event" => event_path(&format!("catalog-table-{securable}")),
+                "watermark" => WATERMARK.to_owned(),
+                _ => panic!("unknown step {step}"),
             };
             key_in(&storage, &path)
         };
@@ -706,7 +855,7 @@ async fn interrupted_registration_and_retirement_recover_once_after_a_restart() 
         let slot = ledger_head(&storage).await + 1;
         r2.crash(
             action,
-            &key(slot, Some(&created.to_string())),
+            &key(slot, &created.to_string()),
             authority.reconcile_table_securable(created),
         )
         .await;
@@ -731,18 +880,37 @@ async fn interrupted_registration_and_retirement_recover_once_after_a_restart() 
         );
         let put = (Method::PUT, path.as_str());
         let router = r2.router();
-        r2.crash(
-            action,
-            &key(slot + 2, None),
-            send(&router, put.clone(), &admin, None, None),
-        )
-        .await;
+        let grant = send(&router, put.clone(), &admin, None, None);
+        // The route picks the ID of a grant event itself, so its key comes from the intent.
+        let interrupted = if step == "event" {
+            Some(r2.crash_after_event(&storage, slot + 2, grant).await)
+        } else {
+            r2.crash(action, &key(slot + 2, ""), grant).await;
+            None
+        };
         let router = r2.router();
         for _ in 0..2 {
             let (status, error) = send(&router, put.clone(), &admin, None, None).await;
             assert_eq!(status, StatusCode::NO_CONTENT, "{what}: {error}");
             assert_eq!(ledger_head(&storage).await, slot + 2, "{what}: grant");
             assert_eq!(reader_grants(&storage, &table.id).await, 1, "{what}");
+        }
+        if let Some(intent) = interrupted {
+            // Recovery selected the interrupted event itself, once. The retries added no other.
+            let ledger = MetastoreLedger::new(storage.clone()).unwrap();
+            let head = ledger.latest_watermark().await.unwrap().unwrap();
+            assert_eq!(head.event_id, intent.event_id, "{what}");
+            let reserved = storage.get_raw(&reservation_path(slot + 2)).await.unwrap();
+            assert_eq!(reserved, intent.event_id, "{what}");
+            let event = key_in(&storage, &event_path(&intent.event_id));
+            assert_eq!(r2.writes_of(&event), 1, "{what}");
+            let events = storage.list("ledger/metastore/").await.unwrap();
+            assert_eq!(events.len() as u64, slot + 2, "{what}: one event per slot");
+            let MetastoreMutation::GrantUpserted(grant) = intent.event().unwrap().mutation else {
+                panic!("the slot holds no grant");
+            };
+            let state = ledger.replay().await.unwrap();
+            assert_eq!(state.grants.get(&grant.grant_id), Some(&grant), "{what}");
         }
 
         authority
@@ -752,7 +920,7 @@ async fn interrupted_registration_and_retirement_recover_once_after_a_restart() 
         let dropped = selected_event(&storage).await;
         r2.crash(
             action,
-            &key(slot + 3, Some(&dropped.to_string())),
+            &key(slot + 3, &dropped.to_string()),
             deliver_selected_table_securables(&storage, &bindings, 32),
         )
         .await;
@@ -790,7 +958,9 @@ async fn interrupted_registration_and_retirement_recover_once_after_a_restart() 
             &unaffected.id,
         )
         .await;
-        recoveries.push(what);
+        for transition in ["registration", "grant", "retirement"] {
+            recoveries.push(format!("{transition}: {what}"));
+        }
     }
     r2.finish(
         &[],
@@ -957,7 +1127,12 @@ async fn managed_commits_are_fenced_by_etag_and_lost_responses_are_recovered() {
             "reservation" => r2.crash("cut-after", &coordinator, commit).await,
             "log" => r2.crash("cut-after", &table.log_key(version), commit).await,
             "receipt" => r2.crash("cut-after", &receipt, commit).await,
-            _ => drop(commit.await),
+            _ => {
+                // The commit succeeds, and only its response is thrown away.
+                let (status, unseen) = commit.await;
+                assert_eq!(status, StatusCode::OK, "{unseen}");
+                assert_eq!(unseen["version"], version);
+            }
         }
         for _ in 0..2 {
             let (status, recovered) = table.commit(&r2.router(), &key, &body).await;
@@ -1050,7 +1225,7 @@ fn assert_no_authority(evidence: &RetirementEvidence) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the loopback R2 emulation"]
-async fn retirement_evidence_with_an_active_hold_deletes_nothing() {
+async fn retirement_evidence_with_hold_records_copied_to_a_co_located_store_deletes_nothing() {
     let table = Managed::allocate().await;
     let r2 = &table.r2;
     table.commit_data().await;

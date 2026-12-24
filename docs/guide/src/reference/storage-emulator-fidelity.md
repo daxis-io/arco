@@ -115,11 +115,11 @@ every profile. They use the Legacy catalog authority:
 
 | Case | Checks |
 |------|--------|
-| `keyed_create_replays_one_table_and_refuses_a_changed_body` | A keyed create replays one table ID, also on a new server. A changed body gets 409. Racing creates leave one table |
-| `update_drop_and_grant_bind_the_authorized_table_id` | An update, drop or grant for an old table ID never reaches the table that now has its name |
-| `interrupted_registration_and_retirement_recover_once_after_a_restart` | A registration, SELECT grant or retirement cut off at a durable step ends as one ledger event |
+| `keyed_create_replays_one_table_and_refuses_a_changed_body` | A keyed create replays one table ID, also on a new server. A changed body gets 409. A create held after its durable key claim meets duplicates with the same key and with another key, and one table results |
+| `update_drop_and_grant_bind_the_authorized_table_id` | An update, drop or grant for an old table ID never reaches the table that now has its name. A principal with MANAGE on the old ID only is refused on the new table |
+| `interrupted_registration_and_retirement_recover_once_after_a_restart` | A registration, SELECT grant or retirement cut off at a durable step ends as one ledger event. An interrupted grant event is recovered under its own ID |
 | `managed_commits_are_fenced_by_etag_and_lost_responses_are_recovered` | A stale commit loses with 412 on `If-Match`. A commit whose response is lost is recovered under its key, with one log write |
-| `retirement_evidence_with_an_active_hold_deletes_nothing` | Collecting retirement evidence only reads, and reports that it has no deletion authority |
+| `retirement_evidence_with_hold_records_copied_to_a_co_located_store_deletes_nothing` | Collecting retirement evidence only reads, and reports that it has no deletion authority. The active hold is a copy of a real hold's records in a co-located store |
 | `full_request_log_has_no_version_request_and_only_allowed_deletes` | The full log of a managed table's lifecycle |
 | `audit_evidence_covers_allow_deny_create_and_drop_without_secrets` | Audit events for allow and deny, and catalog events for create and drop |
 
@@ -136,14 +136,14 @@ holds one entry: the temporary object of the managed storage probe.
 - Physical deletion of table data, root reuse, drop and drain policy, and the
   ADR-045 cutover. An ordinary delete on R2 is permanent, because there is no
   older version to restore.
-- Reader holds on a placed managed table. Production selects a hold only in an
-  unprefixed catalog store on R2, and a managed root always has a prefix. For
-  the layout the server deploys, evidence therefore reports `SeparateStorage`.
-  The case reads an active hold only from hold records that it copied into a
-  prefixed store.
-- An audit event for a refused catalog create or drop. The routes return 403
-  and emit no deny event for it. The deny evidence here comes from a refused
-  table read and a rejected token.
+- Observing a reader hold in the layout the server deploys. The managed root has
+  a prefix and the catalog store has none, so evidence reports `SeparateStorage`
+  on every provider, not only on R2. That is a limit of the evidence, not a
+  permission: every report also says that it has no deletion authority. The case
+  sees an active hold only in records that it copied into a co-located store.
+- An audit event for a refused table create or drop. On every provider, the
+  routes return 403 and emit no deny event. The deny evidence here comes from a
+  refused table read and a rejected token.
 
 To reproduce, build `build.jsonl` as in the previous section, then:
 

@@ -35,7 +35,7 @@ R2_CATALOG_LIFECYCLE = tuple(f"r2_catalog_lifecycle::{case}" for case in (
     "update_drop_and_grant_bind_the_authorized_table_id",
     "interrupted_registration_and_retirement_recover_once_after_a_restart",
     "managed_commits_are_fenced_by_etag_and_lost_responses_are_recovered",
-    "retirement_evidence_with_an_active_hold_deletes_nothing",
+    "retirement_evidence_with_hold_records_copied_to_a_co_located_store_deletes_nothing",
     "full_request_log_has_no_version_request_and_only_allowed_deletes",
     "audit_evidence_covers_allow_deny_create_and_drop_without_secrets",
 ))

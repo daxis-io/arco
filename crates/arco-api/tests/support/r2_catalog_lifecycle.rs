@@ -179,9 +179,9 @@ impl R2 {
     ) -> (T, U) {
         self.arm("park", key);
         let release = self.hold.join("release");
-        let result = tokio::join!(Box::pin(work), async {
+        let result = tokio::join!(work, async {
             self.appears("fault-taken").await;
-            let result = Box::pin(other).await;
+            let result = other.await;
             std::fs::write(&release, "").unwrap();
             result
         });
@@ -616,13 +616,12 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
     ] {
         let what = format!("{method} {uri}");
         let body = (method == Method::PUT).then_some(&changed);
-        let ((status, error), replacement) = r2
-            .overtake(
-                &lock,
-                send(&router, (method, uri), &admin, None, body),
-                replace(),
-            )
-            .await;
+        let ((status, error), replacement) = Box::pin(r2.overtake(
+            &lock,
+            send(&router, (method, uri), &admin, None, body),
+            replace(),
+        ))
+        .await;
         assert_eq!(status, expected, "{what}: {error}");
         assert_ne!(replacement, current, "{what}");
         assert_eq!(
@@ -644,13 +643,12 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
     table_manage(&current).await;
     let intent = metastore_slot_intent_path(ledger_head(&storage).await + 1);
     let path = grant_path(&current);
-    let ((status, error), replacement) = r2
-        .overtake(
-            &key_in(&storage, &intent),
-            send(&router, (Method::PUT, &path), &admin, None, None),
-            replace(),
-        )
-        .await;
+    let ((status, error), replacement) = Box::pin(r2.overtake(
+        &key_in(&storage, &intent),
+        send(&router, (Method::PUT, &path), &admin, None, None),
+        replace(),
+    ))
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
     assert_eq!(reader_grants(&storage, &current).await, 1);
     assert_eq!(reader_grants(&storage, &replacement).await, 0);

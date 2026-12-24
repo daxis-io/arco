@@ -1,6 +1,9 @@
 # Evidence: contested wake delivery fails closed under pointer takeover
 
-Status: **verified by hosted CI (`pull_request` event) on code head `98abe371`.**
+Status: **verified by hosted CI (`pull_request` event) on code head `6832191a`.** A different vendor's review APPROVED code `98abe371` (PR head `9981f08e`) with no blockers. Its two non-blocking items are applied:
+
+- `3fe537d0` adds the staged-candidate assertions in case 1: `pending` is cleared, the acceptance revision is the captured one, and the recorded dispatch ID is the candidate's single attempt-1 dispatch.
+- A docs-only commit fixes the response-lost wording in this note.
 
 This is draft PR [#865](https://github.com/daxis-io/arco/pull/865) against `main`. The change is test-only. It adds two tests to `crates/arco-flow/src/orchestration/worker_pull/tests/wake_delivery.rs` and changes no production code. The #642 fence, the pointer envelope, claim semantics, the #814 proofs, #832 delivery semantics and default-off behavior are unchanged.
 
@@ -15,35 +18,37 @@ This is draft PR [#865](https://github.com/daxis-io/arco/pull/865) against `main
 | --- | --- |
 | Branch base | `origin/main` `41c441de` (#830; #762, #814, #817 and #832 are on `main`) |
 | First code commit | `7bc946413b6cf0afc7d4b33438bdd8597ef51553` (tree `8846854b2a28b4e2fc2034cfdfbdde404a2aa073`). Run [51428658320](https://github.com/daxis-io/arco/actions/runs/51428658320), `pull_request`, failure: Clippy only (see "Earlier runs"). Both new tests passed in that run. |
-| Verified code head | `98abe371fa5f4a60080ad0f6d394961650d626bf` (tree `7e7bb668c5fa6b1eb3282c82a8c790fa48fe1627`) |
-| Verifying run | [51433519644](https://github.com/daxis-io/arco/actions/runs/51433519644) (CI), `pull_request`, success |
+| Approved code head | `98abe371fa5f4a60080ad0f6d394961650d626bf` (tree `7e7bb668c5fa6b1eb3282c82a8c790fa48fe1627`). Run [51433519644](https://github.com/daxis-io/arco/actions/runs/51433519644), `pull_request`, success. A different vendor's review APPROVED it with no blockers. |
+| Review follow-up commit | `3fe537d0b033848c62dcf7097e583746676120e7` (tree `f399e1f9e4c3bdb51d0e8fcbac73b3584cadd452`). Run [51444794359](https://github.com/daxis-io/arco/actions/runs/51444794359), `pull_request`, failure: Core Tests only, from a breakage on `main` (see "Earlier runs"). Both tests passed in that run. |
+| Verified code head | `6832191ae5cd0bff8bd56f4d4fe0845e6477af8e` (tree `b6204fcfd647c9e0fd2276545ef7899c86a89949`), the merge of `origin/main` `ae115bd1` (#877) into the branch. It changes no file of this PR. |
+| Verifying run | [51654621108](https://github.com/daxis-io/arco/actions/runs/51654621108) (CI), `pull_request`, success |
 | Evidence commits | Docs-only commits that add or update this file. The latest SHA is reported with the PR, not inside this file. |
 
-Per-job conclusions of CI run 51433519644: Check, Format, Clippy, Gates, Docs, Doc Tests, Core Tests, API and Flow Tests, Indexed HTTP Tests, Python Tests, Proto Compatibility, Compile-Negative Tests, Cargo Deny, Cargo Deny (Advisories), Dependency Review: success. Release Tag Discipline: skipped.
+Per-job conclusions of CI run 51654621108: Check, Format, Clippy, Gates, Docs, Doc Tests, Core Tests, API and Flow Tests, Indexed HTTP Tests, Python Tests, Proto Compatibility, Compile-Negative Tests, Cargo Deny, Cargo Deny (Advisories), Dependency Review, Test: success. User Acceptance Tests, Release Tag Discipline: skipped.
 
-Other `pull_request` workflows on the same head: Engine Quickstart [51433518981](https://github.com/daxis-io/arco/actions/runs/51433518981), Storage Emulator Acceptance [51433519010](https://github.com/daxis-io/arco/actions/runs/51433519010), Independent Integration Profile [51433519435](https://github.com/daxis-io/arco/actions/runs/51433519435): success. Container Image [51433519063](https://github.com/daxis-io/arco/actions/runs/51433519063): success (Image smoke amd64 and arm64, Local UAT image, Release registry steps).
+Other `pull_request` workflows on the same head: Engine Quickstart [51654621104](https://github.com/daxis-io/arco/actions/runs/51654621104), Storage Emulator Acceptance [51654621288](https://github.com/daxis-io/arco/actions/runs/51654621288), Independent Integration Profile [51654621175](https://github.com/daxis-io/arco/actions/runs/51654621175), Container Image [51654621206](https://github.com/daxis-io/arco/actions/runs/51654621206): success.
 
-## Test output (verbatim, job "API and Flow Tests")
+## Test output (verbatim, job "API and Flow Tests", run 51654621108)
 
 `cargo test -p arco-flow --features test-utils --lib`:
 
 ```
-     Running unittests src/lib.rs (/mnt/target/debug/deps/arco_flow-65373f32f807c0c1)
+     Running unittests src/lib.rs (/mnt/target/debug/deps/arco_flow-da74dd86676a0ac6)
 test orchestration::worker_pull::tests::wake_delivery::lost_wake_delivery_reply_is_recovered_under_a_newer_claim ... ok
 test orchestration::worker_pull::tests::wake_delivery::stale_wake_delivery_fails_closed_under_pointer_takeover ... ok
-test result: ok. 935 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 41.55s
+test result: ok. 959 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.44s
 ```
 
 `cargo test -p arco-flow --features "test-utils,legacy-scheduler" --lib`:
 
 ```
-     Running unittests src/lib.rs (/mnt/target/debug/deps/arco_flow-348107a978f73ab7)
+     Running unittests src/lib.rs (/mnt/target/debug/deps/arco_flow-809fc429ab0ac5e7)
 test orchestration::worker_pull::tests::wake_delivery::lost_wake_delivery_reply_is_recovered_under_a_newer_claim ... ok
 test orchestration::worker_pull::tests::wake_delivery::stale_wake_delivery_fails_closed_under_pointer_takeover ... ok
-test result: ok. 963 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 40.43s
+test result: ok. 987 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.78s
 ```
 
-The `--tests` step of the same job runs the lib target again: both lines `... ok`, `test result: ok. 935 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 42.05s`. The counts are collected test cases in one lib test binary, not test functions across the crate.
+The `--tests` step of the same job runs the lib target again: both lines `... ok`, `test result: ok. 959 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.71s`. The counts are collected test cases in one lib test binary, not test functions across the crate.
 
 ## Setup (both tests)
 
@@ -61,7 +66,7 @@ All comparisons use logical pointer values and selected manifests read through t
 
 - The delayed PUT targets the manifest pointer. Its precondition is `MatchesVersion` of the pointer version observed at the pause, which is A's own claim. The selected logical pointer is still the pre-delivery one.
 - A's candidate pointer keeps A's claim and proposes a different logical pointer.
-- The candidate manifest exists but is not selected. Read through `manifest_for_pointer` and `load_manifest_projection`, it holds one attempt-1 dispatch for `run` and an acknowledgement of generation 1.
+- The candidate manifest exists but is not selected. Read through `manifest_for_pointer` and `load_manifest_projection`, it holds exactly one attempt-1 dispatch for `run`. Its wake entry clears `pending`, and its acknowledgement has generation 1, the captured `acceptance_revision`, and a dispatched list equal to that single attempt-1 dispatch ID.
 
 **Delivery B.** The test force-breaks A's lock. B calls `deliver_wake` with the same wake. B's pointer claim has a higher lease sequence than A's. B's selection:
 
@@ -94,7 +99,7 @@ A third `WorkerPull` instance opens the same storage and checks:
 - The selected state, including logical pointer, manifest ID, revision, selection proof, wake entry and outbox, equals the winning selection: B's in case 1, A's in case 2.
 - The outbox holds exactly one row: the delivered dispatch ID, run `run`, attempt 1.
 - The wake carries exactly one acknowledgement, equal to the recorded delivery, and is not pending. `pending_wakes()` is empty.
-- Replaying the delivery by identity returns the recorded outcome, both through `deliver_wake` and through `POST /wakes/deliver` with the control credential (HTTP 200, body equal to the recorded `WakeDelivery`). Afterwards the selected state is still the same: same logical pointer, same revision, no new publication.
+- Replaying the delivery by identity returns the recorded outcome, both through `deliver_wake` and through `POST /wakes/deliver` with the control credential (HTTP 200, body equal to the recorded `WakeDelivery`). Each replay takes a new claim and leaves the selected revision unchanged: same logical pointer, manifest ID, revision and wake entry.
 
 ## Acceptance row 4: what this proves and what remains
 
@@ -105,7 +110,7 @@ Row 4 of the worker-pull wake acceptance table:
 **Proven here, for #832's Flow-side wake delivery:**
 
 - A stale transition cannot change the winning selection. A writer whose candidate was prepared under an older pointer claim fails at its CAS with `PULL_RECHECK`. It does not reacquire, retry, publish a second dispatch or acknowledgement, or overwrite the newer claim's selection.
-- A lost delivery reply under a newer claim is recovered by an exact-identity retry. The retry returns the recorded outcome, publishes nothing, and the old writer's late reply is refused.
+- A lost delivery reply under a newer claim is recovered by an exact-identity retry. The retry returns the recorded outcome, takes a new claim and leaves the selected revision unchanged, and the old writer's late reply is refused.
 
 **Not proven here (remaining):**
 
@@ -117,3 +122,4 @@ Row 4 of the worker-pull wake acceptance table:
 | Run | Head | Result |
 | --- | --- | --- |
 | [51428658320](https://github.com/daxis-io/arco/actions/runs/51428658320) | `7bc94641` | failure: Clippy only. `clippy::unnecessary_wraps` refused the test helper `acknowledgement_of` returning `Option<WakeAcknowledgement>` (`wake_delivery.rs:516`). Every other CI job passed (Release Tag Discipline skipped), and both new tests were `... ok` in all three arco-flow lib runs. `98abe371` returns the value unwrapped as a new commit. |
+| [51444794359](https://github.com/daxis-io/arco/actions/runs/51444794359) | `3fe537d0` | failure: Core Tests only, from a breakage on `main`. `xtask` `ci_parity` failed with `thread 'ci_runs_deterministic_user_acceptance_uat_after_merge' (25328) panicked at tools/xtask/tests/ci_parity.rs:118:5:` / `` assertion `left == right` failed: the acceptance job should have the API job's setup steps, in order ``. `main`'s own push runs failed the same way at `38b80f7e` (#863) and `936df4f6`. The aggregate Test job failed only because Core Tests did. API and Flow Tests passed, with both tests `... ok` in all three arco-flow lib runs. #877 (`ae115bd1`) fixed the check on `main`, and `6832191a` merges it with no rebase or force push. |

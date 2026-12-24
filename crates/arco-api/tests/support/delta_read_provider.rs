@@ -30,6 +30,15 @@ async fn set_cloud(fixture: &TableReadFixture, cloud: &str) {
         .unwrap();
 }
 
+fn range_request(prepared: &Value) -> Value {
+    json!({
+        "preparation_id": prepared["preparation_id"],
+        "delta_version": 0,
+        "expected_snapshot_id": prepared["input_identity"]["snapshot_id"],
+        "request": {"action": "range", "path": "orders-0.parquet", "start": 0, "end": 4},
+    })
+}
+
 #[tokio::test]
 async fn delta_rejects_r2_before_table_io_on_an_unclassified_backend() {
     let probe = range_probe();
@@ -53,14 +62,25 @@ async fn delta_rejects_r2_before_table_io_on_an_unclassified_backend() {
         probe.clone(),
         preview_config(&[&fixture.table_id], &[&fixture.table_id]),
     );
-    let prepare = format!(
-        "{}/prepare",
-        extension_path("delta-preview", &fixture.table_id)
-    );
+    let path = extension_path("delta-preview", &fixture.table_id);
+    let prepare = format!("{path}/prepare");
+    let objects = format!("{path}/objects");
+    let (status, prepared) = post_json(&preview, &prepare, &token, version.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let range = range_request(&prepared);
+    probe.reset_reads();
+    let (status, body) = post_json(&preview, &objects, &token, range.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(probe.read_count(), 1);
+
     set_cloud(&fixture, "r2").await;
     probe.reset_reads();
-    for (app, path) in [(&router, &descriptor), (&preview, &prepare)] {
-        let (status, body) = post_json(app, path, &token, version.clone()).await;
+    for (app, path, request) in [
+        (&preview, &objects, range),
+        (&router, &descriptor, version.clone()),
+        (&preview, &prepare, version),
+    ] {
+        let (status, body) = post_json(app, path, &token, request).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(
             body["error"]["message"],
@@ -105,12 +125,7 @@ async fn r2_delta_rechecks_select_after_reading_the_range() {
     .await;
     assert_eq!(status, StatusCode::OK, "{prepared}");
     let objects = format!("{path}/objects");
-    let range = json!({
-        "preparation_id": prepared["preparation_id"],
-        "delta_version": 0,
-        "expected_snapshot_id": prepared["input_identity"]["snapshot_id"],
-        "request": {"action": "range", "path": "orders-0.parquet", "start": 0, "end": 4},
-    });
+    let range = range_request(&prepared);
     backend.resume.notify_one();
     let (status, body) = post_json(&preview, &objects, &token, range.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");

@@ -61,6 +61,7 @@ impl ReadGate {
 /// Serializes all access so bounded reads return bytes and metadata from one snapshot.
 #[derive(Default)]
 struct ObservedBackend {
+    r2: bool,
     inner: Mutex<MemoryBackend>,
     gates: StdMutex<BTreeMap<String, Arc<ReadGate>>>,
     reads: AtomicUsize,
@@ -127,6 +128,10 @@ impl ObservedBackend {
 
 #[async_trait]
 impl StorageBackend for ObservedBackend {
+    fn is_r2(&self) -> bool {
+        self.r2
+    }
+
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.read("get", path).await?;
         self.inner.lock().await.get(path).await
@@ -253,6 +258,20 @@ async fn enrolled(
     let owner = CatalogStorageProvisioner::new(registry, data, allocation).unwrap();
     owner.provision().await.unwrap();
     owner.open().await.unwrap()
+}
+
+#[tokio::test]
+async fn checked_catalog_forwards_the_data_profile_even_when_the_registry_differs() {
+    let backend = |r2| {
+        Arc::new(ObservedBackend {
+            r2,
+            ..ObservedBackend::default()
+        })
+    };
+    for r2 in [false, true] {
+        let checked = enrolled(backend(!r2), backend(r2)).await;
+        assert_eq!(checked.is_r2(), r2);
+    }
 }
 
 #[tokio::test]

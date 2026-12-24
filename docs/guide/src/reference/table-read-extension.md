@@ -47,12 +47,15 @@ retention after disclosure.
 
 ## Storage credential labels on R2
 
-Use lowercase `r2` for an external location shared between governed Delta
-reads and R2 table credentials. Keep the `s3://` location URI.
+Use lowercase `r2` and keep the `s3://` location URI. Governed Delta reads
+require a `MANAGED` table. R2 table READ credentials require an `EXTERNAL`
+table. The two routes can share an external location and its credential
+label, but a single table cannot use both routes.
 
 | Route | Storage credential `cloud` |
 |---|---|
 | Managed Delta descriptors, bundles and preview ranges | Accepts `r2` only when the adapter reading the table reports its signed, path-style R2 profile with region `auto`. Existing `s3` labels still work on R2. Both comparisons ignore ASCII case. Managed roots without a provider still work. |
+| Flow worker-pull retained snapshots (`POST /api/v1/tasks/{task_id}/managed-snapshot/read`) | Accepts `r2` under the same Delta label rules within the operator-attested R2 store. The label does not replace the retention profile or deletion boundary attestation. |
 | `POST /temporary-table-credentials` with R2 table READ enabled | Requires exactly lowercase `r2`. Changing the label alone does not enable this feature. |
 | Single-object UC Parquet descriptors and reads | Checks governed path access and table permissions without comparing `cloud` to the adapter. |
 

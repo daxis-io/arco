@@ -4454,7 +4454,7 @@
       "code": [
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "key",
             "caller"
@@ -4528,7 +4528,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "caller"
           ]
@@ -4584,7 +4584,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "create",
             "overwrite"
@@ -5729,7 +5729,7 @@
       "code": [
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "key",
             "caller"
@@ -5792,7 +5792,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "caller"
           ]
@@ -5836,7 +5836,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "create",
             "overwrite"

@@ -4070,7 +4070,7 @@ fn gated_families() -> Vec<Family> {
             anchors: vec![
                 key(
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     r#""snapshots/metastore/v{ledger_watermark_sequence}/""#,
                 ),
                 does(
@@ -4081,7 +4081,7 @@ fn gated_families() -> Vec<Family> {
                 ),
                 caller(
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     "put_if_absent(storage, &path, bytes).await?;",
                 ),
                 caller(
@@ -4117,7 +4117,7 @@ fn gated_families() -> Vec<Family> {
                 ),
                 caller(
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     r#"let manifest_path = format!("{METASTORE_PROJECTION_MANIFEST_PREFIX}{manifest_id}.json");"#,
                 ),
             ],
@@ -4147,13 +4147,13 @@ fn gated_families() -> Vec<Family> {
                 does(
                     Create,
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     "None => WritePrecondition::DoesNotExist,",
                 ),
                 does(
                     Overwrite,
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     "Some(current) => WritePrecondition::MatchesVersion(current.pointer_version.clone()),",
                 ),
             ],

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- CI runs the catalog table lifecycle on the R2 emulation: keyed create, update,
+  drop and grant by table ID, crash recovery, managed Delta commits, retirement
+  evidence and audit. No case may send a version-addressed request or delete
+  table data. This does not qualify R2. See
+  [storage emulator fidelity](docs/guide/src/reference/storage-emulator-fidelity.md#catalog-table-lifecycle-on-the-same-emulation).
+
 - CI proves governed Delta range reads with the S3 adapter in its R2 mode. An
   external delta-rs and DataFusion engine reads one authorized version through
   the `delta-preview` routes. The storage is an emulation of R2, so this does

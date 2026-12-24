@@ -35,10 +35,10 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const PREFIX: &str = "approved/managed";
+pub(super) const PREFIX: &str = "approved/managed";
 const ROOT_ID: &str = "approved_managed_delta";
-const ENSURE: &str = "/api/v1/managed-delta/ensure";
-const STORAGE: &str = "/api/v1/managed-delta/storage";
+pub(super) const ENSURE: &str = "/api/v1/managed-delta/ensure";
+pub(super) const STORAGE: &str = "/api/v1/managed-delta/storage";
 const PREVIEW: &str = "/api/2.1/unity-catalog/delta/preview/commits";
 const MANAGED_ROOTS: &str = "/api/2.1/unity-catalog/storage-governance/managed-roots";
 
@@ -238,7 +238,7 @@ async fn production_managed_root_revokes_through_native_api_without_uc() {
     assert_eq!(ledger.latest_watermark().await.unwrap(), Some(after));
 }
 
-async fn seed_root_admin(catalog: &ScopedStorage) {
+pub(super) async fn seed_root_admin(catalog: &ScopedStorage) {
     publish(
         catalog,
         [
@@ -859,7 +859,7 @@ async fn a_removed_managed_placement_answers_from_the_replay_index() {
     );
 }
 
-async fn keyed_commit(
+pub(super) async fn keyed_commit(
     router: &Router,
     path: &str,
     token: &str,
@@ -891,14 +891,20 @@ fn router(backend: &Arc<dyn StorageBackend>, bucket: &str, root: Option<&str>) -
         .test_router()
 }
 
-async fn seed_scope(
+pub(super) async fn seed_scope(
     backend: &Arc<dyn StorageBackend>,
     tenant: &str,
     workspace: &str,
     root: Option<&str>,
 ) -> ScopedStorage {
     let catalog = ScopedStorage::new(Arc::clone(backend), tenant, workspace).unwrap();
-    let writer = table_read_catalog(&catalog).await;
+    seed_catalog(&catalog, root).await;
+    catalog
+}
+
+/// Seeds a catalog in the exact storage scope it is given.
+pub(super) async fn seed_catalog(catalog: &ScopedStorage, root: Option<&str>) {
+    let writer = table_read_catalog(catalog).await;
     writer
         .create_catalog(CATALOG, None, WriteOptions::default())
         .await
@@ -909,20 +915,19 @@ async fn seed_scope(
         .unwrap();
     let schema = format!("{CATALOG}.{SCHEMA}");
     publish(
-        &catalog,
+        catalog,
         [
             reader_principal(),
             object(&schema, "SCHEMA", &schema),
             grant(&schema, "SCHEMA", "CREATE_TABLE", LifecycleState::Active),
         ]
         .into_iter()
-        .chain(root.map(|uri| managed_root(&catalog, uri, LifecycleState::Active))),
+        .chain(root.map(|uri| managed_root(catalog, uri, LifecycleState::Active))),
     )
     .await;
-    catalog
 }
 
-fn analytical_scope(
+pub(super) fn analytical_scope(
     backend: &Arc<dyn StorageBackend>,
     tenant: &str,
     workspace: &str,
@@ -933,7 +938,7 @@ fn analytical_scope(
         .unwrap()
 }
 
-fn object(id: &str, kind: &str, name: &str) -> MetastoreMutation {
+pub(super) fn object(id: &str, kind: &str, name: &str) -> MetastoreMutation {
     MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
         object_id: id.to_string(),
         object_type: kind.to_string(),
@@ -1019,7 +1024,7 @@ async fn publish(catalog: &ScopedStorage, mutations: impl IntoIterator<Item = Me
         .unwrap();
 }
 
-async fn allocate(
+pub(super) async fn allocate(
     router: &Router,
     catalog: &ScopedStorage,
     token: &str,
@@ -1109,7 +1114,7 @@ async fn allocate_overlapping(router: &Router, token: &str, request: &Value) -> 
     (receipt, statuses)
 }
 
-fn data_file(start: i64, amounts: &[i64]) -> Bytes {
+pub(super) fn data_file(start: i64, amounts: &[i64]) -> Bytes {
     fixture_parquet(
         Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),

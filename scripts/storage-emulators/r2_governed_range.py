@@ -1,4 +1,4 @@
-"""Run the governed Delta range cases against an EMULATION of the R2 S3 API.
+"""Run the governed range and catalog lifecycle cases against an EMULATION of the R2 S3 API.
 
 This is not R2. It is a loopback MinIO server behind a TLS origin that answers
 for a synthetic R2 account hostname, so the S3 adapter takes its R2 branch. The
@@ -13,6 +13,11 @@ a full or a ranged GetObject returns x-amz-version-id, or how If-Match combines
 with Range. Each profile below fixes one possible answer. If full and ranged
 GETs disagree about the header, no range can be served, and the asymmetric
 profiles check that Arco then denies every range.
+
+A lifecycle case can arm one fault for one PUT: park it while another writer
+commits, or cut storage off just before or just after the write lands. The
+second kind stands for a process that dies there. Until the case restores
+storage, no request reaches the bucket.
 
 Each case runs in a child process whose stdout and stderr, with those of Docker
 and the test binary, go to a private temporary directory that is then deleted.
@@ -49,6 +54,8 @@ from hosted_delta_reader_retention_minio import HOST  # noqa: E402
 
 
 VERSION_HEADER = "x-amz-version-id"
+# Any of these query parameters makes a request version-addressed. R2 has no object versions.
+VERSION_QUERIES = {"versionId", "versions", "versioning"}
 HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "transfer-encoding"}
 
 
@@ -61,7 +68,8 @@ class Profile:
     @property
     def cases(self):
         symmetric = self.full_get_returns_version == self.range_get_returns_version
-        return acceptance.R2_GOVERNED_RANGE if symmetric else (acceptance.R2_ASYMMETRIC_VERSION,)
+        ranges = acceptance.R2_GOVERNED_RANGE if symmetric else (acceptance.R2_ASYMMETRIC_VERSION,)
+        return (*ranges, *acceptance.R2_CATALOG_LIFECYCLE)
 
 
 PROFILES = {
@@ -80,11 +88,33 @@ def hold_range(directory):
         (directory / "armed").rename(directory / "held")
     except FileNotFoundError:
         return
+    wait_for_release(directory)
+
+
+def wait_for_release(directory):
     deadline = time.monotonic() + HOLD_SECONDS
     while not (directory / "release").exists():
         if time.monotonic() > deadline:
-            raise TimeoutError("the held range was never released")
+            raise TimeoutError("the held request was never released")
         time.sleep(0.01)
+
+
+FAULTS = {"park", "cut-before", "cut-after"}
+
+
+def take_fault(directory, method, key):
+    """Return the fault a case armed for this PUT. Each armed fault applies once."""
+    armed = directory / "fault.json"
+    try:
+        fault = json.loads(armed.read_text())
+        if method != "PUT" or key != fault["key"]:
+            return None
+        armed.rename(directory / "fault-taken")
+    except FileNotFoundError:
+        return None
+    if fault["action"] not in FAULTS:
+        raise ValueError("unknown fault")
+    return fault["action"]
 
 
 class R2Emulation:
@@ -103,6 +133,8 @@ class R2Emulation:
         listing = method == "GET" and "list-type" in query
         # Keys, ETags and outcomes only. Other headers and queries can carry signatures.
         entry = {"id": next(self.ids), "operation": "LIST" if listing else method,
+                 "bucket": unquote(parts.path).split("/")[1],
+                 "version_addressed": bool(query.keys() & VERSION_QUERIES),
                  "key": query.get("prefix", [""])[0] if listing else unquote(parts.path).split("/", 2)[-1],
                  "range": lower.get("range"), "if_match": lower.get("if-match"), "status": None, "etag": None}
         self.write(entry)
@@ -121,9 +153,17 @@ class R2Emulation:
         if conditional_range:
             # Before the lock, so that a write can land while the read is in flight.
             hold_range(self.hold)
+        fault = take_fault(self.hold, method, key)
+        if fault == "park":
+            wait_for_release(self.hold)
         # One request at a time keeps each upload ID paired with the object it names.
+        cut = self.hold / "cut"
         with self.lock:
-            if query.keys() & {"versionId", "versions", "versioning"}:
+            if fault == "cut-before":
+                cut.touch()
+            if cut.exists():
+                raise ConnectionAbortedError("storage is cut off")
+            if entry["version_addressed"]:
                 status, response, data = 501, [], b"<Error><Code>NotImplemented</Code></Error>"
             else:
                 status, response, data = self.forward(method, target, headers, body)
@@ -141,6 +181,9 @@ class R2Emulation:
                 response.append((VERSION_HEADER, self.uploads[key]))
             self.write({**entry, "status": status,
                         "etag": next((value for name, value in response if name.lower() == "etag"), None)})
+            if fault == "cut-after":
+                cut.touch()
+                raise ConnectionAbortedError("the write landed and its response is lost")
         return status, response, data
 
     def forward(self, method, target, headers, body):
@@ -257,7 +300,7 @@ def engine_wrapper(provider, directory):
     return wrapper, names
 
 
-REQUEST_FIELDS = ("operation", "key", "range", "if_match", "status", "etag")
+REQUEST_FIELDS = ("operation", "bucket", "key", "version_addressed", "range", "if_match", "status", "etag")
 AUDIT_FIELDS = ("eventId", "timestamp", "requestId", "actor", "tenantId", "workspaceId", "action",
                 "resource", "decisionReason", "policyVersion")
 READ_FIELDS = ("full_name", "table_id", "delta_version", "input_identity", "renewal_count",
@@ -265,13 +308,26 @@ READ_FIELDS = ("full_name", "table_id", "delta_version", "input_identity", "rene
                "physical_plan")
 IDENTITY_FIELDS = ("bundle_version", "byte_size", "delta_table_id", "delta_version", "format",
                    "manifest_sha256", "snapshot_id", "table_fingerprint", "table_id", "tenant", "workspace")
+CATALOG_EVENT_FIELDS = ("event_id", "kind", "table_id", "source")
+LIFECYCLE_FIELDS = ("table_id", "replacement_table_id", "concurrent_statuses", "refused_statuses", "recoveries",
+                    "stale_commit", "evidence", "control_deletes", "data_objects_unchanged")
 PROOF_FIELDS = ("log_range_requests", "parquet_range_requests", "engine_environment_names")
 REQUIRED_EVIDENCE = {
     "r2_governed_range::denied_principal_is_audited_and_reads_no_table_object": "audit.json",
     "r2_governed_range::delta_rs_and_datafusion_read_the_authorized_version_through_arco_ranges":
         "governed-read.json",
+    **dict.fromkeys(acceptance.R2_CATALOG_LIFECYCLE, "lifecycle.json"),
+    "r2_catalog_lifecycle::audit_evidence_covers_allow_deny_create_and_drop_without_secrets": "audit.json",
 }
-PANIC = re.compile(r"^thread '(r2_governed_range::[a-z0-9_]+)' .*panicked at "
+# Every DELETE that a lifecycle case may send, as exact (bucket, key) patterns. R2 keeps no old
+# versions, so a delete is permanent. No pattern may match an object below a table root.
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+LIFECYCLE_DELETES = (
+    # The managed storage probe writes one temporary object and removes it again.
+    (re.escape(acceptance.BUCKETS[1]),
+     rf"approved/managed/tenant=tenant1/workspace=workspace1/managed-delta/probes/{UUID}"),
+)
+PANIC = re.compile(r"^thread '((?:r2_governed_range|r2_catalog_lifecycle)::[a-z0-9_]+)' .*panicked at "
                    r"(crates/arco-api/tests/[a-z0-9_/]+\.rs:\d+:\d+):$", re.MULTILINE)
 
 
@@ -288,6 +344,27 @@ def requests(log):
             entries = [other for other in entries if other["id"] != entry["id"]]
         entries.append(entry)
     return entries
+
+
+def forbidden(name, entries):
+    """Return the requests that no case may send, from the whole log of one case.
+
+    The range cases replace and delete table objects on purpose, so only the
+    lifecycle cases are held to the delete list.
+    """
+    lifecycle = name in acceptance.R2_CATALOG_LIFECYCLE
+
+    def allowed(entry):
+        if entry["version_addressed"]:
+            return False
+        if not lifecycle or entry["operation"] in {"GET", "HEAD", "LIST", "PUT"}:
+            return True
+        # A bulk delete is a POST, so it is refused here too.
+        return entry["operation"] == "DELETE" and any(
+            re.fullmatch(bucket, entry["bucket"]) and re.fullmatch(key, entry["key"])
+            for bucket, key in LIFECYCLE_DELETES)
+
+    return [entry for entry in entries if not allowed(entry)]
 
 
 def findings(text, canaries):
@@ -323,6 +400,7 @@ def child(spec_path):
                 stdout=stream, stderr=subprocess.STDOUT, timeout=180,
                 env={"PATH": os.defpath, "RUST_BACKTRACE": "1", "AWS_EC2_METADATA_DISABLED": "true",
                      "ARCO_R2_RANGE_BUCKET": f"s3://{acceptance.BUCKETS[0]}",
+                     "ARCO_R2_RANGE_ANALYTICAL_BUCKET": f"s3://{acceptance.BUCKETS[1]}",
                      "ARCO_R2_RANGE_PROFILE": spec["profile"],
                      "ARCO_R2_RANGE_STORAGE_LOG": str(log),
                      "ARCO_R2_RANGE_HOLD": str(hold),
@@ -359,6 +437,11 @@ def receipt(raw, name, profile, child_code):
     if audit := load(raw / "audit.json"):
         record["audit"] = {decision: [pick(event, AUDIT_FIELDS) for event in audit["evidence"][decision]]
                            for decision in ("allow", "deny")}
+        for change in ("create", "drop"):
+            if change in audit["evidence"]:
+                record["audit"][change] = [pick(event, CATALOG_EVENT_FIELDS) for event in audit["evidence"][change]]
+    if lifecycle := load(raw / "lifecycle.json"):
+        record["lifecycle"] = pick(lifecycle["evidence"], LIFECYCLE_FIELDS)
     if proof := load(raw / "governed-read.json"):
         record["governed_read"] = {**pick(proof["evidence"], PROOF_FIELDS),
                                    **pick(proof["evidence"]["read"], READ_FIELDS)}
@@ -370,6 +453,8 @@ def receipt(raw, name, profile, child_code):
         passed, record["missing_evidence"] = False, required
     if passed and not storage_requests:
         passed, record["missing_evidence"] = False, log.name
+    if refused := forbidden(name, storage_requests):
+        passed, record["forbidden_requests"] = False, refused
     return {"result": "PASS" if passed else "FAILED", **record}
 
 
@@ -399,7 +484,9 @@ def run_case(binary, engine, name, profile, output, service):
     line += [f"{field}={record[field]}" for field in ("failed_test", "failed_at", "missing_evidence")
              if field in record]
     return record["result"], [" ".join(line), *(
-        f"  unexplained storage request: {json.dumps(entry)}" for entry in record.get("unexplained_requests", ()))]
+        f"  unexplained storage request: {json.dumps(entry)}" for entry in record.get("unexplained_requests", ())), *(
+        f"  forbidden storage request: {json.dumps(pick(entry, ('operation', 'bucket', 'key', 'version_addressed')))}"
+        for entry in record.get("forbidden_requests", ()))]
 
 
 def prepare(messages, engine):
@@ -407,9 +494,10 @@ def prepare(messages, engine):
     quiet = {"check": True, "stderr": subprocess.DEVNULL}
     binary = acceptance.executable(messages.read_text())
     listing = acceptance.run(binary, "--ignored", "--list", "--color", "never", **quiet)
-    found = {name for name in acceptance.discover(listing) if name.startswith("r2_governed_range::")}
-    if found != {*acceptance.R2_GOVERNED_RANGE, acceptance.R2_ASYMMETRIC_VERSION}:
-        raise ValueError("the binary's governed range cases differ from the declared set")
+    found = {name for name in acceptance.discover(listing)
+             if name.startswith(("r2_governed_range::", "r2_catalog_lifecycle::"))}
+    if found != {case for profile in PROFILES.values() for case in profile.cases}:
+        raise ValueError("the binary's R2 emulation cases differ from the declared set")
     config = acceptance.run("docker", "compose", "config", "--format", "json", **quiet)
     return binary, engine.resolve(strict=True), json.loads(config)["services"]["minio"]
 
@@ -445,7 +533,7 @@ def main(messages, engine, output):
         results = [row for rows in pool.map(run_profile, PROFILES) for row in rows]
     failed = sum(result != "PASS" for *_, result in results)
     summary = "\n".join([
-        "## Governed Delta range reads on an R2 emulation", "",
+        "## Governed Delta range reads and catalog lifecycle on an R2 emulation", "",
         "Loopback MinIO behind a header-rewriting TLS origin. This is not R2 and qualifies no provider.",
         "", "| Profile | Case | Result |", "| --- | --- | --- |",
         *(f"| `{profile}` | `{name}` | {result} |" for profile, name, result in results),

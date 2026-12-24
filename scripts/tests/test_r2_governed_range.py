@@ -141,6 +141,59 @@ class R2EmulationTest(unittest.TestCase):
         for query in ("versionId=x", "versions", "versioning"):
             self.assertEqual(exchange("GET", f"{TARGET}?{query}")[0], 501)
         self.assertEqual(self.upstream.requests, [])
+        self.assertEqual([entry["version_addressed"] for entry in r2.requests(self.log)], [True] * 3)
+
+    def arm(self, action, key=KEY):
+        (self.hold / "fault.json").write_text(json.dumps({"action": action, "key": key}))
+
+    def test_a_cut_after_the_write_loses_only_the_response(self):
+        exchange = self.emulation("get-omits-version")
+        self.arm("cut-after")
+        with self.assertRaises(ConnectionAbortedError):
+            exchange("PUT", body=b"abcd")
+        self.assertEqual(self.upstream.body, b"abcd")
+        self.assertEqual(r2.requests(self.log)[-1]["status"], 200)
+        # Nothing reaches the bucket until the case restores storage.
+        with self.assertRaises(ConnectionAbortedError):
+            exchange("PUT", body=b"late")
+        self.assertEqual(len(self.upstream.requests), 1)
+        self.assertIsNone(r2.requests(self.log)[-1]["status"])
+        (self.hold / "cut").unlink()
+        self.assertEqual(exchange("GET")[2], b"abcd")
+
+    def test_a_cut_before_the_write_loses_the_write(self):
+        exchange = self.emulation("get-omits-version")
+        self.arm("cut-before")
+        with self.assertRaises(ConnectionAbortedError):
+            exchange("PUT", body=b"abcd")
+        self.assertEqual(self.upstream.requests, [])
+        (self.hold / "cut").unlink()
+        self.assertEqual(exchange("PUT", body=b"next")[0], 200)
+
+    def test_a_fault_applies_once_and_only_to_a_put_of_its_key(self):
+        exchange = self.emulation("get-omits-version")
+        self.arm("cut-before", "another/key")
+        self.assertEqual(exchange("PUT", body=b"abcd")[0], 200)
+        self.arm("cut-before")
+        self.assertEqual(exchange("GET")[0], 200)
+        with self.assertRaises(ConnectionAbortedError):
+            exchange("PUT", body=b"lost")
+        (self.hold / "cut").unlink()
+        self.assertEqual(exchange("PUT", body=b"kept")[0], 200)
+
+    def test_a_parked_put_lets_another_write_land_first(self):
+        exchange = self.emulation("get-omits-version")
+        self.arm("park")
+        writes = []
+        parked = threading.Thread(target=lambda: writes.append(exchange("PUT", body=b"parked")[0]))
+        parked.start()
+        while not (self.hold / "fault-taken").exists():
+            self.assertTrue(parked.is_alive())
+        exchange("PUT", body=b"winner")
+        self.assertEqual((self.upstream.body, writes), (b"winner", []))
+        (self.hold / "release").touch()
+        parked.join(timeout=5)
+        self.assertEqual((self.upstream.body, writes), (b"parked", [200]))
 
     def test_a_request_that_gets_no_response_is_still_logged(self):
         exchange = self.emulation("get-omits-version")
@@ -169,13 +222,45 @@ class R2EmulationTest(unittest.TestCase):
         self.assertNotIn("synthetic-signature", text)
         self.assertNotIn("hidden", text)
         self.assertEqual([r2.pick(entry, r2.REQUEST_FIELDS) for entry in r2.requests(self.log)], [
-            {"operation": "PUT", "key": KEY, "range": None, "if_match": None, "status": 200, "etag": '"0"'},
-            {"operation": "GET", "key": KEY, "range": "bytes=1-2", "if_match": '"0"', "status": 206, "etag": '"0"'},
-            {"operation": "LIST", "key": "tenant=t/", "range": None, "if_match": None, "status": 200, "etag": '"0"'},
+            {"bucket": "bucket", "version_addressed": False, "etag": '"0"', **entry} for entry in (
+                {"operation": "PUT", "key": KEY, "range": None, "if_match": None, "status": 200},
+                {"operation": "GET", "key": KEY, "range": "bytes=1-2", "if_match": '"0"', "status": 206},
+                {"operation": "LIST", "key": "tenant=t/", "range": None, "if_match": None, "status": 200})
         ])
 
 
-NAMES = (*r2.acceptance.R2_GOVERNED_RANGE, r2.acceptance.R2_ASYMMETRIC_VERSION)
+PROBE = ("approved/managed/tenant=tenant1/workspace=workspace1/managed-delta/probes/"
+         "018f2a6e-0000-7000-8000-000000000001")
+DATA_KEY = "approved/managed/tenant=tenant1/workspace=workspace1/tables/id/orders-0.parquet"
+LIFECYCLE = r2.acceptance.R2_CATALOG_LIFECYCLE
+
+
+class ForbiddenRequestTest(unittest.TestCase):
+    def forbidden(self, name, operation, key, bucket=r2.acceptance.BUCKETS[1], version_addressed=False):
+        return bool(r2.forbidden(name, [{"operation": operation, "bucket": bucket, "key": key,
+                                         "version_addressed": version_addressed}]))
+
+    def test_lifecycle_deletes_must_match_the_exact_list(self):
+        case = LIFECYCLE[0]
+        self.assertFalse(self.forbidden(case, "DELETE", PROBE))
+        for key in (DATA_KEY, f"{PROBE}/x", f"x/{PROBE}", PROBE[:-1], PROBE.replace("tenant1", "tenant2"),
+                    PROBE.replace("probes", "placements"), "", "tenant=tenant1/workspace=workspace1/locks/a.json"):
+            with self.subTest(key=key):
+                self.assertTrue(self.forbidden(case, "DELETE", key))
+        self.assertTrue(self.forbidden(case, "DELETE", PROBE, bucket=r2.acceptance.BUCKETS[0]))
+        self.assertTrue(self.forbidden(case, "POST", ""))
+        for operation in ("GET", "HEAD", "LIST", "PUT"):
+            self.assertFalse(self.forbidden(case, operation, DATA_KEY))
+
+    def test_version_addressed_requests_are_forbidden_in_every_case(self):
+        for case in NAMES:
+            self.assertTrue(self.forbidden(case, "GET", DATA_KEY, version_addressed=True))
+
+    def test_range_cases_may_delete_the_objects_they_replace(self):
+        self.assertFalse(self.forbidden(r2.acceptance.R2_GOVERNED_RANGE[0], "DELETE", DATA_KEY))
+
+
+NAMES = (*r2.acceptance.R2_GOVERNED_RANGE, r2.acceptance.R2_ASYMMETRIC_VERSION, *LIFECYCLE)
 TOTAL = sum(len(profile.cases) for profile in r2.PROFILES.values())
 CANARY_ID, CANARY = "neutral-canary-id", "neutral-canary-value"
 MARKED = {
@@ -215,7 +300,8 @@ mode = Path(__file__).with_name("mode").read_text()
 name = sys.argv[sys.argv.index("--exact") + 1]
 raw = Path(os.environ["ARCO_R2_RANGE_EVIDENCE"])
 Path(os.environ["ARCO_R2_RANGE_STORAGE_LOG"]).write_text(json.dumps(
-    {{"id": 0, "operation": "GET", "key": "k", "range": None, "if_match": None, "status": 200, "etag": None,
+    {{"id": 0, "operation": "DELETE" if mode == "delete" else "GET", "bucket": "b", "key": "k",
+      "version_addressed": False, "range": None, "if_match": None, "status": 200, "etag": None,
       "authorization": noise}}))
 print(noise)
 print("running 1 test")
@@ -227,7 +313,9 @@ if mode == "fail":
     sys.exit(101)
 event = {{"action": "AUTH_ALLOW", "resource": noise if mode == "marked" else "table", "note": noise}}
 if mode != "no-evidence":
-    (raw / "audit.json").write_text(json.dumps({{"evidence": {{"allow": [event], "deny": []}}}}))
+    change = {{"event_id": "e", "kind": "table_dropped", "note": noise}}
+    (raw / "audit.json").write_text(json.dumps({{"evidence": {{"allow": [event], "deny": [], "drop": [change]}}}}))
+    (raw / "lifecycle.json").write_text(json.dumps({{"evidence": {{"table_id": "t", "note": noise}}}}))
     (raw / "governed-read.json").write_text(json.dumps(
         {{"evidence": {{"log_range_requests": 1, "read": {{"rows": [1], "preparation_ids": noise,
             "input_identity": {{"tenant": "t", "note": noise}}}}}}}}))
@@ -246,6 +334,7 @@ class PublicationTest(unittest.TestCase):
         "teardown failure": ("pass", "rm"),
         "discovery failure": ("pass", "compose"),
         "marked receipt": ("marked", ""),
+        "forbidden delete": ("delete", ""),
         "missing evidence": ("no-evidence", ""),
         "existing directory": ("pass", ""),
     }
@@ -308,6 +397,8 @@ class PublicationTest(unittest.TestCase):
             self.assertEqual((record["result"], record["exit_code"]), ("PASS", 0))
             self.assertEqual(set(record["storage_requests"][0]), set(r2.REQUEST_FIELDS))
             self.assertEqual(record["audit"]["allow"], [{"action": "AUTH_ALLOW", "resource": "table"}])
+            self.assertEqual(record["audit"]["drop"], [{"event_id": "e", "kind": "table_dropped"}])
+            self.assertEqual(record["lifecycle"], {"table_id": "t"})
             self.assertEqual(record["governed_read"], {
                 "log_range_requests": 1, "rows": [1], "input_identity": {"tenant": "t"}})
 
@@ -330,6 +421,14 @@ class PublicationTest(unittest.TestCase):
         code, console, files = self.runs["discovery failure"]
         self.assertEqual((code, files), (1, {}))
         self.assertEqual(console, "FAILED before the first case: CalledProcessError\n")
+
+    def test_a_delete_outside_the_list_fails_a_lifecycle_case_that_passed(self):
+        code, console, _ = self.runs["forbidden delete"]
+        self.assertEqual(code, 1)
+        self.assertIn('forbidden storage request: {"operation": "DELETE", "bucket": "b", "key": "k", '
+                      '"version_addressed": false}', console)
+        failed = {record["case"] for record in self.receipts("forbidden delete") if record["result"] == "FAILED"}
+        self.assertEqual(failed, set(LIFECYCLE))
 
     def test_a_marked_receipt_is_withheld_by_rule_name(self):
         code, console, files = self.runs["marked receipt"]

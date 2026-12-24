@@ -108,6 +108,43 @@ governed read. Each receipt is scanned for the fixture credentials, tokens and
 signatures first. Raw output from the test, Docker and MinIO stays in a private
 temporary directory and is deleted.
 
+### Catalog table lifecycle on the same emulation
+
+The same job, origin and receipts also run the `r2_catalog_lifecycle` cases on
+every profile. They use the Legacy catalog authority:
+
+| Case | Checks |
+|------|--------|
+| `keyed_create_replays_one_table_and_refuses_a_changed_body` | A keyed create replays one table ID, also on a new server. A changed body gets 409. Racing creates leave one table |
+| `update_drop_and_grant_bind_the_authorized_table_id` | An update, drop or grant for an old table ID never reaches the table that now has its name |
+| `interrupted_registration_and_retirement_recover_once_after_a_restart` | A registration, SELECT grant or retirement cut off at a durable step ends as one ledger event |
+| `managed_commits_are_fenced_by_etag_and_lost_responses_are_recovered` | A stale commit loses with 412 on `If-Match`. A commit whose response is lost is recovered under its key, with one log write |
+| `retirement_evidence_with_an_active_hold_deletes_nothing` | Collecting retirement evidence only reads, and reports that it has no deletion authority |
+| `full_request_log_has_no_version_request_and_only_allowed_deletes` | The full log of a managed table's lifecycle |
+| `audit_evidence_covers_allow_deny_create_and_drop_without_secrets` | Audit events for allow and deny, and catalog events for create and drop |
+
+A crash is a cut at the origin just before or after one exact PUT lands. The
+case then drops the client and opens new backends and servers.
+
+**Every lifecycle case checks its full request log**, and the driver checks it
+again after the test process ends. A version-addressed request fails the case.
+So does a delete outside the commented list in `r2_governed_range.py`, which
+holds one entry: the temporary object of the managed storage probe.
+
+**Not covered.**
+
+- Physical deletion of table data, root reuse, drop and drain policy, and the
+  ADR-045 cutover. An ordinary delete on R2 is permanent, because there is no
+  older version to restore.
+- Reader holds on a placed managed table. Production selects a hold only in an
+  unprefixed catalog store on R2, and a managed root always has a prefix. For
+  the layout the server deploys, evidence therefore reports `SeparateStorage`.
+  The case reads an active hold only from hold records that it copied into a
+  prefixed store.
+- An audit event for a refused catalog create or drop. The routes return 403
+  and emit no deny event for it. The deny evidence here comes from a refused
+  table read and a rejected token.
+
 To reproduce, build `build.jsonl` as in the previous section, then:
 
 ```bash

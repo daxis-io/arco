@@ -40,21 +40,83 @@ const DENIED: &str = "user_unrelated";
 const NO_GRANT: &str = "authz_absence_of_allow";
 const MISMATCH: &str = "delta_read_object_identity_mismatch";
 
-fn variable(name: &str) -> String {
+pub(super) fn variable(name: &str) -> String {
     std::env::var(name).expect(name)
 }
 
 /// One storage request as the emulated R2 origin saw it.
 #[derive(Debug, serde::Deserialize)]
-struct StorageRequest {
+pub(super) struct StorageRequest {
     id: usize,
-    operation: String,
-    key: String,
+    pub(super) operation: String,
+    pub(super) bucket: String,
+    pub(super) key: String,
+    /// The query named an object version. R2 has none.
+    pub(super) version_addressed: bool,
     range: Option<String>,
-    if_match: Option<String>,
+    pub(super) if_match: Option<String>,
     /// `None` when the request arrived but got no response.
-    status: Option<u16>,
+    pub(super) status: Option<u16>,
     etag: Option<String>,
+}
+
+/// Opens the real adapter on the synthetic R2 hostname.
+pub(super) fn open_r2(root: &str) -> Arc<dyn StorageBackend> {
+    let endpoint = format!("https://{SYNTHETIC_R2_ACCOUNT}.r2.cloudflarestorage.com");
+    let proxy: axum::http::Uri = variable("AWS_PROXY_URL").parse().unwrap();
+    assert_eq!(variable("AWS_ENDPOINT"), endpoint);
+    assert_eq!(proxy.host(), Some("127.0.0.1"));
+    assert!(std::env::var_os("AWS_PROXY_EXCLUDES").is_none());
+    let backend = arco_storage::from_bucket(root).unwrap();
+    assert!(
+        arco_storage::matches_r2_authority(
+            backend.as_ref(),
+            &endpoint,
+            root.strip_prefix("s3://").unwrap(),
+        ),
+        "the adapter must take its R2 branch"
+    );
+    backend
+}
+
+/// Requests logged after the first `seen` lines, in completion order, and the new line count.
+/// The origin logs each one on arrival and again with its response.
+pub(super) fn storage_requests(log: &Path, seen: usize) -> (Vec<StorageRequest>, usize) {
+    let log = std::fs::read_to_string(log).unwrap();
+    let mut requests: Vec<StorageRequest> = Vec::new();
+    for line in log.lines().skip(seen) {
+        let entry: StorageRequest = serde_json::from_str(line).unwrap();
+        if entry.status.is_some() {
+            requests.retain(|request| request.id != entry.id);
+        }
+        requests.push(entry);
+    }
+    (requests, log.lines().count())
+}
+
+/// Fails on a credential, token or URL in audit evidence, without printing it.
+pub(super) fn assert_has_no_secret(evidence: &str, tokens: &[&str]) {
+    let secret_key = variable("AWS_SECRET_ACCESS_KEY");
+    let key_id = variable("AWS_ACCESS_KEY_ID");
+    let markers = ["Bearer", "X-Amz-", "http://", "https://", "PRIVATE KEY"];
+    for (index, secret) in [secret_key.as_str(), key_id.as_str()]
+        .iter()
+        .chain(tokens)
+        .chain(&markers)
+        .enumerate()
+    {
+        assert!(!evidence.contains(secret), "secret {index} in audit events");
+    }
+}
+
+pub(super) fn write_case_evidence(profile: &str, name: &str, content: &Value) {
+    let directory = variable("ARCO_R2_RANGE_EVIDENCE");
+    let content = json!({
+        "storage": "emulated R2 on loopback MinIO, not R2",
+        "profile": profile,
+        "evidence": content,
+    });
+    write_proof_json(Path::new(&directory), name, &content);
 }
 
 const FOREIGN_WORKSPACE: &str = "workspace2";
@@ -83,7 +145,9 @@ fn every_request_outside_the_exact_allowlist_is_unexplained() {
         let request = StorageRequest {
             id: 0,
             operation: operation.into(),
+            bucket: "bucket".into(),
             key: key.into(),
+            version_addressed: false,
             range: None,
             if_match: None,
             status: None,
@@ -134,20 +198,7 @@ impl Lab {
     async fn open() -> Self {
         let root = variable("ARCO_R2_RANGE_BUCKET");
         let profile = variable("ARCO_R2_RANGE_PROFILE");
-        let endpoint = format!("https://{SYNTHETIC_R2_ACCOUNT}.r2.cloudflarestorage.com");
-        let proxy: axum::http::Uri = variable("AWS_PROXY_URL").parse().unwrap();
-        assert_eq!(variable("AWS_ENDPOINT"), endpoint);
-        assert_eq!(proxy.host(), Some("127.0.0.1"));
-        assert!(std::env::var_os("AWS_PROXY_EXCLUDES").is_none());
-        let backend = arco_storage::from_bucket(&root).unwrap();
-        assert!(
-            arco_storage::matches_r2_authority(
-                backend.as_ref(),
-                &endpoint,
-                root.strip_prefix("s3://").unwrap(),
-            ),
-            "the adapter must take its R2 branch"
-        );
+        let backend = open_r2(&root);
         println!("R2 emulation profile: {profile}");
 
         let (fixture, owner, paths) =
@@ -208,18 +259,10 @@ impl Lab {
     }
 
     /// Requests that reached storage since the previous call, in completion order.
-    /// The origin logs each one on arrival and again with its response.
     fn new_requests(&self) -> Vec<StorageRequest> {
-        let log = std::fs::read_to_string(&self.storage_log).unwrap();
-        let seen = self.logged.swap(log.lines().count(), Ordering::Relaxed);
-        let mut requests: Vec<StorageRequest> = Vec::new();
-        for line in log.lines().skip(seen) {
-            let entry: StorageRequest = serde_json::from_str(line).unwrap();
-            if entry.status.is_some() {
-                requests.retain(|request| request.id != entry.id);
-            }
-            requests.push(entry);
-        }
+        let (requests, logged) =
+            storage_requests(&self.storage_log, self.logged.load(Ordering::Relaxed));
+        self.logged.store(logged, Ordering::Relaxed);
         requests
     }
 
@@ -343,28 +386,11 @@ impl Lab {
 
     /// Fails on a credential, token or URL in any audit event, without printing it.
     fn assert_audit_has_no_secret(&self, tokens: &[&str]) {
-        let events = serde_json::to_string(&self.sink.events()).unwrap();
-        let secret_key = variable("AWS_SECRET_ACCESS_KEY");
-        let key_id = variable("AWS_ACCESS_KEY_ID");
-        let markers = ["Bearer", "X-Amz-", "http://", "https://", "PRIVATE KEY"];
-        for (index, secret) in [secret_key.as_str(), key_id.as_str()]
-            .iter()
-            .chain(tokens)
-            .chain(&markers)
-            .enumerate()
-        {
-            assert!(!events.contains(secret), "secret {index} in audit events");
-        }
+        assert_has_no_secret(&serde_json::to_string(&self.sink.events()).unwrap(), tokens);
     }
 
     fn write_evidence(&self, name: &str, content: &Value) {
-        let directory = variable("ARCO_R2_RANGE_EVIDENCE");
-        let content = json!({
-            "storage": "emulated R2 on loopback MinIO, not R2",
-            "profile": self.profile,
-            "evidence": content,
-        });
-        write_proof_json(Path::new(&directory), name, &content);
+        write_case_evidence(&self.profile, name, content);
     }
 }
 

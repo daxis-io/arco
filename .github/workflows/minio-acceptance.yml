@@ -113,7 +113,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/governed-delta-datafusion-target
         run: cargo build --locked --manifest-path experiments/governed-delta-datafusion/Cargo.toml
-      - name: Run the governed range cases on each R2 emulation profile
+      - name: Run the governed range and catalog lifecycle cases on each R2 emulation profile
         id: proofs
         run: |
           python scripts/storage-emulators/r2_governed_range.py \

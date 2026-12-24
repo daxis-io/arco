@@ -349,9 +349,10 @@ before to 23 hours after the time in the key. Outside that window the answer is
 409 with code `CATALOG_AUTHORITY_OUTCOME_UNAVAILABLE`. Check whether the catalog
 exists, then send a new key.
 
-No production packer runs yet. The engine keeps at most eight unpacked
-revisions, and each create adds one. After that, creates return a retryable
-503 with code `CATALOG_AUTHORITY_MAINTENANCE_BACKPRESSURE`. Reads and replays
+No maintenance worker runs yet. A create packs recent revisions by itself when
+HEAD is full, but only 16 packs have a place there. When all places are taken
+and HEAD is full again, creates return a retryable 503 until a checkpoint has
+run, with code `CATALOG_AUTHORITY_MAINTENANCE_BACKPRESSURE`. Reads and replays
 continue to work. Use this for evaluation only.
 
 The published OpenAPI document describes the default server, not this one. The
@@ -420,11 +421,11 @@ cargo test --locked -p arco-catalog \
 The experimental capture adapter's `dependency_paths` operation returns a
 conservative, sorted inventory for reads of the captured current revision.
 It uses a fresh cache, fails on missing dependencies or exhausted budgets, and
-creates no protection. Its 32-range/512-KiB and 256-page limits deliberately reject
+creates no protection. Its limit of 256 pages deliberately rejects
 larger inventories. For larger sources, `inventory(id)` starts an in-process
 cursor; call `advance().await` until `paths()` returns the complete inventory.
-Each step visits at most eight new pages within the normal 32-range/512-KiB
-budget, with a 100,000-page total limit. The adapter checks the original record
+Each step visits at most eight new pages within a budget of 64 range reads and
+2,621,440 bytes, with a 100,000-page total limit. The adapter checks the original record
 bytes/version and deadline between steps and rejects expiry before committing
 progress. Reads never renew retention. Process death requires restarting this
 preparation. Neither operation registers protection; the existing GC owner still

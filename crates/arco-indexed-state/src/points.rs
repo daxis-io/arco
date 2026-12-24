@@ -1,48 +1,65 @@
-//! Qualification transactions over the existing authenticated index.
+//! Point transactions: one or more commands staged on one pinned HEAD.
 
 use super::*;
+use crate::format::{Cell, MAX_VALUE};
 
-/// One pinned indexed transaction. No authorization, retry receipt or outbox owner.
-/// Discard it after any interpreter error. Storage-operation errors poison it.
+const MAX_COMMANDS: u8 = 64;
+const MAX_UNITS: u32 = 16;
+const MAX_KEYS: u32 = 32;
+const MAX_CELLS: u64 = 16_000_000;
+/// A further command joins only while the largest one still fits after it.
+const JOIN_BYTES: usize = 950_272;
+const JOIN_PAGES: usize = 670;
+
+/// One pinned transaction. It authorizes nothing and keeps no retry receipt.
+///
+/// It starts with one open command. [`PointTxn::next_command`] opens another in
+/// the same revision. After any error the open command cannot be published, but
+/// [`PointTxn::exclude_command`] removes it and leaves nothing behind.
 pub struct PointTxn {
-    authority: Authority,
-    session: Session,
-    root: Ref,
-    revision: u64,
-    logical_id: String,
-    poisoned: bool,
-    operations: usize,
+    pub(super) authority: Authority,
+    pub(super) session: Session,
+    base: Token,
+    pub(super) trees: [Ref; 2],
+    /// Trees before the open command.
+    start: [Ref; 2],
+    pub(super) revision: u64,
+    pub(super) attempt: String,
+    pub(super) logical_id: String,
+    pub(super) now_ms: i64,
+    pub(super) restored: bool,
+    restore_generation: u64,
+    /// Commands before the open one.
+    commands: u8,
+    /// Cells that those commands wrote.
+    written: BTreeSet<String>,
+    /// Keys the open command used, and the most units of one change to each.
+    keys: BTreeMap<String, u32>,
+    /// Units of all changes of the open command, also repeated ones to one key.
+    units: u32,
+    /// Pages that the closed commands staged and still need.
+    pub(super) accepted: Pages,
+    failed: bool,
 }
 
-/// Consumed, authority-bound preparation state from a versioned publication.
-/// This is speculative write input, never a current-read or authorization capability.
+/// Consumed preparation state from a successful versioned HEAD write.
+/// This is speculative write input, never a current read or an authorization.
 pub struct Successor {
-    owner: Arc<Context>,
-    head: Head,
-    version: String,
-}
-
-impl Successor {
-    pub(super) fn selected(owner: Arc<Context>, head: Head, version: String) -> Option<Self> {
-        (!version.is_empty()).then_some(Self {
-            owner,
-            head,
-            version,
-        })
-    }
+    pub(super) owner: Arc<Context>,
+    pub(super) head: Head,
+    pub(super) version: String,
 }
 
 impl Authority {
-    /// Pins one revision for production-interpreter qualification.
-    /// This is not a production catalog write entry point.
+    /// Pins one revision and opens the first command on it.
     pub async fn begin_points(&self) -> Result<PointTxn> {
         let session = self.pin().await?;
         self.points_session(session)
     }
 
-    /// Pins through the authority backend and fetches authenticated immutable ranges
-    /// through a second handle to the same physical root. Publication uses the
-    /// authority backend and its exact pinned version.
+    /// Pins through the authority backend and reads immutable objects through a
+    /// second handle to the same physical root. Publication uses the authority
+    /// backend and its exact pinned version.
     ///
     /// The caller owns the physical binding and must recheck its admission before
     /// releasing any read-only result. Scope equality alone does not prove the
@@ -59,92 +76,277 @@ impl Authority {
         self.points_session(session)
     }
 
-    /// Prepares against the last successful publication without a new authority GET.
-    /// Reads/errors are speculative until CAS; refresh before reporting validation or replay.
+    /// Prepares against the last successful publication without a new HEAD read.
+    /// Reads and errors are speculative until the HEAD write; pin again before
+    /// reporting validation or a replay.
     pub fn begin_successor(&self, successor: Successor) -> Result<PointTxn> {
         if !Arc::ptr_eq(&self.context, &successor.owner) {
             return Err(invalid("successor belongs to another authority"));
         }
-        self.points_session(Session {
-            read_paths: None,
-            immutable_reads: None,
-            head: successor.head,
-            version: successor.version,
-            pending: BTreeMap::new(),
-            indexes: BTreeMap::new(),
-            checkpoints: BTreeMap::new(),
-            work: Work::default(),
-        })
+        self.points_session(Session::new(
+            successor.head,
+            successor.version,
+            Work::default(),
+        ))
     }
 
-    fn points_session(&self, session: Session) -> Result<PointTxn> {
-        let revision = session
-            .head
+    /// Opens the commit that puts the catalog tree of `source` back.
+    ///
+    /// The records tree stays current and `restore_generation` rises. The caller
+    /// adds the records of the restore itself. It must have fenced the owners of
+    /// affected tables before, which this engine cannot check.
+    pub async fn begin_restore(&self, source: &Token) -> Result<PointTxn> {
+        let mut session = self.pin().await?;
+        self.check_token(source, &mut session).await?;
+        let mut txn = self.points_session(session)?;
+        txn.trees[CATALOG] = source.root.catalog.clone();
+        txn.start = txn.trees.clone();
+        txn.restored = true;
+        txn.restore_generation = txn
+            .restore_generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("restore generation overflow"))?;
+        Ok(txn)
+    }
+
+    /// Samples the clock here, after the previous revision is proved published.
+    fn points_session(&self, mut session: Session) -> Result<PointTxn> {
+        let head = &session.head.metadata;
+        let revision = head
             .current
             .revision
             .checked_add(1)
             .ok_or_else(|| invalid("revision overflow"))?;
+        let attempt = new_id();
+        let logical_id = format::commit_id(self.scope(), &head.allocation, revision, &attempt)?;
+        let trees = [head.current.catalog.clone(), head.current.records.clone()];
+        session.staging = Some(revision);
+        session.keep_pages();
         Ok(PointTxn {
             authority: self.clone(),
-            root: session.head.current.state.clone(),
-            logical_id: logical_id(&self.context.scope, &session.version, revision)?,
+            base: self.token(session.head.metadata.current.clone()),
+            restore_generation: session.head.metadata.restore_generation,
             session,
+            start: trees.clone(),
+            trees,
             revision,
-            poisoned: false,
-            operations: 0,
+            attempt,
+            logical_id,
+            now_ms: now_ms()?,
+            restored: false,
+            commands: 0,
+            written: BTreeSet::new(),
+            keys: BTreeMap::new(),
+            units: 0,
+            accepted: Pages::new(),
+            failed: false,
         })
+    }
+
+    /// Replaces one cell, or removes it for `None`. Returns the new page or the two
+    /// pages it was cut into, and `None` if there was nothing to remove.
+    async fn rewrite(
+        &self,
+        page: &Ref,
+        key: &str,
+        cell: Option<Cell>,
+        session: &mut Session,
+    ) -> Result<Option<Vec<Node>>> {
+        let node = self.page(page, session).await?;
+        match node.as_ref() {
+            Node::Leaf(cells) => {
+                session.work.rows_examined += cells.len() as u64;
+                let mut cells = cells.clone();
+                let place = cells.binary_search_by(|(candidate, _)| candidate.as_str().cmp(key));
+                match (place, cell) {
+                    (Ok(at), Some(cell)) => cells[at].1 = cell,
+                    (Err(at), Some(cell)) => cells.insert(at, (key.to_owned(), cell)),
+                    (Ok(at), None) => {
+                        cells.remove(at);
+                    }
+                    (Err(_), None) => return Ok(None),
+                }
+                Ok(Some(tree::cut(Node::Leaf(cells))?))
+            }
+            Node::Branch(children) => {
+                let mut children = children.clone();
+                let at = tree::child_for(&children, key);
+                let child = children[at].clone();
+                let change = Box::pin(self.rewrite(&child, key, cell, session));
+                let Some(mut parts) = change.await? else {
+                    return Ok(None);
+                };
+                let mut replaced = at..at + 1;
+                if children.len() > 1
+                    && parts.len() == 1
+                    && let Some(small) = parts.pop_if(|part| tree::underfull(part))
+                {
+                    let right = at + 1 < children.len();
+                    let other = if right { at + 1 } else { at - 1 };
+                    let sibling = self.page(&children[other], session).await?;
+                    let sibling = sibling.as_ref().clone();
+                    let union = if right {
+                        tree::join(small, sibling)?
+                    } else {
+                        tree::join(sibling, small)?
+                    };
+                    parts = tree::cut(union)?;
+                    replaced = at.min(other)..at.max(other) + 1;
+                }
+                let parts = parts
+                    .into_iter()
+                    .map(|part| self.stage(part, session))
+                    .collect::<Result<Vec<_>>>()?;
+                children.splice(replaced, parts);
+                Ok(Some(tree::cut(Node::Branch(children))?))
+            }
+        }
+    }
+
+    fn stage(&self, node: Node, session: &mut Session) -> Result<Ref> {
+        let revision = session
+            .staging
+            .ok_or_else(|| invalid("nothing is being staged"))?;
+        let (page, bytes) = format::encode_page(self.scope(), &node, revision)?;
+        session.work.nodes_hashed += 1;
+        session.work.bytes_hashed += page.bytes;
+        session.pending.insert(page.digest.clone(), bytes);
+        Ok(page)
+    }
+
+    /// Applies one change to a whole tree and returns its new root page.
+    async fn change(
+        &self,
+        root: &Ref,
+        key: &str,
+        cell: Option<Cell>,
+        session: &mut Session,
+    ) -> Result<Option<Ref>> {
+        let Some(mut parts) = self.rewrite(root, key, cell, session).await? else {
+            return Ok(None);
+        };
+        if parts.len() == 2 {
+            let children = parts
+                .into_iter()
+                .map(|part| self.stage(part, session))
+                .collect::<Result<Vec<_>>>()?;
+            return self.stage(Node::Branch(children), session).map(Some);
+        }
+        let node = parts.pop().ok_or_else(|| invalid("empty change"))?;
+        // A root with one child is replaced by that child, on every level.
+        let mut only = match node {
+            Node::Branch(mut children) if children.len() == 1 => children.remove(0),
+            node => return self.stage(node, session).map(Some),
+        };
+        loop {
+            match self.page(&only, session).await?.as_ref() {
+                Node::Branch(children) if children.len() == 1 => only = children[0].clone(),
+                _ => return Ok(Some(only)),
+            }
+        }
+    }
+
+    /// Pages created by the staged revision that its two trees reach.
+    pub(super) fn staged_pages(&self, trees: &[Ref; 2], session: &Session) -> Result<Pages> {
+        let mut pages = Pages::new();
+        let mut open = trees.to_vec();
+        while let Some(page) = open.pop() {
+            if session.staging != Some(page.revision) || pages.contains_key(&page.digest) {
+                continue;
+            }
+            let bytes = session
+                .pending
+                .get(&page.digest)
+                .ok_or_else(|| invalid("staged page is missing"))?;
+            if let Node::Branch(children) = format::decode_page(self.scope(), &page, bytes)? {
+                open.extend(children);
+            }
+            pages.insert(page.digest, bytes.clone());
+        }
+        Ok(pages)
     }
 }
 
 impl PointTxn {
     /// The exact revision pinned for reads and validation before publication.
     pub fn base_token(&self) -> &Token {
-        &self.session.head.current
+        &self.base
     }
 
-    /// Stable identity that receipts and projection intents bind before state hashing.
+    /// Stable identity that receipts and audit rows store before the state is hashed.
     pub fn logical_id(&self) -> &str {
         &self.logical_id
     }
-    /// Candidate logical revision, selected only if publication succeeds.
+
+    /// Candidate revision, which is selected only if publication succeeds.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
+    /// Restore generation of the candidate revision.
+    pub fn restore_generation(&self) -> u64 {
+        self.restore_generation
+    }
+
+    /// Number of the open command inside its revision.
+    pub fn command(&self) -> u8 {
+        self.commands
+    }
+
+    /// Everything needed to resolve this attempt after a lost reply.
+    pub fn attempt(&self) -> Attempt {
+        Attempt {
+            revision: self.revision,
+            commit_id: self.logical_id.clone(),
+            base: self.session.version.clone(),
+        }
+    }
+
     /// Resolves a retained source identity in this pinned history.
     pub async fn source_token(&mut self, id: &str, revision: u64) -> Result<Token> {
-        let result = async {
-            self.ready("source-token")?;
-            if let Some(token) = self
-                .authority
-                .selected_token(revision, &mut self.session)
-                .await?
-                && token.logical_id == id
-            {
-                return Ok(token);
+        let root = self
+            .authority
+            .root_at(revision, Need::Root, &mut self.session)
+            .await;
+        let result = root.and_then(|root| {
+            if root.commit_id == id {
+                Ok(self.authority.token(root))
+            } else {
+                Err(invalid("receipt source is not selected"))
             }
-            Err(invalid("receipt source is not selected"))
-        }
-        .await;
-        self.poisoned |= result.is_err();
+        });
+        self.failed |= result.is_err();
         result
     }
 
-    fn ready(&mut self, key: &str) -> Result<()> {
-        if self.poisoned {
+    /// Charges one key to the open command. Nothing is read or staged if it fails.
+    fn charge(&mut self, key: &str, units: u32) -> Result<()> {
+        if self.failed {
             return Err(invalid("poisoned transaction"));
         }
-        if self.operations >= 32 {
-            return Err(Error::Backpressure("point operation budget"));
+        if !format::is_key(key) {
+            return Err(Error::Limit("key"));
         }
-        self.operations += 1;
-        if key.is_empty() || key.len() > index::MAX_KEY_BYTES {
-            return Err(invalid("point key bound"));
+        if units > 0 && self.written.contains(key) {
+            return Err(Error::NextRevision);
         }
+        let before = self.keys.get(key).copied();
+        let after = before.unwrap_or(0).max(units);
+        // Each change rewrites a path, so a second one to the same key costs again.
+        let units = self.units + units;
+        // A removal may also read a sibling on every level, so it counts twice.
+        let count = |units: u32| units.max(1);
+        let keys = self.keys.values().map(|units| count(*units)).sum::<u32>() + count(after)
+            - before.map_or(0, count);
+        if units > MAX_UNITS || keys > MAX_KEYS {
+            return Err(Error::Limit("keys of one command"));
+        }
+        self.keys.insert(key.to_owned(), after);
+        self.units = units;
         Ok(())
     }
 
-    /// Reads bytes and committed generation; staged writes have no committed generation.
+    /// Reads bytes and committed generation. A staged cell has no generation yet.
     pub async fn get(&mut self, key: &str) -> Result<Option<(Vec<u8>, Option<u64>)>> {
         Ok(self
             .get_with_expiry(key)
@@ -158,233 +360,156 @@ impl PointTxn {
         key: &str,
     ) -> Result<Option<(Vec<u8>, Option<u64>, Option<i64>)>> {
         let result = async {
-            self.ready(key)?;
-            let cell = self
-                .authority
-                .cell(&self.root, key, &mut self.session)
-                .await?;
-            Ok(cell.and_then(|cell| {
-                cell.value.map(|value| {
-                    (
-                        value,
-                        (cell.generation != self.revision).then_some(cell.generation),
-                        cell.expires_at_ms,
-                    )
-                })
-            }))
+            self.charge(key, 0)?;
+            let tree = self.trees[tree_of(key)].clone();
+            let Some(cell) = self.authority.cell(&tree, key, &mut self.session).await? else {
+                return Ok(None);
+            };
+            let generation = (cell.generation != self.revision).then_some(cell.generation);
+            let expiry = cell.expires_at_ms;
+            Ok(Some((inline(cell)?, generation, expiry)))
         }
         .await;
-        self.poisoned |= result.is_err();
+        self.failed |= result.is_err();
         result
     }
 
-    /// Stages one value and changed authenticated paths; performs no publication.
+    /// Stages one value. Nothing is published.
     pub async fn put(&mut self, key: &str, value: Vec<u8>) -> Result<()> {
-        self.put_entry(key, value, None).await
+        self.put_cell(key, value, None).await
     }
 
-    /// Stages a purge-eligibility hint with the value, without changing read visibility.
+    /// Stages a value with the time from which cleaning may remove it.
+    /// The time does not change what reads return.
     pub async fn put_with_expiry(&mut self, key: &str, value: Vec<u8>, expiry: i64) -> Result<()> {
         if expiry <= 0 {
-            self.poisoned = true;
+            self.failed = true;
             return Err(invalid("expiry must be positive"));
         }
-        self.put_entry(key, value, Some(expiry)).await
+        self.put_cell(key, value, Some(expiry)).await
     }
 
-    async fn put_entry(&mut self, key: &str, value: Vec<u8>, expiry: Option<i64>) -> Result<()> {
+    async fn put_cell(&mut self, key: &str, value: Vec<u8>, expiry: Option<i64>) -> Result<()> {
+        if value.len() > MAX_VALUE {
+            self.failed = true;
+            return Err(Error::Limit("value"));
+        }
+        let cell = Cell {
+            generation: self.revision,
+            expires_at_ms: expiry,
+            value,
+            object: None,
+        };
+        self.change(key, Some(cell)).await.map(|_| ())
+    }
+
+    /// Stages the removal of one cell and returns whether it was there.
+    /// Older revisions keep it.
+    pub async fn remove(&mut self, key: &str) -> Result<bool> {
+        self.change(key, None).await
+    }
+
+    async fn change(&mut self, key: &str, cell: Option<Cell>) -> Result<bool> {
         let result = async {
-            self.ready(key)?;
-            if value.len() > index::MAX_VALUE_BYTES {
-                return Err(Error::Backpressure("point value bound"));
-            }
-            let mut roots = self
+            self.charge(key, if cell.is_some() { 1 } else { 2 })?;
+            let at = tree_of(key);
+            let tree = self.trees[at].clone();
+            let changed = self
                 .authority
-                .insert(
-                    &self.root,
-                    key.into(),
-                    Cell {
-                        generation: self.revision,
-                        expires_at_ms: expiry,
-                        value: Some(value),
-                    },
-                    &mut self.session,
-                )
+                .change(&tree, key, cell, &mut self.session)
                 .await?;
-            self.root = if roots.len() == 1 {
-                roots
-                    .pop()
-                    .ok_or_else(|| invalid("candidate root absent"))?
-            } else {
-                index::store_node(
-                    &self.authority.context.scope,
-                    Node::Branch(roots),
-                    &mut self.session.pending,
-                    &mut self.session.work,
-                )?
+            let Some(changed) = changed else {
+                return Ok(false);
             };
-            Ok(())
+            if changed.count > tree.count && changed.count > MAX_CELLS {
+                return Err(Error::Backpressure("the tree is full"));
+            }
+            self.trees[at] = changed;
+            Ok(true)
         }
         .await;
-        self.poisoned |= result.is_err();
+        self.failed |= result.is_err();
         result
     }
 
-    /// Checks absence in the pinned base; the final exact-version CAS fences it.
+    /// Checks absence before the open command. The HEAD write fences the result.
     pub async fn assert_absent(&mut self, key: &str) -> Result<()> {
         let result = async {
-            self.ready(key)?;
-            let base = self.session.head.current.state.clone();
-            if self
-                .authority
-                .value(&base, key, &mut self.session)
-                .await?
-                .is_some()
-            {
-                return Err(invalid("point absence precondition"));
+            self.charge(key, 0)?;
+            let tree = self.start[tree_of(key)].clone();
+            match self.authority.cell(&tree, key, &mut self.session).await? {
+                Some(_) => Err(invalid("point absence precondition")),
+                None => Ok(()),
             }
-            Ok(())
         }
         .await;
-        self.poisoned |= result.is_err();
+        self.failed |= result.is_err();
         result
     }
 
-    /// Actual work so far, excluding fixture initialization.
+    /// Closes the open command and opens another one in the same revision.
+    ///
+    /// `NextRevision` means that the revision has no room for a largest command.
+    /// The closed commands can still be published.
+    pub fn next_command(&mut self) -> Result<u8> {
+        if self.failed {
+            return Err(invalid("poisoned transaction"));
+        }
+        if self.trees == self.start && !(self.restored && self.commands == 0) {
+            return Err(invalid("empty command"));
+        }
+        let staged = self.authority.staged_pages(&self.trees, &self.session)?;
+        let recent = self.session.head.pages();
+        let bytes: usize = staged.values().chain(recent.values()).map(Bytes::len).sum();
+        if self.commands + 1 >= MAX_COMMANDS
+            || bytes > JOIN_BYTES
+            || staged.len() + recent.len() > JOIN_PAGES
+        {
+            return Err(Error::NextRevision);
+        }
+        self.commands += 1;
+        self.start = self.trees.clone();
+        // Pages that a later page of the same command replaced are dropped here.
+        self.session.pending = staged.clone();
+        self.accepted = staged;
+        self.units = 0;
+        self.session.next_command();
+        let keys = std::mem::take(&mut self.keys);
+        self.written.extend(
+            keys.into_iter()
+                .filter(|(_, units)| *units > 0)
+                .map(|(key, _)| key),
+        );
+        Ok(self.commands)
+    }
+
+    /// Drops everything the open command did, also after an error.
+    pub fn exclude_command(&mut self) {
+        self.trees = self.start.clone();
+        self.keys.clear();
+        self.units = 0;
+        self.session.pending = self.accepted.clone();
+        self.session.next_command();
+        self.failed = false;
+    }
+
+    /// Work so far, without fixture setup.
     pub fn work(&self) -> &Work {
         &self.session.work
     }
 
-    /// Publishes this qualification transaction by exact HEAD CAS.
-    /// Lost acknowledgments remain ambiguous; this API has no retry receipt.
-    /// A token here proves only indexed publication, never production command ACK.
-    pub async fn publish(self) -> Result<(Token, Work)> {
-        let (result, work) = self.publish_tracked().await;
-        Ok((result?, work))
-    }
-
-    /// Returns all attempted index work even if publication fails.
-    pub async fn publish_tracked(mut self) -> (Result<Token>, Work) {
-        let result = self.publish_inner(None).await.map(|(token, _)| token);
-        (result, self.session.work)
-    }
-
-    /// Publishes with a trusted writer clock sample and reports work even on failure.
-    pub async fn publish_tracked_at(mut self, committed_at_ms: i64) -> (Result<Token>, Work) {
-        let result = self
-            .publish_inner(Some(committed_at_ms))
-            .await
-            .map(|(token, _)| token);
-        (result, self.session.work)
-    }
-
-    /// Publishes and returns a consumed continuation only after a successful versioned CAS.
-    /// Conflict or ambiguity drops the continuation; recover through a fresh authority read.
-    pub async fn publish_successor(self) -> Result<(Token, Work, Successor)> {
-        self.publish_successor_inner(None).await
-    }
-
-    /// Publishes time evidence in the same conditional HEAD write as the mutation.
-    /// Only a trusted writer may supply its clock sample, in Unix milliseconds.
-    /// A conflict or ambiguous result never returns time evidence or a continuation.
-    pub async fn publish_successor_at(
-        self,
-        committed_at_ms: i64,
-    ) -> Result<(Token, Work, Successor)> {
-        self.publish_successor_inner(Some(committed_at_ms)).await
-    }
-
-    async fn publish_successor_inner(
-        mut self,
-        committed_at_ms: Option<i64>,
-    ) -> Result<(Token, Work, Successor)> {
-        let (token, version) = self.publish_inner(committed_at_ms).await?;
-        if version.is_empty() {
-            return Err(Error::Ambiguous);
-        }
-        Ok((
-            token,
-            self.session.work,
-            Successor {
-                owner: self.authority.context,
-                head: self.session.head,
-                version,
-            },
-        ))
-    }
-
-    /// Sizes the exact candidate frame before either HEAD byte check.
-    /// The continuation represents a hypothetical commit for subsequent previews.
-    /// These previews use synthetic versions and perform no selection writes.
-    #[cfg(feature = "test-utils")]
-    pub fn preview_framed_fixture(
-        &mut self,
-        committed_at_ms: i64,
-    ) -> Result<(head_frame::Comparison, Successor)> {
-        let (token, pending) = self.prepare_revision(Some(committed_at_ms))?;
-        let version = format!("preview:{}", token.revision());
-        let mut head = self.session.head.clone();
-        head.inline.extend(pending);
-        head.current = token.clone();
-        head.recent.push(token);
-        self.authority.validate_head(&head)?;
-        let sizes = head_frame::candidate_sizes_fixture(&head)?;
-        let continuation = Successor {
-            owner: self.authority.context.clone(),
-            head,
-            version,
-        };
-        Ok((sizes, continuation))
-    }
-
-    fn prepare_revision(
-        &mut self,
-        committed_at_ms: Option<i64>,
-    ) -> Result<(Token, BTreeMap<String, String>)> {
-        if self.poisoned {
-            return Err(invalid("poisoned transaction"));
-        }
-        if self.session.pending.is_empty() {
-            return Err(invalid("empty point transaction"));
-        }
-        if self.session.head.recent.len() >= MAX_RECENT {
-            return Err(Error::Backpressure("revision tail full; pack before retry"));
-        }
-        let token = Token {
-            scope: self.authority.context.scope.clone(),
-            revision: self.revision,
-            logical_id: self.logical_id.clone(),
-            state: self.root.clone(),
-            committed_at_ms,
-        };
-        let mut reachable = BTreeMap::new();
-        self.authority
-            .reachable_pending(&token.state, &mut self.session, &mut reachable)?;
-        Ok((token, reachable))
-    }
-
-    async fn publish_inner(&mut self, committed_at_ms: Option<i64>) -> Result<(Token, String)> {
-        let (token, reachable) = self.prepare_revision(committed_at_ms)?;
-        self.session.head.inline.extend(reachable);
-        self.session.head.current = token.clone();
-        self.session.head.recent.push(token.clone());
-        let bytes = self.authority.head_bytes(&self.session.head)?;
-        self.session.work.put_attempts += 1;
-        self.session.work.put_bytes += bytes.len() as u64;
-        match self
-            .authority
-            .context
-            .store
-            .put(
-                HEAD,
-                bytes,
-                AuthorityWritePrecondition::MatchesVersion(self.session.version.clone()),
-            )
-            .await
-        {
-            Ok(WriteResult::Success { version }) => Ok((token, version)),
-            Ok(WriteResult::PreconditionFailed { .. }) => Err(Error::Conflict),
-            Err(_) => Err(Error::Ambiguous),
+    /// Whether the open command may be published.
+    pub(super) fn ready(&self) -> Result<()> {
+        let current = &self.session.head.metadata.current;
+        let unchanged = self.trees[CATALOG] == current.catalog
+            && self.trees[RECORDS] == current.records
+            && !self.restored;
+        if self.failed {
+            Err(invalid("poisoned transaction"))
+        } else if unchanged {
+            Err(invalid("empty point transaction"))
+        } else {
+            Ok(())
         }
     }
 }

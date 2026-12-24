@@ -2,7 +2,6 @@
 """Charge a matched stock/indexed workload through the shared S3 HTTP fixture."""
 
 import argparse
-import base64
 from collections import Counter
 import hashlib
 import json
@@ -17,8 +16,7 @@ from moraine_one_put_loopback import Actor, Fixture  # noqa: E402
 BASE = "e4dbb343c8543aaf39edbce2a166eac5d3388191"
 MARKER = "/manifests/format-capability-marker.json"
 WORKSPACE_ALIASES = {"stock": "fold-stock", "inline": "fold-index"}
-DRIVER_PACK_HEURISTIC = {"slot_limit": 4, "adjacent_pair_span_exclusive": 8}
-INDEXED_HEAD = "/experiments/indexed-journal-v3/head.json"
+INDEXED_HEAD = "/indexed/head"
 STOCK_HEAD = "/control/v1/domains/catalog/head/current.json"
 MAINTENANCE = {"pack", "consolidation", "checkpoint", "terminal-checkpoint", "stock-consolidation"}
 RECOVERY = {"replay", "changed-digest", "changed-caller"}
@@ -28,35 +26,24 @@ class FoldFixture(Fixture):
     def apply(self, key, body, row):
         etag = super().apply(key, body, row)
         if key.endswith(INDEXED_HEAD):
-            head = json.loads(body)
-            archive = head.get("archive")
-            archive_root_bytes = 0
-            if archive:
-                prefix = key.removesuffix(INDEXED_HEAD)
-                bundle, _ = self.objects[f"{prefix}/{archive['root']['path']}"]
-                archive_root_bytes = len(bundle)
+            assert body[:8] == b"ARCOHEAD" and int.from_bytes(body[8:12], "big") == 1
+            end = 16 + int.from_bytes(body[12:16], "big")
+            head = json.loads(body[16:end])
+            packs, checkpoint = head["packs"], head["checkpoint"]
             row["selected"] = {
                 "head_body_bytes": len(body),
+                "head_metadata_bytes": end - 16,
                 "revision": head["current"]["revision"],
                 "recent_roots": len(head["recent"]),
-                "inline_pages": len(head["inline"]),
-                "inline_page_bytes": sum(
-                    len(base64.b64decode(page, validate=True))
-                    for page in head["inline"].values()
-                ),
-                "inline_base64_bytes": sum(map(len, head["inline"].values())),
-                "packs": [pack["path"] for pack in head["packs"]],
-                "active_pack_count": len(head["packs"]),
-                "active_pack_bytes": sum(pack["bytes"] for pack in head["packs"]),
-                "active_pack_index_bytes": sum(pack["index_bytes"] for pack in head["packs"]),
-                "active_pack_roots": sum(pack["last"] - pack["first"] + 1 for pack in head["packs"]),
-                "driver_adjacent_pairs_under_span": sum(
-                    right["last"] - left["first"] < DRIVER_PACK_HEURISTIC["adjacent_pair_span_exclusive"]
-                    for left, right in zip(head["packs"], head["packs"][1:])
-                ),
-                "driver_slots_below_limit": DRIVER_PACK_HEURISTIC["slot_limit"] - len(head["packs"]),
-                "archived_through": (archive or {}).get("through"),
-                "archive_root_object_bytes": archive_root_bytes,
+                "inline_pages": len(head["pages"]),
+                "inline_page_bytes": len(body) - end,
+                "packs": [pack["object"] for pack in packs],
+                "active_pack_count": len(packs),
+                "active_pack_bytes": sum(pack["bytes"] for pack in packs),
+                "active_pack_index_bytes": sum(pack["index_bytes"] for pack in packs),
+                "active_pack_roots": sum(pack["last"] - pack["first"] + 1 for pack in packs),
+                "archived_through": checkpoint and checkpoint["last"],
+                "archived_packs": checkpoint["count"] if checkpoint else 0,
             }
         if key.endswith(STOCK_HEAD):
             pointer = json.loads(body)
@@ -155,8 +142,9 @@ def exercise(executable, source, order):
                 if sample["phase"] in MAINTENANCE:
                     assert len(writes) == 2 and writes[0]["if_none_match"] == "*" and writes[0]["applied"]
                     assert selected["revision"] == revision
-                    delta = 1 if sample["phase"] == "pack" else -1
-                    assert len(selected["packs"]) == len(previous["packs"]) + delta
+                    expected = {"pack": len(previous["packs"]) + 1,
+                                "consolidation": len(previous["packs"]) - 1}
+                    assert len(selected["packs"]) == expected.get(sample["phase"], 0)
                     if sample["phase"] == "pack":
                         assert selected["inline_pages"] == selected["recent_roots"] == 0
                     if sample["phase"] == "consolidation":
@@ -165,8 +153,9 @@ def exercise(executable, source, order):
                     if sample["phase"] in {"checkpoint", "terminal-checkpoint"}:
                         assert selected["archived_through"] is not None
             assert selected["revision"] == 16 and selected["inline_pages"] == selected["recent_roots"] == 0
-            assert selected["active_pack_count"] == 3
-            assert selected["active_pack_roots"] + selected["archived_through"] + 1 == 17
+            assert selected["active_pack_count"] == 0 and selected["archived_through"] == 16
+            # The fixture's pack and eight others, less three consolidations.
+            assert selected["archived_packs"] == 6
             assert run[-1]["phase"] == "terminal-checkpoint"
         else:
             assert [sample["phase"] for sample in maintenance] == ["stock-consolidation"]
@@ -279,11 +268,10 @@ def main():
     assert hashlib.sha256(args.executable.read_bytes()).hexdigest() == digest
     assert not git("status", "--porcelain", "--untracked-files=no"), "tracked checkout changed"
     print(json.dumps({
-        "status": "passed", "protocol": "fold-cost-v3", "binary_sha256": digest,
+        "status": "passed", "protocol": "fold-cost-v4", "binary_sha256": digest,
         "source_sha": source, "source_tree": tree, "fixture_base_sha": BASE,
         "fixture_diff_sha256": hashlib.sha256(diff).hexdigest(),
         "repeated_request_and_write_counts_match": True,
-        "driver_pack_heuristic": DRIVER_PACK_HEURISTIC,
         "fixture_scope": {
             "workspace_aliases": WORKSPACE_ALIASES,
             "observed_schema_owner_principal_id": "alice",

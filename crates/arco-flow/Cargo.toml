@@ -79,6 +79,7 @@ parquet = { workspace = true }
 
 # IDs
 ulid = { workspace = true }
+uuid = { workspace = true }
 
 # Optional test utilities
 proptest = { workspace = true, optional = true }

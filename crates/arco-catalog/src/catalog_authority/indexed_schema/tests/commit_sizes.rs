@@ -7,11 +7,13 @@ use crate::catalog_authority::{
     create_schema as interpret_create, name_index_key, object_key,
 };
 use arco_core::ReplayBinding;
-use arco_indexed_state::{HEAD, Successor, head_frame};
+use arco_core::storage::StorageBackend as _;
+use arco_indexed_state::HEAD;
 use serde::{Deserialize, de::IgnoredAny};
 
 const NOW: i64 = 1_700_000_000_000;
 const HEAD_LIMIT: usize = 256 * 1024;
+const KEY_LIMIT: usize = 640;
 const VALUE_LIMIT: usize = 2048;
 const FULL: usize = 16;
 // An engine split leaves 8 and 9 entries. Use 12 as a midpoint between
@@ -22,6 +24,8 @@ const ORGANIC: usize = 12;
 enum Names {
     Adjacent,
     Scattered(usize),
+    /// Distinct names spread over all seeded names, for long runs.
+    Spread(usize),
     Limits,
 }
 
@@ -32,7 +36,13 @@ impl Names {
             Self::Scattered(schemas) => {
                 // Rotate through nine evenly spaced gaps within the seeded names.
                 let slot = (2 * (5 * number % 9) + 1) * schemas / 18;
-                format!("existing_{slot:06}a")
+                match number / 9 {
+                    0 => format!("existing_{slot:06}a"),
+                    lap => format!("existing_{slot:06}a{lap}"),
+                }
+            }
+            Self::Spread(schemas) => {
+                format!("existing_{:06}b{number:04}", number * 7_919 % schemas)
             }
             Self::Limits => format!("{}{number:06}", "x".repeat(249)),
         }
@@ -42,6 +52,7 @@ impl Names {
 type FixtureRows = BTreeMap<String, (Vec<u8>, Option<i64>)>;
 
 struct Fixture {
+    backend: Arc<Backend>,
     storage: ScopedStorage,
     authority: Authority,
     identity: WriteIdentity,
@@ -50,8 +61,8 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let storage =
-            ScopedStorage::new_metastore_scoped(Arc::new(Backend::default()), &scope()).unwrap();
+        let backend = Arc::new(Backend::default());
+        let storage = ScopedStorage::new_metastore_scoped(backend.clone(), &scope()).unwrap();
         let marker = FormatCapabilityMarkerV1::new(
             storage.scope(),
             MarkerAttestation {
@@ -71,9 +82,10 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let authority = Authority::new_framed(storage.clone());
+        let authority = Authority::new(storage.clone());
         let scope = StateScope::from_authority_scope(storage.scope(), "catalog").unwrap();
         Self {
+            backend,
             storage,
             authority,
             identity,
@@ -98,9 +110,9 @@ impl Fixture {
         self.authority.pack().await.unwrap();
         let head = self.head().await;
         assert!(
-            head_frame::inline_pages_fixture(&head)
+            self.authority
+                .inline_pages_fixture(&head)
                 .unwrap()
-                .1
                 .is_empty()
         );
         head
@@ -203,19 +215,22 @@ impl Fixture {
         frozen
     }
 
-    async fn stage(
-        &self,
-        txn: &mut PointTxn,
-        numbers: std::ops::Range<usize>,
-        names: Names,
-        grouped: bool,
-    ) -> std::result::Result<(), String> {
+    /// Stages up to `count` creates, each as one command of the open revision, and
+    /// returns how many fit.
+    async fn stage(&self, txn: &mut PointTxn, first: usize, count: usize, names: Names) -> usize {
         let source = CommitSource {
             scope: self.scope.clone(),
             sequence: txn.revision(),
             manifest_id: txn.logical_id().to_string(),
         };
-        for number in numbers {
+        for number in first..first + count {
+            if number > first {
+                match txn.next_command() {
+                    Ok(_) => {}
+                    Err(Error::NextRevision) => return number - first,
+                    Err(error) => panic!("unexpected engine failure: {error}"),
+                }
+            }
             let id = format!("00000000-0000-7000-8000-{number:012x}");
             let name = names.name(number);
             let limits = matches!(names, Names::Limits);
@@ -246,41 +261,25 @@ impl Fixture {
             validate_name(&name, "schema").unwrap();
 
             let owner = self.identity.owner_for_create();
-            let response = if grouped {
-                // Names and keys are distinct and absent in this isolated packed fixture.
-                stage_schema(
-                    &mut FreshRows(txn),
-                    &id,
-                    "parent-id".into(),
-                    &name,
-                    description.clone(),
-                    None,
-                    None,
-                    NOW,
-                    owner.as_deref(),
-                )
-                .await
-            } else {
-                assert!(
-                    load_receipt(txn, &command.receipt_key)
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                interpret_create(
-                    txn,
-                    &id,
-                    "parent",
-                    &name,
-                    description.clone(),
-                    None,
-                    None,
-                    NOW,
-                    owner.as_deref(),
-                )
-                .await
-            }
-            .map_err(stage_refusal)?;
+            assert!(
+                load_receipt(txn, &command.receipt_key)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let response = interpret_create(
+                txn,
+                &id,
+                "parent",
+                &name,
+                description.clone(),
+                None,
+                None,
+                NOW,
+                owner.as_deref(),
+            )
+            .await
+            .unwrap();
             let binding = self.binding(&command);
             let records = records(&command, &response, &source, &binding).unwrap();
             if limits {
@@ -288,58 +287,19 @@ impl Fixture {
             }
             txn.put_with_expiry(&key(&command.receipt_key), records.receipt, records.expiry)
                 .await
-                .map_err(engine_refusal)?;
-            if !grouped {
-                txn.assert_absent(&records.intent_key).await.unwrap();
-            }
-            txn.put(&records.intent_key, records.intent)
-                .await
-                .map_err(engine_refusal)?;
+                .unwrap();
+            txn.assert_absent(&records.intent_key).await.unwrap();
+            txn.put(&records.intent_key, records.intent).await.unwrap();
         }
-        Ok(())
+        count
     }
 }
 
-async fn publish(txn: PointTxn) -> std::result::Result<usize, String> {
+async fn publish(txn: PointTxn) -> Work {
     let (result, work) = txn.publish_tracked_at(NOW).await;
-    result.map_err(engine_refusal)?;
-    assert_eq!(work.put_attempts, 1);
-    Ok(usize::try_from(work.put_bytes).unwrap())
-}
-
-// The single-command writer owns admission and publication. The grouped probe
-// uses the same production schema interpreter and record codecs with four puts
-// per command, dropping per-command reads for known-new fixture keys.
-// With production reads, the 32-operation budget admits three creates.
-// Larger groups show byte capacity only.
-struct FreshRows<'a>(&'a mut PointTxn);
-
-impl SchemaPointTxn for FreshRows<'_> {
-    async fn point_get(&mut self, _: &[u8]) -> Result<Option<VersionedValue>> {
-        Ok(None)
-    }
-
-    async fn point_assert_absent(&mut self, _: &[u8]) -> Result<()> {
-        Ok(())
-    }
-
-    async fn point_put(&mut self, key: &[u8], value: Bytes) -> Result<()> {
-        self.0.point_put(key, value).await
-    }
-}
-
-fn stage_refusal(error: CatalogError) -> String {
-    match error {
-        CatalogError::MaintenanceBackpressure { message } => message,
-        other => panic!("unexpected schema staging failure: {other}"),
-    }
-}
-
-fn engine_refusal(error: Error) -> String {
-    match error {
-        Error::Backpressure(message) => message.into(),
-        other => panic!("unexpected engine failure: {other}"),
-    }
+    result.unwrap();
+    assert!((1..=2).contains(&work.put_attempts));
+    work
 }
 
 struct Records {
@@ -380,11 +340,14 @@ fn records(
 
 #[derive(Deserialize)]
 enum MeasuredPage {
+    #[serde(rename = "leaf.v1")]
     Leaf(Vec<(String, IgnoredAny)>),
+    #[serde(rename = "branch.v1")]
     Branch(Vec<IgnoredAny>),
 }
 
 fn sample(
+    fixture: &Fixture,
     case: &str,
     action: &str,
     commands: usize,
@@ -392,11 +355,11 @@ fn sample(
     after: &Bytes,
     sent: usize,
 ) -> String {
-    let (_, old) = head_frame::inline_pages_fixture(before).unwrap();
-    let (canonical, pages) = head_frame::inline_pages_fixture(after).unwrap();
-    let inline: usize = pages.values().map(Vec::len).sum();
+    let old = fixture.authority.inline_pages_fixture(before).unwrap();
+    let pages = fixture.authority.inline_pages_fixture(after).unwrap();
+    let inline: usize = pages.values().map(Bytes::len).sum();
     assert_eq!(after.len(), sent);
-    assert!(canonical <= HEAD_LIMIT && inline < sent && sent <= HEAD_LIMIT);
+    assert!(inline < sent && sent <= HEAD_LIMIT);
     assert!(old.keys().all(|digest| pages.contains_key(digest)));
     // Attribute whole leaves. A leaf straddling two key families has its own column.
     let receipt_prefix = key(&[crate::catalog_authority::IDEMPOTENCY_KEY_TAG]);
@@ -431,99 +394,59 @@ fn sample(
     }
     let new: usize = split.iter().sum();
     assert!(new > 0);
-    assert_eq!(new + old.values().map(Vec::len).sum::<usize>(), inline);
+    assert_eq!(new + old.values().map(Bytes::len).sum::<usize>(), inline);
     let [catalog, receipt, intent, branch, mixed] = split;
     let per_command = |bytes| {
         f64::from(u32::try_from(bytes).unwrap()) / f64::from(u32::try_from(commands).unwrap())
     };
     format!(
-        "{case} {action} {commands} {sent} {canonical} {inline} {new} {catalog} {receipt} {intent} {branch} {mixed} {:.1} {:.1} {:.1}",
+        "{case} {action} {commands} {sent} {inline} {new} {catalog} {receipt} {intent} {branch} {mixed} {:.1} {:.1} {:.1}",
         per_command(sent),
         per_command(sent - before.len()),
         per_command(new),
     )
 }
 
-fn stored_fits(sizes: &head_frame::Comparison) -> bool {
-    assert!(sizes.framing_bytes <= 64 * 1024 + 12);
-    sizes.framed_bytes <= HEAD_LIMIT
-}
-
+/// Publishes single creates until one also packs, and returns the creates per pack.
 async fn measure_window(
     fixture: &Fixture,
     packed: &Bytes,
     case: &str,
     names: Names,
     output: &mut Vec<String>,
-) -> (usize, usize) {
+) -> usize {
     let mut before = packed.clone();
-    let mut measured = 0;
-    let mut stored = 0;
-    let mut continuation: Option<Successor> = None;
-    for number in 0..8 {
-        let shadow = continuation.is_some();
-        let mut txn = match continuation.take() {
-            Some(next) => fixture.authority.begin_successor(next).unwrap(),
-            None => fixture.authority.begin_points().await.unwrap(),
-        };
-        fixture
-            .stage(&mut txn, number..number + 1, names, false)
-            .await
-            .unwrap();
-        let (sizes, next) = txn.preview_framed_fixture(NOW).unwrap();
-        if shadow {
-            output.push(format!(
-                "{case} computed-single-{} canonical={} framed={}",
-                number + 1,
-                sizes.json_bytes,
-                sizes.framed_bytes
-            ));
-        }
-        if !shadow {
-            match publish(txn).await {
-                Ok(sent) => {
-                    assert_eq!(sent, sizes.framed_bytes);
-                    measured += 1;
-                    let after = fixture.head().await;
-                    output.push(sample(
-                        case,
-                        &format!("single-{measured}"),
-                        1,
-                        &before,
-                        &after,
-                        sent,
-                    ));
-                    before = after;
-                }
-                Err(reason) => {
-                    assert_eq!(fixture.head().await, before);
-                    assert!(reason.starts_with("HEAD byte limit"), "{reason}");
-                    output.push(format!(
-                        "{case} window {measured} refused={reason} canonical={} framed={}",
-                        sizes.json_bytes, sizes.framed_bytes
-                    ));
-                }
-            }
-        }
-        if !stored_fits(&sizes) {
-            break;
-        }
-        stored += 1;
-        if measured < stored {
-            continuation = Some(next);
-        }
-    }
-    if measured == 8 {
+    for number in 0..=8 {
         let mut txn = fixture.authority.begin_points().await.unwrap();
-        fixture.stage(&mut txn, 8..9, names, false).await.unwrap();
-        let reason = publish(txn).await.unwrap_err();
-        assert!(reason.starts_with("revision tail full"), "{reason}");
-        assert_eq!(fixture.head().await, before);
-        output.push(format!("{case} window 8 refused={reason}"));
+        assert_eq!(fixture.stage(&mut txn, number, 1, names).await, 1);
+        let work = publish(txn).await;
+        let after = fixture.head().await;
+        if work.put_attempts == 2 {
+            output.push(format!(
+                "{case} single-{} packs uploaded={} HEAD={}",
+                number + 1,
+                work.put_bytes,
+                after.len()
+            ));
+            return number + 1;
+        }
+        let sent = usize::try_from(work.put_bytes).unwrap();
+        output.push(sample(
+            fixture,
+            case,
+            &format!("single-{}", number + 1),
+            1,
+            &before,
+            &after,
+            sent,
+        ));
+        before = after;
     }
-    (measured, stored)
+    panic!("HEAD holds at most eight recent roots");
 }
 
+/// Publishes one revision of several creates, and returns the most that need one
+/// PUT and the most that one revision admits.
 async fn measure_groups(
     fixture: &Fixture,
     packed: &Bytes,
@@ -531,40 +454,36 @@ async fn measure_groups(
     names: Names,
     output: &mut Vec<String>,
 ) -> (usize, usize) {
-    let mut measured = 0;
-    let mut stored = 0;
-    for commands in 1..=9 {
+    let mut one_put = 0;
+    for commands in 1..=64 {
         fixture.restore(packed).await;
         let mut txn = fixture.authority.begin_points().await.unwrap();
-        if let Err(reason) = fixture.stage(&mut txn, 0..commands, names, true).await {
-            assert_eq!(commands, 9);
-            assert_eq!(reason, "point operation budget");
-            output.push(format!("{case} group {commands} refused={reason}"));
+        assert_eq!(fixture.stage(&mut txn, 0, commands, names).await, commands);
+        let work = publish(txn).await;
+        let after = fixture.head().await;
+        if work.put_attempts == 2 {
+            output.push(format!(
+                "{case} group {commands} packs uploaded={} HEAD={}",
+                work.put_bytes,
+                after.len()
+            ));
             break;
         }
-        let (sizes, _) = txn.preview_framed_fixture(NOW).unwrap();
-        let fits = stored_fits(&sizes);
-        if fits {
-            stored = commands;
-        }
-        match publish(txn).await {
-            Ok(sent) => {
-                assert_eq!(sent, sizes.framed_bytes);
-                measured = commands;
-                let after = fixture.head().await;
-                output.push(sample(case, "group", commands, packed, &after, sent));
-            }
-            Err(reason) => {
-                assert_eq!(fixture.head().await, *packed);
-                assert!(reason.starts_with("HEAD byte limit"), "{reason}");
-                output.push(format!(
-                    "{case} group {commands} refused={reason} canonical={} framed={} stored-fit={fits}",
-                    sizes.json_bytes, sizes.framed_bytes
-                ));
-            }
-        }
+        one_put = commands;
+        let sent = usize::try_from(work.put_bytes).unwrap();
+        output.push(sample(
+            fixture, case, "group", commands, packed, &after, sent,
+        ));
     }
-    (measured, stored)
+    fixture.restore(packed).await;
+    let mut txn = fixture.authority.begin_points().await.unwrap();
+    let staged = fixture.stage(&mut txn, 0, 64, names).await;
+    let work = publish(txn).await;
+    output.push(format!(
+        "{case} group {staged} is the most, uploaded={}",
+        work.put_bytes
+    ));
+    (one_put, staged)
 }
 
 async fn measure_case(
@@ -575,15 +494,196 @@ async fn measure_case(
     output: &mut Vec<String>,
 ) {
     fixture.restore(packed).await;
-    let (window, stored_window) = measure_window(fixture, packed, case, names, output).await;
-    let (group, stored_group) = measure_groups(fixture, packed, case, names, output).await;
+    let window = measure_window(fixture, packed, case, names, output).await;
+    let (one_put, group) = measure_groups(fixture, packed, case, names, output).await;
+    output.push(format!("capacity {case} {window} {one_put} {group}"));
+}
+
+/// Requests and bytes of creates or maintenance, as the backend saw them.
+#[derive(Default)]
+struct Requests {
+    put: u64,
+    get: u64,
+    written: u64,
+    read: u64,
+    /// Object ranges by what they hold, and those read again in one operation.
+    ranges: BTreeMap<&'static str, u64>,
+}
+
+impl Requests {
+    async fn add(&mut self, backend: &Backend) {
+        let mut seen = std::collections::BTreeSet::new();
+        let ranges = std::mem::take(&mut *backend.ranges.lock().unwrap());
+        for (path, range) in ranges {
+            let size = backend.inner.head(&path).await.unwrap().unwrap().size;
+            let kind = if path.contains("/packs/") {
+                match (range.start, range.end) {
+                    (0, end) if end == size => "whole",
+                    (0, _) => "index",
+                    _ => "page",
+                }
+            } else if path.contains("/pages/") {
+                "page"
+            } else if path.contains("checkpoint") || path.contains("archive") {
+                "checkpoint"
+            } else {
+                "other"
+            };
+            *self.ranges.entry(kind).or_default() += 1;
+            if !seen.insert((path, range.start)) {
+                *self.ranges.entry("repeated").or_default() += 1;
+            }
+        }
+        let [bounded, range, get, head, put, read, written] = backend.counts.snapshot();
+        self.put += put;
+        self.get += bounded + range + get + head;
+        self.written += written;
+        self.read += read;
+    }
+
+    fn per_create(&self, creates: usize) -> String {
+        let creates = f64::from(u32::try_from(creates).unwrap());
+        let each = |total| f64::from(u32::try_from(total).unwrap()) / creates;
+        format!(
+            "PUT={:.2} GET={:.2} written={:.0} read={:.0} ranges[{}]",
+            each(self.put),
+            each(self.get),
+            each(self.written),
+            each(self.read),
+            self.ranges
+                .iter()
+                .map(|(kind, count)| format!("{kind}={:.2}", each(*count)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    }
+}
+
+/// Creates schemas past the 16 packs that HEAD can list. Maintenance runs only when
+/// a create is refused for space, and the refused attempt counts as create work.
+async fn sustain(
+    fixture: &Fixture,
+    case: &str,
+    names: Names,
+    creates: usize,
+    group: usize,
+    output: &mut Vec<String>,
+) {
+    let old = pack_sizes(fixture).await;
+    let mut create = Requests::default();
+    let mut maintenance = Requests::default();
+    let mut runs = 0;
+    let mut revisions = 0;
+    let mut done = 0;
+    while done < creates {
+        reset(fixture);
+        let mut txn = fixture.authority.begin_points().await.unwrap();
+        let staged = fixture.stage(&mut txn, done, group, names).await;
+        let (result, _) = txn.publish_tracked_at(NOW).await;
+        create.add(&fixture.backend).await;
+        match result {
+            Ok(_) => {
+                revisions += 1;
+                done += staged;
+            }
+            Err(Error::Backpressure(_)) => {
+                reset(fixture);
+                fixture.authority.pack_with_checkpoint().await.unwrap();
+                maintenance.add(&fixture.backend).await;
+                runs += 1;
+            }
+            Err(error) => panic!("unexpected publication failure: {error}"),
+        }
+    }
+    let mut sizes = pack_sizes(fixture).await;
+    sizes.retain(|path, _| !old.contains_key(path));
+    let mut sizes: Vec<_> = sizes.into_values().collect();
+    sizes.sort_unstable();
+    let size = |at: usize| sizes.get(at).copied().unwrap();
+    let packs = sizes.len();
+    assert!(packs > 16, "{case}: only {packs} packs");
+    assert!(!create.ranges.contains_key("repeated"), "{case}");
+    let count = |value| f64::from(u32::try_from(value).unwrap());
     output.push(format!(
-        "capacity {case} {window} {stored_window} {group} {stored_group}"
+        "sustained {case} creates={done} revisions={revisions} packs={packs} maintenance={runs} creates/pack={:.2} | create {} | maintenance {}",
+        count(done) / count(packs),
+        create.per_create(done),
+        maintenance.per_create(done),
+    ));
+    output.push(format!(
+        "pack bytes {case} smallest={} median={} largest={}",
+        size(0),
+        size(packs / 2),
+        size(packs - 1)
     ));
 }
 
+async fn pack_sizes(fixture: &Fixture) -> BTreeMap<String, u64> {
+    let objects = fixture.backend.inner.list("").await.unwrap();
+    objects
+        .into_iter()
+        .filter(|object| object.path.contains("/packs/"))
+        .map(|object| (object.path, object.size))
+        .collect()
+}
+
+fn reset(fixture: &Fixture) {
+    fixture.backend.counts.reset();
+    fixture.backend.ranges.lock().unwrap().clear();
+}
+
+/// The first create of a restarted server, and the next ones of the same server.
+/// HEAD holds no pages at the start, so that every old page is in an object.
+async fn restart(
+    fixture: &Fixture,
+    case: &str,
+    names: Names,
+    first: usize,
+    output: &mut Vec<String>,
+) {
+    fixture.authority.pack_with_checkpoint().await.unwrap();
+    let server = Authority::new(fixture.storage.clone());
+    for (number, label) in [(0, "cold"), (1, "second"), (2, "third")] {
+        reset(fixture);
+        let mut txn = server.begin_points().await.unwrap();
+        assert_eq!(fixture.stage(&mut txn, first + number, 1, names).await, 1);
+        let (result, _) = txn.publish_tracked_at(NOW).await;
+        let mut requests = Requests::default();
+        requests.add(&fixture.backend).await;
+        let outcome = result.map_or_else(|error| error.to_string(), |_| "published".into());
+        output.push(format!(
+            "restart {case} {label} {outcome} {}",
+            requests.per_create(1)
+        ));
+    }
+}
+
 #[tokio::test]
-#[ignore = "run in the indexed protocol job"]
+#[ignore = "run in the indexed commit size job"]
+async fn sustained_creates_with_maintenance() {
+    let started = Instant::now();
+    let mut output = Vec::new();
+    for count in [1_000, 100_000] {
+        for group in [1, 8] {
+            let fixture = Fixture::new().await;
+            fixture.packed(fixture.rows(count, true), ORGANIC).await;
+            let case = format!("{count}/history/organic/spread/group-{group}");
+            let names = Names::Spread(count);
+            let loaded = format!("{case}/loaded");
+            restart(&fixture, &loaded, names, 900_000, &mut output).await;
+            sustain(&fixture, &case, names, 96 * group, group, &mut output).await;
+            restart(&fixture, &case, names, 910_000, &mut output).await;
+        }
+    }
+    println!(
+        "\nper create, as the backend saw it (refusals included)\n{}\nmeasured in {:.2}s",
+        output.join("\n"),
+        started.elapsed().as_secs_f64(),
+    );
+}
+
+#[tokio::test]
+#[ignore = "run in the indexed commit size job"]
 async fn indexed_commit_size_matrix() {
     let started = Instant::now();
     let mut output = Vec::new();
@@ -635,29 +735,28 @@ async fn indexed_commit_size_matrix() {
     let fixture = Fixture::new().await;
     let packed = fixture.packed(fixture.rows(1_000, true), FULL).await;
     let mut txn = fixture.authority.begin_points().await.unwrap();
-    fixture
-        .stage(&mut txn, 0..1, Names::Limits, false)
-        .await
-        .unwrap();
-    let sent = publish(txn).await.unwrap();
+    assert_eq!(fixture.stage(&mut txn, 0, 1, Names::Limits).await, 1);
+    let work = publish(txn).await;
+    assert_eq!(work.put_attempts, 1);
     output.push(sample(
+        &fixture,
         "1000/history-limits",
         "single-1",
         1,
         &packed,
         &fixture.head().await,
-        sent,
+        usize::try_from(work.put_bytes).unwrap(),
     ));
     println!(
-        "\nmeasured in memory (bytes)\ncase action cmds HEAD canonical inline new catalog receipt intent branch mixed HEAD/cmd growth/cmd new/cmd\ncapacity rows: case canonical-window computed-stored-window canonical-group computed-stored-group\n{}\nmeasured in {:.2}s",
+        "\nmeasured in memory (bytes)\ncase action cmds HEAD inline new catalog receipt intent branch mixed HEAD/cmd growth/cmd new/cmd\ncapacity rows: case creates-per-pack creates-in-one-PUT creates-in-one-revision\n{}\nmeasured in {:.2}s",
         output.join("\n"),
         started.elapsed().as_secs_f64(),
     );
 }
 
 #[tokio::test]
-#[ignore = "run in the indexed protocol job"]
-async fn one_schema_commit_can_exceed_canonical_head_limit() {
+#[ignore = "run in the indexed commit size job"]
+async fn a_largest_schema_commit_fits_on_an_empty_tail() {
     let fixture = Fixture::new().await;
     let id = "00000000-0000-7000-8000-000000000000";
     let name = format!("{}000000", "x".repeat(249));
@@ -679,27 +778,19 @@ async fn one_schema_commit_can_exceed_canonical_head_limit() {
         (format!("outbox/{}", command.operation_id), 16),
     ] {
         for i in 0..count {
-            let neighbor = format!("{prefix}{i:02}{}", "x".repeat(1024 - prefix.len() - 2));
+            let neighbor = format!("{prefix}{i:02}{}", "x".repeat(KEY_LIMIT - prefix.len() - 2));
             rows.insert(neighbor, (vec![b'x'; VALUE_LIMIT], None));
         }
     }
     let packed = fixture.packed(rows, FULL).await;
     let mut txn = fixture.authority.begin_points().await.unwrap();
-    fixture
-        .stage(&mut txn, 0..1, Names::Limits, false)
-        .await
-        .unwrap();
-    let (sizes, _) = txn.preview_framed_fixture(NOW).unwrap();
-    let result = publish(txn).await;
-    assert_eq!(fixture.head().await, packed);
-    let refusal = result.unwrap_err();
-    assert!(refusal.starts_with("HEAD byte limit"), "{refusal}");
-    assert!(sizes.json_bytes > HEAD_LIMIT);
+    assert_eq!(fixture.stage(&mut txn, 0, 1, Names::Limits).await, 1);
+    let work = publish(txn).await;
     println!(
-        "isolated single at empty HEAD, packed_head={}, canonical={}, framed={}, computed-stored-fit={}, refused={refusal}",
+        "largest single create at an empty tail, packed_head={}, HEAD={}, PUTs={}, uploaded={}",
         packed.len(),
-        sizes.json_bytes,
-        sizes.framed_bytes,
-        stored_fits(&sizes)
+        fixture.head().await.len(),
+        work.put_attempts,
+        work.put_bytes,
     );
 }

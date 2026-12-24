@@ -57,7 +57,7 @@ pub(super) fn engine_error(error: Error) -> CatalogError {
         Error::Conflict => CatalogError::CasFailed {
             message: "indexed HEAD changed".into(),
         },
-        Error::Backpressure("point value bound") => CatalogError::Validation {
+        Error::Limit(_) => CatalogError::Validation {
             message: "catalog record exceeds the indexed value limit".into(),
         },
         Error::Backpressure(message) => CatalogError::MaintenanceBackpressure {
@@ -103,7 +103,7 @@ impl IndexedSchemaWriter {
     ) -> Result<Self> {
         let scope = StateScope::from_authority_scope(storage.scope(), "catalog")?;
         Ok(Self {
-            authority: Authority::new_framed(storage.clone()),
+            authority: Authority::new(storage.clone()),
             immutable_reads,
             storage,
             scope,

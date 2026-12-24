@@ -38,7 +38,10 @@ the lifecycle epoch. Every attempt freezes its binding, decision revisions and
 owner predicate. A decision below either floor, an old lifecycle epoch or a
 stale restore generation requires fresh admission. Each admission and
 disclosure uses current policy. Pin current HEAD again before disclosure,
-then read tenant identity. A missing or released current guard denies
+then read tenant identity. If the tenant identity sequence equals one
+observed before that pin, use the pair. Otherwise verify that HEAD still has
+the pinned version after reading identity. On mismatch, repeat the check or
+deny access. Admission follows the same rule. A missing or released current guard denies
 access, including reads of an old revision. Recovery of an already reserved commit uses
 the frozen reservation.
 
@@ -76,7 +79,8 @@ tenant authority. Each affected metastore then selects an intent by HEAD CAS
 and pins membership at that CAS's base. The change stays in progress until
 every such intent completes. The identity floor is the tenant-wide identity
 event sequence, never a per-principal revision. Every admission pins HEAD
-first, then reads tenant identity coherently at or after that point. A floor
+first, then reads tenant identity coherently at or after that point, by the
+rule in the section above. A floor
 never exceeds the position selected by HEAD or the tenant authority. An
 ownership transfer that removes write access uses an intent and raises the
 table's lifecycle epoch. Record the new owner in the current guard with the
@@ -262,15 +266,3 @@ pinning across metastores, and a stale owner decision with ownership
 transfer. Crash before and after saving the batch cursor, with its source
 revision at the trimming boundary. Qualify coherent reads and conditional writes
 on the target provider before enabling it.
-
-## Proposed ADR wording
-
-- **Section 8.** A data-write revoke is acknowledged only after HEAD covers
-  it and every affected format fence is verified. A request reads tenant
-  identity after it pins HEAD. Settling a commit reserved
-  before its fence closed completes that commit. It is not a newly selected
-  change.
-- **Section 7.** A root restore keeps each table's latest settled data.
-  Rolling data back is a separate format operation.
-- **Section 9.** A Delta fence settles its one reserved version before
-  acknowledgment.

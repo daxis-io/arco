@@ -224,8 +224,6 @@ jobs:
       - run: cargo test -p arco-flow --features test-utils --test orchestration_parity_gates_m1
       - run: cargo test -p arco-flow --features test-utils --test orchestration_parity_gates_m2
       - run: cargo test -p arco-flow --features test-utils --test orchestration_parity_gates_m3
-      - run: scripts/run_user_acceptance_pipeline_uat.sh --deterministic
-        if: github.event_name == 'push'
       - name: Check out the exact head for the S3 qualification
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -443,10 +441,38 @@ jobs:
       - run: cargo test --locked -p arco-api --features experimental-indexed-catalog --test indexed_catalog_http -- --nocapture
       - run: cargo clippy --locked -p arco-api --features experimental-indexed-catalog --test indexed_catalog_http -- -D warnings
 
+  # Runs on pushes only. The Test job accepts a skip on any other event.
+  test-user-acceptance:
+    name: User Acceptance Tests
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: /mnt/target
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: "false"
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+      - name: Prepare cargo target dir
+        run: |
+          sudo mkdir -p /mnt/target
+          sudo chown -R "$(id -u):$(id -g)" /mnt/target
+      - run: scripts/run_user_acceptance_pipeline_uat.sh --deterministic
+
   test:
     name: Test
     if: always()
-    needs: [test-core, test-api-flow, test-indexed-http]
+    needs: [test-core, test-api-flow, test-indexed-http, test-user-acceptance]
     runs-on: ubuntu-latest
     steps:
       - name: Require the Rust suites
@@ -454,7 +480,12 @@ jobs:
           CORE_RESULT: ${{ needs.test-core.result }}
           API_FLOW_RESULT: ${{ needs.test-api-flow.result }}
           INDEXED_HTTP_RESULT: ${{ needs.test-indexed-http.result }}
-        run: test "$CORE_RESULT" = success && test "$API_FLOW_RESULT" = success && test "$INDEXED_HTTP_RESULT" = success
+          USER_ACCEPTANCE_RESULT: ${{ needs.test-user-acceptance.result }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          test "$CORE_RESULT" = success && test "$API_FLOW_RESULT" = success && test "$INDEXED_HTTP_RESULT" = success &&
+            { test "$USER_ACCEPTANCE_RESULT" = success ||
+              { test "$USER_ACCEPTANCE_RESULT" = skipped && test "$EVENT_NAME" != push; }; }
 
   python-tests:
     name: Python Tests

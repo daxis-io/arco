@@ -2482,7 +2482,7 @@ async fn maintenance_on_an_old_head_cannot_undo_a_permission_change() {
     assert_head_refused(&backend, &authority, "the same sequence").await;
     other.checkpoint().await.unwrap();
     assert_head_refused(&backend, &authority, "a later sequence").await;
-    publish_position(&other, position(2, "grant again"))
+    publish_position(&other, position(2, "grant-again"))
         .await
         .unwrap();
     assert_head_refused(&backend, &authority, "another entry").await;

@@ -38,12 +38,7 @@ fn present_override<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Value>
 }
 
 fn preflight(input: &[u8]) -> Result<Value, &'static str> {
-    if input
-        .iter()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace())
-        != Some(b'{')
-    {
+    if !input.trim_ascii_start().starts_with(b"{") {
         return Err(INVALID_CONFIG);
     }
     let config: Config = serde_json::from_slice(input).map_err(|_| INVALID_CONFIG)?;

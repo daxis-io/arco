@@ -261,20 +261,6 @@ async fn enrolled(
 }
 
 #[tokio::test]
-async fn checked_catalog_forwards_the_data_profile_even_when_the_registry_differs() {
-    let backend = |r2| {
-        Arc::new(ObservedBackend {
-            r2,
-            ..ObservedBackend::default()
-        })
-    };
-    for r2 in [false, true] {
-        let checked = enrolled(backend(!r2), backend(r2)).await;
-        assert_eq!(checked.is_r2(), r2);
-    }
-}
-
-#[tokio::test]
 async fn enrollment_reads_identity_records_once_per_operation() {
     let registry = Arc::new(ObservedBackend::default());
     let data = Arc::new(ObservedBackend::default());
@@ -293,6 +279,20 @@ async fn enrollment_reads_identity_records_once_per_operation() {
             4,
             "claim, bootstrap, root, delegated HEAD"
         );
+    }
+}
+
+#[tokio::test]
+async fn checked_catalog_forwards_the_data_profile_even_when_the_registry_differs() {
+    let backend = |r2| {
+        Arc::new(ObservedBackend {
+            r2,
+            ..ObservedBackend::default()
+        })
+    };
+    for r2 in [false, true] {
+        let checked = enrolled(backend(!r2), backend(r2)).await;
+        assert_eq!(checked.is_r2(), r2);
     }
 }
 

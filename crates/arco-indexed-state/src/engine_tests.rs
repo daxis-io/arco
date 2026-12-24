@@ -58,6 +58,8 @@ async fn largest_command(txn: &mut PointTxn, tag: &str) {
     }
 }
 
+mod tree_model;
+
 #[tokio::test]
 async fn first_head_has_two_empty_trees_and_is_never_overwritten() {
     let (backend, _, authority) = open().await;

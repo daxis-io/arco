@@ -1135,8 +1135,12 @@ async fn a_running_server_refuses_an_older_head() {
     metastore.data.put_back(&root, &older).await;
     for step in ["old", "packed", "checkpoint"] {
         match step {
-            "packed" => drop(metastore.engine().pack().await.unwrap()),
-            "checkpoint" => drop(metastore.engine().checkpoint().await.unwrap()),
+            "packed" => {
+                metastore.engine().pack().await.unwrap();
+            }
+            "checkpoint" => {
+                metastore.engine().checkpoint().await.unwrap();
+            }
             _ => {}
         }
         let head = metastore.head_version().await;

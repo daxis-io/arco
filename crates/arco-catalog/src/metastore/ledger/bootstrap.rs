@@ -441,7 +441,7 @@ impl MetastoreLedger {
         if head.sequence < known.sequence {
             return Err(refusal("ledger_position_moved_back"));
         }
-        if self.read_reservation(known.sequence).await?.as_deref() != Some(&known.event_id) {
+        if !self.has_entry(known).await? {
             return Err(refusal("ledger_position_mismatch"));
         }
         let scope = MetastoreEventScope::from_control_plane_scope(&self.exact_scope()?);
@@ -461,6 +461,15 @@ impl MetastoreLedger {
             return Err(refusal("ledger_watermark_mismatch"));
         }
         Ok(later)
+    }
+
+    /// Whether the place of `entry` in the ledger still belongs to it.
+    ///
+    /// # Errors
+    /// Fails if the reservation cannot be read.
+    pub async fn has_entry(&self, entry: &MetastoreLedgerWatermark) -> Result<bool> {
+        let reserved = self.read_reservation(entry.sequence).await?;
+        Ok(reserved.as_deref() == Some(&entry.event_id))
     }
 
     /// Whether a bootstrap or orphan recovery has started and not finished.

@@ -63,7 +63,7 @@ impl Authority {
             )
             .await;
         match written {
-            Ok(WriteResult::Success { .. }) => Ok(()),
+            Ok(WriteResult::Success { .. }) => self.wrote(head, &mut Work::default()).await,
             Ok(WriteResult::PreconditionFailed { .. }) => Err(Error::Conflict),
             Err(_) => Err(Error::Ambiguous),
         }
@@ -285,7 +285,7 @@ impl PointTxn {
             .write_head(bytes, &self.session.version, &mut self.session.work)
             .await
         {
-            HeadWrite::Selected(_) => Ok(()),
+            HeadWrite::Selected(_) => authority.wrote(&head, &mut self.session.work).await,
             HeadWrite::Refused => Err(Error::Conflict),
             HeadWrite::Unknown => Err(Error::Ambiguous),
         }
@@ -344,6 +344,7 @@ impl PointTxn {
             HeadWrite::Refused => return Err(Error::Conflict),
             HeadWrite::Unknown => return Err(Error::Ambiguous),
         };
+        authority.wrote(&head, &mut self.session.work).await?;
         authority.remember_pages(&root, &staged);
         Ok((authority.token(root), head, version))
     }

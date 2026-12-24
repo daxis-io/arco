@@ -401,7 +401,8 @@ Know these limits:
 - **Never restore permission ledger objects under a live root.** HEAD names the
   last permission entry, so older ledger objects do not bring revoked access
   back. Instead every new server refuses every caller until the entries are back.
-- **Never put an older indexed HEAD back.** A server does not detect that yet, and
+- **Never put an older indexed HEAD back.** A running server refuses every request
+  until the newest HEAD is back. A server that starts afterwards cannot notice, and
   the older HEAD names the older permissions.
 - A GET must find a catalog before it can decide who may see it. If storage
   fails while it reads a hidden catalog, the caller gets a 503 where an absent

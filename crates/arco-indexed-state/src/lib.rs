@@ -14,6 +14,7 @@ mod publish;
 mod read_token;
 mod retention;
 mod tree;
+mod witness;
 
 pub use cache::CacheStats;
 pub use capture::{CapturedRevision, DependencyInventory, ObservedRead};
@@ -38,13 +39,14 @@ use format::{
     CheckpointPage, Head, MAX_HEAD, MAX_WHOLE_BYTES, Node, PackIndex, PackRef, Pages, Pointer, Ref,
     Root, SMALL_PACK,
 };
+use witness::Witness;
 
 /// Scope-relative path of the selection object.
 pub const HEAD: &str = format::HEAD_PATH;
-/// Default time for which a superseded revision stays readable: 30 days.
 /// Incarnation that the first HEAD of every allocation has.
 pub const FIRST_INCARNATION: u64 = 1;
 
+/// Default time for which a superseded revision stays readable: 30 days.
 const RETENTION_MS: u64 = 2_592_000_000;
 const READ_BUDGET: &str = "selected read budget";
 
@@ -240,6 +242,7 @@ struct Context {
     scope: String,
     allocation: Allocation,
     cache: Mutex<Cache>,
+    witness: Witness,
 }
 
 /// One indexed root with its own bounded cache of immutable data.
@@ -378,6 +381,7 @@ impl Authority {
                 scope,
                 allocation,
                 cache: Mutex::default(),
+                witness: Witness::default(),
             }),
             token_keys: None,
         }
@@ -389,7 +393,7 @@ impl Authority {
         self
     }
 
-    /// The same root with an empty cache.
+    /// The same root as a new server sees it: nothing cached and no HEAD seen.
     fn cold(&self) -> Self {
         Self {
             token_keys: self.token_keys.clone(),
@@ -444,8 +448,7 @@ impl Authority {
     }
 
     async fn verify_head_snapshot(&self, max_bytes: usize) -> Result<(VerifiedHeadSnapshot, Work)> {
-        let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
-        let mut session = self.head_session(&bytes, meta.version.clone())?;
+        let (bytes, meta, mut session) = self.pin_snapshot(max_bytes).await?;
         let root = session.head.metadata.current.clone();
         let mut root_inline = true;
         for tree in root.trees() {
@@ -486,8 +489,27 @@ impl Authority {
 
     /// Every reader, writer and maintenance step opens HEAD here.
     async fn pin(&self) -> Result<Session> {
-        let (bytes, meta) = self.read_head_snapshot(MAX_HEAD).await?;
-        self.head_session(&bytes, meta.version)
+        let (_, _, session) = self.pin_snapshot(MAX_HEAD).await?;
+        Ok(session)
+    }
+
+    /// Reads HEAD and refuses one that goes back behind anything this process saw.
+    /// A reply that a newer one overtook is read once more.
+    async fn pin_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta, Session)> {
+        let mut overtaken = None;
+        loop {
+            let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
+            let mut session = self.head_session(&bytes, meta.version.clone())?;
+            if let Some(work) = &overtaken {
+                session.work.add(work);
+            }
+            if self.witnessed(&mut session).await? {
+                return Ok((bytes, meta, session));
+            }
+            if overtaken.replace(session.work).is_some() {
+                return Err(invalid("HEAD is older than one seen before"));
+            }
+        }
     }
 
     async fn read_head_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {

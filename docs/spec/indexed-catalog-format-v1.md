@@ -184,6 +184,27 @@ with both, also when the server is warm and when an unclear write is resolved. A
 mismatch is refused and proves nothing about an earlier write. The allocation record
 has no incarnation in version 1, so its owner expects 1.
 
+**A running server never goes back.** Each process remembers the newest HEAD it saw,
+before its next request, also if a later read fails or is cancelled. Its own writes
+count too. It refuses a HEAD with
+
+- a lower `write.sequence` or a lower revision,
+- the same sequence and any other content, or the same revision and another root,
+- a lower `permissions` position, the same position with another entry, or `null`
+  after a position.
+
+A later HEAD must also contain the last root that the process proved, and every root
+that it saw since. If the recent roots of HEAD do not show that, the process reads
+the pack index, and checkpoint pages if needed. At most 8 roots may wait for such a
+proof. One more ends the use of this root in the process. If the position of
+`permissions` rose, whoever loads the ledger proves the same for the entries.
+
+A reply that a newer one overtook is read once more. A late success reply of an own
+write counts only if the newest HEAD contains it. A process that starts after old
+storage contents were put back cannot notice. Version 1 does not support that
+operation. **Trimming must keep the root entries that this proof needs,** also when
+the revisions themselves are no longer readable.
+
 **Carry-forward.** Every HEAD writer copies the fields it does not mean to change.
 A writer must refuse a HEAD whose fields it cannot carry forward.
 
@@ -1007,7 +1028,7 @@ not encodings.
 | `allocation` | Writes the real operation ID of the allocation and incarnation 1 | PR B: every caller passes the identity it expects, and a mismatch is refused |
 | `mode`, `write` | Final | - |
 | `restore_generation` | Writes 0, carries any value | Restore (3.7) raises it |
-| `permissions` | Writes `null`, carries any value | PR B writes the settled prefix, and catalog routes refuse `null`. A request loads exactly the prefix of its pinned HEAD: later ledger entries grant nothing. The check that a running server never accepts an older HEAD follows in its own change |
+| `permissions` | Writes `null`, carries any value | PR B writes the settled prefix, and catalog routes refuse `null`. A request loads exactly the prefix of its pinned HEAD: later ledger entries grant nothing. A running server never accepts an older HEAD (section 4) |
 | Tenant identity check at admission, and again before the answer after a new HEAD pin (section 5) | Not implemented. The server has no loader for the tenant authority | 1.3 and 1.5 add both checks, before the indexed path becomes the default |
 | Two trees in each root | Final. The engine writes both and can select an earlier catalog tree | PR B puts each family in its tree. 3.0 and 3.7 build the other restore steps |
 | `history.oldest` | Writes 0, refuses reads of older revisions, carries any value | 1.1b raises it |

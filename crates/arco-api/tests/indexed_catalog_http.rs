@@ -1112,6 +1112,89 @@ async fn an_older_or_other_ledger_never_replaces_the_published_one() {
     }
 }
 
+/// A running server saw the revoke. Old storage cannot undo it, whether HEAD or
+/// the whole root goes back, and whether or not maintenance runs on it.
+#[tokio::test]
+async fn a_running_server_refuses_an_older_head() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let warm = metastore.server().await;
+    let created = create(&warm, "bob", "k1", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let root = format!("tenant={TENANT}/metastore={WORKSPACE}/indexed/");
+    let older = metastore.data.contents(&root).await;
+    metastore
+        .create_catalog_grant("bob", LifecycleState::Deleted)
+        .await;
+    assert_eq!(
+        create(&warm, "bob", "k2", "new").await.status,
+        StatusCode::FORBIDDEN
+    );
+    let newer = metastore.data.contents(&root).await;
+
+    metastore.data.put_back(&root, &older).await;
+    for step in ["old", "packed", "checkpoint"] {
+        match step {
+            "packed" => drop(metastore.engine().pack().await.unwrap()),
+            "checkpoint" => drop(metastore.engine().checkpoint().await.unwrap()),
+            _ => {}
+        }
+        let head = metastore.head_version().await;
+        for (who, label, name) in [
+            ("bob", "k1", "sales"),
+            ("bob", "k2", "new"),
+            (ADMIN, "k3", "new"),
+        ] {
+            let answer = create(&warm, who, label, name).await;
+            assert!(answer.status.is_server_error(), "{step}: {}", answer.body);
+        }
+        assert!(get(&warm, ADMIN, "sales").await.status.is_server_error());
+        assert_eq!(metastore.head_version().await, head);
+    }
+    metastore.data.put_back(&root, &newer).await;
+    assert_eq!(get(&warm, ADMIN, "sales").await.raw, created.raw);
+}
+
+/// The server learned of the revoke from HEAD but could not load it. A later
+/// prefix with another entry in that place is refused all the same.
+#[tokio::test]
+async fn a_position_that_was_never_loaded_must_be_in_every_later_prefix() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let warm = metastore.server().await;
+    let created = create(&warm, "bob", "k1", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let ledger = format!("tenant={TENANT}/workspace={WORKSPACE}/ledger/");
+    let root = format!("tenant={TENANT}/metastore={WORKSPACE}/indexed/");
+    let older = [
+        (&ledger, metastore.data.contents(&ledger).await),
+        (&root, metastore.data.contents(&root).await),
+    ];
+    metastore
+        .create_catalog_grant("bob", LifecycleState::Deleted)
+        .await;
+    let revoke = metastore.latest().await.1;
+    let event = format!("{ledger}metastore/{revoke}.json");
+    metastore.data.inner.delete(&event).await.unwrap();
+    let refused = create(&warm, "bob", "k2", "new").await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+
+    for (prefix, contents) in &older {
+        metastore.data.put_back(prefix, contents).await;
+    }
+    // Two other entries, so that HEAD is ahead of everything the server saw.
+    for id in ["carol", "dave"] {
+        metastore
+            .create_catalog_grant(id, LifecycleState::Active)
+            .await;
+    }
+    let refused = create(&warm, "bob", "k2", "new").await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    // A server that starts now has seen nothing and cannot notice.
+    let cold = create(&metastore.server().await, "bob", "k2", "new").await;
+    assert_eq!(cold.status, StatusCode::CREATED);
+}
+
 /// A refused create costs one read of HEAD and the checks around it, so neither
 /// the answer nor the work shows whether a receipt or a name exists.
 #[tokio::test]

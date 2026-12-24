@@ -79,7 +79,7 @@ use arco_catalog::authz::enforce::{CatalogAuthorizer, DecisionMode, PermissionVi
 use arco_catalog::authz::formats::{FormatAccess, load_format_gate, load_format_marker};
 use arco_catalog::error::{CatalogError, Result};
 use arco_catalog::identity::memberships::IdentitySnapshot;
-use arco_catalog::metastore::events::{LifecycleState, PrincipalRecord};
+use arco_catalog::metastore::events::{LifecycleState, MetastoreEvent, PrincipalRecord};
 use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
 use arco_catalog::metastore::replay::MetastoreState;
 use arco_core::storage::StorageBackend;
@@ -220,9 +220,80 @@ pub struct MetastorePermissionSource {
     enforcing: Mutex<BTreeMap<ScopeKey, EnforcingSlot>>,
 }
 
-/// The last proven view of one scope. The lock is held while a new view is
-/// proven, so concurrent requests share one replay.
-type EnforcingSlot = Arc<tokio::sync::Mutex<Option<ProvenView>>>;
+type EnforcingSlot = Arc<EnforcingScope>;
+
+/// Positions that were asked for and are in no proven prefix yet. Healthy
+/// traffic needs one or two.
+const MAX_UNPROVEN_POSITIONS: usize = 8;
+
+#[derive(Default)]
+struct EnforcingScope {
+    /// Every later prefix must contain these entries, also if their own load
+    /// failed or was cancelled. Otherwise another ledger could take their place.
+    asked: Mutex<Vec<MetastoreLedgerWatermark>>,
+    /// The last proven view. The lock is held while a new view is proven, so
+    /// concurrent requests share one replay.
+    proven: tokio::sync::Mutex<Option<ProvenView>>,
+}
+
+impl EnforcingScope {
+    fn asked(&self) -> Result<std::sync::MutexGuard<'_, Vec<MetastoreLedgerWatermark>>> {
+        self.asked
+            .lock()
+            .map_err(|_| enforcement_unavailable("the position record is poisoned"))
+    }
+
+    /// Records a position before anything is read for it.
+    fn ask(&self, position: &MetastoreLedgerWatermark) -> Result<()> {
+        let mut asked = self.asked()?;
+        if asked.contains(position) {
+            return Ok(());
+        }
+        if asked
+            .iter()
+            .any(|known| known.sequence == position.sequence)
+        {
+            return Err(another_entry());
+        }
+        if asked.len() >= MAX_UNPROVEN_POSITIONS {
+            return Err(enforcement_unavailable(
+                "too many ledger positions could not be proven",
+            ));
+        }
+        asked.push(position.clone());
+        drop(asked);
+        Ok(())
+    }
+
+    /// Proves that the prefix up to `position`, whose last entries are `later`,
+    /// contains every position before it that was asked for.
+    async fn settle(
+        &self,
+        ledger: &MetastoreLedger,
+        position: &MetastoreLedgerWatermark,
+        later: &[MetastoreEvent],
+    ) -> Result<()> {
+        let mut before = self.asked()?.clone();
+        before.retain(|known| known.sequence <= position.sequence);
+        for known in &before {
+            let entry = later.iter().find(|event| event.sequence == known.sequence);
+            let same = match entry {
+                Some(event) => event.event_id == known.event_id,
+                None if known == position => true,
+                None => ledger.has_entry(known).await?,
+            };
+            if !same {
+                return Err(another_entry());
+            }
+        }
+        self.asked()?.retain(|known| !before.contains(known));
+        Ok(())
+    }
+}
+
+fn another_entry() -> CatalogError {
+    enforcement_unavailable("the ledger position names another entry than before")
+}
 
 /// A proven prefix. The state is kept so that a later prefix needs only the
 /// entries after this one.
@@ -424,6 +495,8 @@ impl CompiledPermissionSource for MetastorePermissionSource {
             scope.tenant_id(),
             scope.workspace_id(),
         )?;
+        let slot = self.enforcing_slot(scope)?;
+        slot.ask(position)?;
         // Identity bindings are only written behind the marker, so evidence
         // from a scope without one cannot be verified.
         let gate = load_format_gate(&storage, FormatAccess::Read).await?;
@@ -431,14 +504,15 @@ impl CompiledPermissionSource for MetastorePermissionSource {
             return Err(enforcement_unavailable("the scope has no format marker"));
         }
         let ledger = MetastoreLedger::new(storage)?;
-        let slot = self.enforcing_slot(scope)?;
-        let mut proven = slot.lock().await;
+        let mut proven = slot.proven.lock().await;
+        let mut later = Vec::new();
         let state = match proven.as_ref() {
             Some(known) if known.position == *position => {
+                slot.asked()?.retain(|asked| asked != position);
                 return Ok(enforce(known.view.clone()));
             }
             Some(known) if known.position.sequence < position.sequence => {
-                let later = Box::pin(ledger.enforcing_successor(&known.position, position)).await?;
+                later = Box::pin(ledger.enforcing_successor(&known.position, position)).await?;
                 let mut state = known.state.clone();
                 for event in &later {
                     state.apply_event(event);
@@ -446,19 +520,19 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                 state
             }
             Some(known) if known.position.sequence == position.sequence => {
-                return Err(enforcement_unavailable(
-                    "the ledger position names another entry than before",
-                ));
+                return Err(another_entry());
             }
             // A request that pinned an older HEAD gets its own older view. It does
             // not replace the newer one or hold up others.
             Some(_) => {
                 drop(proven);
                 let state = Box::pin(ledger.enforcing_state(position)).await?;
+                slot.settle(&ledger, position, &[]).await?;
                 return Ok(enforce(compile_enforcing_view(scope, &state, position)?));
             }
             None => Box::pin(ledger.enforcing_state(position)).await?,
         };
+        slot.settle(&ledger, position, &later).await?;
         let view = compile_enforcing_view(scope, &state, position)?;
         *proven = Some(ProvenView {
             position: position.clone(),

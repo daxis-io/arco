@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use arco_core::audit::{AuditAction, AuditEmitter, AuditEvent, TestAuditSink};
 use arco_core::storage::{ListPage, ObjectMeta};
 use arco_storage_object_store::ObjectStoreBackend;
 use arco_uc::context::UnityCatalogRequestContext;
@@ -627,8 +628,205 @@ pub fn preview_router(backend: Arc<RangeProbe>, config: Config) -> Router {
         .test_router()
 }
 
+fn audited_preview_router(
+    backend: Arc<RangeProbe>,
+    config: Config,
+) -> (Router, Arc<TestAuditSink>) {
+    let sink = Arc::new(TestAuditSink::new());
+    let router = ServerBuilder::new()
+        .config(config)
+        .storage_backend(backend)
+        .audit_emitter(Arc::new(AuditEmitter::with_test_sink(Arc::clone(&sink))))
+        .build()
+        .test_router();
+    (router, sink)
+}
+
 fn preview_path(table_id: &str, operation: &str) -> String {
     format!("/api/2.1/unity-catalog/extensions/delta-preview/{table_id}/{operation}")
+}
+
+fn preview_decisions(sink: &TestAuditSink) -> Vec<AuditEvent> {
+    sink.events()
+        .into_iter()
+        .filter(|event| {
+            event.action != AuditAction::AuthAllow || event.decision_reason != "jwt_valid"
+        })
+        .collect()
+}
+
+fn only_preview_decision(sink: &TestAuditSink) -> AuditEvent {
+    let mut events = preview_decisions(sink);
+    assert_eq!(events.len(), 1);
+    events.pop().unwrap()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Compare binding rejections with the existing decisions on the same preparation.
+async fn governed_delta_preview_audits_borrowed_preparations_once() {
+    let probe = range_probe();
+    let (fixture, owner, paths) =
+        managed_delta_fixture(probe.clone(), STORAGE_ROOT, WORKSPACE).await;
+    let reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let intruder = table_read_rs256_jwt(TENANT, WORKSPACE, INTRUDER);
+    let log = delta_orders_commit(&fixture, &paths, 0, &[100], None).await;
+    commit_delta(&owner, &fixture.table_id, &reader, 0, &log).await;
+    let other_table = Uuid::new_v4().to_string();
+    let ids = [fixture.table_id.as_str(), other_table.as_str()];
+    let (router, sink) = audited_preview_router(probe.clone(), preview_config(&ids, &ids));
+    let prepare = preview_path(&fixture.table_id, "prepare");
+    let (status, prepared) =
+        post_json(&router, &prepare, &reader, json!({"delta_version": 0})).await;
+    assert_eq!(status, StatusCode::OK);
+    let preparation_id = prepared["preparation_id"].as_str().unwrap();
+    let snapshot_id = prepared["input_identity"]["snapshot_id"].as_str().unwrap();
+    let owner_actor = format!("user:{}", hex::encode(Sha256::digest(READER)));
+    let signed_url = "https://example.test/private.parquet?signature=fixture";
+    let request = json!({
+        "preparation_id": preparation_id,
+        "expected_snapshot_id": snapshot_id,
+        "delta_version": 0,
+        "request": {"action": "range", "path": signed_url, "start": 1, "end": 4},
+    });
+
+    probe.reset_reads();
+    for (tenant, workspace, principal, table, status, code, message) in [
+        (
+            TENANT,
+            WORKSPACE,
+            INTRUDER,
+            fixture.table_id.as_str(),
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "delta_read_binding_scope_denied",
+        ),
+        (
+            "other-tenant",
+            WORKSPACE,
+            READER,
+            fixture.table_id.as_str(),
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "governed_catalog_access_denied",
+        ),
+        (
+            TENANT,
+            "other-workspace",
+            READER,
+            fixture.table_id.as_str(),
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "governed_catalog_access_denied",
+        ),
+        (
+            TENANT,
+            WORKSPACE,
+            READER,
+            other_table.as_str(),
+            StatusCode::CONFLICT,
+            "CONFLICT",
+            "table_read_snapshot_mismatch",
+        ),
+    ] {
+        sink.clear();
+        let token = table_read_rs256_jwt(tenant, workspace, principal);
+        let objects = preview_path(table, "objects");
+        let expected = json!({"error": {"error_code": code, "message": message}});
+        assert_eq!(
+            post_json(&router, &objects, &token, request.clone()).await,
+            (status, expected.clone())
+        );
+        let event = only_preview_decision(&sink);
+        assert_eq!(event.action, AuditAction::AuthDeny);
+        assert_eq!(
+            event.actor,
+            format!("user:{}", hex::encode(Sha256::digest(principal)))
+        );
+        assert_eq!(event.tenant_id.as_deref(), Some(tenant));
+        assert_eq!(event.workspace_id.as_deref(), Some(workspace));
+        assert_eq!(
+            event.decision_reason,
+            "delta_read_preparation_binding_denied"
+        );
+        let admitted_scope = tenant == TENANT && workspace == WORKSPACE;
+        if admitted_scope {
+            assert_eq!(event.resource, format!("uc_table_read:{table}"));
+        } else {
+            assert_eq!(event.resource, "uc_table_read");
+        }
+        let serialized = serde_json::to_string(&event).unwrap();
+        for private in [
+            READER,
+            preparation_id,
+            snapshot_id,
+            signed_url,
+            token.as_str(),
+        ] {
+            assert!(!serialized.contains(private));
+        }
+        for (belongs_to_other_scope, private) in [
+            (tenant != TENANT, TENANT),
+            (workspace != WORKSPACE, WORKSPACE),
+            (principal != READER, owner_actor.as_str()),
+        ] {
+            if belongs_to_other_scope {
+                assert!(!serialized.contains(private));
+            }
+        }
+
+        sink.clear();
+        let mut unknown = request.clone();
+        unknown["preparation_id"] = json!(Uuid::new_v4());
+        let miss = post_json(&router, &objects, &token, unknown).await;
+        if admitted_scope {
+            assert_eq!(
+                miss,
+                (
+                    StatusCode::CONFLICT,
+                    json!({"error": {"error_code": "CONFLICT", "message": "delta_preview_preparation_missing_or_expired"}})
+                )
+            );
+        } else {
+            assert_eq!(miss, (status, expected));
+        }
+        assert!(preview_decisions(&sink).is_empty());
+        assert_eq!(probe.read_count(), 0);
+    }
+
+    let (status, _) = post_json(&router, &prepare, &intruder, json!({"delta_version": 0})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        only_preview_decision(&sink).action,
+        AuditAction::CredVendDeny
+    );
+    assert_eq!(probe.read_count(), 0);
+
+    let objects = preview_path(&fixture.table_id, "objects");
+    let mut request = request;
+    request["request"]["path"] = json!("orders-0.parquet");
+    sink.clear();
+    let (status, _) = post_json(&router, &objects, &reader, request.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let event = only_preview_decision(&sink);
+    assert_eq!(event.action, AuditAction::AuthAllow);
+    assert_eq!(event.actor, owner_actor);
+    assert_eq!(
+        event.resource,
+        format!("uc_table_read:{}:{snapshot_id}", fixture.table_id)
+    );
+    assert_eq!(event.decision_reason, "allowed");
+    assert_eq!(probe.read_count(), 1);
+
+    revoke_fixture_select(&fixture, READER).await;
+    sink.clear();
+    probe.reset_reads();
+    let (status, _) = post_json(&router, &objects, &reader, request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        only_preview_decision(&sink).action,
+        AuditAction::CredVendDeny
+    );
+    assert_eq!(probe.read_count(), 0);
 }
 
 #[tokio::test]
@@ -641,7 +839,7 @@ async fn governed_delta_preview_expires_preparations_and_bounds_admission() {
     let log = delta_orders_commit(&fixture, &paths, 0, &[100], None).await;
     commit_delta(&owner, &fixture.table_id, &token, 0, &log).await;
     let ids = [fixture.table_id.as_str()];
-    let router = preview_router(probe.clone(), preview_config(&ids, &ids));
+    let (router, sink) = audited_preview_router(probe.clone(), preview_config(&ids, &ids));
     let prepare = preview_path(&fixture.table_id, "prepare");
     let objects = preview_path(&fixture.table_id, "objects");
     let body = json!({"delta_version": 0});
@@ -663,8 +861,17 @@ async fn governed_delta_preview_expires_preparations_and_bounds_admission() {
         "request": {"action": "list"},
     });
     tokio::time::advance(Duration::from_mins(1)).await;
-    let (status, _) = post_json(&router, &objects, &token, old_request.clone()).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    let intruder = table_read_rs256_jwt(TENANT, WORKSPACE, INTRUDER);
+    let miss = (
+        StatusCode::CONFLICT,
+        json!({"error": {"error_code": "CONFLICT", "message": "delta_preview_preparation_missing_or_expired"}}),
+    );
+    sink.clear();
+    assert_eq!(
+        post_json(&router, &objects, &intruder, old_request.clone()).await,
+        miss
+    );
+    assert!(preview_decisions(&sink).is_empty());
     assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
 
     let (status, replacement) = post_json(&router, &prepare, &token, body).await;
@@ -672,7 +879,11 @@ async fn governed_delta_preview_expires_preparations_and_bounds_admission() {
     assert_eq!(replacement["input_identity"], prepared["input_identity"]);
     assert_ne!(replacement["preparation_id"], prepared["preparation_id"]);
     probe.reads.store(0, Ordering::Relaxed);
-    let (status, _) = post_json(&router, &objects, &token, old_request).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    sink.clear();
+    assert_eq!(
+        post_json(&router, &objects, &intruder, old_request).await,
+        miss
+    );
+    assert!(preview_decisions(&sink).is_empty());
     assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
 }

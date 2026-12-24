@@ -83,10 +83,11 @@ use super::parquet_util::{
 
 use super::pointer::{
     self, DecodedPointer, LogicalPointer, ReadPointer,
-    claim::{ClaimedPointer, prepare_lock_floor_checked},
+    claim::{ClaimedPointer, LeaseIdentity, prepare_lock_floor_checked},
 };
 mod durable_push;
 mod push_recovery;
+mod push_renewal;
 mod replay;
 use durable_push::DurableAdmission;
 pub(in crate::orchestration) use durable_push::refuse_durable_push_journal;
@@ -877,7 +878,8 @@ impl MicroCompactor {
     /// yield a verified acknowledgment, [`Error::ClaimedPushPublish`] identifies the
     /// attempted revision and reports whether storage rejected or confirmed the PUT,
     /// or its outcome is unknown. Use [`Self::compact_events_claimed_recovering_requiring`]
-    /// to opt into one request-local resolution.
+    /// to opt into one request-local resolution, or
+    /// [`Self::compact_events_claimed_renewing_requiring`] to renew the lease while it runs.
     pub async fn compact_events_claimed_requiring(
         &self,
         event_paths: Vec<String>,
@@ -892,9 +894,10 @@ impl MicroCompactor {
         &self,
         event_paths: Vec<String>,
         capabilities: &BTreeSet<String>,
-        guard: &LockGuard<dyn StorageBackend>,
+        lease: impl Into<LeaseIdentity<'_>>,
         capture: Option<PushCaptureTarget<'_>>,
     ) -> Result<CompactionResult> {
+        let lease = lease.into();
         self.validate_claimed_push_mode()?;
         validate_requested_compaction_capabilities(capabilities)?;
         let durable = matches!(capture, Some(PushCaptureTarget::Durable(_)));
@@ -908,7 +911,7 @@ impl MicroCompactor {
                 durable.then_some(durable_push::MAX_EVENT_BYTES),
             )
             .await?;
-        let claim = ClaimedPointer::acquire_checked(&self.storage, guard, async |logical| {
+        let claim = ClaimedPointer::acquire_checked(&self.storage, lease, async |logical| {
             let manifest = self.validate_push_predecessor(logical).await?;
             self.compaction_requirements(&manifest, &events, capabilities)?;
             if durable {
@@ -921,7 +924,7 @@ impl MicroCompactor {
         .await?;
         Box::pin(self.compact_events_internal(
             event_paths,
-            Some(guard.fencing_token().sequence()),
+            Some(lease.sequence()),
             Some(orchestration_compaction_lock_path()),
             None,
             None,
@@ -3894,6 +3897,8 @@ fn record_compaction_publish_retry(
     clippy::large_futures
 )]
 mod tests {
+    #[cfg(feature = "test-utils")]
+    mod push_lease_renewal;
     mod push_pointer_takeover;
     mod push_publish_recovery;
     mod selected_history;

@@ -58,20 +58,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut args = std::env::args().skip(1);
-    let requested = args.next().ok_or("command required")?;
-    let framed = requested.starts_with("framed-");
-    let command = requested.strip_prefix("framed-").unwrap_or(&requested);
+    let command = args.next().ok_or("command required")?;
+    let command = command.as_str();
     let workspace = args.next().ok_or("workspace required")?;
     let storage = ScopedStorage::new(
         Arc::new(S3StorageBackend::new("moraine-loopback")?),
         "moraine",
         &workspace,
     )?;
-    let authority = if framed {
-        Authority::new_framed_fixture(storage.clone())
-    } else {
-        Authority::new(storage.clone())
-    };
+    let authority = Authority::new(storage.clone());
     let value = match command {
         "fold-run" | "fold-verify" => {
             fold_cost::run(storage.clone(), &workspace, command, args.next()).await?
@@ -170,7 +165,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let records = pending.records.clone();
             let first = pending.publish().await?;
             authority.pack().await?;
-            for i in 1..4 {
+            // The fixture's own pack is the first of fifteen.
+            for i in 1..14 {
                 let name = format!("filler-{i}");
                 let mut command = production::command(&name, None);
                 command.id = &name;
@@ -332,7 +328,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "verify" => {
             let token: Token = serde_json::from_str(&args.next().ok_or("token required")?)?;
             let (row, work) = authority
-                .get_at(&token, "schema/name/catalog/first")
+                .get_at(&token, "kv/schema/name/catalog/first")
                 .await?;
             if row.is_none() {
                 return Err("fresh exact read missing".into());

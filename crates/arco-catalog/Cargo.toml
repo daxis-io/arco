@@ -86,7 +86,6 @@ tempfile = { workspace = true, optional = true }
 [dev-dependencies]
 arrow = { workspace = true, features = ["ipc_compression"] }
 allocation-counter = "0.8.1"
-arco-indexed-state = { path = "../arco-indexed-state", features = ["test-utils"] }
 arco-proto = { path = "../arco-proto" }
 arco-storage-s3 = { path = "../arco-storage-s3" }
 object_store = { workspace = true, features = ["qualification-http-observer"] }

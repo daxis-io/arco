@@ -84,11 +84,17 @@ impl Fixture {
         self.storage.get_raw(HEAD).await.unwrap()
     }
 
-    async fn restore(&self, head: &Bytes) {
+    /// Puts an older HEAD back. Only a new server accepts that.
+    async fn restored(&self, head: &Bytes) -> Self {
         self.storage
             .put_raw(HEAD, head.clone(), WritePrecondition::None)
             .await
             .unwrap();
+        Self {
+            backend: self.backend.clone(),
+            storage: self.storage.clone(),
+            authority: Authority::new(self.storage.clone(), FIXTURE_ALLOCATION),
+        }
     }
 
     /// The rows of `count` schemas with their guards, and with the receipt and
@@ -392,7 +398,7 @@ async fn group_fits(
     names: Names,
     commands: usize,
 ) -> bool {
-    fixture.restore(packed).await;
+    let fixture = &fixture.restored(packed).await;
     let mut txn = fixture.authority.begin_points().await.unwrap();
     if fixture.stage(&mut txn, 0, commands, names).await < commands {
         return false;
@@ -439,7 +445,7 @@ async fn measure_groups(
             too_many = commands;
         }
     }
-    fixture.restore(packed).await;
+    let fixture = &fixture.restored(packed).await;
     let mut txn = fixture.authority.begin_points().await.unwrap();
     let staged = fixture.stage(&mut txn, 0, 64, names).await;
     let work = publish(txn).await;
@@ -452,7 +458,7 @@ async fn measure_groups(
 
 async fn measure_case(fixture: &Fixture, packed: &Bytes, case: &str, names: Names) {
     let started = Instant::now();
-    fixture.restore(packed).await;
+    let fixture = &fixture.restored(packed).await;
     let window = measure_window(fixture, packed, case, names).await;
     let (one_put, group) = measure_groups(fixture, packed, case, names).await;
     report(&format!("capacity {case} {window} {one_put} {group}"));

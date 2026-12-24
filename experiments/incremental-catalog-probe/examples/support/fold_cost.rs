@@ -15,7 +15,7 @@ use arco_catalog::{
 };
 use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{ControlPlaneScope, ScopedStorage};
-use arco_incremental_catalog_probe::{Authority, Token};
+use arco_incremental_catalog_probe::{Authority, FIXTURE_ALLOCATION, Token};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -91,7 +91,7 @@ pub(super) async fn run(
     let stock = ControlCatalogAuthority::new(storage.clone(), scope.clone())?
         .with_projection_notifier(Arc::new(NoDelivery));
     let store = ControlMvpStateStore::new(storage.clone(), scope.clone())?;
-    let indexed = Authority::new(storage.clone());
+    let indexed = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     let context = SchemaCommitContext::new(storage.clone());
     let mut samples = Vec::new();
     if command == "fold-run" {

@@ -17,7 +17,8 @@ mod tree;
 
 pub use cache::CacheStats;
 pub use capture::{CapturedRevision, DependencyInventory, ObservedRead};
-pub use fixture::{Outcome, Prepared, Schema};
+pub use fixture::{FIXTURE_ALLOCATION, Outcome, Prepared, Schema};
+pub use format::Allocation;
 pub use points::{PointTxn, Successor};
 pub use publish::{Attempt, Resolution};
 pub use read_token::{ClockEvidence, ReadClaims, TokenKeys};
@@ -63,6 +64,8 @@ pub enum Error {
     /// The command needs a cell that an earlier command of this revision wrote, or
     /// the revision is full. It has not failed: stage it again in the next revision.
     NextRevision,
+    /// HEAD, a capture or a token names another allocation than the caller expects.
+    OtherAllocation,
     /// The revision is older than the retained history.
     Expired,
     /// HEAD changed while a write was prepared, so the write did not happen.
@@ -82,6 +85,7 @@ impl std::fmt::Display for Error {
             Self::Unsupported(e) => write!(f, "unsupported: {e}"),
             Self::Limit(e) => write!(f, "limit: {e}"),
             Self::NextRevision => f.write_str("the command belongs in the next revision"),
+            Self::OtherAllocation => f.write_str("the root belongs to another allocation"),
             Self::Expired => f.write_str("the revision is no longer retained"),
             Self::Conflict => f.write_str("HEAD conflict"),
             Self::Ambiguous => f.write_str("unresolved publication"),
@@ -223,6 +227,7 @@ struct Context {
     storage: ScopedStorage,
     store: ScopedAuthorityStore,
     scope: String,
+    allocation: Allocation,
     cache: Mutex<Cache>,
 }
 
@@ -230,6 +235,8 @@ struct Context {
 #[derive(Clone)]
 pub struct Authority {
     context: Arc<Context>,
+    /// Without keys every read token is refused.
+    token_keys: Option<Arc<TokenKeys>>,
 }
 
 /// Immutable reads that one operation may make. HEAD reads are not included.
@@ -344,28 +351,39 @@ pub struct VerifiedHeadSnapshot {
     pub meta: ObjectMeta,
     /// Whether both root pages are inside these HEAD bytes.
     pub root_inline: bool,
-    /// The allocation that these HEAD bytes name: its ID and incarnation. The
-    /// owner of the allocation record compares them with its own.
-    pub allocation: (String, u64),
 }
 
 impl Authority {
     /// Binds one workspace or metastore root. No global backend or cache exists.
-    pub fn new(storage: ScopedStorage) -> Self {
+    ///
+    /// `allocation` is the identity that the caller expects. A HEAD, capture or
+    /// token of another one is refused with [`Error::OtherAllocation`].
+    pub fn new(storage: ScopedStorage, allocation: Allocation) -> Self {
         let scope = storage.scope().prefix();
         Self {
             context: Arc::new(Context {
                 store: ScopedAuthorityStore::new(storage.clone().into()),
                 storage,
                 scope,
+                allocation,
                 cache: Mutex::default(),
             }),
+            token_keys: None,
         }
+    }
+
+    /// Supplies the read-token keys of this server. There is no default key.
+    pub fn with_token_keys(mut self, keys: Option<TokenKeys>) -> Self {
+        self.token_keys = keys.map(Arc::new);
+        self
     }
 
     /// The same root with an empty cache.
     fn cold(&self) -> Self {
-        Self::new(self.context.storage.clone())
+        Self {
+            token_keys: self.token_keys.clone(),
+            ..Self::new(self.context.storage.clone(), self.context.allocation)
+        }
     }
 
     fn scope(&self) -> &str {
@@ -407,7 +425,6 @@ impl Authority {
         let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
         let mut session = self.head_session(&bytes, meta.version.clone())?;
         let root = session.head.metadata.current.clone();
-        let allocation = session.head.metadata.allocation.clone();
         let mut root_inline = true;
         for tree in root.trees() {
             root_inline &= session.head.pages().contains_key(&tree.digest);
@@ -418,10 +435,15 @@ impl Authority {
                 bytes,
                 meta,
                 root_inline,
-                allocation: (allocation.id, allocation.incarnation),
             },
             session.work,
         ))
+    }
+
+    /// Checks the format, scope and allocation of HEAD bytes that are not stored yet.
+    /// This makes no storage request.
+    pub fn check_proposed_head(&self, bytes: &Bytes) -> Result<()> {
+        self.open_head(bytes).map(|_| ())
     }
 
     /// Pins a fresh selection and returns its version and the packs that HEAD lists.
@@ -459,9 +481,19 @@ impl Authority {
         Ok((bytes, meta))
     }
 
+    /// Decodes a stored or captured HEAD and refuses one of another allocation.
+    /// No other code turns HEAD bytes into a selection.
+    fn open_head(&self, bytes: &Bytes) -> Result<Head> {
+        let head = Head::decode(self.scope(), bytes)?;
+        if head.metadata.allocation != self.context.allocation {
+            return Err(Error::OtherAllocation);
+        }
+        Ok(head)
+    }
+
     fn head_session(&self, bytes: &Bytes, version: String) -> Result<Session> {
         Ok(Session::new(
-            Head::decode(self.scope(), bytes)?,
+            self.open_head(bytes)?,
             version,
             Work {
                 head_reads: 1,

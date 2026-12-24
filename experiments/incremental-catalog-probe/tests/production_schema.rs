@@ -8,7 +8,7 @@ use arco_catalog::catalog_authority::schema_point_txn::{
 };
 use arco_catalog::{ArcoStateTxn, CatalogError, ControlMvpStateStore, StateScope, TxnOptions};
 use arco_core::{MemoryBackend, ScopedStorage};
-use arco_incremental_catalog_probe::{Authority, Error};
+use arco_incremental_catalog_probe::{Authority, Error, FIXTURE_ALLOCATION};
 use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -49,7 +49,7 @@ async fn actual_production_codec_matches_control_transaction_and_survives_packin
             .await
             .unwrap();
         let backend = Arc::new(Backend::default());
-        let authority = Authority::new(backend.storage("workspace"));
+        let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
         let original = authority
             .initialize_rows_fixture(rows(&input))
             .await
@@ -87,7 +87,7 @@ async fn actual_production_codec_matches_control_transaction_and_survives_packin
         assert_eq!(work.head_reads, 1);
         assert_eq!(backend.counts.snapshot()[4], 1);
         authority.pack().await.unwrap();
-        let fresh = Authority::new(backend.storage("workspace"));
+        let fresh = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
         for (k, v) in writes {
             assert!(fresh.get_at(&original, &key(&k)).await.unwrap().0.is_none());
             assert_eq!(
@@ -104,7 +104,7 @@ async fn production_schema_preparation_stays_selective_at_one_hundred_thousand_s
     for count in [100, 1000, 100_000] {
         let input = schema_fixture_rows(count).unwrap();
         let backend = Arc::new(Backend::default());
-        let authority = Authority::new(backend.storage("workspace"));
+        let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
         authority
             .initialize_rows_fixture(rows(&input))
             .await
@@ -174,7 +174,7 @@ async fn production_errors_match_and_never_publish_partial_candidates() {
         }
         let mut control = oracle(&input).await;
         let backend = Arc::new(Backend::default());
-        let authority = Authority::new(backend.storage("workspace"));
+        let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
         authority
             .initialize_rows_fixture(rows(&input))
             .await
@@ -228,7 +228,7 @@ async fn production_errors_match_and_never_publish_partial_candidates() {
 #[tokio::test]
 async fn competing_production_interpreters_and_poisoned_transactions_cannot_publish() {
     let backend = Arc::new(Backend::default());
-    let authority = Authority::new(backend.storage("workspace"));
+    let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
     authority
         .initialize_rows_fixture(rows(&schema_fixture_rows(100).unwrap()))
         .await
@@ -254,7 +254,7 @@ async fn competing_production_interpreters_and_poisoned_transactions_cannot_publ
 #[tokio::test]
 async fn lost_indexed_publication_ack_remains_ambiguous_and_operation_budget_is_enforced() {
     let backend = Arc::new(Backend::default());
-    let authority = Authority::new(backend.storage("workspace"));
+    let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
     authority
         .initialize_rows_fixture(rows(&schema_fixture_rows(100).unwrap()))
         .await

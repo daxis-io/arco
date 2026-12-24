@@ -14,7 +14,7 @@ use arco_catalog::catalog_authority::schema_point_txn::schema_fixture_rows;
 use arco_catalog::{CatalogError, WriteOptions};
 use arco_core::storage::WritePrecondition;
 use arco_core::{ControlPlaneScope, ScopedStorage};
-use arco_incremental_catalog_probe::Authority;
+use arco_incremental_catalog_probe::{Authority, FIXTURE_ALLOCATION};
 use std::sync::Arc;
 use support::Backend;
 
@@ -51,7 +51,7 @@ async fn fixture(active: bool, count: usize) -> (Arc<Backend>, ScopedStorage, Au
             .await
             .unwrap();
     }
-    let authority = Authority::new(storage.clone());
+    let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     authority
         .initialize_rows_fixture(production::rows(&schema_fixture_rows(count).unwrap()))
         .await
@@ -90,7 +90,7 @@ async fn production_bound_receipt_audit_and_expiry_publish_together_and_replay_a
     let audit: serde_json::Value = serde_json::from_slice(&payload).unwrap();
     assert_eq!(audit["actor"], "alice");
     authority.pack().await.unwrap();
-    let fresh = Authority::new(storage.clone());
+    let fresh = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     let keys: Vec<_> = records.iter().map(|(key, _, _)| key.as_str()).collect();
     backend.counts.reset();
     let (values, work) = fresh.get_many_at(&first.token, &keys).await.unwrap();
@@ -507,7 +507,7 @@ async fn complete_records_stay_warm_across_three_packs_and_fresh_reads_stay_exac
         }
         assert!(authority.cached_bytes().unwrap() <= 2 * 1024 * 1024);
     }
-    let fresh = Authority::new(storage);
+    let fresh = Authority::new(storage, FIXTURE_ALLOCATION);
     backend.counts.reset();
     for (token, rows) in revisions {
         for (key, bytes, _) in rows {
@@ -562,7 +562,7 @@ async fn successor_commits_once_without_get_and_conflicts_after_an_independent_w
     assert_eq!(&backend.counts.snapshot()[..5], &[0, 0, 0, 0, 1]);
     assert_eq!(outcome.work.head_reads, 0);
     assert_eq!(outcome.work.put_attempts, 1);
-    let fresh = Authority::new(storage.clone());
+    let fresh = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     for (key, bytes, _) in rows {
         assert_eq!(
             fresh.get_at(&outcome.token, &key).await.unwrap().0.unwrap(),
@@ -632,7 +632,7 @@ async fn successor_replay_refreshes_and_foreign_authority_is_rejected() {
     .publish_successor()
     .await
     .unwrap();
-    let foreign = Authority::new(storage);
+    let foreign = Authority::new(storage, FIXTURE_ALLOCATION);
     backend.counts.reset();
     assert!(
         commit::prepare_successor(
@@ -756,7 +756,7 @@ async fn a_full_head_packs_with_the_create_and_keeps_every_revision() {
         assert_eq!(result.work.put_attempts, 1);
     }
     assert!(revisions.len() >= 3);
-    let fresh = Authority::new(storage);
+    let fresh = Authority::new(storage, FIXTURE_ALLOCATION);
     for (token, rows) in &revisions {
         for (key, bytes, _) in rows {
             assert_eq!(
@@ -795,7 +795,7 @@ async fn consolidation_preserves_complete_records_and_bound_original_result_repl
             authority.pack().await.unwrap();
         }
     }
-    let fresh = Authority::new(storage);
+    let fresh = Authority::new(storage, FIXTURE_ALLOCATION);
     for (token, rows, request) in revisions {
         for (key, bytes, _) in rows {
             assert_eq!(fresh.get_at(&token, &key).await.unwrap().0.unwrap(), bytes);
@@ -828,7 +828,7 @@ async fn checkpoint_preserves_complete_records_and_caller_bound_retry_beyond_thi
         }
         authority.pack().await.unwrap();
     }
-    let fresh = Authority::new(storage.clone());
+    let fresh = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     let context = SchemaCommitContext::new(storage);
     for (token, rows, request) in revisions {
         for (key, bytes, _) in rows {
@@ -868,7 +868,7 @@ async fn combined_maintenance_preserves_complete_records_and_bound_original_resu
         successor = authority.pack_with_checkpoint_successor().await.unwrap().1;
         assert!(successor.is_some());
     }
-    let fresh = Authority::new(storage.clone());
+    let fresh = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     let context = SchemaCommitContext::new(storage);
     for (token, rows, request, response) in revisions {
         for (key, bytes, _) in rows {

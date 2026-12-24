@@ -13,7 +13,7 @@ use arco_core::storage::{
     WritePrecondition, WriteResult,
 };
 use arco_core::{Error, MemoryBackend, Result, ScopedStorage};
-use arco_indexed_state::{Authority, Error as EngineError, Resolution, Token};
+use arco_indexed_state::{Authority, Error as EngineError, FIXTURE_ALLOCATION, Resolution, Token};
 use async_trait::async_trait;
 use bytes::Bytes;
 use faults::{Delay, Faults, Kind, LateWrite, Outcome, Pause};
@@ -722,17 +722,14 @@ async fn every_method_passes_through_exactly() {
 }
 
 fn authority(storage: &ScopedStorage) -> Authority {
-    Authority::new(storage.clone())
+    Authority::new(storage.clone(), FIXTURE_ALLOCATION)
 }
 
 async fn engine() -> (Arc<Faults>, ScopedStorage, Authority) {
     let faults = Arc::new(Faults::new(Arc::new(MemoryBackend::new()), 1));
     let storage = ScopedStorage::new(faults.clone(), "tenant", "workspace").unwrap();
     let authority = authority(&storage);
-    authority
-        .initialize_empty("018f0000-0000-7000-8000-0000000000aa")
-        .await
-        .unwrap();
+    authority.initialize_empty().await.unwrap();
     (faults, storage, authority)
 }
 

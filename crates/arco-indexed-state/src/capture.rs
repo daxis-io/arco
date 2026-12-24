@@ -147,7 +147,7 @@ impl Authority {
         token: Option<&Token>,
     ) -> Result<CapturedRevision> {
         let encoded = Bytes::copy_from_slice(bytes);
-        let head = Head::decode(self.scope(), &encoded)?;
+        let head = self.open_head(&encoded)?;
         let current = &head.metadata.current;
         let selected = token
             .cloned()

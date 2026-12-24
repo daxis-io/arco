@@ -45,7 +45,9 @@ observer needs the retry loop's attempt index.
    code is a confirmed conflict. `S3Client::delete_version_once` sends one signed
    DeleteObject with `versionId` through the single-attempt client and
    acknowledges only a 204 with the exact version header and no delete marker.
-6. `src/aws/mod.rs`: `#[doc(hidden)] AmazonS3::delete_version_once`.
+6. `src/aws/mod.rs`: `#[doc(hidden)] AmazonS3::delete_version_once` and
+   `AmazonS3::bucket_host`. The latter exposes only the final bucket host so
+   Arco can reject unrecognized R2 destinations after URL construction.
 
 7. Qualification transport scope: with an observer or the simulated-conflict switch
    installed before a client is built, `ClientOptions::client()` applies the same

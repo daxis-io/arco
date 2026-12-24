@@ -79,6 +79,7 @@ impl S3StorageBackend {
         let supports_exact_delete = reaches_regional_s3(bucket, &builder);
         let verifies_put_body = signs_put_body(bucket, &builder);
         let (s3, conditional_s3) = build_s3_clients(builder.clone(), builder, bucket)?;
+        check_r2_destination(&s3, etag_version_tokens)?;
         let mut backend =
             Self::from_clients(bucket, s3, conditional_s3.clone(), etag_version_tokens);
         backend.r2_authority = r2_authority;
@@ -189,6 +190,7 @@ impl S3StorageBackend {
         };
         let etag_version_tokens = r2_origin(&builder())?.is_some();
         let (s3, conditional_s3) = build_s3_clients(builder(), builder(), &bucket)?;
+        check_r2_destination(&s3, etag_version_tokens)?;
         let mut headers = http::HeaderMap::new();
         headers.insert(
             http::header::CONNECTION,
@@ -331,10 +333,27 @@ fn signs_put_body(bucket: &str, builder: &AmazonS3Builder) -> bool {
             == Some("false")
 }
 
+const R2_SUFFIX: &str = ".r2.cloudflarestorage.com";
+const INVALID_R2_ENDPOINT: &str = "invalid R2 endpoint: use the bare account origin \
+    https://<32-hex-account>[.<eu|us|fedramp>].r2.cloudflarestorage.com with path-style addressing, \
+    without a bucket prefix, path, userinfo, query, fragment, trailing dot or non-default port";
+
+fn is_r2_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host == "r2.cloudflarestorage.com" || host.ends_with(R2_SUFFIX)
+}
+
+// An unescaped bucket or region can supply the host even without an R2 endpoint.
+fn check_r2_destination(s3: &AmazonS3, r2: bool) -> Result<()> {
+    if !r2 && s3.bucket_host().as_deref().is_some_and(is_r2_host) {
+        return Err(Error::InvalidInput(INVALID_R2_ENDPOINT.into()));
+    }
+    Ok(())
+}
+
 /// Returns the R2 account origin in the form that the client sends to: lowercase,
 /// without trailing slashes or the default port.
 fn r2_origin(builder: &AmazonS3Builder) -> Result<Option<String>> {
-    const SUFFIX: &str = ".r2.cloudflarestorage.com";
     let Some(endpoint) = effective_endpoint(builder) else {
         return Ok(None);
     };
@@ -343,7 +362,7 @@ fn r2_origin(builder: &AmazonS3Builder) -> Result<Option<String>> {
     let origin = origin.strip_suffix(":443").unwrap_or(origin);
     if let Some(prefix) = origin
         .strip_prefix("https://")
-        .and_then(|host| host.strip_suffix(SUFFIX))
+        .and_then(|host| host.strip_suffix(R2_SUFFIX))
     {
         let account = match prefix.split_once('.') {
             Some((account, "eu" | "us" | "fedramp")) => account,
@@ -372,11 +391,8 @@ fn r2_origin(builder: &AmazonS3Builder) -> Result<Option<String>> {
             .split_once(':')
             .map_or(host_port, |(host, _)| host)
     });
-    let host = host.trim_end_matches('.');
-    if host == "r2.cloudflarestorage.com" || host.ends_with(SUFFIX) {
-        return Err(Error::InvalidInput(
-            "invalid R2 endpoint: use https://<32-hex-account>[.<eu|us|fedramp>].r2.cloudflarestorage.com without a bucket prefix".into(),
-        ));
+    if is_r2_host(host) {
+        return Err(Error::InvalidInput(INVALID_R2_ENDPOINT.into()));
     }
     Ok(None)
 }

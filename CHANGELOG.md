@@ -405,9 +405,14 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `eu`, `us` and `fedramp`. Reader authority remains specific to the exact
   account, jurisdiction and bucket. Unsupported R2 endpoints now fail at
   startup. Use the HTTPS account endpoint with path-style bucket addressing.
-  **Upgrade:** stored references with provider version IDs no longer match.
-  Reverify the objects against current ETags and republish affected references
-  with the new tokens before resuming reads. There is no automatic migration.
+  **Upgrade for R2 jurisdiction endpoints and R2 endpoints that need to be
+  respelled:** first inventory stored references. A non-null `version` in the
+  token JSON means the reference will no longer match, so reads can fail.
+  Verify each affected object's content against a trusted checksum or an ETag
+  recorded before the upgrade. Never just copy the current ETag. Then regenerate
+  the reference with the new token. Defer the upgrade if you cannot verify the
+  content and regenerate the reference. There is no automatic migration.
+  AWS S3 buckets with versioning enabled are unaffected.
 - The S3 adapter decides exact-version deletes and R2 handling from the endpoint
   that its client uses. It ignored `AWS_ENDPOINT_URL_S3` before, so it could
   allow an exact delete on a store that is not AWS S3, and it did not recognize

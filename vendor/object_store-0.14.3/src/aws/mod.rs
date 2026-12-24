@@ -99,6 +99,15 @@ impl AmazonS3 {
         &self.client.config.credentials
     }
 
+    /// Host of the final bucket URL, including the builder's addressing choices.
+    #[doc(hidden)]
+    pub fn bucket_host(&self) -> Option<String> {
+        Url::parse(&self.client.config.bucket_endpoint)
+            .ok()?
+            .host_str()
+            .map(str::to_owned)
+    }
+
     /// Sends one signed DeleteObject request for a specific non-null version.
     ///
     /// The caller must establish that this client targets a versioned general-purpose

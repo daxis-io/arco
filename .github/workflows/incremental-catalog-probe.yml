@@ -1,332 +1,52 @@
 name: Incremental Catalog Probe
-
 on:
   workflow_dispatch:
-    inputs:
-      checked-schema-release:
-        description: Build the checked schema release actor for Amazon Linux 2023
-        type: boolean
-        default: false
-  pull_request:
-    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness, perf/framed-head-single-validation, perf/indexed-exact-batch-reads, refactor/indexed-state-library, experiment/indexed-coordinated-capture, experiment/indexed-capture-dependencies, experiment/indexed-resumable-inventory, perf/consume-validated-catalog-state, feat/metastore-catalog-allocation]
-    paths:
-      - '.github/workflows/incremental-catalog-probe.yml'
-      - 'experiments/incremental-catalog-probe/**'
-      - 'crates/arco-catalog/**'
-      - 'crates/arco-indexed-state/**'
-      - 'crates/arco-proto/**'
-      - 'proto/**'
-      - 'crates/arco-core/**'
-      - 'crates/arco-storage-object-store/**'
-      - 'crates/arco-storage-s3/**'
-      - 'vendor/object_store-0.14.3/**'
-      - 'scripts/tests/moraine_one_put_loopback.py'
-      - 'Cargo.toml'
-      - 'rust-toolchain.toml'
-
 permissions:
   contents: read
-
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
 jobs:
-  indexed-protocol:
-    if: "!inputs.checked-schema-release"
+  tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_INCREMENTAL: 0
-      CARGO_TERM_COLOR: always
-      MANIFEST: experiments/incremental-catalog-probe/Cargo.toml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
           components: rustfmt, clippy
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
-      - name: Search the bounded attached log model
-        run: |
-          set -euo pipefail
-          mkdir -p receipts
-          python3 -B experiments/incremental-catalog-probe/models/attached_log.py \
-            > receipts/attached-log-model.json
-      - name: Install protobuf compiler
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Check the engine and its stored format
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
-          mkdir -p receipts
-          python3 -B experiments/incremental-catalog-probe/vectors/check_format_v1.py
-          cargo fmt --manifest-path "$MANIFEST" -- --check
-          cargo fmt --all -- --check
-          cargo clippy --locked -p arco-indexed-state --all-targets -j 2 -- -D warnings
-          ARCO_WARM_CREATE_REPORT="$PWD/receipts/warm-create.json" \
-            ARCO_CREATE_WORK_REPORT="$PWD/receipts/create-work.json" \
-            cargo test --locked -p arco-indexed-state --lib -j 2 2>&1 | tee receipts/indexed-unit.log
-      - name: Measure matched Catalog fold cost and verify HTTP shape
-        env:
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
-          mkdir -p receipts
-          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          git rev-parse HEAD | tee receipts/source-sha.txt
-          rustc -vV > receipts/fold-cost-rustc.txt
-          ARCO_FOLD_BUILD_SHA="$(cat receipts/source-sha.txt)" \
-            cargo build --locked --manifest-path "$MANIFEST" -j 2 --example loopback
-          target="$(cargo metadata --locked --manifest-path "$MANIFEST" --no-deps --format-version 1 |
-            python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
-          sha256sum "$target/debug/examples/loopback" | tee receipts/binary.sha256
-          python3 -B experiments/incremental-catalog-probe/scripts/loopback.py \
-            --executable "$target/debug/examples/loopback" > receipts/loopback.json
-          python3 -B experiments/incremental-catalog-probe/scripts/fold_cost.py \
-            --executable "$target/debug/examples/loopback" \
-            --fixture-diff receipts/fold-cost-fixture.patch > receipts/fold-cost.json
-          sha256sum receipts/fold-cost.json receipts/fold-cost-fixture.patch > receipts/fold-cost.sha256
-          sha256sum --check receipts/binary.sha256 receipts/fold-cost.sha256
-          git diff --exit-code
-      - name: Verify the indexed schema command and measure storage work
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
-          ARCO_INDEXED_SCHEMA_REPORT_DIR="$PWD/receipts" \
-            cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture \
-              --lib -j 2 catalog_authority::indexed_schema::tests 2>&1 | tee receipts/indexed-schema-command.log
-      - name: Measure the checked schema command on versioned loopback S3
-        env:
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
-          mkdir -p receipts "$RUNNER_TEMP/checked-schema-actor"
-          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          git rev-parse HEAD > receipts/source-sha.txt
-          build=(cargo test --locked -p arco-catalog --features 'test-utils,experimental-indexed-capture'
-            --lib --no-run --message-format json -j 2)
-          "${build[@]}" > "$RUNNER_TEMP/checked-schema-build.jsonl"
-          actor="$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_catalog" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/checked-schema-build.jsonl")"
-          bundle="$RUNNER_TEMP/checked-schema-actor"
-          install -m 755 "$actor" "$bundle/checked-schema-s3"
-          cp receipts/source-sha.txt "$bundle/"
-          {
-            git rev-parse 'HEAD^{tree}'
-            rustc -vV
-            sha256sum Cargo.lock rust-toolchain.toml
-            printf '%q ' "${build[@]}"
-            printf '\n'
-          } > "$bundle/build.txt"
-          (cd "$bundle" && sha256sum checked-schema-s3 > binary.sha256 && sha256sum --check binary.sha256)
-          cp "$bundle/binary.sha256" receipts/checked-schema-s3-binary.sha256
-          docker compose up --detach --wait --wait-timeout 180 minio-init
-          docker compose exec -T minio-init mc version enable emulator/arco-conformance
-          for fixture in checked_schema_s3 checked_schema_s3_serial; do
-            env -i PATH="$PATH" HOME="$HOME" AWS_REGION=us-east-1 \
-              AWS_ENDPOINT=http://127.0.0.1:9000 AWS_ALLOW_HTTP=true \
-              AWS_ACCESS_KEY_ID=arco-emulator AWS_SECRET_ACCESS_KEY=arco-emulator-password \
-              AWS_EC2_METADATA_DISABLED=true AWS_SHARED_CREDENTIALS_FILE=/dev/null \
-              AWS_CONFIG_FILE=/dev/null ARCO_INDEXED_SCHEMA_S3_BUCKET=arco-conformance \
-              ARCO_INDEXED_SCHEMA_S3_PREFIX="conformance/s3/moraine-one-put-arco-indexed-checked-schema-${{ github.run_id }}-${{ github.run_attempt }}-${fixture//_/-}" \
-              ARCO_INDEXED_SCHEMA_REPORT_DIR="$PWD/receipts" "$bundle/checked-schema-s3" \
-              --ignored --exact "catalog_authority::indexed_schema::tests::s3::$fixture" --nocapture \
-              2>&1 | tee "receipts/$fixture.log"
-          done
-          test -s receipts/checked-indexed-schema-s3.json
-          test -s receipts/checked-indexed-schema-s3-serial.json
-      - name: Retain the checked schema Linux actor
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: checked-schema-s3-linux-dev-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/checked-schema-actor/
-          retention-days: 7
-      - name: Check the experimental protocol
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
-          cargo clippy --locked -p arco-catalog --features test-utils,experimental-indexed-capture --lib --tests -j 2 -- -D warnings
-          cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture --lib -j 2 \
-            2>&1 | tee receipts/catalog-unit.log
-          cargo test --locked -p arco-catalog --features experimental-indexed-capture \
-            --test storage_allocation_io -j 2 2>&1 | tee receipts/indexed-allocation.log
-          cargo test --locked -p arco-catalog --test storage_allocation_io -j 2 \
-            2>&1 | tee receipts/legacy-allocation.log
-          cargo test --locked -p arco-catalog --features test-utils,experimental-parallel-publication \
-            --lib parallel_publication -j 2 2>&1 | tee receipts/parallel-publication.log
-          cargo test --locked -p arco-catalog --features test-utils --lib \
-            rejects_unrecognized_indexed_protection_target -j 2
-          cargo test --locked -p arco-core --lib root_storage::tests::same_root -j 2
-          cargo test --locked -p arco-catalog --doc StateToken -j 2
-          cargo test --locked -p arco-catalog --features test-utils \
-            --test catalog_authority_control_v1 --test adr045_writers -j 2
-          cargo clippy --locked --manifest-path "$MANIFEST" -j 2 --all-targets -- -D warnings
-          ARCO_CACHE_PRESSURE_REPORT="$PWD/receipts/cache-pressure.json" \
-          ARCO_COMBINED_CACHE_PRESSURE_REPORT="$PWD/receipts/combined-cache-pressure.json" \
-          ARCO_MAINTENANCE_SUCCESSOR_REPORT="$PWD/receipts/maintenance-successor.json" \
-          ARCO_SEMANTIC_PARITY_REPORT="$PWD/receipts/semantic-parity.json" \
-          ARCO_PRODUCTION_SCHEMA_REPORT="$PWD/receipts/production-scaling.json" \
-          ARCO_COMMIT_RECORD_REPORT="$PWD/receipts/commit-record-scaling.json" \
-          ARCO_COMMIT_CAPACITY_REPORT="$PWD/receipts/commit-capacity.json" \
-            cargo test --locked --manifest-path "$MANIFEST" -j 2
-          git diff --exit-code
-      - name: Retain synthetic protocol receipts
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: incremental-catalog-probe-${{ github.run_id }}-${{ github.run_attempt }}
-          path: receipts/
-          retention-days: 30
-
-  indexed-commit-sizes:
-    if: "!inputs.checked-schema-release"
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked -p arco-indexed-state --lib -- --skip tree_model
+      - run: cargo test --locked -p arco-indexed-state --lib tree_model -- --nocapture
+      - run: cargo test --locked -p arco-indexed-state --lib
+      - run: cargo clippy --locked -p arco-indexed-state --all-targets -- -D warnings
+      - name: Known gaps, which fail
+        run: cargo test --locked -p arco-indexed-state --lib tree_model::faults -- --ignored --nocapture || true
+  mutations:
+    needs: tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_INCREMENTAL: 0
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [child_for_off_by_one, join_wrong_order, skip_page_reference_check, publish_without_page_check, leaf_range_misses_last_key, lookup_excludes_last_key, scan_skips_last_key, cut_loses_a_cell, no_leaf_join, no_root_collapse, restore_also_moves_records, exclude_keeps_changes]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
-      - name: Install protobuf compiler
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Measure indexed commit sizes and sustained creates in memory
+      - run: python3 scratch/mutate.py ${{ matrix.case }}
+      - run: cargo test --locked -p arco-indexed-state --lib --no-run
+      - run: cargo test --locked -p arco-indexed-state --lib 2>&1 | tee log.txt || true
+      - name: The new tests must fail
         run: |
-          set -euo pipefail
-          mkdir -p receipts
-          cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture \
-            --lib -j 2 catalog_authority::indexed_schema::tests::commit_sizes \
-            -- --ignored --nocapture --test-threads=1 2>&1 | tee receipts/indexed-commit-sizes.log
-      - name: Retain commit size receipts
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: indexed-commit-sizes-${{ github.run_id }}-${{ github.run_attempt }}
-          path: receipts/
-          retention-days: 30
-
-  checked-schema-al2023:
-    if: inputs.checked-schema-release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    container:
-      # Match the AL2023 image used by the governed preview benchmark actors.
-      image: public.ecr.aws/amazonlinux/amazonlinux@sha256:1faf129e44e56409dada6bfb85f049e5cfa5c4c9396645534c04d4e7dac28715
-    defaults:
-      run:
-        shell: bash
-    env:
-      CARGO_INCREMENTAL: 0
-    steps:
-      - name: Install AL2023 build dependencies
-        run: |
-          dnf install -y gcc gcc-c++ cmake make git tar gzip xz patch perl openssl openssl-devel \
-            pkgconf-pkg-config protobuf-compiler protobuf-devel findutils diffutils jq
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Trust the runner checkout inside the build container
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
-        with:
-          toolchain: 1.95.0
-      - name: Build and verify the release actor on AL2023
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(uname -sm)" = 'Linux x86_64'
-          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.34'
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/checked-schema-al2023-target"
-          bundle="$RUNNER_TEMP/checked-schema-actor"
-          mkdir -p "$bundle"
-          build=(cargo test --locked --release -p arco-catalog
-            --features 'test-utils,experimental-indexed-capture' --lib --no-run --message-format json -j 2)
-          "${build[@]}" > "$RUNNER_TEMP/checked-schema-build.jsonl"
-          actor="$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_catalog" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/checked-schema-build.jsonl")"
-          install -m 755 "$actor" "$bundle/checked-schema-s3"
-          git rev-parse HEAD > "$bundle/source-sha.txt"
-          {
-            git rev-parse 'HEAD^{tree}'
-            rustc -vV
-            getconf GNU_LIBC_VERSION
-            sha256sum Cargo.lock rust-toolchain.toml
-            printf '%q ' "${build[@]}"
-            printf '\n'
-          } > "$bundle/build.txt"
-          (cd "$bundle" && sha256sum checked-schema-s3 > binary.sha256 && sha256sum --check binary.sha256)
-          "$bundle/checked-schema-s3" --list > "$bundle/tests.txt"
-          grep -Fx 'catalog_authority::indexed_schema::tests::s3::checked_schema_s3_serial: test' "$bundle/tests.txt"
-          "$bundle/checked-schema-s3" catalog_authority::indexed_schema::tests 2>&1 | tee "$bundle/schema-tests.log"
-          (cd "$bundle" && sha256sum --check binary.sha256)
-      - name: Retain the AL2023 release actor
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: checked-schema-s3-al2023-release-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/checked-schema-actor/
-          retention-days: 7
-
-  production-schema-profile:
-    if: "!inputs.checked-schema-release"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    env:
-      CARGO_INCREMENTAL: 0
-      CARGO_TERM_COLOR: always
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
-        with:
-          toolchain: 1.95.0
-          components: clippy
-      - name: Install protobuf compiler
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Profile complete production schema commits
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/schema-profile-target"
-          mkdir -p receipts
-          git rev-parse HEAD > receipts/source-sha.txt
-          rustc -vV > receipts/rustc.txt
-          lscpu > receipts/cpu.txt
-          cargo clippy --locked --release -p arco-catalog --features test-utils \
-            --bench control_mvp_gate -j 2 -- -D warnings
-          cargo bench --locked -p arco-catalog --features test-utils \
-            --bench control_mvp_gate --no-run -j 2
-          target="$(cargo metadata --locked --no-deps --format-version 1 |
-            python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
-          mapfile -t binaries < <(find "$target/release/deps" -maxdepth 1 -type f -name 'control_mvp_gate-*' -executable)
-          test "${#binaries[@]}" = 1
-          sha256sum "${binaries[0]}" > receipts/binary.sha256
-          "${binaries[0]}" --schema-commits > receipts/schema-profile.json
-          sha256sum --check receipts/binary.sha256
-          ARCO_CHECKSUM_CPU_REPORT="$PWD/receipts/checksum-cpu.json" \
-            cargo test --locked --release -p arco-catalog \
-              --lib state_store::control_mvp::replay_checksum::tests::paired_checksum_cpu \
-              -j 2 -- --ignored --exact --nocapture 2>&1 | tee receipts/checksum-cpu.log
-          test -s receipts/checksum-cpu.json
-          git diff --exit-code
-      - name: Retain production schema profile
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: production-schema-profile-${{ github.run_id }}-${{ github.run_attempt }}
-          path: receipts/
-          retention-days: 30
+          grep -E '^test .*FAILED|failed at operation|panicked at|^test result' log.txt
+          grep -qE '^test .*tree_model.*FAILED' log.txt

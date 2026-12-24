@@ -404,6 +404,20 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - Governed Delta snapshot and range reads accept the storage credential label
   `r2` when the table's read adapter reports its R2 profile. Existing `s3`
   labels and managed roots without a provider keep their previous behavior.
+- The S3 adapter decides exact-version deletes and R2 handling from the endpoint
+  that its client uses. It ignored `AWS_ENDPOINT_URL_S3` before, so it could
+  allow an exact delete on a store that is not AWS S3, and it did not recognize
+  R2 configured that way. It also refuses exact deletes, and reads uploads back,
+  when a proxy CA certificate is configured or when the region or bucket name
+  could change the request host. A trailing slash, letter case or the default
+  port in an R2 endpoint no longer changes how it is handled. R2 reader
+  authority is refused when invalid certificates are allowed. The production
+  adapter no longer takes buckets with the `--xa-s3` suffix to list objects in
+  order.
+  **Breaking for R2 set only by `AWS_ENDPOINT_URL_S3`:** version tokens now hold
+  only the ETag, as for R2 set by `AWS_ENDPOINT`. Stored references that carry
+  a provider version no longer match, so reads that depend on them fail.
+  References with only an ETag can still match. There is no migration.
 - Native table update and drop and UC table delete commit only against the table
   ID they authorized. A table dropped and recreated under the same name during
   the request is refused (412 native, 409 UC) and keeps its catalog state and

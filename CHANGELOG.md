@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- An offline Cloudflare R2 storage preflight checks the endpoint and requires
-  operator attestations for backup, lifecycle rules and bucket locks. See
+- An offline Cloudflare R2 storage preflight checks the endpoint and reader
+  settings, requires operator attestations for backup, lifecycle rules and
+  bucket locks, and identifies the input file by its SHA-256 digest. See
   [R2 storage preflight](docs/guide/src/operations/live-provider-suites.md#offline-r2-storage-preflight).
 
 - A build with the default-off `experimental-indexed-catalog` feature can serve

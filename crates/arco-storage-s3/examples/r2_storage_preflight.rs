@@ -8,6 +8,7 @@ use arco_storage_s3::r2_origin;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const USAGE: &str = "usage: r2_storage_preflight CONFIG.json";
 const INVALID_CONFIG: &str = "invalid config JSON or unknown or duplicate field";
@@ -22,6 +23,8 @@ struct Config {
     region: Value,
     path_style: Value,
     validate_certificates: Value,
+    skip_signature: Value,
+    s3_express: Value,
     #[serde(deserialize_with = "present_override")]
     endpoint_override: Option<Value>,
     tested_backup: Value,
@@ -50,11 +53,11 @@ fn preflight(input: &[u8]) -> Result<Value, &'static str> {
         .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or("account_id: expected 32 hexadecimal characters")?
         .to_ascii_lowercase();
-    let (jurisdiction, suffix) = match config.jurisdiction.as_str() {
-        Some("default") => ("default", ""),
-        Some("eu") => ("eu", ".eu"),
-        Some("us") => ("us", ".us"),
-        Some("fedramp") => ("fedramp", ".fedramp"),
+    let suffix = match config.jurisdiction.as_str() {
+        Some("default") => "",
+        Some("eu") => ".eu",
+        Some("us") => ".us",
+        Some("fedramp") => ".fedramp",
         _ => return Err("jurisdiction: expected default, eu, us or fedramp"),
     };
     let endpoint = config
@@ -92,6 +95,12 @@ fn preflight(input: &[u8]) -> Result<Value, &'static str> {
     if config.validate_certificates.as_bool() != Some(true) {
         return Err("validate_certificates: must be true");
     }
+    if config.skip_signature.as_bool() != Some(false) {
+        return Err("skip_signature: must be false");
+    }
+    if config.s3_express.as_bool() != Some(false) {
+        return Err("s3_express: must be false");
+    }
     match config.endpoint_override {
         Some(Value::Null) => {}
         Some(Value::String(endpoint)) => {
@@ -119,10 +128,10 @@ fn preflight(input: &[u8]) -> Result<Value, &'static str> {
     }
     Ok(json!({
         "schema_version": 1,
-        "preflight": "passed",
+        "preflight": "inputs_accepted",
         "qualification": "not_run",
+        "config_sha256": format!("{:x}", Sha256::digest(input)),
         "account_id": "[redacted]",
-        "jurisdiction": jurisdiction,
         "attestations": {
             "tested_backup": true,
             "no_expiring_lifecycle_rules": true,

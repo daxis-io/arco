@@ -16,6 +16,8 @@ fn config() -> Value {
         "region": "auto",
         "path_style": true,
         "validate_certificates": true,
+        "skip_signature": false,
+        "s3_express": false,
         "endpoint_override": null,
         "tested_backup": true,
         "no_expiring_lifecycle_rules": true,
@@ -29,15 +31,16 @@ fn check(config: &Value) -> Result<Value, &'static str> {
 
 #[test]
 fn default_endpoint_emits_allowlisted_receipt() {
-    let receipt = check(&config()).unwrap();
+    let input = config().to_string();
+    let receipt = preflight(input.as_bytes()).unwrap();
     assert_eq!(
         receipt,
         json!({
             "schema_version": 1,
-            "preflight": "passed",
+            "preflight": "inputs_accepted",
             "qualification": "not_run",
+            "config_sha256": format!("{:x}", Sha256::digest(input.as_bytes())),
             "account_id": "[redacted]",
-            "jurisdiction": "default",
             "attestations": {
                 "tested_backup": true,
                 "no_expiring_lifecycle_rules": true,
@@ -46,9 +49,35 @@ fn default_endpoint_emits_allowlisted_receipt() {
             "attestation_basis": "Operator claims only. No provider evidence was collected.",
         })
     );
-    let output = receipt.to_string();
-    for value in [ACCOUNT, R2, BUCKET] {
-        assert!(!output.contains(value));
+}
+
+#[test]
+fn receipt_identifies_exact_config_bytes_without_echoing_values() {
+    let mut input = config();
+    let first = check(&input).unwrap();
+    input["bucket"] = json!("arco-other-synthetic-bucket");
+    let second = check(&input).unwrap();
+    assert_ne!(first["config_sha256"], second["config_sha256"]);
+
+    let with_newline = format!("{input}\n");
+    let third = preflight(with_newline.as_bytes()).unwrap();
+    assert_eq!(
+        third["config_sha256"],
+        format!("{:x}", Sha256::digest(with_newline.as_bytes()))
+    );
+    assert_ne!(second["config_sha256"], third["config_sha256"]);
+
+    for receipt in [first, second, third] {
+        let output = receipt.to_string();
+        for value in input
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(Value::as_str)
+        {
+            assert!(!output.contains(value));
+        }
+        assert!(!output.contains(BUCKET));
     }
 }
 
@@ -59,9 +88,9 @@ fn jurisdiction_endpoint_emits_receipt_with_equivalent_override() {
     input["endpoint"] = json!(EU);
     input["endpoint_override"] = json!(format!("{EU}:443/").to_ascii_uppercase());
     let receipt = check(&input).unwrap();
-    assert_eq!(receipt["jurisdiction"], "eu");
-    assert_eq!(receipt["preflight"], "passed");
+    assert_eq!(receipt["preflight"], "inputs_accepted");
     assert_eq!(receipt["qualification"], "not_run");
+    assert!(!receipt.to_string().contains(EU));
 }
 
 #[test]
@@ -88,6 +117,8 @@ fn false_and_mismatched_fields_are_named() {
         ("region", json!("us-east-1")),
         ("path_style", json!(false)),
         ("validate_certificates", json!(false)),
+        ("skip_signature", json!(true)),
+        ("s3_express", json!(true)),
         ("endpoint_override", json!(EU)),
         ("endpoint_override", json!("")),
         ("endpoint_override", json!(false)),

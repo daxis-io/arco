@@ -390,7 +390,7 @@ Restore that snapshot's original content from a backup or a provider's object ve
 then rerun the dry-run reconcile command above and confirm the check passes.
 
 **R2 recovery requires a tested backup.** R2 lacks object versioning, and an
-ordinary delete is permanent. Only a backup can restore an object after control
+ordinary deletes are irreversible. Only a backup can restore an object after control
 GC or reconciler repair deletes it on R2. Use the same backup to recover overwritten
 snapshots. See [R2 S3 API compatibility](https://developers.cloudflare.com/r2/api/s3/api/#bucket-level-operations)
 and [Delete objects](https://developers.cloudflare.com/r2/objects/delete-objects/).

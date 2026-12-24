@@ -45,8 +45,16 @@ const METASTORE_PROJECTION_MANIFEST_PREFIX: &str = "manifests/metastore_projecti
 ///
 /// # Errors
 /// Returns a retryable error if the current ledger watermark cannot be published.
+/// Refuses an indexed metastore, whose requests do not use this projection.
 pub async fn publish_storage_governance_projection(storage: &ScopedStorage) -> Result<()> {
-    publish_current_metastore_projection(storage, &ProjectionRegistry::default())
+    publish_governance_of(&MetastoreLedger::new(storage.clone())?).await
+}
+
+/// [`publish_storage_governance_projection`] for a ledger whose entries the
+/// caller may publish on an indexed metastore.
+pub(super) async fn publish_governance_of(ledger: &MetastoreLedger) -> Result<()> {
+    ledger.require_publication().await?;
+    publish_projection_of(ledger, &ProjectionRegistry::default())
         .await
         .map(|_| ())
         .map_err(|error| {
@@ -463,13 +471,22 @@ pub enum MetastoreProjectionPublication {
 ///
 /// # Errors
 ///
+/// Refuses an indexed metastore, whose permissions only its HEAD selects.
 /// Returns an error when the ledger cannot be read, the latest watermark is
 /// pending, or projection files/manifest/pointer cannot be written.
 pub async fn publish_current_metastore_projection(
     storage: &ScopedStorage,
     registry: &ProjectionRegistry,
 ) -> Result<MetastoreProjectionPublication> {
-    let ledger = MetastoreLedger::new(storage.clone())?;
+    publish_projection_of(&MetastoreLedger::new(storage.clone())?, registry).await
+}
+
+async fn publish_projection_of(
+    ledger: &MetastoreLedger,
+    registry: &ProjectionRegistry,
+) -> Result<MetastoreProjectionPublication> {
+    ledger.require_publication().await?;
+    let storage = ledger.storage();
     let Some(latest) = ledger.latest_watermark().await? else {
         return Ok(MetastoreProjectionPublication::EmptyLedger);
     };

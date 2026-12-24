@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
+use arco_catalog::metastore::ledger::MetastoreLedgerWatermark;
 use arco_core::storage::StorageBackend;
 use arco_core::{Error, Result};
 
@@ -86,16 +86,13 @@ impl PermissionPublisher {
         ))
     }
 
-    /// Publishes the last entry of `ledger` in HEAD. It is safe to repeat.
+    /// Publishes the last entry of the workspace ledger in HEAD. It is safe to repeat.
     ///
     /// # Errors
     /// Fails if the ledger cannot be proven or HEAD is not proved to cover it.
     #[cfg(feature = "experimental-indexed-catalog")]
-    pub async fn publish(
-        &self,
-        ledger: &MetastoreLedger,
-    ) -> arco_catalog::Result<MetastoreLedgerWatermark> {
-        self.catalog.publish_permissions(ledger).await
+    pub async fn publish(&self) -> arco_catalog::Result<MetastoreLedgerWatermark> {
+        self.catalog.publish_permissions().await
     }
 
     /// Never runs, because this build cannot open a publisher.
@@ -104,10 +101,7 @@ impl PermissionPublisher {
     /// None.
     #[cfg(not(feature = "experimental-indexed-catalog"))]
     #[allow(clippy::unused_async, reason = "same signature as with the feature")]
-    pub async fn publish(
-        &self,
-        _ledger: &MetastoreLedger,
-    ) -> arco_catalog::Result<MetastoreLedgerWatermark> {
+    pub async fn publish(&self) -> arco_catalog::Result<MetastoreLedgerWatermark> {
         match self.catalog {}
     }
 }

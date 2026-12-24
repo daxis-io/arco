@@ -779,9 +779,14 @@ impl CatalogStorageProvisioner {
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
         let allocation = self.indexed_allocation();
+        let data = Arc::clone(self.catalog.backend());
         let (scope, storage, reads) = self.open_indexed_root().await?;
+        // The only ledger whose position HEAD may name is in the same bucket.
+        let workspace = ScopedStorage::new(data, scope.tenant_id(), scope.workspace_id())?;
+        let ledger =
+            crate::metastore::ledger::MetastoreLedger::new(workspace)?.published_by_caller();
         Ok(crate::catalog_authority::IndexedCatalog::new(
-            scope, storage, reads, allocation,
+            scope, storage, reads, allocation, ledger,
         ))
     }
 

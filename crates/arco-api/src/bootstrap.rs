@@ -201,7 +201,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
         )?
     };
     if let Some(publisher) = publisher {
-        publisher.publish(&ledger).await.context(
+        publisher.publish().await.context(
             "the bootstrap is in the ledger but not in effect; run it again with --recover",
         )?;
     }

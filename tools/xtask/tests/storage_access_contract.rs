@@ -1234,7 +1234,7 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
         create: NONE, overwrite: NONE, unreached: None, shared_prefix_group: None,
         anchors: vec![key(METASTORE_LEDGER, Item::Const("INDEXED_HEAD"), r#""indexed/head""#),
             does(Read, METASTORE_LEDGER, Item::Fn("require_publication"), "root.head_raw(INDEXED_HEAD)")],
-        note: "before an append, bootstrap or repair, the metastore ledger checks whether the metastore has an indexed root and then refuses, because the change would have no effect there; the off-by-default indexed server, which writes this key, is not part of this contract",
+        note: "before the metastore ledger or its projection is changed, and before a reader settles an unfinished append, the ledger checks whether the metastore has an indexed root and then refuses, because the change would have no effect there; the check must be able to tell a missing key from a denied one, which on S3 also needs s3:ListBucket for this prefix; the off-by-default indexed server, which writes this key, is not part of this contract",
     });
 }
 

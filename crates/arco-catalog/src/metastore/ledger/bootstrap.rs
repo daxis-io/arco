@@ -24,9 +24,7 @@ use crate::metastore::events::{
     GrantIdentityCut, GrantRecord, LifecycleState, MetastoreEvent, MetastoreEventScope,
     MetastoreMutation, PrincipalKind, PrincipalRecord, deterministic_hash,
 };
-use crate::metastore::publish::{
-    load_published_storage_governance, publish_storage_governance_projection,
-};
+use crate::metastore::publish::{load_published_storage_governance, publish_governance_of};
 use crate::metastore::replay::MetastoreState;
 use crate::state_store::principal_authority::{IdentityState, PrincipalIdentityStore};
 
@@ -407,7 +405,8 @@ impl MetastoreLedger {
         if receipt.phase != Phase::Committed || self.orphan_recovery_pending().await? {
             return Err(refusal("bootstrap_not_committed"));
         }
-        self.verify_batch(&receipt.batch, true).await?;
+        self.verify_batch_at(&receipt.batch, true, head.sequence)
+            .await?;
         if activation
             .legacy_boundary
             .as_ref()
@@ -426,10 +425,10 @@ impl MetastoreLedger {
     /// Proves the prefix up to `head` from an earlier prefix that was proven,
     /// and returns the entries after it.
     ///
-    /// Entries are created once, so `known` needs only the proof that its entry
-    /// still has its place. The later slots get every check of
-    /// [`Self::enforcing_state`]. The receipt was committed for `known`, which is
-    /// final, and no slot after `known` is older than the protocol.
+    /// The slots from `known` on get every check of [`Self::enforcing_state`], so
+    /// this also proves that the entry of `known` is still there, if `head` is the
+    /// same position. The receipt was committed for `known`, which is final, and
+    /// all these slots are newer than the protocol, because the bootstrap is.
     ///
     /// # Errors
     /// Refuses a `head` before `known` or with another entry in its place, and
@@ -443,26 +442,27 @@ impl MetastoreLedger {
         if head.sequence < known.sequence {
             return Err(refusal("ledger_position_moved_back"));
         }
-        if self.read_reservation(known.sequence).await?.as_deref() != Some(&known.event_id) {
-            return Err(refusal("ledger_position_mismatch"));
-        }
         let scope = MetastoreEventScope::from_control_plane_scope(&self.exact_scope()?);
         let exact = ExactPrefix {
             scope: &scope,
             boundary: None,
         };
-        let later: Vec<_> = stream::iter((known.sequence..=head.sequence).skip(1))
+        let mut events: Vec<_> = stream::iter(known.sequence..=head.sequence)
             .map(|slot| self.verified_slot(slot, Some(exact)))
             .buffered(EVENT_READ_CONCURRENCY)
             .try_collect()
             .await?;
-        let last = later
-            .last()
-            .map_or(&known.event_id, |event| &event.event_id);
-        if *last != head.event_id {
+        let is = |event: Option<&MetastoreEvent>, position: &MetastoreLedgerWatermark| {
+            event.is_some_and(|event| event.event_id == position.event_id)
+        };
+        if !is(events.first(), known) {
+            return Err(refusal("ledger_position_mismatch"));
+        }
+        if !is(events.last(), head) {
             return Err(refusal("ledger_watermark_mismatch"));
         }
-        Ok(later)
+        events.remove(0);
+        Ok(events)
     }
 
     /// Whether a bootstrap or orphan recovery has started and not finished.
@@ -994,11 +994,18 @@ impl MetastoreLedger {
         Ok(true)
     }
 
+    /// Verifies a batch against the live watermark, for a running bootstrap.
     async fn verify_batch(&self, batch: &Batch, complete: bool) -> Result<()> {
+        let latest = self.read_latest_watermark_marker().await?;
+        let settled = latest.map_or(0, |marker| marker.watermark.sequence);
+        self.verify_batch_at(batch, complete, settled).await
+    }
+
+    /// Verifies that the prefix up to slot `settled` has the applied events.
+    async fn verify_batch_at(&self, batch: &Batch, complete: bool, settled: u64) -> Result<()> {
         if batch.applied > batch.events.len() || (complete && batch.applied != batch.events.len()) {
             return Err(refusal("bootstrap_batch_checkpoint_invalid"));
         }
-        let watermark = self.read_latest_watermark_marker().await?;
         let mut previous = 0;
         for (index, json) in batch.events.iter().enumerate() {
             let event: MetastoreEvent = decode(json.as_bytes())?;
@@ -1007,10 +1014,7 @@ impl MetastoreLedger {
                 return Err(refusal("bootstrap_event_bytes_mismatch"));
             }
             if index < batch.applied
-                && (!self.exact_event(&event, json).await?
-                    || watermark
-                        .as_ref()
-                        .is_none_or(|mark| mark.watermark.sequence < event.sequence))
+                && (settled < event.sequence || !self.exact_event(&event, json).await?)
             {
                 return Err(refusal("bootstrap_committed_prefix_missing"));
             }
@@ -1048,7 +1052,7 @@ impl MetastoreLedger {
     }
 
     async fn publish_bootstrap_projection(&self) -> Result<()> {
-        publish_storage_governance_projection(&self.storage).await?;
+        publish_governance_of(self).await?;
         load_published_storage_governance(&self.storage).await?;
         Ok(())
     }

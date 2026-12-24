@@ -123,7 +123,7 @@ async fn run_scoped(
         })?;
     let exit = if report.outcome == MetastoreLedgerSlotRepairOutcome::Resolved {
         if let Some(publisher) = publisher {
-            publisher.publish(&ledger).await.context(
+            publisher.publish().await.context(
                 "the ledger is repaired but its last entry is not in effect; run the repair again",
             )?;
         }

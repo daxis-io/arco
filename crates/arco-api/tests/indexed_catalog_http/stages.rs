@@ -532,8 +532,8 @@ impl Bench {
         }
         let report = Report::new(name, calls, elapsed);
         report.print();
-        let provided = provider() as usize;
-        assert_eq!(provided, report.calls.len(), "a request was missed");
+        let counted = provider() as usize;
+        assert_eq!(counted, report.calls.len(), "a request was missed");
         (result, report)
     }
 }

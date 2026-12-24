@@ -5,7 +5,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arco_incremental_catalog_probe::{Authority, Error, HEAD, Token};
+use arco_incremental_catalog_probe::{Authority, Error, FIXTURE_ALLOCATION, HEAD, Token};
 use serde::Serialize;
 use serde_json::json;
 use support::Backend;
@@ -98,7 +98,7 @@ async fn verify_current_metadata(authority: &Authority, model: &Model) {
 async fn run(warm: bool) -> serde_json::Value {
     let backend = Arc::new(Backend::default());
     let storage = backend.storage("semantic-parity");
-    let authority = Authority::new(storage.clone());
+    let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     let mut model = initial();
     let bootstrap = authority
         .initialize_rows_fixture(
@@ -116,7 +116,7 @@ async fn run(warm: bool) -> serde_json::Value {
         let writer = if warm {
             authority.clone()
         } else {
-            Authority::new(storage.clone())
+            Authority::new(storage.clone(), FIXTURE_ALLOCATION)
         };
         let mut txn = match successor.take() {
             Some(next) => writer.begin_successor(next).unwrap(),
@@ -175,7 +175,7 @@ async fn run(warm: bool) -> serde_json::Value {
         assert_eq!(token.revision(), revision);
         assert_eq!(work.put_attempts, 1);
         // Every acknowledged revision is independently readable before maintenance.
-        let fresh = Authority::new(storage.clone());
+        let fresh = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         verify(&fresh, &token, &model).await;
         let mut current = fresh.begin_points().await.unwrap();
         for (key, value, expiry) in writes {
@@ -190,7 +190,7 @@ async fn run(warm: bool) -> serde_json::Value {
         if step % 2 == 1 {
             let (_, next) = authority.pack_with_checkpoint_successor().await.unwrap();
             successor = if warm { next } else { None };
-            let fresh = Authority::new(storage.clone());
+            let fresh = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
             let (token, snapshot) = cuts.last().unwrap();
             verify(&fresh, token, snapshot).await;
             // new-000 retains its positive expiry through every pack and
@@ -200,9 +200,14 @@ async fn run(warm: bool) -> serde_json::Value {
         }
     }
     for (token, snapshot) in &cuts {
-        verify(&Authority::new(storage.clone()), token, snapshot).await;
+        verify(
+            &Authority::new(storage.clone(), FIXTURE_ALLOCATION),
+            token,
+            snapshot,
+        )
+        .await;
     }
-    verify_current_metadata(&Authority::new(storage), &model).await;
+    verify_current_metadata(&Authority::new(storage, FIXTURE_ALLOCATION), &model).await;
     // Both ways to prepare must agree on values, generations and expiry. Versions
     // and commit IDs differ.
     json!({"outcomes":outcomes,"historical_revisions":cuts.len(),"maintenance_selections":12})
@@ -224,7 +229,7 @@ async fn cold_and_successor_preparation_match_the_independent_model() {
 async fn invalid_expiry_poison_preserves_selected_bytes_and_version() {
     let backend = Arc::new(Backend::default());
     let storage = backend.storage("poison");
-    let authority = Authority::new(storage.clone());
+    let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     authority
         .initialize_rows_fixture(BTreeMap::new())
         .await
@@ -248,7 +253,7 @@ async fn invalid_expiry_poison_preserves_selected_bytes_and_version() {
         version
     );
     assert!(
-        Authority::new(storage)
+        Authority::new(storage, FIXTURE_ALLOCATION)
             .begin_points()
             .await
             .unwrap()

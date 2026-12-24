@@ -296,6 +296,8 @@ impl PointTxn {
     /// Everything needed to resolve this attempt after a lost reply.
     pub fn attempt(&self) -> Attempt {
         Attempt {
+            scope: self.authority.scope().to_owned(),
+            allocation: self.authority.context.allocation,
             revision: self.revision,
             commit_id: self.logical_id.clone(),
             base: self.session.version.clone(),

@@ -44,21 +44,7 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 fn descriptor_path(id: &str) -> String {
-    format!("{PREFIX}{id}.json")
-}
-
-async fn read_root(
-    storage: &RootStorage,
-    selected: &SelectedRetentionPin,
-) -> Result<(Descriptor, BTreeSet<String>)> {
-    let (descriptor, paths, _) = load_root(
-        storage,
-        selected.initial_revision()?,
-        selected.latest_revision()?,
-        &mut WorkspaceIoBudget::new(),
-    )
-    .await?;
-    Ok((descriptor, paths))
+    format!("{PREFIX}{id}")
 }
 
 type ObjectVersions = Vec<(String, String, u64)>;
@@ -116,7 +102,7 @@ async fn load_root(
     initial: &RetentionPinRevision,
     latest: &RetentionPinRevision,
     budget: &mut WorkspaceIoBudget,
-) -> Result<(Descriptor, BTreeSet<String>, ObjectVersions)> {
+) -> Result<(Descriptor, BTreeSet<String>, ObjectVersions, Record)> {
     let (descriptor, mut versions) = load_descriptor(storage, initial, latest, budget).await?;
     let RetentionTarget::ExperimentalIndexedCapture(id) = latest.target() else {
         return Err(invalid("indexed root target differs"));
@@ -162,7 +148,7 @@ async fn load_root(
     paths.insert(descriptor_path(id));
     paths.insert(retention_pin_latest_path(initial.pin_id())?);
     paths.insert(retention_pin_revision_path(initial.pin_id(), 1)?);
-    Ok((descriptor, paths, versions))
+    Ok((descriptor, paths, versions, record))
 }
 
 /// Validates a selected indexed pin for background root enumeration.
@@ -187,7 +173,7 @@ pub async fn retention_root_bounded(
     latest: &RetentionPinRevision,
     budget: &mut WorkspaceIoBudget,
 ) -> Result<(RetainedAuthorityRoot, ObjectVersions)> {
-    let (descriptor, required_paths, versions) =
+    let (descriptor, required_paths, versions, _) =
         load_root(storage, initial, latest, budget).await?;
     Ok((
         RetainedAuthorityRoot {
@@ -274,6 +260,24 @@ impl IndexedCaptureStore {
 }
 
 impl IndexedCaptureStore {
+    /// Validates a selected root and the allocation of the HEAD that it captured.
+    /// The HEAD comes from the bytes that the validation already read.
+    async fn read_own_root(
+        &self,
+        root: &RootStorage,
+        selected: &SelectedRetentionPin,
+    ) -> Result<Descriptor> {
+        let (descriptor, _, _, record) = load_root(
+            root,
+            selected.initial_revision()?,
+            selected.latest_revision()?,
+            &mut WorkspaceIoBudget::new(),
+        )
+        .await?;
+        self.decode(&record)?;
+        Ok(descriptor)
+    }
+
     /// Publishes fixed-deadline experimental closure protection through the retention owner.
     /// Reusing a pin ID returns the original source; reads never renew its deadline.
     /// This issues no token and grants no permission to reclaim other indexed objects.
@@ -322,7 +326,7 @@ impl IndexedCaptureStore {
             let selector_path = retention_pin_latest_path(pin_id)?;
             if root.head_raw(&selector_path).await?.is_some() {
                 let selected = load_selected_retention_pin(&root, pin_id).await?;
-                let (descriptor, _) = read_root(&root, &selected).await?;
+                let descriptor = self.read_own_root(&root, &selected).await?;
                 if descriptor.capture_id != id || descriptor.deadline <= Utc::now() {
                     return Err(invalid("indexed pin retry source or deadline differs"));
                 }
@@ -341,7 +345,7 @@ impl IndexedCaptureStore {
                 let mut selected =
                     SelectedRetentionPin::from_revision_bytes(selector.clone(), &[bytes.to_vec()])?;
                 selected.validate()?;
-                let (descriptor, _) = read_root(&root, &selected).await?;
+                let descriptor = self.read_own_root(&root, &selected).await?;
                 if descriptor.capture_id != id
                     || descriptor.deadline <= Utc::now()
                     || pin.pin_id() != pin_id
@@ -436,7 +440,7 @@ impl IndexedCaptureStore {
                 .await?;
             // Acknowledgment requires the selected immutable descriptor and complete source.
             let selected = load_selected_retention_pin(&root, pin_id).await?;
-            read_root(&root, &selected).await?;
+            self.read_own_root(&root, &selected).await?;
             if record.deadline <= Utc::now() {
                 return Err(invalid("capture expired during protection publication"));
             }
@@ -459,10 +463,33 @@ mod tests {
     use crate::gc::reachability::RetainedAuthorityRoots;
     use crate::state_store::indexed_capture::test_support::Backend;
     use arco_core::WritePrecondition;
-    use arco_indexed_state::Authority;
+    use arco_indexed_state::{Allocation, Authority, FIXTURE_ALLOCATION, HEAD};
 
     const PIN: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     const OTHER_PIN: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    const OTHER_ALLOCATIONS: [Allocation; 2] = [
+        Allocation::new(uuid::Uuid::from_u128(7), 1),
+        Allocation::new(FIXTURE_ALLOCATION.operation_id(), 2),
+    ];
+
+    fn cold(storage: &ScopedStorage, allocation: Allocation) -> IndexedCaptureStore {
+        let authority = Authority::new(storage.clone(), allocation);
+        IndexedCaptureStore::new(storage.clone(), authority).unwrap()
+    }
+
+    async fn read_root(
+        storage: &RootStorage,
+        selected: &SelectedRetentionPin,
+    ) -> Result<(Descriptor, BTreeSet<String>)> {
+        let (descriptor, paths, _, _) = load_root(
+            storage,
+            selected.initial_revision()?,
+            selected.latest_revision()?,
+            &mut WorkspaceIoBudget::new(),
+        )
+        .await?;
+        Ok((descriptor, paths))
+    }
 
     async fn fixture() -> (Arc<Backend>, ScopedStorage, IndexedCaptureStore) {
         let backend = Arc::new(Backend::default());
@@ -471,7 +498,7 @@ mod tests {
             .initialize()
             .await
             .unwrap();
-        let authority = Authority::new(storage.clone());
+        let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         authority.initialize_fixture("catalog", 100).await.unwrap();
         let store = IndexedCaptureStore::new(storage.clone(), authority).unwrap();
         store
@@ -490,7 +517,7 @@ mod tests {
         for schemas in [100, 1_000] {
             let backend = Arc::new(Backend::default());
             let storage = backend.storage("point-read");
-            let authority = Authority::new(storage.clone());
+            let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
             authority
                 .initialize_fixture("catalog", schemas)
                 .await
@@ -567,7 +594,7 @@ mod tests {
                     .is_err()
             );
             let drift = backend.storage("different-workspace");
-            let other_authority = Authority::new(drift.clone());
+            let other_authority = Authority::new(drift.clone(), FIXTURE_ALLOCATION);
             let other_store = IndexedCaptureStore::new(drift.clone(), other_authority).unwrap();
             for object in storage.list("retention/pins/").await.unwrap() {
                 drift
@@ -602,6 +629,76 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_cold_protected_read_uses_the_path_and_allocation_of_the_format() {
+        let (_, storage, store) = fixture().await;
+        store.protect("saved", PIN).await.unwrap();
+        for kind in ["captures", "protected"] {
+            let prefix = format!("indexed/{kind}/");
+            let stored = storage.list(&prefix).await.unwrap();
+            assert_eq!(stored.len(), 1);
+            for object in stored {
+                let name = object.as_str().strip_prefix(&prefix).unwrap();
+                assert_eq!(name.len(), 64, "{name}");
+                assert!(name.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+            }
+        }
+        // The reclamation report knows only the names of the format.
+        let plan = store.authority.plan_retention().await;
+        assert_eq!(plan.refusal, None);
+        storage.delete(HEAD).await.unwrap();
+        let keys = ["kv/catalog/catalog"];
+        let own = cold(&storage, FIXTURE_ALLOCATION);
+        assert_eq!(
+            own.get_many_protected(PIN, &keys).await.unwrap(),
+            [Some(b"catalog".to_vec())]
+        );
+        for other in OTHER_ALLOCATIONS {
+            let foreign = cold(&storage, other);
+            assert!(foreign.get_many_protected(PIN, &keys).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_descriptor_at_the_old_path_is_never_used() {
+        let (_, storage, store) = fixture().await;
+        store.protect("saved", PIN).await.unwrap();
+        let root: RootStorage = storage.clone().into();
+        let selected = load_selected_retention_pin(&root, PIN).await.unwrap();
+        let RetentionTarget::ExperimentalIndexedCapture(id) =
+            selected.latest_revision().unwrap().target()
+        else {
+            unreachable!()
+        };
+        let descriptor = descriptor_path(id);
+        let bytes = storage.get_raw(&descriptor).await.unwrap();
+        let create = WritePrecondition::DoesNotExist;
+        storage
+            .put_raw(&format!("{descriptor}.json"), bytes.clone(), create.clone())
+            .await
+            .unwrap();
+        storage.delete(&descriptor).await.unwrap();
+        let keys = ["kv/catalog/catalog"];
+        assert!(store.get_many_protected(PIN, &keys).await.is_err());
+        assert!(store.protect("saved", PIN).await.is_err());
+        let now = Utc::now();
+        let mut roots = RetainedAuthorityRoots::new(&root, now);
+        assert!(roots.next().await.is_err());
+        assert!(crate::gc::load_protection_set(&storage, now).await.is_err());
+
+        // A retry that finds only the pin revision does not select it either.
+        let selector_path = retention_pin_latest_path(PIN).unwrap();
+        storage.delete(&selector_path).await.unwrap();
+        assert!(store.protect("saved", PIN).await.is_err());
+        assert!(storage.head_raw(&selector_path).await.unwrap().is_none());
+        assert!(storage.head_raw(&descriptor).await.unwrap().is_none());
+
+        // Nothing but the path was wrong.
+        storage.put_raw(&descriptor, bytes, create).await.unwrap();
+        store.protect("saved", PIN).await.unwrap();
+        assert!(store.get_many_protected(PIN, &keys).await.is_ok());
     }
 
     #[tokio::test]
@@ -736,7 +833,7 @@ mod tests {
                 storage.delete(object.as_str()).await.unwrap();
             }
         }
-        let cold_authority = Authority::new(storage.clone());
+        let cold_authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         let cold = IndexedCaptureStore::new(storage.clone(), cold_authority).unwrap();
         let rows = cold
             .get_many_protected(
@@ -858,10 +955,17 @@ mod tests {
         let root: RootStorage = storage.clone().into();
         let selected = load_selected_retention_pin(&root, PIN).await.unwrap();
         let target = selected.latest_revision().unwrap().target().clone();
-        storage
-            .delete(&retention_pin_latest_path(PIN).unwrap())
-            .await
-            .unwrap();
+        let selector_path = retention_pin_latest_path(PIN).unwrap();
+        for other in OTHER_ALLOCATIONS {
+            let foreign = cold(&storage, other);
+            assert!(foreign.protect("saved", PIN).await.is_err(), "selected");
+        }
+        storage.delete(&selector_path).await.unwrap();
+        for other in OTHER_ALLOCATIONS {
+            let foreign = cold(&storage, other);
+            assert!(foreign.protect("saved", PIN).await.is_err(), "partial");
+            assert!(storage.head_raw(&selector_path).await.unwrap().is_none());
+        }
         store
             .authority
             .create_schema("catalog", "later", "later")

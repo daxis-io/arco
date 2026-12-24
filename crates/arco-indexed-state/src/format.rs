@@ -9,6 +9,7 @@ use std::ops::Bound;
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{Error, Result, encode, invalid};
 
@@ -89,13 +90,6 @@ fn plain(value: &str, max: usize) -> bool {
 }
 pub(crate) fn is_key(value: &str) -> bool {
     plain(value, MAX_KEY)
-}
-fn is_uuid(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(at, b)| match at {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
-        })
 }
 
 pub(crate) fn pack_path(id: &str) -> String {
@@ -394,11 +388,30 @@ pub(crate) fn decode_page(scope: &str, expected: &Ref, bytes: &[u8]) -> Result<N
     Ok(node)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Identity that the allocation record gives one root.
+///
+/// An operation ID is never reused. A replaced backing storage would be a new
+/// incarnation of the same operation, and it is another root as well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Allocation {
-    pub id: String,
-    pub incarnation: u64,
+pub struct Allocation {
+    pub(crate) id: Uuid,
+    pub(crate) incarnation: u64,
+}
+
+impl Allocation {
+    /// Names the root of one provisioning operation. Incarnations start at 1.
+    pub const fn new(operation_id: Uuid, incarnation: u64) -> Self {
+        Self {
+            id: operation_id,
+            incarnation,
+        }
+    }
+
+    /// The operation ID of the allocation record.
+    pub const fn operation_id(&self) -> Uuid {
+        self.id
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -663,8 +676,7 @@ impl Head {
         if head.scope != scope || !plain(scope, MAX_SCOPE) {
             return Err(invalid("HEAD scope"));
         }
-        if !is_uuid(&head.allocation.id)
-            || head.allocation.incarnation == 0
+        if head.allocation.incarnation == 0
             || head.write.sequence == 0
             || !is_id(&head.write.attempt)
             || head

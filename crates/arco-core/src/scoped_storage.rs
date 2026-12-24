@@ -862,6 +862,10 @@ impl std::fmt::Display for ScopedPath {
 // Allow scoped storage to satisfy StorageBackend for components that expect it.
 #[async_trait]
 impl StorageBackend for ScopedStorage {
+    fn is_r2(&self) -> bool {
+        self.backend.is_r2()
+    }
+
     fn verifies_put_body(&self) -> bool {
         self.backend.verifies_put_body()
     }

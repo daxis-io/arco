@@ -902,6 +902,10 @@ impl CheckedCatalogBackend {
 
 #[async_trait]
 impl StorageBackend for CheckedCatalogBackend {
+    fn is_r2(&self) -> bool {
+        self.owner.catalog.backend().is_r2()
+    }
+
     fn verifies_put_body(&self) -> bool {
         self.owner.catalog.backend().verifies_put_body()
     }

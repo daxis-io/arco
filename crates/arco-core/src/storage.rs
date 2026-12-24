@@ -167,6 +167,12 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
         false
     }
 
+    /// Whether the adapter serving reads uses its signed R2 account profile.
+    /// Wrappers must forward this from the store they read. This does not verify a bucket.
+    fn is_r2(&self) -> bool {
+        false
+    }
+
     /// Matches an effective signed, path-style R2 endpoint and bucket with bounded listing.
     /// This identifies adapter configuration only. It supplies no bucket policy evidence.
     fn matches_r2_authority(&self, _endpoint: &str, _bucket: &str) -> bool {

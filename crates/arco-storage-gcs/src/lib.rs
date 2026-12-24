@@ -880,6 +880,7 @@ mod tests {
             )]),
         )
         .unwrap();
+        assert!(!backend.is_r2());
         timeout(Duration::from_secs(5), backend.delete("authority/old.json"))
             .await
             .expect("delete reached the loopback endpoint")

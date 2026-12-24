@@ -398,6 +398,10 @@ fn supports_ordered_listing(bucket: &str) -> bool {
 
 #[async_trait]
 impl StorageBackend for S3StorageBackend {
+    fn is_r2(&self) -> bool {
+        self.r2_authority.is_some()
+    }
+
     fn verifies_put_body(&self) -> bool {
         self.verifies_put_body
     }
@@ -493,6 +497,7 @@ impl StorageBackend for S3StorageBackend {
 #[cfg(test)]
 mod tests {
     mod exact_version_delete;
+    mod r2_profile;
 
     use std::fmt::Write as _;
     use std::io;

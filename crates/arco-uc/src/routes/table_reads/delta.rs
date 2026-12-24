@@ -240,7 +240,7 @@ impl SnapshotAuthority {
         &'a self,
         ctx: &'a UnityCatalogRequestContext,
     ) -> UnityCatalogResult<DeltaGovernance<'a>> {
-        DeltaGovernance::new(&self.authorization, &ctx.workspace, &self.source.root.uri)
+        DeltaGovernance::new(&self.authorization, &ctx.workspace, &self.source)
     }
 }
 
@@ -559,6 +559,12 @@ impl DeltaRoot {
     }
 }
 
+fn accepts_delta_provider(provider: Option<&str>, is_r2: bool) -> bool {
+    provider.is_none_or(|label| {
+        label.eq_ignore_ascii_case("s3") || (is_r2 && label.eq_ignore_ascii_case("r2"))
+    })
+}
+
 struct DeltaGovernance<'a> {
     authorization: &'a AuthorizedCredentialPath,
     workspace: &'a str,
@@ -570,8 +576,9 @@ impl<'a> DeltaGovernance<'a> {
     fn new(
         authorization: &'a AuthorizedCredentialPath,
         workspace: &'a str,
-        root: &'a str,
+        source: &'a SnapshotSource,
     ) -> UnityCatalogResult<Self> {
+        let root = source.root.uri.as_str();
         let authority = authorization
             .observed
             .published
@@ -579,11 +586,10 @@ impl<'a> DeltaGovernance<'a> {
             .authority_for_path(workspace, root)
             .map_err(|_| path_denied())?;
         if authorization.decision.authorized_object_id.as_deref() != Some(&authority.object_id)
-            || authorization
-                .decision
-                .provider
-                .as_deref()
-                .is_some_and(|provider| !provider.eq_ignore_ascii_case("s3"))
+            || !accepts_delta_provider(
+                authorization.decision.provider.as_deref(),
+                source.storage().is_r2(),
+            )
         {
             return Err(path_denied());
         }
@@ -1069,7 +1075,23 @@ fn changed_object() -> UnityCatalogError {
 mod tests {
     use arrow::datatypes::TimeUnit;
 
-    use super::{DataType, compatible_parquet_type};
+    use super::{DataType, accepts_delta_provider, compatible_parquet_type};
+
+    #[test]
+    fn delta_provider_preserves_managed_roots_and_s3_on_both_profiles() {
+        for is_r2 in [false, true] {
+            assert!(accepts_delta_provider(None, is_r2));
+            for label in ["s3", "S3"] {
+                assert!(accepts_delta_provider(Some(label), is_r2));
+            }
+            for label in ["r2", "R2"] {
+                assert_eq!(accepts_delta_provider(Some(label), is_r2), is_r2);
+            }
+            for label in ["aws", "gcs", "azure", "other", "", " r2"] {
+                assert!(!accepts_delta_provider(Some(label), is_r2), "{label}");
+            }
+        }
+    }
 
     #[test]
     fn delta_long_accepts_arrow_duration_but_not_timestamp() {

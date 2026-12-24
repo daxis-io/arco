@@ -263,6 +263,7 @@ mod tests {
             let (azure, conditional_azure) =
                 build_azure_clients(builder(), builder(), "authority").unwrap();
             let backend = AzureStorageBackend::from_clients(azure, conditional_azure);
+            assert!(!backend.is_r2());
             let write = timeout(
                 Duration::from_secs(5),
                 backend.put(

@@ -649,6 +649,10 @@ impl Observed {
 
 #[async_trait]
 impl StorageBackend for Observed {
+    fn is_r2(&self) -> bool {
+        self.inner.is_r2()
+    }
+
     async fn get(&self, p: &str) -> arco_core::Result<Bytes> {
         self.call("get", p, 2, 0, self.inner.get(p)).await
     }

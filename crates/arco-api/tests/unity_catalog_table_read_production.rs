@@ -48,6 +48,8 @@ use uuid::Uuid;
 mod datafusion_delta_read;
 #[path = "support/delta_object_range.rs"]
 mod delta_object_range;
+#[path = "support/delta_read_provider.rs"]
+mod delta_read_provider;
 
 #[path = "support/event_streams.rs"]
 mod event_streams;

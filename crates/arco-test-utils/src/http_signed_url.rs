@@ -147,6 +147,10 @@ impl Drop for HttpSignedUrlBackend {
 
 #[async_trait::async_trait]
 impl StorageBackend for HttpSignedUrlBackend {
+    fn is_r2(&self) -> bool {
+        self.inner.is_r2()
+    }
+
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.inner.get(path).await
     }

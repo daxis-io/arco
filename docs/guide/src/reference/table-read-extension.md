@@ -45,6 +45,17 @@ read profile supplies a policy decision and snapshot identity at disclosure.
 The consuming engine owns its private materializations, result policy and
 retention after disclosure.
 
+## Storage credential labels on R2
+
+Use lowercase `r2` for an external location shared between governed Delta
+reads and R2 table credentials. Keep the `s3://` location URI.
+
+| Route | Storage credential `cloud` |
+|---|---|
+| Managed Delta descriptors, bundles and preview ranges | Accepts `r2` only when the adapter reading the table reports its signed, path-style R2 profile with region `auto`. Existing `s3` labels still work on R2. Both comparisons ignore ASCII case. Managed roots without a provider still work. |
+| `POST /temporary-table-credentials` with R2 table READ enabled | Requires exactly lowercase `r2`. Changing the label alone does not enable this feature. |
+| Single-object UC Parquet descriptors and reads | Checks governed path access and table permissions without comparing `cloud` to the adapter. |
+
 ## Table SELECT administration
 
 On the authenticated Arco owner service, send an empty-body request to

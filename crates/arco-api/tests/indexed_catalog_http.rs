@@ -18,6 +18,7 @@ use std::time::Duration;
 use arco_api::config::{Config, IndexedCatalogConfig, Posture};
 use arco_api::indexed_permissions::PermissionPublisher;
 use arco_api::server::Server;
+use arco_catalog::CatalogAuthorityBindings;
 use arco_catalog::authz::decision::IdentityBinding;
 use arco_catalog::authz::formats::{
     FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
@@ -28,11 +29,15 @@ use arco_catalog::metastore::events::{
 use arco_catalog::metastore::ledger::bootstrap::BootstrapSpec;
 use arco_catalog::metastore::ledger::protocol::{LedgerDrainAttestation, activate_ledger_protocol};
 use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
-use arco_catalog::metastore::publish::publish_storage_governance_projection;
+use arco_catalog::metastore::projections::ProjectionSet;
+use arco_catalog::metastore::publish::{
+    publish_metastore_projection_set, publish_storage_governance_projection,
+};
 use arco_catalog::storage_allocation::{
     ALLOCATION_RECORD, CatalogStorageProvisioner, IDENTITY_CLAIM,
 };
 use arco_catalog::storage_governance::managed_roots::revoke_managed_root;
+use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
@@ -1287,14 +1292,18 @@ async fn a_refused_create_does_the_same_work_whatever_is_stored() {
 /// indexed root uses.
 #[tokio::test]
 async fn other_writers_cannot_change_a_ledger_that_head_does_not_cover() {
-    for landed in [false, true] {
+    for state in ["intent", "landed", "settled"] {
         let metastore = Metastore::ready().await;
         metastore.creator("bob").await;
         let position = metastore.position().await;
         let sequence = metastore.latest().await.0 + 1;
-        metastore
-            .interrupted_append(grant("bob", LifecycleState::Deleted), landed)
-            .await;
+        let entry = grant("bob", LifecycleState::Deleted);
+        if state == "settled" {
+            // Nothing is left to write, but HEAD does not name the entry.
+            metastore.append_only(entry).await;
+        } else {
+            metastore.interrupted_append(entry, state == "landed").await;
+        }
         let before = metastore.data.contents("").await;
         // The ledger as every route and command opens it, a new one each time.
         let workspace = ScopedStorage::new(metastore.data.clone(), TENANT, WORKSPACE).unwrap();
@@ -1320,15 +1329,26 @@ async fn other_writers_cannot_change_a_ledger_that_head_does_not_cover() {
                 revoke_managed_root(&workspace, &root, None)
                     .await
                     .unwrap_err(),
+                publish_metastore_projection_set(&workspace, &ProjectionSet { files: vec![] }, 0)
+                    .await
+                    .unwrap_err(),
+                // There is no table history, so this run has nothing to deliver.
+                deliver_selected_table_securables(
+                    &workspace,
+                    &CatalogAuthorityBindings::default(),
+                    32,
+                )
+                .await
+                .unwrap_err(),
             ];
-            if landed {
+            if state == "landed" {
                 // A reader would move the watermark over the landed entry.
                 refused.push(ledger().latest_watermark().await.unwrap_err());
             }
             for (number, error) in refused.iter().enumerate() {
                 assert!(
                     error.to_string().contains("indexed root"),
-                    "{number}: {error}"
+                    "{state} {number}: {error}"
                 );
             }
             assert_eq!(metastore.data.contents("").await, before);
@@ -1340,6 +1360,32 @@ async fn other_writers_cannot_change_a_ledger_that_head_does_not_cover() {
         let answer = create(&metastore.server().await, "bob", "k1", "sales").await;
         assert_eq!(answer.status, StatusCode::FORBIDDEN);
     }
+}
+
+/// A ledger object that is older than the indexed root knows nothing of it.
+#[tokio::test]
+async fn a_ledger_object_notices_an_indexed_root_that_is_created_later() {
+    let metastore = Metastore::ready().await;
+    let root = metastore.indexed.get_raw(arco_indexed_state::HEAD).await;
+    metastore
+        .indexed
+        .delete(arco_indexed_state::HEAD)
+        .await
+        .unwrap();
+    let ledger = ledger_without_publisher(&metastore.data);
+    let first = metastore.latest().await.0 + 1;
+    let event = |sequence| {
+        let entry = grant("bob", LifecycleState::Active);
+        MetastoreEvent::new_scoped(&scope(), Uuid::new_v4().to_string(), sequence, entry)
+    };
+    ledger.append_owned(&event(first)).await.unwrap();
+    metastore.restore_root(root.unwrap()).await;
+    let before = metastore.data.contents("").await;
+    for held in [&ledger, &ledger.clone()] {
+        let error = held.append_owned(&event(first + 1)).await.unwrap_err();
+        assert!(error.to_string().contains("indexed root"), "{error}");
+    }
+    assert_eq!(metastore.data.contents("").await, before);
 }
 
 /// The routes of a server without `ARCO_INDEXED_CATALOG`. The ledger has the
@@ -2457,9 +2503,9 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
             [((1, 3, 7, 1), 2), ((1, 2, 4, 0), 1), ((1, 2, 4, 0), 1)]
         } else {
             [
-                ((30, 7, 24, 1), 4),
-                ((30, 6, 21, 0), 3),
-                ((30, 6, 21, 0), 3),
+                ((29, 7, 23, 1), 4),
+                ((29, 6, 20, 0), 3),
+                ((29, 6, 20, 0), 3),
             ]
         };
         for ((data, registry), ((get, get_with_meta, head, put), registry_reads)) in

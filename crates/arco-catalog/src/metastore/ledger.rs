@@ -28,7 +28,6 @@ pub mod protocol;
 pub mod slots;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arco_core::{AuthorityRoot, ControlPlaneScope};
@@ -133,8 +132,6 @@ pub struct MetastoreLedger {
     abandon: AbandonBounds,
     /// See [`MetastoreLedger::published_by_caller`].
     published_by_caller: bool,
-    /// Set once this ledger object has found no indexed root.
-    no_indexed_root: Arc<AtomicBool>,
 }
 
 impl MetastoreLedger {
@@ -160,7 +157,6 @@ impl MetastoreLedger {
             storage,
             abandon: AbandonBounds::default(),
             published_by_caller: false,
-            no_indexed_root: Arc::default(),
         })
     }
 
@@ -213,11 +209,11 @@ impl MetastoreLedger {
     /// operation that may succeed without a write calls it first as well: the
     /// entry it finds may be one that was never published.
     ///
-    /// The answer that there is no indexed root is kept, so an operation costs
-    /// one request. This is not a lock: provisioning an indexed root needs the
-    /// writers of this ledger to be stopped.
-    pub(super) async fn require_publication(&self) -> Result<()> {
-        if self.published_by_caller || self.no_indexed_root.load(Ordering::Relaxed) {
+    /// Each call asks again, because a ledger object may be older than the indexed
+    /// root. This is not a lock: provisioning an indexed root needs the writers of
+    /// this ledger to be stopped.
+    pub(crate) async fn require_publication(&self) -> Result<()> {
+        if self.published_by_caller {
             return Ok(());
         }
         let root = ScopedStorage::new_metastore_scoped(
@@ -225,7 +221,6 @@ impl MetastoreLedger {
             &self.exact_scope()?,
         )?;
         if root.head_raw(INDEXED_HEAD).await?.is_none() {
-            self.no_indexed_root.store(true, Ordering::Relaxed);
             return Ok(());
         }
         metrics::record_metastore_ledger_rejection("append", "indexed_metastore");

@@ -381,8 +381,11 @@ Know these limits:
   permissions of that HEAD, and the audit record names them.
 - No route or command grants or revokes on an indexed metastore yet. The existing
   ones of a default server answer 409, also to a retry, and change nothing. A read
-  that would have to settle an unfinished ledger entry fails as well, until
-  `metastore-ledger-repair` has settled and published it. `bootstrap-metastore`
+  of a default server that would have to settle an unfinished ledger entry fails
+  as well. `metastore-ledger-repair` settles the entry and publishes it in HEAD.
+  It does not refresh the storage-governance projection, so credential vending and
+  other reads that need a current projection can still fail after it. Create, get
+  and replay of the indexed server work throughout. `bootstrap-metastore`
   and `metastore-ledger-repair` work when `ARCO_INDEXED_CATALOG` is set as for the
   server; they then also publish the permissions in HEAD.
 - The allow decision is stored in the same HEAD write as the catalog and its

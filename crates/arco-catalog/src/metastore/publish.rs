@@ -337,8 +337,20 @@ impl PublishedStorageGovernanceCache {
 ///
 /// # Errors
 ///
+/// Refuses an indexed metastore, whose permissions only its HEAD selects.
 /// Returns an error if projection files, manifest, or pointer cannot be written.
 pub async fn publish_metastore_projection_set(
+    storage: &ScopedStorage,
+    projection_set: &ProjectionSet,
+    ledger_watermark_sequence: u64,
+) -> Result<MetastoreProjectionManifest> {
+    MetastoreLedger::new(storage.clone())?
+        .require_publication()
+        .await?;
+    write_projection_set(storage, projection_set, ledger_watermark_sequence).await
+}
+
+async fn write_projection_set(
     storage: &ScopedStorage,
     projection_set: &ProjectionSet,
     ledger_watermark_sequence: u64,
@@ -522,7 +534,7 @@ async fn publish_projection_of(
     )?;
     let projection_set = build_projection_set(&state, registry, &latest.event_id)?;
 
-    match publish_metastore_projection_set(storage, &projection_set, latest.sequence).await {
+    match write_projection_set(storage, &projection_set, latest.sequence).await {
         Ok(manifest) => Ok(MetastoreProjectionPublication::Published(manifest)),
         Err(CatalogError::PreconditionFailed { message }) => {
             // A concurrent publisher may have moved the pointer to the same or

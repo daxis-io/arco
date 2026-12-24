@@ -505,6 +505,7 @@ impl MetastoreLedger {
     /// [`LEDGER_RESERVATION_UNRESOLVED`] at a slot whose reservation has
     /// neither an intent nor an event, and a storage or integrity error.
     pub async fn recover_slots(&self) -> Result<Option<MetastoreLedgerWatermark>> {
+        self.require_publication().await?;
         if active_ledger_protocol(&self.storage).await?.is_none() {
             return Err(ledger_protocol_not_active());
         }

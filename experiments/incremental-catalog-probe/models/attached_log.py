@@ -21,6 +21,10 @@ started from is still current. A group of replays alone skips only that. If an
 earlier attempt had to be stopped, its receipt is looked up again behind the
 seal, and the final check applies as to every answer.
 
+PF is judged from the reads themselves. The check for an answer must have read a
+log end that was current while it ran, then the tenant's identity, and the same
+end again if that identity was new.
+
 A permission change is a slot of its own and makes no revision. Slot numbers and
 revisions count separately. A position is the number of a permission ledger
 entry; it stands for the whole settled prefix up to that entry. The position in
@@ -185,6 +189,9 @@ class Actor(NamedTuple):
     blocked: bool = False  # this process has settled or blocked the table data commits
     pin: Any = None  # log end pinned by a final check
     basis: Any = None  # checker's note: the known result that the last check began with
+    known: Any = None  # checker's note: last identity sequence really read
+    reads: tuple = ()  # checker's note: what the running final check really read
+    since: int = 0  # checker's note: how much had landed when its last step began
     joint: bool = False  # checker's note: once in this check, everything allowed the answer
     looked: bool = False
     runs: int = 0  # restarts, folds or reads still allowed
@@ -257,6 +264,7 @@ class Rules(NamedTuple):
     wait_for_blocking: bool = True
     completion_blocks: bool = True
     identity: str = "after"  # or "unconfirmed", "first", or "cached"
+    skip: tuple = ()  # broken: this kind of answer skips this step of its final check
     disable_settles: bool = True
     token_slot: str = "commit"  # or "newest", or "formula"
     commits_stop_early: bool = True
@@ -824,7 +832,8 @@ def finish(a):
     return a._replace(todo=todo, phase=phase, req=None,
                       results=(), then="", lhead=None, lhist=(), looked=False, perm=0,
                       check=False, entry=0, blocked=False, pin=None, joint=False,
-                      basis=None, disabled=False, seal=None, pack=None, published=0)
+                      basis=None, disabled=False, reads=(), since=0,
+                      seal=None, pack=None, published=0)
 
 
 def send(s, i, a, req, label):
@@ -939,7 +948,7 @@ def server(s, i, a, cfg, rules):
         if kind in CHANGES:
             yield "change is saved", swap(s, i, a._replace(
                 phase="own" if a.mine else "direct", published=1))
-        elif cfg.perms and rules.final_check != "none" and (
+        elif cfg.perms and rules.final_check != "none" and not skips(a, "check", rules) and (
                 rules.replay_checked or any(outcome != "replay" for _, outcome in a.results)):
             yield "check permission before answering", swap(
                 s, i, begin_check(s, a, cfg, rules))
@@ -977,14 +986,61 @@ def is_denial(a):
     return a.role == "server" and any(outcome == "denied" for _, outcome in a.results)
 
 
+def answer_kind(a):
+    outcomes = {outcome for _, outcome in a.results} if a.role == "server" else ()
+    if a.role != "server" or "denied" in outcomes:
+        return "denied" if outcomes else a.role
+    if a.published:
+        return "saved"
+    return "replay" if outcomes == {"replay"} else "error"
+
+
+def skips(a, step, rules):
+    return bool(rules.skip) and rules.skip == (answer_kind(a), step)
+
+
 def begin_check(s, a, cfg, rules):
     """The last check: log end, tenant identity, and the same end again if needed."""
     first = cfg.tenant is not None and rules.identity == "first"
     # The rest is for the checker: what was known and recorded when the check began.
     known = not a.published or a.published <= standing(s.truth).rev
     return a._replace(phase="L-id" if first else "L-head", then="send", joint=False,
-                      disabled=s.tenant % 2 == 1,
+                      disabled=s.tenant % 2 == 1, reads=(), since=len(s.truth),
                       basis=(a.results, a.published) if known else None)
+
+
+def read_identity(s, a):
+    """The only way to learn the tenant's identity; it notes what was read."""
+    note = ("identity", s.tenant, s.tenant == a.known)
+    return s.tenant, a._replace(known=s.tenant, reads=(a.reads + (note,))[-3:],
+                                since=len(s.truth))
+
+
+def note_end(s, a, end):
+    """Note a log end that was read, and whether storage really had it in that time."""
+    end = end.rev, end.root, end.perm
+    current = any(end == (now.rev, now.root, now.perm) for now in (
+        standing(s.truth[:n]) for n in range(a.since, len(s.truth) + 1)))
+    return a._replace(reads=(a.reads + (("end", end, current),))[-3:])
+
+
+def is_complete_check(s, a, cfg):
+    """Judge the reads: log end, identity, and the same end again if identity was new."""
+    if cfg.tenant is None:
+        ends, identities = a.reads[-1:], ()
+    elif a.reads[-1:] and a.reads[-1][0] == "identity":
+        ends, identities = a.reads[-2:-1], a.reads[-1:]
+        if not identities[0][2]:
+            return False
+    else:
+        ends, identities = a.reads[-3::2], a.reads[-2:-1]
+        if len(ends) != 2 or ends[0] != ends[1]:
+            return False
+    if not ends or any(kind != "end" or not current for kind, _, current in ends):
+        return False
+    if any(kind != "identity" or sequence % 2 for kind, sequence, _ in identities):
+        return False
+    return is_denial(a) or not denied(s.ledger, ends[-1][1][2])
 
 
 def answer(s, i, a, cfg):
@@ -992,6 +1048,8 @@ def answer(s, i, a, cfg):
     if cfg.perms:
         if a.basis != (a.results, a.published):
             nxt = fail(nxt, "P7 an answer was sent without a final check of its result")
+        if not is_complete_check(s, a, cfg):
+            nxt = fail(nxt, "PF an answer was sent without the reads of a complete final check")
         disabled = s.stopped and s.tenant % 2
         if disabled or denied(s.ledger, s.confirmed) and not is_denial(a):
             what = "disable" if disabled else "revoke"
@@ -1166,8 +1224,8 @@ def decide(s, i, a, cfg, rules, kind, body):
                 return
     else:
         if cfg.tenant is not None:
-            a = a._replace(seen=s.tenant)
-            if s.tenant % 2:
+            tenant, a = read_identity(s, a._replace(seen=s.tenant))
+            if tenant % 2:
                 yield "refuse: tenant disabled", swap(s, i, finish(a))
                 return
         perm = end.perm
@@ -1287,26 +1345,29 @@ def latest(s, i, a, cfg, rules):
         if a.then == "send" and rules.final_check == "cached":
             yield "final check: cached position", checked(s, i, a, a.perm, cfg, rules)
             return
-        if a.role == "reader" and not rules.fresh_head:
+        if a.role == "reader" and not rules.fresh_head or skips(a, "fresh HEAD", rules):
             h = cfg.cached or cfg.head
         b = a._replace(lhead=h, lhist=h.hist, saw=(None,) * cfg.parallel, phase="L-walk")
         yield ("latest: read HEAD", swap(s, i, b) if h.mode == "log"
                else found(s, i, b, cfg, rules))
     elif a.phase == "L-id":
-        if s.tenant % 2:
+        tenant, a = read_identity(s, a)
+        if tenant % 2:
             yield "identity: tenant disabled, withhold", swap(s, i, finish(a))
         elif rules.identity == "first":
             yield "identity: read before the log end", swap(s, i, a._replace(phase="L-head"))
-        elif rules.identity == "unconfirmed":
+        elif rules.identity == "unconfirmed" or tenant != a.seen and skips(
+                a, "second end", rules):
             yield "identity: used without a check", checked(s, i, a, a.pin.perm, cfg, rules)
-        elif s.tenant == a.seen:
+        elif tenant == a.seen:
             yield "identity: seen before, the pair is safe", checked(
                 s, i, a, a.pin.perm, cfg, rules)
         else:
             yield "identity: new, confirm the same end", swap(
-                s, i, a._replace(phase="L-head", then="same", seen=s.tenant))
+                s, i, a._replace(phase="L-head", then="same", seen=tenant))
     elif a.phase == "L-seal":
         h = s.head if rules.fresh_head or a.role != "reader" else cfg.cached or cfg.head
+        h = cfg.head if skips(a, "fresh HEAD", rules) else h
         if identity(h) == identity(a.lhead) and h.mode == a.lhead.mode:
             yield "latest: sealed, same HEAD", found(s, i, a, cfg, rules)
         else:
@@ -1375,15 +1436,20 @@ def same_end(one, other, rules):
 def found(s, i, a, cfg, rules):
     """A latest read finished with a.lhist."""
     end = end_of(a.lhead, a.lhist)
+    if a.then in ("send", "same"):
+        a = note_end(s, a, end)
     b = a._replace(lhead=None, lhist=(), saw=(), then="")
     if a.then == "confirm":
         same = same_end(end, end_of(a.head, a.hist), rules)
         return swap(s, i, b._replace(phase="saved") if same else b._replace(
             phase="head", results=()))
     if a.then == "same":
-        return (checked(s, i, b, a.pin.perm, cfg, rules) if same_end(end, a.pin, rules)
+        same = same_end(end, a.pin, rules) or skips(a, "same end", rules)
+        return (checked(s, i, b, a.pin.perm, cfg, rules) if same
                 else swap(s, i, b._replace(phase="L-head", then="send")))
     if a.then == "send":
+        if skips(a, "identity", rules):
+            return swap(s, i, b._replace(phase="send"))
         if cfg.tenant is None or rules.identity in ("first", "cached"):
             return checked(s, i, b, end.perm, cfg, rules)
         return swap(s, i, b._replace(phase="L-id", then="send", pin=end))
@@ -1765,6 +1831,23 @@ def bad_seal(field, wrong):
                     must_see=("refuse the seal",), never=("send takeover",))
 
 
+def final_checks(mode):
+    """A saved write, an error and a replay, while permission and tenant change."""
+    first = saved(1, key="k0", op="create", arg="A")
+    tasks = (X, ("group", (("amy", "k1", "create", "A"),)), ("group", first.cmds))
+    if mode == "log":
+        actor, head, log = owner(*tasks, hist=(first,)), log_head(), in_log(first)
+    else:
+        actor, log = process(*tasks), {"truth": (first,)}
+        head = Head(hist=(first,), root=first.root, digest=first.digest)
+    return Scenario(f"final-{mode}", (actor, process(REVOKE), AUTHORITY._replace(runs=2)), head,
+                    ledger=(R,), perms=True, tenant=0, **log,
+                    must_see=("identity: new, confirm the same end", "answer the caller",
+                              "refuse: permission revoked") if mode == "direct" else (
+                                  "identity: new, confirm the same end", "answer the caller",
+                                  "nothing saved: confirm the log end"))
+
+
 def bad_slot(field):
     """A stored slot that states one wrong thing; storage's truth has it right."""
     first = saved(1)
@@ -1936,6 +2019,24 @@ SCENARIOS = {cfg.name: cfg for cfg in (
     Scenario("identity-owner", (owner(X), process(REVOKE), AUTHORITY), log_head(), ledger=(R,),
              perms=True, tenant=0, must_see=("identity: seen before, the pair is safe",
                                              "identity: tenant disabled, withhold")),
+    # Every kind of answer, with a tenant that is disabled and enabled again.
+    final_checks("log"), final_checks("direct"),
+    # The caller is granted access again while a denial is being checked.
+    Scenario("final-denied", (process(X), process(GRANT), AUTHORITY._replace(runs=2)),
+             Head(perm=1), truth=(moved(None, 1),), ledger=(R, G), perms=True, tenant=0,
+             must_see=("identity: new, confirm the same end", "refuse: permission revoked")),
+    Scenario("final-denied-log", (owner(X, head=log_head(perm=1, tip=(None, None, 1))),
+                                  process(GRANT), AUTHORITY._replace(runs=2)),
+             log_head(perm=1, tip=(None, None, 1)), truth=(moved(None, 1),), ledger=(R, G),
+             perms=True, tenant=0, must_see=("identity: new, confirm the same end",
+                                             "nothing saved: confirm the log end")),
+    # A token is checked while another server takes over and saves the revoke.
+    Scenario("final-token-takeover", (process(REVOKE), TOKEN), log_head(), ledger=(R,),
+             perms=True, **in_log(saved(1)), must_see=(
+                 "latest: sealed, same HEAD", "latest: sealed, HEAD moved", "answer the caller")),
+    Scenario("final-token", (owner(REVOKE, hist=(saved(1),)), AUTHORITY, TOKEN), log_head(),
+             ledger=(R,), perms=True, tenant=1, **in_log(saved(1)),
+             must_see=("identity: new, confirm the same end", "answer the caller")),
     Scenario("tenant-disable", (owner(X), process(DISABLE), process(Y)), log_head(), tenant=0,
              perms=True, must_see=("disable is complete", "refuse: tenant disabled")),
     Scenario("tenant-direct", (process(X), process(DISABLE)), Head(), tenant=0,
@@ -2164,6 +2265,8 @@ BROKEN = (
     ("identity-enable", {"confirm_perm": False}, "P7 permission and tenant never",
      (CHANGE_LANDS, "tenant identity changes", "confirm the same end", "answer the reader")),
     ("identity-enable", {"identity": "cached"}, "P7 a check begun after the disable"),
+    ("identity-owner", {"skip": ("denied", "identity")}, "PF an answer was sent without",
+     ("nothing saved: confirm the log end", "check permission before", "answer the caller")),
     ("identity-disable", {"identity": "first"}, "P7 permission and tenant never",
      ("read before the log end", "tenant identity changes", CHANGE_LANDS, "latest: read HEAD",
       "answer the caller")),
@@ -2216,6 +2319,20 @@ LATER = (
      ("send takeover", "send permission slot")),
     ("empty-epochs", {"drop_empty": "never"}, "P9 the change can no longer be confirmed",
      ("send takeover", "send seal")),
+)
+
+# Each kind of answer skips one step of its own final check. The rows above break the
+# steps for every kind together, and the shortest trace shows only one of them.
+BROKEN += tuple(("final-direct", {"skip": (kind, step)}, "PF an answer was sent without")
+                for kind in ("saved", "replay", "error")
+                for step in ("second end", "same end")) + (
+    ("final-direct", {"skip": ("denied", "second end")}, "PF an answer was sent without"),
+    ("final-denied", {"skip": ("denied", "same end")}, "PF an answer was sent without"),
+    ("final-denied-log", {"skip": ("denied", "same end")}, "PF an answer was sent without"),
+    ("final-token-takeover", {"skip": ("token", "fresh HEAD")}, "PF an answer was sent without"),
+    ("final-direct", {"skip": ("error", "check")}, "P7 an answer was sent without"),
+    ("final-direct", {"skip": ("error", "identity")}, "PF an answer was sent without"),
+    ("final-token", {"skip": ("token", "same end")}, "PF an answer was sent without"),
 )
 
 # Removing these rules breaks no property here; the tests say why.
@@ -2346,7 +2463,7 @@ if __name__ == "__main__":
     for trace in Contract.limits:
         print("KNOWN LIMIT,", trace, file=sys.stderr)
     print(json.dumps({
-        "model": "attached-log-bounded-v7",
+        "model": "attached-log-bounded-v8",
         "scope": "abstract atomic store; no liveness, clocks, real storage or digests",
         "exploration": Contract.reports, "broken_variants_caught": Contract.caught,
         "known_limits": [trace.splitlines()[0] for trace in Contract.limits],

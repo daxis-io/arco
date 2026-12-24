@@ -2,9 +2,14 @@
 
 use std::time::Duration;
 
-use arco_core::storage::StorageBackend;
-use object_store::ClientConfigKey;
+use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
+use bytes::Bytes;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
+};
+use object_store::signer::{Method, Signer};
+use object_store::{ClientConfigKey, ClientOptions};
 
 use crate::{S3StorageBackend, effective_endpoint, r2_origin, reaches_regional_s3, signs_put_body};
 
@@ -44,7 +49,7 @@ async fn profile(settings: Settings, endpoint: Option<&str>) -> (bool, bool) {
         endpoint,
         "{settings:?}"
     );
-    let r2_tokens = r2_origin(&builder).is_some();
+    let r2_tokens = r2_origin(&builder).unwrap().is_some();
     let backend = S3StorageBackend::from_builder(BUCKET, builder).unwrap();
     let signed = backend.signed_url("key", Duration::from_mins(1)).await;
     if endpoint == Some("") {
@@ -150,7 +155,11 @@ async fn r2_spelling_does_not_change_either_r2_decision() {
     ] {
         for key in [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint] {
             let builder = configured(&[AUTO]).with_config(key, &endpoint);
-            assert_eq!(r2_origin(&builder).as_deref(), Some(R2), "{endpoint}");
+            assert_eq!(
+                r2_origin(&builder).unwrap().as_deref(),
+                Some(R2),
+                "{endpoint}"
+            );
             let backend = S3StorageBackend::from_builder(BUCKET, builder.clone()).unwrap();
             let signed = backend.signed_url("key", Duration::from_mins(1)).await;
             assert!(
@@ -214,4 +223,145 @@ fn a_proxy_that_can_answer_for_s3_is_not_trusted() {
     );
     assert!(!reaches_regional_s3(BUCKET, &intercepted));
     assert!(!signs_put_body(BUCKET, &intercepted));
+}
+
+#[derive(Debug)]
+struct R2Responses;
+
+impl HttpConnector for R2Responses {
+    fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(Self))
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpService for R2Responses {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let mut response = HttpResponse::new(Bytes::new().into());
+        let headers = response.headers_mut();
+        headers.insert("etag", r#""content""#.parse().unwrap());
+        match request.method().as_str() {
+            "PUT" => {
+                headers.insert("x-amz-version-id", "internal".parse().unwrap());
+            }
+            "HEAD" => {
+                headers.insert("content-length", "2".parse().unwrap());
+                headers.insert(
+                    "last-modified",
+                    "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+                );
+            }
+            method => panic!("unexpected method {method}"),
+        }
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn r2_jurisdictions_use_etags_and_distinct_reader_authorities() {
+    let origins =
+        ["", ".eu", ".us", ".fedramp"].map(|label| R2.replace(".r2.", &format!("{label}.r2.")));
+    for origin in &origins {
+        let builder = configured(&[AUTO, ("AWS_ENDPOINT", CUSTOM)])
+            .with_config(
+                AmazonS3ConfigKey::S3Endpoint,
+                format!("{origin}/").to_ascii_uppercase(),
+            )
+            .with_http_connector(R2Responses);
+        let backend = S3StorageBackend::from_builder(BUCKET, builder).unwrap();
+        let signed = backend
+            .signed_url("key", Duration::from_mins(1))
+            .await
+            .unwrap();
+        assert!(signed.starts_with(&format!("{origin}/{BUCKET}/key?")));
+        for other in &origins {
+            assert_eq!(backend.matches_r2_authority(other, BUCKET), origin == other);
+        }
+        assert!(!backend.matches_r2_authority(origin, "other"));
+        assert!(backend.exact_delete_client.is_none());
+        assert!(!backend.verifies_put_body);
+
+        let result = backend
+            .put(
+                "key",
+                Bytes::from_static(b"v1"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        let WriteResult::Success { version } = result else {
+            panic!("initial write must succeed");
+        };
+        assert_eq!(version, r#"{"e_tag":"\"content\"","version":null}"#);
+        assert_eq!(backend.head("key").await.unwrap().unwrap().version, version);
+    }
+}
+
+#[test]
+fn invalid_r2_endpoints_fail_construction_without_echoing_configuration() {
+    let eu = R2.replace(".r2.", ".eu.r2.");
+    for endpoint in [
+        R2.replace(".r2.", ".unknown.r2."),
+        "https://example.r2.cloudflarestorage.com".into(),
+        eu.replace("0123", "zzzz"),
+        eu.replace(".eu.", ".eu.us."),
+        eu.replace("https:", "http:"),
+        format!("{eu}:8443"),
+        format!("{eu}:99999"),
+        format!("{eu}/bucket"),
+        eu.trim_start_matches("https://").to_owned(),
+        format!("{eu}./"),
+        format!("{eu}?token=synthetic"),
+        eu.replace("https://", "https://user:synthetic@"),
+        eu.replace("https://", "https://proof."),
+    ] {
+        for virtual_hosted in [false, true] {
+            let builder = configured(&[AUTO, ("AWS_ENDPOINT", R2)])
+                .with_config(AmazonS3ConfigKey::S3Endpoint, &endpoint)
+                .with_virtual_hosted_style_request(virtual_hosted);
+            let error = S3StorageBackend::from_builder(BUCKET, builder).unwrap_err();
+            assert!(matches!(error, arco_core::Error::InvalidInput(message)
+                if message.contains("invalid R2 endpoint") && !message.contains("synthetic")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn r2_rejects_distinct_hosts_preserved_by_the_client() {
+    for (endpoint, virtual_hosted, path) in [
+        (format!("{R2}."), false, "/proof/key"),
+        (R2.replace("https://", "https://proof."), true, "/key"),
+    ] {
+        let builder = configured(&[AUTO])
+            .with_endpoint(&endpoint)
+            .with_virtual_hosted_style_request(virtual_hosted);
+        let client = builder.clone().build().unwrap();
+        let signed = client
+            .signed_url(Method::GET, &"key".into(), Duration::from_mins(1))
+            .await
+            .unwrap();
+        assert!(signed.as_str().starts_with(&format!("{endpoint}{path}?")));
+        assert!(S3StorageBackend::from_builder(BUCKET, builder).is_err());
+    }
+}
+
+#[tokio::test]
+async fn r2_lookalike_keeps_provider_versions() {
+    let endpoint = format!("{R2}.example.com");
+    let builder = configured(&[AUTO])
+        .with_endpoint(&endpoint)
+        .with_http_connector(R2Responses);
+    let backend = S3StorageBackend::from_builder(BUCKET, builder).unwrap();
+    assert!(!backend.matches_r2_authority(&endpoint, BUCKET));
+    let result = backend
+        .put(
+            "key",
+            Bytes::from_static(b"v1"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, WriteResult::Success { version } if version == r#"{"e_tag":"\"content\"","version":"internal"}"#)
+    );
 }

@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::path::Path;
-use object_store::signer::Signer as ObjectStoreSigner;
+use object_store::signer::{Signer as ObjectStoreSigner, Url};
 use object_store::{ClientConfigKey, DynObjectStore};
 
 /// Name suffixes of S3 directory buckets and their access points. These list
@@ -71,8 +71,11 @@ impl S3StorageBackend {
     }
 
     fn from_builder(bucket: &str, builder: AmazonS3Builder) -> Result<Self> {
-        let etag_version_tokens = r2_origin(&builder).is_some();
-        let r2_authority = r2_account_endpoint(&builder).map(|endpoint| (endpoint, bucket.into()));
+        let origin = r2_origin(&builder)?;
+        let etag_version_tokens = origin.is_some();
+        let r2_authority = origin
+            .filter(|_| supports_r2_reader(&builder))
+            .map(|endpoint| (endpoint, bucket.into()));
         let supports_exact_delete = reaches_regional_s3(bucket, &builder);
         let verifies_put_body = signs_put_body(bucket, &builder);
         let (s3, conditional_s3) = build_s3_clients(builder.clone(), builder, bucket)?;
@@ -184,7 +187,7 @@ impl S3StorageBackend {
                     ..Default::default()
                 })
         };
-        let etag_version_tokens = r2_origin(&builder()).is_some();
+        let etag_version_tokens = r2_origin(&builder())?.is_some();
         let (s3, conditional_s3) = build_s3_clients(builder(), builder(), &bucket)?;
         let mut headers = http::HeaderMap::new();
         headers.insert(
@@ -330,18 +333,55 @@ fn signs_put_body(bucket: &str, builder: &AmazonS3Builder) -> bool {
 
 /// Returns the R2 account origin in the form that the client sends to: lowercase,
 /// without trailing slashes or the default port.
-fn r2_origin(builder: &AmazonS3Builder) -> Option<String> {
-    let endpoint = effective_endpoint(builder)?.to_ascii_lowercase();
+fn r2_origin(builder: &AmazonS3Builder) -> Result<Option<String>> {
+    const SUFFIX: &str = ".r2.cloudflarestorage.com";
+    let Some(endpoint) = effective_endpoint(builder) else {
+        return Ok(None);
+    };
+    let endpoint = endpoint.to_ascii_lowercase();
     let origin = endpoint.trim_end_matches('/');
     let origin = origin.strip_suffix(":443").unwrap_or(origin);
-    let account = origin
-        .strip_prefix("https://")?
-        .strip_suffix(".r2.cloudflarestorage.com")?;
-    (account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| origin.to_owned())
+    if let Some(prefix) = origin
+        .strip_prefix("https://")
+        .and_then(|host| host.strip_suffix(SUFFIX))
+    {
+        let account = match prefix.split_once('.') {
+            Some((account, "eu" | "us" | "fedramp")) => account,
+            _ => prefix,
+        };
+        if account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(Some(origin.to_owned()));
+        }
+    }
+
+    // Check the actual host even with userinfo, a path or a trailing DNS dot.
+    let url = Url::parse(&endpoint).ok();
+    let host = url.as_ref().and_then(Url::host_str).unwrap_or_else(|| {
+        // A missing scheme or invalid port prevents URL parsing.
+        let authority = endpoint
+            .split_once("://")
+            .map_or(endpoint.as_str(), |(_, rest)| rest)
+            .trim_start_matches('/')
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        let host_port = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        host_port
+            .split_once(':')
+            .map_or(host_port, |(host, _)| host)
+    });
+    let host = host.trim_end_matches('.');
+    if host == "r2.cloudflarestorage.com" || host.ends_with(SUFFIX) {
+        return Err(Error::InvalidInput(
+            "invalid R2 endpoint: use https://<32-hex-account>[.<eu|us|fedramp>].r2.cloudflarestorage.com without a bucket prefix".into(),
+        ));
+    }
+    Ok(None)
 }
 
-fn r2_account_endpoint(builder: &AmazonS3Builder) -> Option<String> {
+fn supports_r2_reader(builder: &AmazonS3Builder) -> bool {
     // In virtual-host mode the configured endpoint is the entire bucket URL,
     // so matching the account host would not identify the requested bucket.
     for key in [
@@ -351,11 +391,13 @@ fn r2_account_endpoint(builder: &AmazonS3Builder) -> Option<String> {
         AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
     ] {
         if builder.get_config_value(&key).as_deref() != Some("false") {
-            return None;
+            return false;
         }
     }
-    let region = builder.get_config_value(&AmazonS3ConfigKey::Region);
-    r2_origin(builder).filter(|_| region.as_deref() == Some("auto"))
+    builder
+        .get_config_value(&AmazonS3ConfigKey::Region)
+        .as_deref()
+        == Some("auto")
 }
 
 fn configured_s3_builder(bucket: &str) -> AmazonS3Builder {
@@ -525,8 +567,8 @@ mod tests {
 
     use super::{
         AmazonS3Builder, AmazonS3ConfigKey, S3StorageBackend, build_s3_clients,
-        configured_s3_builder, normalize_bucket, r2_account_endpoint, r2_origin, signs_put_body,
-        supports_ordered_listing,
+        configured_s3_builder, normalize_bucket, r2_origin, signs_put_body,
+        supports_ordered_listing, supports_r2_reader,
     };
 
     #[test]
@@ -804,36 +846,38 @@ mod tests {
             format!("https://{account}.r2.cloudflarestorage.com"),
             format!("https://{account}.r2.cloudflarestorage.com/"),
         ] {
-            assert!(r2_origin(&AmazonS3Builder::new().with_endpoint(endpoint)).is_some());
+            assert!(
+                r2_origin(&AmazonS3Builder::new().with_endpoint(endpoint))
+                    .unwrap()
+                    .is_some()
+            );
         }
         for endpoint in [
             "https://s3.us-east-1.amazonaws.com",
             "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com.example.com",
-            "https://example.r2.cloudflarestorage.com",
             "http://127.0.0.1:9000",
         ] {
-            assert!(r2_origin(&AmazonS3Builder::new().with_endpoint(endpoint)).is_none());
+            assert!(
+                r2_origin(&AmazonS3Builder::new().with_endpoint(endpoint))
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
     #[test]
     fn r2_reader_profile_requires_signed_path_style_and_auto_region() {
-        let endpoint = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
-        let builder = AmazonS3Builder::new()
-            .with_endpoint(endpoint)
-            .with_region("auto");
-        assert_eq!(r2_account_endpoint(&builder).as_deref(), Some(endpoint));
+        let builder = AmazonS3Builder::new().with_region("auto");
+        assert!(supports_r2_reader(&builder));
         for (key, value) in [
             (AmazonS3ConfigKey::VirtualHostedStyleRequest, "true"),
             (AmazonS3ConfigKey::S3Express, "true"),
             (AmazonS3ConfigKey::SkipSignature, "true"),
             (AmazonS3ConfigKey::Region, "us-east-1"),
-            (
-                AmazonS3ConfigKey::Endpoint,
-                "https://s3.us-east-1.amazonaws.com",
-            ),
         ] {
-            assert!(r2_account_endpoint(&builder.clone().with_config(key, value)).is_none());
+            assert!(!supports_r2_reader(
+                &builder.clone().with_config(key, value)
+            ));
         }
     }
 

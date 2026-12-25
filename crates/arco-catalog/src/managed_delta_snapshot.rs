@@ -636,6 +636,8 @@ mod tests {
     use super::*;
     use crate::gc::reachability::RetainedAuthorityRoots;
 
+    mod capacity;
+
     pub(super) const PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     pub(super) const OTHER_PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 

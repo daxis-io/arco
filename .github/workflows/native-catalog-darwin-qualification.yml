@@ -1,0 +1,128 @@
+name: Native Catalog Darwin Qualification
+
+on:
+  push:
+    branches: [polly/native-create-durable-s3-qualification]
+    paths: [.github/workflows/native-catalog-darwin-qualification.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  actors:
+    runs-on: macos-15
+    timeout-minutes: 65
+    env:
+      SOURCE_SHA: bc43eccb36694d644e9caab5091bfd65f63b0b6e
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: bc43eccb36694d644e9caab5091bfd65f63b0b6e
+          persist-credentials: false
+      - name: Build and verify the two Darwin actors
+        id: build
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          test "$(uname -m)" = arm64
+          df -h .
+          command -v protoc >/dev/null || brew install protobuf
+          rustup toolchain install 1.95.0 --profile minimal
+          out="$RUNNER_TEMP/native-catalog-actors"
+          mkdir "$out"
+          target="$RUNNER_TEMP/native-catalog-target"
+          build=(cargo +1.95.0 build --locked --target aarch64-apple-darwin
+                 --target-dir "$target" -j 2
+                 -p arco-storage-s3 --features arco-storage-s3/qualification --example moraine_one_put
+                 -p arco-api --features 'arco-api/test-utils,arco-api/jwt-aws-lc' --example native_inline_catalog_retry
+                 --message-format=json)
+          {
+            printf '%s\n' "source=$SOURCE_SHA" "tree=$(git rev-parse 'HEAD^{tree}')" \
+              "architecture=$(uname -m)" "MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET" \
+              "CARGO_INCREMENTAL=$CARGO_INCREMENTAL" "CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG"
+            sw_vers
+            xcodebuild -version
+            rustc +1.95.0 -vV
+            cargo +1.95.0 -V
+            protoc --version
+            printf '%q ' "${build[@]}"
+            printf '\n'
+            shasum -a 256 Cargo.lock rust-toolchain.toml scripts/tests/catalog_native_rejection_recovery.py
+          } > "$out/build.txt"
+          "${build[@]}" > "$RUNNER_TEMP/native-catalog-cargo.jsonl"
+          python3 - "$RUNNER_TEMP/native-catalog-cargo.jsonl" "$out" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          log, out = map(Path, sys.argv[1:])
+          examples = {"moraine_one_put", "native_inline_catalog_retry"}
+          actors = {}
+          for line in log.read_text().splitlines():
+              record = json.loads(line)
+              if record.get("executable") and record["target"]["name"] in examples:
+                  name = record["target"]["name"]
+                  actors[name] = {
+                      "source": str(Path(record["target"]["src_path"]).relative_to(Path.cwd())),
+                      "features": record["features"],
+                      "profile": record["profile"],
+                  }
+          assert actors.keys() == examples
+          (out / "cargo-actors.json").write_text(json.dumps(actors, indent=2) + "\n")
+          PY
+          bin="$target/aarch64-apple-darwin/debug/examples"
+          for name in moraine_one_put native_inline_catalog_retry; do
+            cp "$bin/$name" "$out/$name"
+            {
+              printf '%s before strip %s bytes\n' "$name" "$(stat -f %z "$out/$name")"
+              shasum -a 256 "$bin/$name" | awk -v name="$name" '{print $1, name}'
+              xcrun strip -S -x "$out/$name"
+              codesign --force --sign - "$out/$name"
+              codesign --verify --strict "$out/$name"
+              test "$(lipo -archs "$out/$name")" = arm64
+              printf '%s after strip %s bytes\n' "$name" "$(stat -f %z "$out/$name")"
+              file -b "$out/$name"
+              otool -L "$out/$name" | tail -n +2
+            } >> "$out/build.txt" 2>&1
+          done
+          (cd "$out" && shasum -a 256 moraine_one_put native_inline_catalog_retry > actors.sha256)
+          test -z "$(git status --porcelain)"
+          cat "$out/build.txt" "$out/actors.sha256" >> "$GITHUB_STEP_SUMMARY"
+      - name: Exercise merged loopback with the stripped actors
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/native-catalog-actors"
+          mkdir "$RUNNER_TEMP/native-catalog-home"
+          run_status=0
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP/native-catalog-home" python3 -B \
+            scripts/tests/catalog_native_rejection_recovery.py "$out/moraine_one_put" \
+            "$out/native_inline_catalog_retry" "$RUNNER_TEMP/native-catalog-loopback" \
+            > "$RUNNER_TEMP/native-catalog-loopback.log" 2>&1 || run_status=$?
+          printf 'exit=%s\n' "$run_status" > "$out/loopback.txt"
+          if [ "$run_status" -eq 0 ]; then
+            python3 - "$RUNNER_TEMP/native-catalog-loopback/phases.json" <<'PY' >> "$out/loopback.txt"
+          import json
+          import sys
+          from pathlib import Path
+
+          phases = json.loads(Path(sys.argv[1]).read_text())
+          print(f"phases={len(phases)}")
+          print(f"groups={len({name.split('/')[0] for name in phases})}")
+          PY
+          fi
+          (cd "$out" && shasum --check actors.sha256)
+          cat "$out/loopback.txt" >> "$GITHUB_STEP_SUMMARY"
+          exit "$run_status"
+      - name: Retain compact actors and build identity
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-catalog-darwin-arm64-bc43eccb
+          path: ${{ runner.temp }}/native-catalog-actors
+          retention-days: 3
+          compression-level: 6
+          if-no-files-found: error

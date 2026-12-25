@@ -6569,9 +6569,10 @@ impl CatalogWriter {
         let observed = state
             .tables
             .iter()
-            .find(|table| table.namespace_id == namespace_id && table.name == name)
-            .map(|table| table.id.clone());
-        if let Err(error) = expect.admit(observed.as_deref()) {
+            .find(|table| table.namespace_id == namespace_id && table.name == name);
+        if let Err(error) =
+            expect.admit(observed.map(|table| (table.id.as_str(), table.format.as_deref())))
+        {
             guard.release().await?;
             return Err(error);
         }
@@ -7129,14 +7130,15 @@ impl CatalogWriter {
         let observed = state
             .tables
             .iter()
-            .find(|table| table.namespace_id == namespace_id && table.name == name)
-            .map(|table| table.id.clone());
-        if let Err(error) = expect.admit(observed.as_deref()) {
+            .find(|table| table.namespace_id == namespace_id && table.name == name);
+        if let Err(error) =
+            expect.admit(observed.map(|table| (table.id.as_str(), table.format.as_deref())))
+        {
             guard.release().await?;
             return Err(error);
         }
         let table_id = match observed {
-            Some(table_id) => table_id,
+            Some(table) => table.id.clone(),
             None => {
                 guard.release().await?;
                 return Err(CatalogError::NotFound {
@@ -7419,17 +7421,14 @@ impl CatalogWriter {
             let observed = state
                 .tables
                 .iter()
-                .find(|table| table.namespace_id == namespace_id && table.name == name)
-                .map(|table| table.id.as_str());
-            if let Err(error) = expect.admit(observed) {
+                .find(|table| table.namespace_id == namespace_id && table.name == name);
+            if let Err(error) =
+                expect.admit(observed.map(|table| (table.id.as_str(), table.format.as_deref())))
+            {
                 guard.release().await?;
                 return Err(error);
             }
-            let table = match state
-                .tables
-                .iter()
-                .find(|table| table.namespace_id == namespace_id && table.name == name)
-            {
+            let table = match observed {
                 Some(table) => table,
                 None => {
                     guard.release().await?;
@@ -7484,17 +7483,14 @@ impl CatalogWriter {
             let observed = state
                 .tables
                 .iter()
-                .find(|table| table.namespace_id == namespace_id && table.name == name)
-                .map(|table| table.id.as_str());
-            if let Err(error) = expect.admit(observed) {
+                .find(|table| table.namespace_id == namespace_id && table.name == name);
+            if let Err(error) =
+                expect.admit(observed.map(|table| (table.id.as_str(), table.format.as_deref())))
+            {
                 guard.release().await?;
                 return Err(error);
             }
-            let table = match state
-                .tables
-                .iter()
-                .find(|table| table.namespace_id == namespace_id && table.name == name)
-            {
+            let table = match observed {
                 Some(table) => table,
                 None => {
                     guard.release().await?;

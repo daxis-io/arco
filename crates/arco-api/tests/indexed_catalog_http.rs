@@ -46,6 +46,9 @@ use tokio::sync::oneshot;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "indexed_catalog_http/stages.rs"]
+mod stages;
+
 const TENANT: &str = "acme";
 const WORKSPACE: &str = "analytics";
 const ISSUER: &str = "https://issuer.example";

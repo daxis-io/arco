@@ -24,6 +24,7 @@
 
 use std::path::PathBuf;
 
+use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::catalog_authority::CatalogAuthorityBindings;
 use arco_catalog::idempotency::{CATALOG_IDEMPOTENCY_PREFIX, CatalogIdempotencyMarker};
 use arco_catalog::managed_delta::retirement::{
@@ -42,6 +43,7 @@ use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
 use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::managed_delta_snapshot::ManagedDeltaSnapshotObject;
 use arco_core::{CatalogDomain, CatalogPaths};
+use arco_uc::{CompiledPermissionSource, MetastorePermissionSource};
 use axum::http::Method;
 use chrono::Utc;
 
@@ -152,6 +154,25 @@ impl R2 {
         .unwrap_or_else(|_| panic!("the origin never reported {name}"));
     }
 
+    /// Runs `other` while the origin holds a PUT, and then lets the PUT through.
+    ///
+    /// Fails if the origin stopped holding it first, because nothing was overtaken then. The
+    /// driver fails the case on that marker too.
+    async fn while_parked<T>(&self, other: impl Future<Output = T>) -> T {
+        self.appears("fault-taken").await;
+        let result = tokio::select! {
+            result = other => result,
+            () = self.appears("park-expired") => panic!("the parked PUT expired"),
+        };
+        std::fs::write(self.hold.join("release"), "").unwrap();
+        result
+    }
+
+    fn assert_park_held(&self) {
+        let expired = self.hold.join("park-expired").exists();
+        assert!(!expired, "the parked PUT expired before its release");
+    }
+
     fn clear(&self, names: &[&str]) {
         for name in names {
             std::fs::remove_file(self.hold.join(name)).unwrap();
@@ -191,21 +212,26 @@ impl R2 {
         let mut work = Box::pin(work);
         let head = storage.get_raw(WATERMARK).await.unwrap();
         self.arm("park", &key_in(storage, &reservation_path(slot)));
-        tokio::select! {
-            _ = &mut work => panic!("the work ended without reserving slot {slot}"),
-            () = self.appears("fault-taken") => {}
-        }
-        let intent = storage
-            .get_raw(&metastore_slot_intent_path(slot))
-            .await
-            .unwrap();
-        let intent = MetastoreSlotIntentV1::decode(&intent, storage.scope(), slot).unwrap();
-        let event = event_path(&intent.event_id);
-        assert!(storage.head_raw(&event).await.unwrap().is_none());
-        let event_key = key_in(storage, &event);
-        self.arm("cut-after", &event_key);
-        std::fs::write(self.hold.join("release"), "").unwrap();
-        self.until_cut(&event_key, work).await;
+        let arm_the_cut = self.while_parked(async {
+            let intent = storage
+                .get_raw(&metastore_slot_intent_path(slot))
+                .await
+                .unwrap();
+            let intent = MetastoreSlotIntentV1::decode(&intent, storage.scope(), slot).unwrap();
+            let event = event_path(&intent.event_id);
+            assert!(storage.head_raw(&event).await.unwrap().is_none());
+            self.arm("cut-after", &key_in(storage, &event));
+            (intent, event)
+        });
+        let (intent, event) = tokio::select! {
+            _ = &mut work => {
+                self.assert_park_held();
+                panic!("the work ended without reserving slot {slot}")
+            }
+            armed = arm_the_cut => armed,
+        };
+        self.until_cut(&key_in(storage, &event), work).await;
+        self.assert_park_held();
         self.clear(&["release"]);
 
         // The markers are read as bytes: the ledger's own reader would settle the slot.
@@ -223,13 +249,8 @@ impl R2 {
         other: impl Future<Output = U>,
     ) -> (T, U) {
         self.arm("park", key);
-        let release = self.hold.join("release");
-        let result = tokio::join!(work, async {
-            self.appears("fault-taken").await;
-            let result = other.await;
-            std::fs::write(&release, "").unwrap();
-            result
-        });
+        let result = tokio::join!(work, self.while_parked(other));
+        self.assert_park_held();
         self.clear(&["fault-taken", "release"]);
         result
     }
@@ -646,12 +667,11 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
     );
 
     // The name now belongs to another table. New requests of the old table's manager resolve to
-    // it and are refused: while the old grant is still active, after the old table is retired,
-    // and once the new table has grants of its own.
+    // it and are refused at every point of the two tables' securable deliveries.
     let new = create_orders().await;
     assert_ne!(new, old);
-    let new_grant = grant_path(&new);
-    let manager_is_refused = async |when: &str| {
+    let manager_is_refused = async |when: &str, id: &str| {
+        let new_grant = grant_path(id);
         let table = async || {
             let table = authority.get_native_table("analytics", "orders").await;
             format!("{:?}", table.unwrap().unwrap())
@@ -666,14 +686,15 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
             let what = format!("{when}: {method} {uri}");
             let (status, error) = send(&router, (method, uri), &manager, None, body).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {error}");
+            let reason = error.to_string();
+            assert!(
+                !reason.contains("permissions_unavailable"),
+                "{what}: {reason}"
+            );
             let after = (table().await, ledger_head(&storage).await);
             assert_eq!(after, before, "{what}");
         }
-        assert_eq!(
-            table_ids(&storage, "orders").await,
-            [new.as_str()],
-            "{when}"
-        );
+        assert_eq!(table_ids(&storage, "orders").await, [id], "{when}");
     };
     let state = MetastoreLedger::new(storage.clone()).unwrap();
     let state = state.replay().await.unwrap();
@@ -684,15 +705,66 @@ async fn update_drop_and_grant_bind_the_authorized_table_id() {
                 && grant.lifecycle_state == LifecycleState::Active
         }) && !state.table_securables[&old].retired
     );
-    Box::pin(manager_is_refused("before retirement")).await;
+    Box::pin(manager_is_refused("before retirement", &new)).await;
     let report =
         deliver_selected_table_securables(&storage, &CatalogAuthorityBindings::default(), 32)
             .await
             .unwrap();
     assert_eq!(report.retired, 1);
-    Box::pin(manager_is_refused("after retirement")).await;
+    Box::pin(manager_is_refused("after retirement", &new)).await;
     table_manage(&new).await;
-    Box::pin(manager_is_refused("after registration")).await;
+    Box::pin(manager_is_refused("after registration", &new)).await;
+
+    // The same again with the replacement registered before the old table is retired. Both IDs
+    // are now in the compiled view and the old grant is effective there, so only the table ID
+    // tells the manager's own table from the replacement.
+    append(
+        &storage,
+        [explicit_grant(&new, "TABLE", TABLE_MANAGER, "MANAGE")],
+    )
+    .await;
+    publish(&storage).await;
+    let (status, updated) = send(&router, (Method::PUT, ORDERS), &manager, None, Some(&mine)).await;
+    assert_eq!((status, &updated["id"]), (StatusCode::OK, &json!(new)));
+    let (status, error) = send(&router, (Method::DELETE, ORDERS), &manager, None, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
+    let next = create_orders().await;
+    assert_ne!(next, new);
+    table_manage(&next).await;
+    let manage_rows = async |principal: &str, id: &str| {
+        MetastorePermissionSource::new(open_r2(&r2.bucket))
+            .compiled_permissions(TENANT, WORKSPACE)
+            .await
+            .unwrap()
+            .rows_for_principal_object_privilege(principal, id, "TABLE", Privilege::Manage)
+            .count()
+    };
+    let securables = MetastoreLedger::new(storage.clone()).unwrap();
+    let securables = securables.replay().await.unwrap().table_securables;
+    assert!(!securables[&new].retired && !securables[&next].retired);
+    assert_eq!(manage_rows(TABLE_MANAGER, &new).await, 1);
+    assert_eq!(manage_rows(TABLE_MANAGER, &next).await, 0);
+    assert_eq!(manage_rows(ADMIN, &next).await, 1);
+    // MANAGE on the replacement's ID is enough for the grant that the manager is refused below.
+    for method in [Method::PUT, Method::DELETE] {
+        let (status, error) = send(&router, (method, &grant_path(&next)), &admin, None, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
+    }
+    // The route checks MANAGE before it looks the table up. On the old ID the manager passes
+    // that check and finds the table gone.
+    let path = grant_path(&new);
+    let (status, error) = send(&router, (Method::PUT, &path), &manager, None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    Box::pin(manager_is_refused("beside the effective old grant", &next)).await;
+    assert_eq!(manage_rows(TABLE_MANAGER, &new).await, 1);
+    let report =
+        deliver_selected_table_securables(&storage, &CatalogAuthorityBindings::default(), 32)
+            .await
+            .unwrap();
+    assert_eq!(report.retired, 1);
+    assert_eq!(manage_rows(TABLE_MANAGER, &new).await, 0);
+    Box::pin(manager_is_refused("after the old grant lapsed", &next)).await;
+    let new = next;
 
     // Everything that still names the old ID is refused.
     let head = ledger_head(&storage).await;
@@ -883,7 +955,7 @@ async fn interrupted_registration_and_retirement_recover_once_after_a_restart() 
         let grant = send(&router, put.clone(), &admin, None, None);
         // The route picks the ID of a grant event itself, so its key comes from the intent.
         let interrupted = if step == "event" {
-            Some(r2.crash_after_event(&storage, slot + 2, grant).await)
+            Some(Box::pin(r2.crash_after_event(&storage, slot + 2, grant)).await)
         } else {
             r2.crash(action, &key(slot + 2, ""), grant).await;
             None
@@ -1091,13 +1163,12 @@ async fn managed_commits_are_fenced_by_etag_and_lost_responses_are_recovered() {
     let (winning_log, winner) = table.stage(0, 2).await;
     let coordinator = key_in(&table.catalog, &table.paths.coordinator_state());
     let (router, stale_key, winner_key) = (r2.router(), new_key(), new_key());
-    let (lost, won) = r2
-        .overtake(
-            &coordinator,
-            table.commit(&router, &stale_key, &stale),
-            table.commit(&router, &winner_key, &winner),
-        )
-        .await;
+    let (lost, won) = Box::pin(r2.overtake(
+        &coordinator,
+        table.commit(&router, &stale_key, &stale),
+        table.commit(&router, &winner_key, &winner),
+    ))
+    .await;
     assert_eq!((won.0, &won.1["version"]), (StatusCode::OK, &json!(1)));
     assert_eq!(lost.0, StatusCode::CONFLICT, "{}", lost.1);
     let requests = r2.requests();

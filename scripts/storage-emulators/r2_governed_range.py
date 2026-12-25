@@ -80,6 +80,10 @@ PROFILES = {
     "only-range-get-returns-version": Profile(False, True, True),
 }
 HOLD_SECONDS = 10
+# A parked PUT waits while whole requests run. The storage client gives up on a request after 30
+# seconds, so the origin must stop first: then only this expiry can end a park early, and it fails
+# the case by name.
+PARK_SECONDS = 25
 
 
 def hold_range(directory):
@@ -88,11 +92,20 @@ def hold_range(directory):
         (directory / "armed").rename(directory / "held")
     except FileNotFoundError:
         return
-    wait_for_release(directory)
+    wait_for_release(directory, HOLD_SECONDS)
 
 
-def wait_for_release(directory):
-    deadline = time.monotonic() + HOLD_SECONDS
+def park(directory, key):
+    """Hold a PUT until the case releases it. An expired park leaves its key for the receipt."""
+    try:
+        wait_for_release(directory, PARK_SECONDS)
+    except TimeoutError:
+        (directory / "park-expired").write_text(key)
+        raise
+
+
+def wait_for_release(directory, seconds):
+    deadline = time.monotonic() + seconds
     while not (directory / "release").exists():
         if time.monotonic() > deadline:
             raise TimeoutError("the held request was never released")
@@ -155,7 +168,7 @@ class R2Emulation:
             hold_range(self.hold)
         fault = take_fault(self.hold, method, key)
         if fault == "park":
-            wait_for_release(self.hold)
+            park(self.hold, key)
         # One request at a time keeps each upload ID paired with the object it names.
         cut = self.hold / "cut"
         with self.lock:
@@ -453,6 +466,9 @@ def receipt(raw, name, profile, child_code):
         passed, record["missing_evidence"] = False, required
     if passed and not storage_requests:
         passed, record["missing_evidence"] = False, log.name
+    expired = raw / "scratch/hold/park-expired"
+    if expired.is_file():
+        passed, record["expired_park"] = False, expired.read_text()
     if refused := forbidden(name, storage_requests):
         passed, record["forbidden_requests"] = False, refused
     return {"result": "PASS" if passed else "FAILED", **record}
@@ -486,7 +502,9 @@ def run_case(binary, engine, name, profile, output, service):
     return record["result"], [" ".join(line), *(
         f"  unexplained storage request: {json.dumps(entry)}" for entry in record.get("unexplained_requests", ())), *(
         f"  forbidden storage request: {json.dumps(pick(entry, ('operation', 'bucket', 'key', 'version_addressed')))}"
-        for entry in record.get("forbidden_requests", ()))]
+        for entry in record.get("forbidden_requests", ())), *(
+        [f"  a parked PUT was not released within {PARK_SECONDS} seconds: {record['expired_park']}"]
+        if "expired_park" in record else ())]
 
 
 def prepare(messages, engine):

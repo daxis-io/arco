@@ -195,6 +195,14 @@ class R2EmulationTest(unittest.TestCase):
         parked.join(timeout=5)
         self.assertEqual((self.upstream.body, writes), (b"parked", [200]))
 
+    def test_a_park_that_expires_never_reaches_the_bucket_and_names_its_key(self):
+        exchange = self.emulation("get-omits-version")
+        self.arm("park")
+        with patch.object(r2, "PARK_SECONDS", 0.05), self.assertRaises(TimeoutError):
+            exchange("PUT", body=b"parked")
+        self.assertEqual(self.upstream.requests, [])
+        self.assertEqual((self.hold / "park-expired").read_text(), KEY)
+
     def test_a_request_that_gets_no_response_is_still_logged(self):
         exchange = self.emulation("get-omits-version")
         exchange("PUT", body=b"abcd")
@@ -297,6 +305,8 @@ if "--list" in sys.argv:
     print(f"\\n{{len(names)}} tests, 0 benchmarks")
     sys.exit()
 mode = Path(__file__).with_name("mode").read_text()
+if mode == "expired":
+    Path(os.environ["ARCO_R2_RANGE_HOLD"], "park-expired").write_text("some/key")
 name = sys.argv[sys.argv.index("--exact") + 1]
 raw = Path(os.environ["ARCO_R2_RANGE_EVIDENCE"])
 Path(os.environ["ARCO_R2_RANGE_STORAGE_LOG"]).write_text(json.dumps(
@@ -336,6 +346,7 @@ class PublicationTest(unittest.TestCase):
         "marked receipt": ("marked", ""),
         "forbidden delete": ("delete", ""),
         "missing evidence": ("no-evidence", ""),
+        "expired park": ("expired", ""),
         "existing directory": ("pass", ""),
     }
 
@@ -429,6 +440,13 @@ class PublicationTest(unittest.TestCase):
                       '"version_addressed": false}', console)
         failed = {record["case"] for record in self.receipts("forbidden delete") if record["result"] == "FAILED"}
         self.assertEqual(failed, set(LIFECYCLE))
+
+    def test_an_expired_park_fails_a_case_that_passed(self):
+        code, console, _ = self.runs["expired park"]
+        self.assertEqual(code, 1)
+        self.assertIn("a parked PUT was not released within 25 seconds: some/key", console)
+        self.assertEqual({(record["result"], record["expired_park"]) for record in self.receipts("expired park")},
+                         {("FAILED", "some/key")})
 
     def test_a_marked_receipt_is_withheld_by_rule_name(self):
         code, console, files = self.runs["marked receipt"]

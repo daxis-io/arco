@@ -37,8 +37,8 @@ fn scoped_path(path: &str) -> String {
 #[tokio::test]
 async fn apply_catalog_ddl_replays_from_cached_visible_record_after_finalize_write_failure()
 -> Result<()> {
-    let fail_prefix = format!("tenant={TENANT}/workspace={WORKSPACE}/transactions/catalog/");
-    let backend: Arc<dyn StorageBackend> = Arc::new(FailPrefixOnNoneBackend::new(fail_prefix, 1));
+    let backend: Arc<dyn StorageBackend> =
+        Arc::new(FailPrefixOnNoneBackend::failing_catalog_record_finalize());
     let router = test_router_with_backend(backend.clone());
 
     let first = catalog_create_default_schema_request(
@@ -160,10 +160,8 @@ async fn apply_catalog_ddl_keeps_visible_success_when_pointer_readback_fails() -
 #[tokio::test]
 async fn apply_catalog_ddl_repairs_missing_catalog_tx_record_from_visible_idempotency_without_listing()
 -> Result<()> {
-    let inner: Arc<dyn StorageBackend> = Arc::new(FailPrefixOnNoneBackend::new(
-        scoped_path("transactions/catalog/"),
-        1,
-    ));
+    let inner: Arc<dyn StorageBackend> =
+        Arc::new(FailPrefixOnNoneBackend::failing_catalog_record_finalize());
     let spy = Arc::new(SpyBackend::new(inner));
     let backend: Arc<dyn StorageBackend> = spy.clone();
     let router = test_router_with_backend(backend.clone());

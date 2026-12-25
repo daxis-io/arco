@@ -188,6 +188,7 @@ pub async fn append_events_and_compact_with_result(
             event_paths: event_paths.clone(),
             lock_path: lock_path.to_string(),
             fencing_token,
+            event_json: None,
         };
         let ledger = LedgerWriter::new(storage.clone());
         ledger.append_all(events).await.map_err(|e| {

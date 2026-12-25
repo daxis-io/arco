@@ -1270,8 +1270,14 @@ fn ledger_families() -> Vec<Family> {
                 does(
                     Create,
                     TIER1_WRITER,
-                    Item::Fn("append_ledger_event_after"),
+                    Item::Fn("append_ledger_event_recorded"),
                     ".put_ledger(&key, Bytes::from(json.clone()))",
+                ),
+                does(
+                    Create,
+                    TIER1_WRITER,
+                    Item::Fn("put_exact_catalog_event"),
+                    ".put_raw(path, payload.clone(), WritePrecondition::DoesNotExist)",
                 ),
                 does(
                     Read,

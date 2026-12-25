@@ -24,7 +24,7 @@ object_store = { version = "0.14.3", features = ["aws", "qualification-http-obse
 arco-catalog = { path = "../../crates/arco-catalog", default-features = false, features = ["test-utils"] }
 arco-storage-s3 = { path = "../../crates/arco-storage-s3" }
 async-trait = "0.1"
-tokio = { version = "1.52", features = ["full"] }
+tokio = { version = "1.52", features = ["full", "test-util"] }
 
 [patch.crates-io]
 object_store = { path = "../../vendor/object_store-0.14.3" }

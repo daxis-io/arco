@@ -334,6 +334,9 @@ key. It does not start in debug mode, with a wrong binding, or together with
 another catalog, operator or worker surface. A value that is set but empty or
 malformed also stops the server; it does not select the default catalog.
 
+An indexed root that an earlier build wrote must be created again. There is no
+migration.
+
 The server compares the operation ID with the indexed HEAD on every request. A
 HEAD of another allocation is refused, also when it was replaced under a running
 server.
@@ -364,7 +367,7 @@ two routes are:
 
 | Request | Success | Refusals |
 |---|---|---|
-| `POST /api/v1/catalogs`, body `{"name": "sales"}`, required `Idempotency-Key` | 201 | 400 or 422 invalid body, name or key; 401 no valid token; 403 not allowed; 409 name taken, or key outside its window; 412 key used by another caller or body; 503 retry with the same key |
+| `POST /api/v1/catalogs`, body `{"name": "sales"}`, required `Idempotency-Key` | 201 | 400 or 422 invalid body, name or key; 401 no valid token; 403 not allowed; 409 name taken, or key outside its window; 412 key already used by this caller for another body; 503 retry with the same key |
 | `GET /api/v1/catalogs/{name}` | 200 | 401 no valid token; 404 absent or hidden; 503 retry |
 
 Both return `id`, `name`, `created_at` and `updated_at`. A 503 with code
@@ -372,21 +375,35 @@ Both return `id`, `name`, `created_at` and `updated_at`. A 503 with code
 
 Know these limits:
 
-- A revoke can miss a create that checked permissions before the revoke. The
-  next request is refused, and the audit record names the permissions used.
-- The allow record is stored in the same HEAD write as the catalog and its
+- A permission change takes effect when the indexed HEAD names its ledger entry,
+  not when the entry is written. A create that is pending at that moment is
+  authorized again. A request that already read HEAD still answers with the
+  permissions of that HEAD, and the audit record names them.
+- No route or command grants or revokes on an indexed metastore yet. The existing
+  ones of a default server answer 409 and change nothing. `bootstrap-metastore`
+  and `metastore-ledger-repair` work when `ARCO_INDEXED_CATALOG` is set as for the
+  server; they then also publish the permissions in HEAD.
+- The allow decision is stored in the same HEAD write as the catalog and its
   receipt. Refusals are only logged.
 - A caller who may create catalogs learns that a name is taken, even if the
   catalog is hidden from them, because names are unique.
-- A key is bound to its first caller. Another caller who may create catalogs
-  and sends the same key gets the 412, so they learn that it was used.
+- A key belongs to its caller. If two callers send the same key, neither sees
+  the other's result or is stopped by it.
+- The audit row has the value `unchecked` as its tenant identity, because the
+  server does not read tenant identity yet. A principal that the tenant disabled
+  is refused only by the permission ledger.
+- Who may see a catalog depends on its current owner in a separate guard record.
+  A catalog without an active guard answers like an absent one.
 - A running server does not notice that the format marker of the indexed root,
   or a ledger event it already checked, was removed or replaced in storage.
-  A new permission change makes it check the whole ledger again, and a restart
-  makes it check both.
-- **Never restore permission ledger objects under a live root.** The server
-  accepts the position that the watermark objects name. If they are put back to
-  a time before a revoke, the revoked access returns, also after a restart.
+  After a permission change it reads only the later entries. A restart makes it
+  check everything again.
+- **Never restore permission ledger objects under a live root.** HEAD names the
+  last permission entry, so older ledger objects do not bring revoked access
+  back. Instead every new server refuses every caller until the entries are back.
+- **Never put an older indexed HEAD back.** A running server refuses every request
+  until the newest HEAD is back. A server that starts afterwards cannot notice, and
+  the older HEAD names the older permissions.
 - A GET must find a catalog before it can decide who may see it. If storage
   fails while it reads a hidden catalog, the caller gets a 503 where an absent
   name gives a 404.

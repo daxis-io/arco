@@ -421,10 +421,14 @@ pub(crate) struct Write {
     pub attempt: String,
 }
 
+/// The last entry of a permission ledger prefix. HEAD names the settled prefix
+/// that every request on it uses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Permissions {
+pub struct Permissions {
+    /// Place of the entry in the ledger.
     pub sequence: u64,
+    /// The entry in that place, which is created once.
     pub event_id: String,
 }
 

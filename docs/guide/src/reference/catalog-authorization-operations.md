@@ -56,6 +56,14 @@ catalog objects. Do not put credentials or tokens in the file.
 }
 ```
 
+For an indexed metastore, set `ARCO_INDEXED_CATALOG` for `bootstrap-metastore` and
+`metastore-ledger-repair` as for its server. Each command then also publishes the
+permissions in the indexed HEAD before it reports success. Without the setting it
+refuses and changes nothing. If publication fails, nobody has the new permissions
+yet: run bootstrap again with `--recover`, or run the repair again.
+`--metastore`, orphan recovery and `--reconcile-table-securables` are not available
+for an indexed metastore.
+
 Keep `metastore-ledger-repair` and every other offline writer stopped from the
 start of a bootstrap until its receipt is `committed`. An event they append can
 stop a binding run for good. If a run fails on an unresolved slot, stop the

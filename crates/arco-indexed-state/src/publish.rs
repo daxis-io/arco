@@ -63,7 +63,7 @@ impl Authority {
             )
             .await;
         match written {
-            Ok(WriteResult::Success { .. }) => Ok(()),
+            Ok(WriteResult::Success { .. }) => self.wrote(head, &mut Work::default()).await,
             Ok(WriteResult::PreconditionFailed { .. }) => Err(Error::Conflict),
             Err(_) => Err(Error::Ambiguous),
         }
@@ -254,6 +254,43 @@ impl PointTxn {
         self.publish_successor().await
     }
 
+    /// Publishes a later permission position in the pinned HEAD, and nothing else.
+    ///
+    /// The revision and its time stay. Every other writer that pinned the same
+    /// HEAD gets a conflict and must authorize again. The caller proved that the
+    /// ledger holds this prefix and that the pinned position is in it. After
+    /// `Ambiguous`, pin again: HEAD tells which position it names.
+    ///
+    /// # Errors
+    /// Refuses staged changes and a position that is not later than the pinned one.
+    pub async fn publish_permissions(mut self, position: Permissions) -> (Result<()>, Work) {
+        let result = self.publish_position(position).await;
+        (result, self.session.work)
+    }
+
+    async fn publish_position(&mut self, position: Permissions) -> Result<()> {
+        if !self.unchanged() {
+            return Err(invalid("a permission position is published alone"));
+        }
+        let pinned = self.permissions();
+        if pinned.is_some_and(|pinned| position.sequence <= pinned.sequence) {
+            return Err(invalid("the permission position must advance"));
+        }
+        let mut head = self.session.head.clone();
+        head.begin_write(&self.attempt)?;
+        head.metadata.permissions = Some(position);
+        let bytes = head.encode()?;
+        let authority = self.authority.clone();
+        match authority
+            .write_head(bytes, &self.session.version, &mut self.session.work)
+            .await
+        {
+            HeadWrite::Selected(_) => authority.wrote(&head, &mut self.session.work).await,
+            HeadWrite::Refused => Err(Error::Conflict),
+            HeadWrite::Unknown => Err(Error::Ambiguous),
+        }
+    }
+
     async fn publish_inner(&mut self) -> Result<(Token, Head, String)> {
         self.ready()?;
         let authority = self.authority.clone();
@@ -307,6 +344,7 @@ impl PointTxn {
             HeadWrite::Refused => return Err(Error::Conflict),
             HeadWrite::Unknown => return Err(Error::Ambiguous),
         };
+        authority.wrote(&head, &mut self.session.work).await?;
         authority.remember_pages(&root, &staged);
         Ok((authority.token(root), head, version))
     }

@@ -331,6 +331,7 @@ impl MetastoreLedger {
     /// then enforcing authorization refuses the administrator.
     ///
     /// # Errors
+    /// Refuses an indexed metastore unless the caller publishes the entries, in every phase.
     /// Refuses a missing identity configuration, inactive protocols, changed receipts, inactive
     /// principals, any other principal or identity than the receipt's, another writer's event in a
     /// binding run, unresolved slots, and unacknowledged audit or storage effects.
@@ -340,6 +341,7 @@ impl MetastoreLedger {
         operator: &str,
         recover: bool,
     ) -> Result<BootstrapReport> {
+        self.require_publication().await?;
         if self.orphan_recovery_pending().await?
             || self
                 .read_bootstrap_scope_evidence()
@@ -419,6 +421,57 @@ impl MetastoreLedger {
             boundary: activation.legacy_boundary.as_ref(),
         };
         self.verified_prefix(Some(head), Some(exact)).await
+    }
+
+    /// Proves the prefix up to `head` from an earlier prefix that was proven,
+    /// and returns the entries after it.
+    ///
+    /// Entries are created once, so `known` needs only the proof that its entry
+    /// still has its place. The later slots get every check of
+    /// [`Self::enforcing_state`]. The receipt was committed for `known`, which is
+    /// final, and no slot after `known` is older than the protocol.
+    ///
+    /// # Errors
+    /// Refuses a `head` before `known` or with another entry in its place, and
+    /// entries that cannot be proven. Only a failed storage request returns
+    /// [`CatalogError::Storage`].
+    pub async fn enforcing_successor(
+        &self,
+        known: &MetastoreLedgerWatermark,
+        head: &MetastoreLedgerWatermark,
+    ) -> Result<Vec<MetastoreEvent>> {
+        if head.sequence < known.sequence {
+            return Err(refusal("ledger_position_moved_back"));
+        }
+        if !self.has_entry(known).await? {
+            return Err(refusal("ledger_position_mismatch"));
+        }
+        let scope = MetastoreEventScope::from_control_plane_scope(&self.exact_scope()?);
+        let exact = ExactPrefix {
+            scope: &scope,
+            boundary: None,
+        };
+        let later: Vec<_> = stream::iter((known.sequence..=head.sequence).skip(1))
+            .map(|slot| self.verified_slot(slot, Some(exact)))
+            .buffered(EVENT_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let last = later
+            .last()
+            .map_or(&known.event_id, |event| &event.event_id);
+        if *last != head.event_id {
+            return Err(refusal("ledger_watermark_mismatch"));
+        }
+        Ok(later)
+    }
+
+    /// Whether the place of `entry` in the ledger still belongs to it.
+    ///
+    /// # Errors
+    /// Fails if the reservation cannot be read.
+    pub async fn has_entry(&self, entry: &MetastoreLedgerWatermark) -> Result<bool> {
+        let reserved = self.read_reservation(entry.sequence).await?;
+        Ok(reserved.as_deref() == Some(&entry.event_id))
     }
 
     /// Whether a bootstrap or orphan recovery has started and not finished.
@@ -691,7 +744,7 @@ impl MetastoreLedger {
     }
 
     /// The one scope this ledger's own events carry.
-    fn exact_scope(&self) -> Result<ControlPlaneScope> {
+    pub(super) fn exact_scope(&self) -> Result<ControlPlaneScope> {
         Ok(ControlPlaneScope::new(
             self.storage.tenant_id(),
             self.storage.workspace_id(),

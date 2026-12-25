@@ -6770,6 +6770,51 @@
           ]
         }
       ]
+    },
+    {
+      "id": "indexed-head",
+      "root": "metastore",
+      "prefix": "indexed/head",
+      "key_template": "indexed/head",
+      "description": "before an append, bootstrap or repair, the metastore ledger checks whether the metastore has an indexed root and then refuses, because the change would have no effect there; the off-by-default indexed server, which writes this key, is not part of this contract",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "metastore-bootstrap",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "const INDEXED_HEAD",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn require_publication",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
     }
   ],
   "shared_prefix_groups": [

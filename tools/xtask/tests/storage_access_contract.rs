@@ -303,7 +303,7 @@ impl Component {
             Self::Bootstrap => (
                 API_BOOTSTRAP,
                 "run",
-                "let ledger = MetastoreLedger::new(storage)?;",
+                "let mut ledger = MetastoreLedger::new(storage)?;",
             ),
             Self::CatalogProvisioner => (
                 "crates/arco-api/src/catalog_storage.rs",
@@ -1225,6 +1225,16 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
         anchors: vec![key(CONTROL_MVP, Item::Fn("base_prefix"), "control/v1/domains/"),
             caller(CONTROL_MVP, Item::Fn("new_identity_principals"), r#"StateScope::tenant_identity(storage.tenant_id(), "principals")"#)],
         note: "named cuts are authenticated using the tenant principal authority reader; bootstrap never writes tenant identity",
+    });
+    families.push(Family {
+        id: "indexed-head", root: Root::Metastore,
+        prefix: "indexed/head".into(), key_template: "indexed/head",
+        samples: strings(["indexed/head"]),
+        access: vec![always(Component::Api, &[Read]), always(Bootstrap, &[Read])],
+        create: NONE, overwrite: NONE, unreached: None, shared_prefix_group: None,
+        anchors: vec![key(METASTORE_LEDGER, Item::Const("INDEXED_HEAD"), r#""indexed/head""#),
+            does(Read, METASTORE_LEDGER, Item::Fn("require_publication"), "root.head_raw(INDEXED_HEAD)")],
+        note: "before an append, bootstrap or repair, the metastore ledger checks whether the metastore has an indexed root and then refuses, because the change would have no effect there; the off-by-default indexed server, which writes this key, is not part of this contract",
     });
 }
 

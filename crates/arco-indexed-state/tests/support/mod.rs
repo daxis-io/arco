@@ -64,6 +64,8 @@ pub struct Backend {
     pub(crate) gate: tokio::sync::Mutex<()>,
     pause: Mutex<Option<Pause>>,
     pub fail_head: AtomicBool,
+    /// Reads of immutable objects fail.
+    pub fail_range: AtomicBool,
     pub unsupported_native: AtomicBool,
     pub omit_head_version: AtomicBool,
     /// Success replies then prove nothing about the stored bytes.
@@ -156,6 +158,9 @@ impl StorageBackend for Backend {
             .lock()
             .unwrap()
             .push((path.into(), range.clone()));
+        if self.fail_range.load(Ordering::SeqCst) {
+            return Err(arco_core::Error::storage("range read failed"));
+        }
         let bytes = self.inner.get_range(path, range).await?;
         self.counts
             .read_bytes

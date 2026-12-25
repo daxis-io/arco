@@ -27,9 +27,10 @@ pub(crate) mod migration;
 pub mod protocol;
 pub mod slots;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use arco_core::AuthorityRoot;
+use arco_core::{AuthorityRoot, ControlPlaneScope};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -57,6 +58,10 @@ const METASTORE_LEDGER_PREFIX: &str = "ledger/metastore/";
 const METASTORE_LEDGER_SEQUENCE_PREFIX: &str = "ledger/metastore-sequences/";
 const METASTORE_LEDGER_LATEST_WATERMARK: &str = "ledger/metastore-latest/watermark.json";
 const METASTORE_LEDGER_PENDING_WATERMARK: &str = "ledger/metastore-latest/pending.json";
+
+/// HEAD of an indexed root, relative to its metastore. This crate knows the
+/// engine only in builds that serve such roots, but every build must refuse.
+const INDEXED_HEAD: &str = "indexed/head";
 
 const WATERMARK_PENDING: &str = "metastore latest watermark update is pending";
 
@@ -125,6 +130,8 @@ impl Default for AbandonBounds {
 pub struct MetastoreLedger {
     storage: ScopedStorage,
     abandon: AbandonBounds,
+    /// See [`MetastoreLedger::published_by_caller`].
+    published_by_caller: bool,
 }
 
 impl MetastoreLedger {
@@ -149,6 +156,7 @@ impl MetastoreLedger {
         Ok(Self {
             storage,
             abandon: AbandonBounds::default(),
+            published_by_caller: false,
         })
     }
 
@@ -167,6 +175,63 @@ impl MetastoreLedger {
             reserved: after,
         };
         self
+    }
+
+    /// Allows entries in the ledger of an indexed metastore.
+    ///
+    /// Requests on an indexed root use only the prefix that its HEAD names, so
+    /// an entry has no effect until HEAD covers it. The caller promises to
+    /// publish the new position before it reports any entry as done.
+    #[must_use]
+    pub const fn published_by_caller(mut self) -> Self {
+        self.published_by_caller = true;
+        self
+    }
+
+    pub(super) const fn storage(&self) -> &ScopedStorage {
+        &self.storage
+    }
+
+    /// Whether the entries of this ledger belong to the metastore of `scope`.
+    ///
+    /// # Errors
+    /// Returns an error if the ledger's own scope is not valid.
+    pub fn is_for(&self, scope: &ControlPlaneScope) -> Result<bool> {
+        Ok(self.exact_scope()? == *scope)
+    }
+
+    /// Refuses any change to the ledger of an indexed metastore, unless the
+    /// caller publishes it. Such a change would be reported, and HEAD would not
+    /// cover it.
+    ///
+    /// Every function that writes a reservation, an intent, an entry or a
+    /// watermark calls this, so no path can settle or append without it. An
+    /// operation that may succeed without a write calls it first as well: the
+    /// entry it finds may be one that was never published.
+    ///
+    /// Each call asks again, because a ledger object may be older than the indexed
+    /// root. This is not a lock: provisioning an indexed root needs the writers of
+    /// this ledger to be stopped.
+    pub(crate) async fn require_publication(&self) -> Result<()> {
+        if self.published_by_caller {
+            return Ok(());
+        }
+        let root = ScopedStorage::new_metastore_scoped(
+            Arc::clone(self.storage.backend()),
+            &self.exact_scope()?,
+        )?;
+        if root.head_raw(INDEXED_HEAD).await?.is_none() {
+            return Ok(());
+        }
+        metrics::record_metastore_ledger_rejection("append", "indexed_metastore");
+        Err(CatalogError::RequestFailed {
+            http_status: 409,
+            message: "this metastore has an indexed root, where a permission or governance \
+                      change needs publication, which this operation does not do; nothing was \
+                      changed. For bootstrap-metastore and metastore-ledger-repair, set \
+                      ARCO_INDEXED_CATALOG as for the server and run the command again"
+                .into(),
+        })
     }
 
     /// Appends a metastore event at a deterministic event path.
@@ -205,6 +270,7 @@ impl MetastoreLedger {
                 .await
                 .map_err(slots::OwnedFailure::into_error);
         }
+        self.require_publication().await?;
         if matches!(
             event.mutation,
             super::events::MetastoreMutation::PrincipalIdentityBound { .. }
@@ -287,6 +353,7 @@ impl MetastoreLedger {
     /// Reserves the event's sequence, or finds it already reserved for this
     /// event.
     async fn reserve_sequence(&self, event: &MetastoreEvent, sequence_path: &str) -> Result<()> {
+        self.require_publication().await?;
         let owner = Bytes::copy_from_slice(event.event_id.as_bytes());
         match self
             .storage
@@ -448,11 +515,13 @@ impl MetastoreLedger {
     ///
     /// # Errors
     /// Returns an error if the replay and watermark disagree or the sequence is exhausted.
+    /// Refuses an indexed metastore before it settles anything.
     ///
     /// In a scope whose slot-ownership protocol is active, it first recovers
     /// slot `head + 1` ([`Self::recover_slots`]), whether or not a pending
     /// watermark covers it.
     pub async fn governance_mutation_view(&self) -> Result<(MetastoreState, u64)> {
+        self.require_publication().await?;
         if protocol::active_ledger_protocol(&self.storage)
             .await?
             .is_some()
@@ -663,6 +732,7 @@ impl MetastoreLedger {
         candidate: MetastoreLedgerWatermark,
         allow_stale_pending_replacement: bool,
     ) -> Result<()> {
+        self.require_publication().await?;
         let bytes = Bytes::from(serde_json::to_vec_pretty(&candidate).map_err(|err| {
             CatalogError::Serialization {
                 message: format!("failed to serialize metastore watermark marker: {err}"),

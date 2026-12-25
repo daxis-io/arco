@@ -52,7 +52,8 @@ inside receipts and audit rows can contain any text. There the only escapes are
 
 `scope` is the authenticated storage prefix, for example
 `tenant=acme/metastore=main`. It has at most 256 bytes. The domains are `page`, `pack`, `pack-index`,
-`checkpoint-page`, `value`, `commit`, `read-token` and `principal`. A digest
+`checkpoint-page`, `value`, `commit`, `read-token`, `principal`, `request` and
+`operation`. The last three are only stored inside rows (section 11). A digest
 therefore proves scope and type as well as content.
 
 **Object ID and attempt ID.** A random UUID (version 4, 122 random bits) as 32 lowercase
@@ -268,7 +269,8 @@ longest key before it is used.
 **Why these are records.** Restoring any of them could bring back access that was
 withdrawn, free storage that is still in use, or pair old columns with newer files.
 
-- An **object guard** is written when a catalog, schema or table is created. It
+- An **object guard** is written when a catalog, schema or table is created. Section 11
+  has its encoding. It
   holds the current owner and, for a table, its placement, `format`, lifecycle state
   (creating, active, closing or dropped), lifecycle epoch, operation ID and release
   state. A table name resolves only when its guard is active. Authorization reads the
@@ -289,6 +291,9 @@ one pinned HEAD. A read of an older revision finds the data by object ID in the 
 of that revision, including the format state of that time. It is authorized with
 the *current* guard, permissions and tenant identity. A missing guard, or one
 that says the object is released, is a refusal, also for old revisions.
+The current revision is stricter: there an object needs an *active* guard, because a
+restore can bring back the row of a dropped one. A refusal for the guard looks exactly
+like an object that does not exist. A metastore has no guard, because it is not a row.
 
 **Final check before an answer.** A successful HEAD write proves that the base was still
 current, for every command in its revision and for refusals that were checked against the
@@ -670,9 +675,40 @@ keep their Refs, and coverage from revision 0 keeps them findable.
   guard, format state, path and data. Only a later command can release them.
 - The engine provides step 4. Items 3.0 and 3.7 build the others.
 
-## 11. Receipts and audit rows
+## 11. Rows, receipts and audit rows
 
-PR B writes these. The encodings are fixed here.
+The encodings are fixed here. Every value is one JSON object that starts with its
+version.
+
+**Object row and name row**, in the catalog tree:
+
+```text
+object = {"version":1|2,"id":string,...}
+name   = {"version":1,"id":string}
+```
+
+An object row keeps the form that the older catalog format has for a catalog, schema or
+table, so that both formats share one interpreter. Version 2 adds the owner at the
+creation or at the last write of the row. It is information only. A name row holds only
+the ID of its object.
+
+**Object guard**, the value of `guard/<kind digit>/<ID>` for a catalog (1) or a schema (2):
+
+```text
+{"version":1,"owner":string,"state":"active"|"dropped"|"released"}
+```
+
+- `active`: in use. `dropped`: the name is gone, and old revisions and a restore can
+  still need the object. `released`: nobody can use the object again in any revision.
+- A create writes `active` with its caller as the owner. Only a command that changes
+  this object writes its guard again. A create below it only reads the guard.
+- The guard of a table (3) also has the fields of section 5. Its encoding is fixed with
+  the first command that writes a table, before any is stored.
+
+**What a create writes.** Creating a catalog or a schema writes exactly these cells and
+changes no cell that exists: the object row, its name row, its guard, a receipt if the
+request has a key, and the audit row. There is no write to the parent, no counter and no
+summary row.
 
 **Receipt**, the value of `receipt/<key>/<principal digest>`:
 
@@ -689,13 +725,15 @@ PR B writes these. The encodings are fixed here.
   Because it is part of the row key, two callers can use the same UUID, and neither
   can see or block the other.
 - `family` and `request_digest` are bound in the row. The same caller with another
-  family or body gets a conflict. The scope is bound by the page digests.
+  family or body gets a conflict. Such a request is authorized like a new one, on its own
+  target, before it learns of the conflict. The scope is bound by the page digests.
 - `target` is the immutable object on which the original request was authorized, as
   type and ID. A replay is authorized on that object, even if its name now belongs to
   another one.
 - `result` is the complete response, frozen when the command ran. A replay returns it
-  and never builds it again. `type` includes the version of its encoding. There are
-  three forms:
+  and never builds it again. `type` includes the version of its encoding: `catalog.v1` and
+  `schema.v1` are the JSON bodies of the API, byte for byte, and leave out an absent
+  `description`. There are three forms:
 
   | Form | `body` | Cell `object` |
   |---|---|---|
@@ -708,8 +746,34 @@ PR B writes these. The encodings are fixed here.
 - A key without a receipt is admitted only while its own time is inside the admission
   window of ADR-049 section 7. A receipt is kept until no server can still admit its
   key and every attempt for it has settled.
-- `expires_at_ms` of the cell equals `replayable_until_ms`.
-- A request without a key gets no receipt. The server does not invent one.
+- `expires_at_ms` of the cell equals `replayable_until_ms`. Until item 1.1c sets the
+  numbers, this is 24 hours after the first attempt. A key without a receipt is admitted
+  from 23 hours before the server time to 5 minutes after it.
+- Until large values exist (item 1.2), only the first form is written. If a request has
+  a key and its receipt does not fit in 2,048 bytes, it is refused before any write, as
+  permanent.
+- A request without a key gets no receipt. The server does not invent one. Its response is
+  stored nowhere, so this limit does not apply to it.
+
+**Request digest.** The digest with the domain `request` over
+
+```text
+{"family":string,"input":{...}}
+```
+
+`input` has every value of the request that can change its result, as the caller sent
+it: names and not the IDs they resolve to, and preconditions. Keys are in ascending byte
+order on every level. An absent value is left out and never written as `null`, so a field
+that a later server adds does not change the digest of a request without it. The caller,
+the idempotency key, the request ID and the ID that the server draws for a new object
+are not in it.
+
+**Operation ID.** It names one operation across all its attempts and HTTP requests.
+
+- With a key: take the first 16 bytes of the digest with the domain `operation` over
+  `["<key>","<principal>"]`, then set the version to 8 and the variant bits as RFC 9562
+  requires. Two callers with one key have two operation IDs.
+- Without a key: a random UUID (version 4), drawn once for the request.
 
 **Audit row**, the value of `audit/<revision>/<command>`:
 
@@ -724,7 +788,11 @@ Decision = {"id":string,"at_ms":i64,"securable":string,"privilege":string,
             "allow_via":string,"reason":string}
 ```
 
-- `identity` is the tenant identity revision and `permissions` the ledger prefix that
+- `identity` is the tenant identity revision. While a server does not read tenant
+  identity it writes the fixed value `unchecked`. The gate for making this format the
+  default must refuse a server that still writes `unchecked`, and such a row never
+  counts as proof that the caller was active.
+- `permissions` is the ledger prefix that
   the decision used. There is at least one decision, and all are allows, because a
   refused command publishes nothing.
 - Everything is structured JSON. No part is a list of byte numbers.
@@ -737,6 +805,12 @@ may expire: its time has passed and no attempt for it is unresolved. Until then 
 stay, also when the audit row is already delivered. Without a receipt, the delivery is
 enough. Cleaning is an ordinary commit in the records tree only.
 
+**Nothing changes a stored receipt or audit row.** Their input is the frozen request, its
+own decision, and the place of the command: commit ID, revision and command number. All
+are fixed when the command is staged. A later command of the same revision gets another
+number and cannot write these cells (section 8). A command that is excluded leaves no
+cell. If the write does not happen, every record is made again from the new place.
+
 **Sizes.** These limits apply to the length after JSON encoding: `principal` 256;
 `target` and `securable` 138; `event_id` 128; `family`, `request_id`, `identity`,
 `reason` and a result `type` 64; `privilege` and `allow_via` 32; a decision `id` 26.
@@ -747,6 +821,37 @@ enough. Cleaning is an ordinary commit in the records tree only.
   and 387 for each one. Two always fit. With IDs and names as they are today, one
   decision takes about 200 bytes, so four fit. Present commands make one. A command
   whose audit row would be larger is refused before any write, as permanent.
+
+### Example
+
+`alice` creates the schema `raw` with the comment `the "raw" data` in the catalog `sales`,
+with the scope and allocation of the example in section 13. It is command 0 of revision 7
+and its attempt is `000000000000000000000000000000b7`. The server time and the time in the
+key are 1766000000000.
+
+Request: `{"family":"create_schema","input":{"catalog":"sales","description":"the \"raw\" data","name":"raw"}}`
+
+| Item | Value |
+|---|---|
+| Request digest | `5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b` |
+| Principal digest | `2e378933400320a711b5f8c73dbfc4b707562743c45dde565e034efeeb0be0b0` |
+| Operation ID | `5d8860f2-b0e9-8c0a-8daf-60695739fb79` |
+| Name row `kv/020230313866303030302d303030302d373030302d383030302d30303030303030303030633100007261770000` | `{"version":1,"id":"019b2dcd-7c00-7000-8000-0000000000d1"}` |
+| Guard `guard/2/019b2dcd-7c00-7000-8000-0000000000d1` | `{"version":1,"owner":"alice","state":"active"}` |
+
+Receipt, `receipt/019b2dcd7c00700080000000000000aa/<principal digest>`, 635 bytes:
+
+```text
+{"version":1,"key":"019b2dcd-7c00-7000-8000-0000000000aa","principal":"alice","family":"create_schema","request_digest":"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b","commit_id":"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff","revision":7,"command":0,"restore_generation":0,"target":"CATALOG:018f0000-0000-7000-8000-0000000000c1","replayable_until_ms":1766086400000,"result":{"type":"schema.v1","body":{"id":"019b2dcd-7c00-7000-8000-0000000000d1","catalog":"sales","name":"raw","description":"the \"raw\" data","created_at":"2025-12-17T19:33:20+00:00","updated_at":"2025-12-17T19:33:20+00:00"}}}
+```
+
+Audit row, `audit/00000000000000000007/00`, 738 bytes:
+
+```text
+{"version":1,"commit_id":"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff","revision":7,"command":0,"restore_generation":0,"receipt":"019b2dcd-7c00-7000-8000-0000000000aa","operation_id":"5d8860f2-b0e9-8c0a-8daf-60695739fb79","principal":"alice","family":"create_schema","request_id":"019b2dcd-7c00-7000-8000-0000000000e1","request_digest":"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b","occurred_at_ms":1766000000000,"identity":"unchecked","permissions":{"sequence":9,"event_id":"event-9"},"decisions":[{"id":"01KCPWTZ000000000000000000","at_ms":1766000000000,"securable":"CATALOG:018f0000-0000-7000-8000-0000000000c1","privilege":"CREATE_SCHEMA","allow_via":"v2","reason":"requirements_satisfied"}]}
+```
+
+An independent encoder makes these rows in `crates/arco-catalog/vectors/indexed-records-v1.json`.
 
 ## 12. Limits
 
@@ -902,7 +1007,7 @@ not encodings.
 | `allocation` | Writes the real operation ID of the allocation and incarnation 1 | PR B: every caller passes the identity it expects, and a mismatch is refused |
 | `mode`, `write` | Final | - |
 | `restore_generation` | Writes 0, carries any value | Restore (3.7) raises it |
-| `permissions` | Writes `null`, carries any value | PR B writes the settled prefix. From then on catalog routes refuse `null`. Until then only test code writes catalog commands |
+| `permissions` | Writes `null`, carries any value | PR B writes the settled prefix, and catalog routes refuse `null`. A request loads exactly the prefix of its pinned HEAD: later ledger entries grant nothing. The check that a running server never accepts an older HEAD follows in its own change |
 | Tenant identity check at admission, and again before the answer after a new HEAD pin (section 5) | Not implemented. The server has no loader for the tenant authority | 1.3 and 1.5 add both checks, before the indexed path becomes the default |
 | Two trees in each root | Final. The engine writes both and can select an earlier catalog tree | PR B puts each family in its tree. 3.0 and 3.7 build the other restore steps |
 | `history.oldest` | Writes 0, refuses reads of older revisions, carries any value | 1.1b raises it |
@@ -912,7 +1017,7 @@ not encodings.
 | Removing a key | Final, with joining and sharing of siblings | 1.2 uses it in commands |
 | Large values | Checks the reference. Refuses to return such a row, as unsupported | 1.2 |
 | Tokens | Encoding, checks and expiry rule. Issuing needs clock evidence that nothing can create yet | PR B gives the engine its key interface; 1.1b adds the clock check; 3.6 adds the setting for keys together with the API |
-| Receipts, audit rows and other row values | Opaque bytes to the engine | PR B, as in section 11. Every row value starts with a version |
+| Receipts, audit rows and other row values | Opaque bytes to the engine | PR B writes them for catalogs and schemas, as in section 11. Its audit rows have the identity `unchecked` until 1.3 and 1.5 |
 | Capture records | Moves the path | PR B |
 
 Leaving these for later cannot break stored data. A field with a value of 0 or

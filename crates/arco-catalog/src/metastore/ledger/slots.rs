@@ -505,6 +505,7 @@ impl MetastoreLedger {
     /// [`LEDGER_RESERVATION_UNRESOLVED`] at a slot whose reservation has
     /// neither an intent nor an event, and a storage or integrity error.
     pub async fn recover_slots(&self) -> Result<Option<MetastoreLedgerWatermark>> {
+        self.require_publication().await?;
         if active_ledger_protocol(&self.storage).await?.is_none() {
             return Err(ledger_protocol_not_active());
         }
@@ -542,6 +543,7 @@ impl MetastoreLedger {
                 ),
             }));
         }
+        self.require_publication().await?;
         if matches!(
             event.mutation,
             MetastoreMutation::AppendAborted
@@ -692,6 +694,7 @@ impl MetastoreLedger {
     /// write that landed, so the key is read back and the exact bytes are
     /// written again while it stays empty.
     pub(super) async fn put_exact(&self, path: &str, bytes: &Bytes) -> Result<ExactPut> {
+        self.require_publication().await?;
         let mut last_error = None;
         for _ in 0..=EXACT_RETRIES {
             match self

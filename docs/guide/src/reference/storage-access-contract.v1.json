@@ -4461,7 +4461,7 @@
       "code": [
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "key",
             "caller"
@@ -4535,7 +4535,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "caller"
           ]
@@ -4591,7 +4591,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "create",
             "overwrite"
@@ -5736,7 +5736,7 @@
       "code": [
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "key",
             "caller"
@@ -5799,7 +5799,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "caller"
           ]
@@ -5843,7 +5843,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "create",
             "overwrite"
@@ -6767,6 +6767,51 @@
           "item": "fn new_identity_principals",
           "shows": [
             "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "indexed-head",
+      "root": "metastore",
+      "prefix": "indexed/head",
+      "key_template": "indexed/head",
+      "description": "before the metastore ledger or its projection is changed, and before a reader settles an unfinished append, the ledger checks whether the metastore has an indexed root and then refuses, because the change would have no effect there; the check must be able to tell a missing key from a denied one, which on S3 also needs s3:ListBucket for this prefix; the off-by-default indexed server, which writes this key, is not part of this contract",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "metastore-bootstrap",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "const INDEXED_HEAD",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn require_publication",
+          "shows": [
+            "read"
           ]
         }
       ]

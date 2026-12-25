@@ -11,6 +11,7 @@ use arco_core::{AuthorityRoot, CatalogDomain, CatalogEvent, CatalogEventPayload,
 use crate::authz::formats::require_new_format_writes;
 use crate::catalog_authority::{CatalogAuthorityBindings, CatalogAuthorityKind};
 use crate::error::{CatalogError, Result};
+use crate::metastore::ledger::MetastoreLedger;
 use crate::metastore::ledger::protocol::require_ledger_protocol;
 use crate::metastore::projections::ProjectionRegistry;
 use crate::metastore::publish::{
@@ -98,6 +99,10 @@ pub async fn deliver_selected_table_securables(
             message: "table securable delivery requires legacy workspace-alias authority".into(),
         });
     }
+    // Also for a run that finds nothing to deliver or only moves its cursor.
+    MetastoreLedger::new(storage.clone())?
+        .require_publication()
+        .await?;
     require_new_format_writes(storage).await?;
     require_ledger_protocol(storage).await?;
 

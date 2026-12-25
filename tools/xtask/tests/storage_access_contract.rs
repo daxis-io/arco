@@ -303,7 +303,7 @@ impl Component {
             Self::Bootstrap => (
                 API_BOOTSTRAP,
                 "run",
-                "let ledger = MetastoreLedger::new(storage)?;",
+                "let mut ledger = MetastoreLedger::new(storage)?;",
             ),
             Self::CatalogProvisioner => (
                 "crates/arco-api/src/catalog_storage.rs",
@@ -1225,6 +1225,16 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
         anchors: vec![key(CONTROL_MVP, Item::Fn("base_prefix"), "control/v1/domains/"),
             caller(CONTROL_MVP, Item::Fn("new_identity_principals"), r#"StateScope::tenant_identity(storage.tenant_id(), "principals")"#)],
         note: "named cuts are authenticated using the tenant principal authority reader; bootstrap never writes tenant identity",
+    });
+    families.push(Family {
+        id: "indexed-head", root: Root::Metastore,
+        prefix: "indexed/head".into(), key_template: "indexed/head",
+        samples: strings(["indexed/head"]),
+        access: vec![always(Component::Api, &[Read]), always(Bootstrap, &[Read])],
+        create: NONE, overwrite: NONE, unreached: None, shared_prefix_group: None,
+        anchors: vec![key(METASTORE_LEDGER, Item::Const("INDEXED_HEAD"), r#""indexed/head""#),
+            does(Read, METASTORE_LEDGER, Item::Fn("require_publication"), "root.head_raw(INDEXED_HEAD)")],
+        note: "before the metastore ledger or its projection is changed, and before a reader settles an unfinished append, the ledger checks whether the metastore has an indexed root and then refuses, because the change would have no effect there; the check must be able to tell a missing key from a denied one, which on S3 also needs s3:ListBucket for this prefix; the off-by-default indexed server, which writes this key, is not part of this contract",
     });
 }
 
@@ -4066,7 +4076,7 @@ fn gated_families() -> Vec<Family> {
             anchors: vec![
                 key(
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     r#""snapshots/metastore/v{ledger_watermark_sequence}/""#,
                 ),
                 does(
@@ -4077,7 +4087,7 @@ fn gated_families() -> Vec<Family> {
                 ),
                 caller(
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     "put_if_absent(storage, &path, bytes).await?;",
                 ),
                 caller(
@@ -4113,7 +4123,7 @@ fn gated_families() -> Vec<Family> {
                 ),
                 caller(
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     r#"let manifest_path = format!("{METASTORE_PROJECTION_MANIFEST_PREFIX}{manifest_id}.json");"#,
                 ),
             ],
@@ -4143,13 +4153,13 @@ fn gated_families() -> Vec<Family> {
                 does(
                     Create,
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     "None => WritePrecondition::DoesNotExist,",
                 ),
                 does(
                     Overwrite,
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     "Some(current) => WritePrecondition::MatchesVersion(current.pointer_version.clone()),",
                 ),
             ],

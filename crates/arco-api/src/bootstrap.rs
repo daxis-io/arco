@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
+use arco_api::indexed_permissions::PermissionPublisher;
 use arco_catalog::authz::decision::IdentityBinding;
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::ledger::bootstrap::{BootstrapSpec, NamedIdentityCut, OrphanRecovery};
@@ -157,7 +158,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     if args.as_slice() == ["--help"] {
         writeln!(
             io::stdout().lock(),
-            "{USAGE}\n\nRequires an active slot protocol and offline operator storage credentials. --recover only resumes the existing receipt with the same principal and identity; it never replaces an administrator. Orphaned-slot recovery is forward-only below release 1 and does not open the scope."
+            "{USAGE}\n\nRequires an active slot protocol and offline operator storage credentials. --recover only resumes the existing receipt with the same principal and identity; it never replaces an administrator. Orphaned-slot recovery is forward-only below release 1 and does not open the scope. For an indexed metastore, set ARCO_INDEXED_CATALOG as for its server: the command then also publishes the permissions. Without it the command refuses before it changes anything, also with --recover."
         )?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -165,13 +166,22 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     let bucket =
         std::env::var("ARCO_STORAGE_BUCKET").context("bootstrap requires ARCO_STORAGE_BUCKET")?;
     let backend = arco_storage::from_bucket(&bucket)?;
+    let publisher =
+        PermissionPublisher::from_env(&config.tenant, &config.workspace, &bucket, &backend).await?;
+    ensure!(
+        publisher.is_none() || (config.metastore.is_none() && config.orphan_recovery.is_none()),
+        "an indexed metastore is bootstrapped without --metastore and without orphan recovery"
+    );
     let storage = if let Some(id) = config.metastore.as_deref() {
         let scope = ControlPlaneScope::new(&config.tenant, &config.workspace, id)?;
         ScopedStorage::new_metastore_scoped(backend, &scope)?
     } else {
         ScopedStorage::new(backend, &config.tenant, &config.workspace)?
     };
-    let ledger = MetastoreLedger::new(storage)?;
+    let mut ledger = MetastoreLedger::new(storage)?;
+    if publisher.is_some() {
+        ledger = ledger.published_by_caller();
+    }
     let report = if let Some(mut approval) = config.orphan_recovery {
         approval.accept_forward_only = options.accept_forward_only;
         writeln!(
@@ -190,6 +200,11 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
                 .await?,
         )?
     };
+    if let Some(publisher) = publisher {
+        publisher.publish().await.context(
+            "the bootstrap is in the ledger but not in effect; run it again with --recover",
+        )?;
+    }
     serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
     writeln!(io::stdout().lock())?;
     Ok(ExitCode::SUCCESS)

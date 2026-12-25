@@ -6,21 +6,20 @@
 
 use std::sync::Arc;
 
-use arco_catalog::Catalog;
 use arco_catalog::catalog_authority::{
-    IndexedCatalog, catalog_create_forbidden, catalog_not_found,
+    CatalogBody, IndexedCatalog, catalog_create_forbidden, catalog_not_found,
 };
 use arco_catalog::storage_allocation::CatalogStorageProvisioner;
 use arco_core::ControlPlaneScope;
 use arco_core::storage::StorageBackend;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use super::catalogs::{CatalogResponse, format_timestamp};
-use crate::config::Config;
+use crate::config::{Config, IndexedCatalogConfig};
 use crate::context::{RequestContext, VerifiedCaller};
 use crate::error::ApiError;
 use crate::server::AppState;
@@ -44,25 +43,34 @@ impl IndexedCatalogBinding {
                 "ARCO_INDEXED_CATALOG and a storage bucket are required".into(),
             ));
         };
-        let scope = ControlPlaneScope::new(
-            &binding.tenant_id,
-            &binding.workspace_id,
-            &binding.metastore_id,
-        )?;
-        let catalog = CatalogStorageProvisioner::new_indexed_metastore(
-            registry,
-            data,
-            &scope,
-            bucket.as_str(),
-            binding.operation_id,
-        )?
-        .open_indexed_catalog()
-        .await
-        .map_err(|error| {
-            arco_core::Error::storage_with_source("open the indexed metastore", error)
-        })?;
+        let (scope, catalog) = open_catalog(binding, bucket, registry, data).await?;
         Ok(Self { scope, catalog })
     }
+}
+
+/// Opens the allocation of `binding`, whose data is in `bucket`.
+pub async fn open_catalog(
+    binding: &IndexedCatalogConfig,
+    bucket: &str,
+    registry: Arc<dyn StorageBackend>,
+    data: Arc<dyn StorageBackend>,
+) -> arco_core::Result<(ControlPlaneScope, IndexedCatalog)> {
+    let scope = ControlPlaneScope::new(
+        &binding.tenant_id,
+        &binding.workspace_id,
+        &binding.metastore_id,
+    )?;
+    let catalog = CatalogStorageProvisioner::new_indexed_metastore(
+        registry,
+        data,
+        &scope,
+        bucket,
+        binding.operation_id,
+    )?
+    .open_indexed_catalog()
+    .await
+    .map_err(|error| arco_core::Error::storage_with_source("open the indexed metastore", error))?;
+    Ok((scope, catalog))
 }
 
 /// Request to create a catalog. An indexed catalog has only a name for now.
@@ -87,7 +95,7 @@ async fn create_catalog(
     ctx: RequestContext,
     State(state): State<Arc<AppState>>,
     Json(request): Json<CreateIndexedCatalogRequest>,
-) -> Result<(StatusCode, Json<CatalogResponse>), ApiError> {
+) -> Result<Response, ApiError> {
     let binding = binding(&state)?;
     let answer = |error| ApiError::from(error).with_request_id(ctx.request_id.clone());
     let caller = caller
@@ -98,14 +106,15 @@ async fn create_catalog(
             .with_request_id(ctx.request_id.clone())
     })?;
     let permissions = &state.catalog_permissions;
-    let catalog = binding
+    // The stored JSON goes out as it is, also for a replay.
+    let stored = binding
         .catalog
-        .create_catalog(&request.name, caller, key, |scope| async move {
-            permissions.enforcing_authorizer(&scope).await
+        .create_catalog(&request.name, caller, key, |scope, position| async move {
+            permissions.enforcing_authorizer(&scope, &position).await
         })
         .await
         .map_err(answer)?;
-    Ok((StatusCode::CREATED, Json(response(catalog))))
+    Ok((StatusCode::CREATED, Json(stored)).into_response())
 }
 
 async fn get_catalog(
@@ -113,7 +122,7 @@ async fn get_catalog(
     ctx: RequestContext,
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-) -> Result<Json<CatalogResponse>, ApiError> {
+) -> Result<Json<CatalogBody>, ApiError> {
     let binding = binding(&state)?;
     let answer = |error| ApiError::from(error).with_request_id(ctx.request_id.clone());
     let caller = caller
@@ -122,12 +131,12 @@ async fn get_catalog(
     let permissions = &state.catalog_permissions;
     let catalog = binding
         .catalog
-        .get_catalog(&name, &caller, |scope| async move {
-            permissions.enforcing_authorizer(&scope).await
+        .get_catalog(&name, &caller, |scope, position| async move {
+            permissions.enforcing_authorizer(&scope, &position).await
         })
         .await
         .map_err(answer)?;
-    Ok(Json(response(catalog)))
+    Ok(Json(catalog))
 }
 
 fn binding(state: &AppState) -> Result<&IndexedCatalogBinding, ApiError> {
@@ -135,14 +144,4 @@ fn binding(state: &AppState) -> Result<&IndexedCatalogBinding, ApiError> {
         .indexed_catalog
         .as_deref()
         .ok_or_else(|| ApiError::internal("the indexed metastore is not open"))
-}
-
-fn response(catalog: Catalog) -> CatalogResponse {
-    CatalogResponse {
-        id: catalog.id,
-        name: catalog.name,
-        description: catalog.description,
-        created_at: format_timestamp(catalog.created_at),
-        updated_at: format_timestamp(catalog.updated_at),
-    }
 }

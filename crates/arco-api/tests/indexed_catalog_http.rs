@@ -7,6 +7,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
@@ -15,7 +16,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use arco_api::config::{Config, IndexedCatalogConfig, Posture};
+use arco_api::indexed_permissions::PermissionPublisher;
 use arco_api::server::Server;
+use arco_catalog::CatalogAuthorityBindings;
 use arco_catalog::authz::decision::IdentityBinding;
 use arco_catalog::authz::formats::{
     FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
@@ -23,12 +26,18 @@ use arco_catalog::authz::formats::{
 use arco_catalog::metastore::events::{
     GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind, PrincipalRecord,
 };
-use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::ledger::bootstrap::BootstrapSpec;
 use arco_catalog::metastore::ledger::protocol::{LedgerDrainAttestation, activate_ledger_protocol};
+use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
+use arco_catalog::metastore::projections::ProjectionSet;
+use arco_catalog::metastore::publish::{
+    publish_metastore_projection_set, publish_storage_governance_projection,
+};
 use arco_catalog::storage_allocation::{
     ALLOCATION_RECORD, CatalogStorageProvisioner, IDENTITY_CLAIM,
 };
+use arco_catalog::storage_governance::managed_roots::revoke_managed_root;
+use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
@@ -53,6 +62,7 @@ const AUDIENCE: &str = "arco";
 const KEY: &str = "indexed-catalog-http-test-signing-key";
 const ADMIN: &str = "admin";
 const HEAD: &str = "/indexed/head";
+const LATEST_WATERMARK: &str = "/ledger/metastore-latest/watermark.json";
 
 // ============================================================================
 // Storage with counted requests and faults at the HEAD write
@@ -63,10 +73,10 @@ enum Fault {
     LostAnswer,
     /// The write does not land and the answer is an error.
     NotLanded,
+    /// Waits for the test. The write does not land and the answer is an error.
+    NotLandedAfter(Pause),
     /// Waits for the test, then writes.
     Delay(Pause),
-    /// Waits for the test, then reports a conflict without writing.
-    Conflict(Pause),
     /// Writes, waits for the test, then loses the answer.
     LostAnswerAfter(Pause),
 }
@@ -93,11 +103,25 @@ struct Counts {
     list: u32,
 }
 
-/// Reads of the indexed root so far, and a pause after one of them.
+/// The longest chain of requests that had to wait for each other. Backends that
+/// serve one request share it.
 #[derive(Default)]
-struct RootReads {
-    seen: u32,
-    pause: Option<(u32, Pause)>,
+struct Steps(Mutex<u32>);
+
+impl Steps {
+    /// Runs one request. Requests that start together see the same earlier ones.
+    async fn run<T>(&self, request: impl Future<Output = T>) -> T {
+        let step = *self.0.lock().unwrap() + 1;
+        tokio::task::yield_now().await;
+        let result = request.await;
+        let mut longest = self.0.lock().unwrap();
+        *longest = step.max(*longest);
+        result
+    }
+
+    fn take(&self) -> u32 {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
 }
 
 #[derive(Default)]
@@ -105,7 +129,9 @@ struct Backend {
     inner: MemoryBackend,
     counts: Mutex<Counts>,
     fault: Mutex<Option<Fault>>,
-    root_reads: Mutex<RootReads>,
+    /// A pause in the first read after a request pinned HEAD.
+    after_pin: Mutex<Option<Pause>>,
+    steps: Arc<Steps>,
     fail_readiness: AtomicBool,
 }
 
@@ -132,35 +158,43 @@ impl Backend {
         (reached, resume)
     }
 
-    /// Counts reads of the indexed root from zero, and pauses after read `at`.
-    fn pause_after_root_read(&self, at: u32) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    /// Pauses the next request that has pinned HEAD and loads its permissions.
+    fn pause_after_pin(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (arrived, reached) = oneshot::channel();
         let (resume, release) = oneshot::channel();
-        *self.root_reads.lock().unwrap() = RootReads {
-            seen: 0,
-            pause: Some((at, Pause { arrived, release })),
-        };
+        *self.after_pin.lock().unwrap() = Some(Pause { arrived, release });
         (reached, resume)
     }
 
-    fn take_root_reads(&self) -> u32 {
-        std::mem::take(&mut *self.root_reads.lock().unwrap()).seen
-    }
-
-    fn root_read(&self) -> Option<Pause> {
-        let mut reads = self.root_reads.lock().unwrap();
-        reads.seen += 1;
-        let seen = reads.seen;
-        let pause = reads.pause.take_if(|(at, _)| *at == seen);
-        drop(reads);
-        pause.map(|(_, pause)| pause)
-    }
-
     async fn after_read(&self, path: &str) {
-        if path.contains(&format!("/metastore={WORKSPACE}/"))
-            && let Some(pause) = self.root_read()
-        {
+        let pause = if path.ends_with("/manifests/format-capability-marker.json") {
+            self.after_pin.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some(pause) = pause {
             pause.wait().await;
+        }
+    }
+
+    /// Every object below `prefix` with its bytes.
+    async fn contents(&self, prefix: &str) -> BTreeMap<String, Bytes> {
+        let mut contents = BTreeMap::new();
+        for path in self.objects(prefix).await.into_keys() {
+            let bytes = self.inner.get(&path).await.unwrap();
+            contents.insert(path, bytes);
+        }
+        contents
+    }
+
+    /// Puts exactly these objects back below `prefix`.
+    async fn put_back(&self, prefix: &str, contents: &BTreeMap<String, Bytes>) {
+        for path in self.objects(prefix).await.into_keys() {
+            self.inner.delete(&path).await.unwrap();
+        }
+        for (path, bytes) in contents {
+            let put = self.inner.put(path, bytes.clone(), WritePrecondition::None);
+            put.await.unwrap();
         }
     }
 
@@ -184,7 +218,7 @@ impl StorageBackend for Backend {
 
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         self.count(|counts| counts.get += 1);
-        let result = self.inner.get(path).await;
+        let result = self.steps.run(self.inner.get(path)).await;
         self.after_read(path).await;
         result
     }
@@ -195,16 +229,15 @@ impl StorageBackend for Backend {
         max_bytes: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
         self.count(|counts| counts.get_with_meta += 1);
-        let result = self.inner.get_bounded_with_meta(path, max_bytes).await;
+        let read = self.inner.get_bounded_with_meta(path, max_bytes);
+        let result = self.steps.run(read).await;
         self.after_read(path).await;
         result
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
         self.count(|counts| counts.get_range += 1);
-        let result = self.inner.get_range(path, range).await;
-        self.after_read(path).await;
-        result
+        self.steps.run(self.inner.get_range(path, range)).await
     }
 
     async fn put(
@@ -221,8 +254,15 @@ impl StorageBackend for Backend {
         };
         let lost = || Err(arco_core::Error::storage("injected: no answer"));
         match fault {
-            None => self.inner.put(path, data, precondition).await,
+            None => {
+                let write = self.inner.put(path, data, precondition);
+                self.steps.run(write).await
+            }
             Some(Fault::NotLanded) => lost(),
+            Some(Fault::NotLandedAfter(pause)) => {
+                pause.wait().await;
+                lost()
+            }
             Some(Fault::LostAnswer) => {
                 self.inner.put(path, data, precondition).await?;
                 lost()
@@ -235,12 +275,6 @@ impl StorageBackend for Backend {
             Some(Fault::Delay(pause)) => {
                 pause.wait().await;
                 self.inner.put(path, data, precondition).await
-            }
-            Some(Fault::Conflict(pause)) => {
-                pause.wait().await;
-                Ok(WriteResult::PreconditionFailed {
-                    current_version: String::new(),
-                })
             }
         }
     }
@@ -259,9 +293,7 @@ impl StorageBackend for Backend {
         if path.ends_with("ready-check") && self.fail_readiness.load(Ordering::Relaxed) {
             return Err(arco_core::Error::storage("denied for s3://catalog"));
         }
-        let result = self.inner.head(path).await;
-        self.after_read(path).await;
-        result
+        self.steps.run(self.inner.head(path)).await
     }
 
     async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
@@ -288,6 +320,59 @@ fn attestation() -> MarkerAttestation {
 async fn mark(storage: &ScopedStorage) {
     let marker = FormatCapabilityMarkerV1::new(storage.scope(), attestation()).unwrap();
     publish_format_marker(storage, &marker).await.unwrap();
+}
+
+/// Gives `id` the right to create catalogs, or takes it away.
+fn grant(id: &str, lifecycle_state: LifecycleState) -> MetastoreMutation {
+    MetastoreMutation::GrantUpserted(GrantRecord {
+        grant_id: format!("create-catalog-{id}"),
+        object_id: WORKSPACE.into(),
+        object_type: "METASTORE".into(),
+        principal_id: id.into(),
+        privilege: "CREATE_CATALOG".into(),
+        owner: ADMIN.into(),
+        lifecycle_state,
+        updated_at_ms: 1,
+        properties: BTreeMap::new(),
+        identity_cut: None,
+    })
+}
+
+/// An empty permission ledger that is ready for its bootstrap.
+async fn activate(data: &Arc<Backend>) {
+    let workspace = ScopedStorage::new(data.clone(), TENANT, WORKSPACE).unwrap();
+    activate_ledger_protocol(
+        &workspace,
+        LedgerDrainAttestation {
+            attested_by: "operator".into(),
+            deployment_id: "deployment-1".into(),
+            statement: "new root without writers".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .await
+    .unwrap();
+    mark(&workspace).await;
+}
+
+/// The ledger as the commands open it without `ARCO_INDEXED_CATALOG`.
+fn ledger_without_publisher(data: &Arc<Backend>) -> MetastoreLedger {
+    let workspace = ScopedStorage::new(data.clone(), TENANT, WORKSPACE).unwrap();
+    MetastoreLedger::new(workspace).unwrap()
+}
+
+/// Bootstraps one bound administrator, or resumes that run.
+async fn run_bootstrap(ledger: &MetastoreLedger, recover: bool) -> arco_catalog::Result<()> {
+    let spec = BootstrapSpec {
+        principal: ADMIN.into(),
+        break_glass: Vec::new(),
+        probe_principals: Vec::new(),
+        starter_grants: Vec::new(),
+        identity_cut: None,
+        binding: Some(IdentityBinding::new(ISSUER, "sub")),
+    };
+    let run = ledger.bootstrap_metastore(&spec, "operator", recover);
+    run.await.map(|_| ())
 }
 
 struct Metastore {
@@ -333,7 +418,10 @@ impl Metastore {
     /// A provisioned indexed root without a marker or permissions.
     async fn provisioned() -> Self {
         let data = Arc::new(Backend::default());
-        let registry = Arc::new(Backend::default());
+        let registry = Arc::new(Backend {
+            steps: Arc::clone(&data.steps),
+            ..Backend::default()
+        });
         let operation_id = Uuid::new_v4();
         CatalogStorageProvisioner::new_indexed_metastore(
             registry.clone(),
@@ -348,7 +436,9 @@ impl Metastore {
         .unwrap();
         let workspace = ScopedStorage::new(data.clone(), TENANT, WORKSPACE).unwrap();
         Self {
-            ledger: MetastoreLedger::new(workspace).unwrap(),
+            ledger: MetastoreLedger::new(workspace)
+                .unwrap()
+                .published_by_caller(),
             indexed: ScopedStorage::new_metastore_scoped(data.clone(), &scope()).unwrap(),
             data,
             registry,
@@ -356,36 +446,40 @@ impl Metastore {
         }
     }
 
-    /// Bootstraps the permission ledger with one bound administrator.
+    /// Bootstraps the permission ledger with one bound administrator, and
+    /// publishes it.
     async fn bootstrap(&self) {
-        let workspace = ScopedStorage::new(self.data.clone(), TENANT, WORKSPACE).unwrap();
-        activate_ledger_protocol(
-            &workspace,
-            LedgerDrainAttestation {
-                attested_by: "operator".into(),
-                deployment_id: "deployment-1".into(),
-                statement: "new root without writers".into(),
-                attested_at_ms: 1,
-            },
-        )
-        .await
-        .unwrap();
-        mark(&workspace).await;
-        self.ledger
-            .bootstrap_metastore(
-                &BootstrapSpec {
-                    principal: ADMIN.into(),
-                    break_glass: Vec::new(),
-                    probe_principals: Vec::new(),
-                    starter_grants: Vec::new(),
-                    identity_cut: None,
-                    binding: Some(IdentityBinding::new(ISSUER, "sub")),
-                },
-                "operator",
-                false,
-            )
+        self.bootstrap_ledger().await;
+        self.publish().await.unwrap();
+    }
+
+    /// A new process that publishes the end of the permission ledger.
+    async fn publish(&self) -> arco_catalog::Result<MetastoreLedgerWatermark> {
+        let config = self.config();
+        let binding = config.indexed_catalog.unwrap();
+        let (registry, data) = (self.registry.clone(), self.data.clone());
+        PermissionPublisher::open(&binding, "s3://catalog", registry, data)
             .await
-            .unwrap();
+            .unwrap()
+            .publish()
+            .await
+    }
+
+    /// The position that HEAD names.
+    async fn position(&self) -> Option<(u64, String)> {
+        let txn = self.engine().begin_points().await.unwrap();
+        txn.permissions()
+            .map(|named| (named.sequence, named.event_id.clone()))
+    }
+
+    async fn latest(&self) -> (u64, String) {
+        let latest = self.ledger.latest_watermark().await.unwrap().unwrap();
+        (latest.sequence, latest.event_id)
+    }
+
+    async fn bootstrap_ledger(&self) {
+        activate(&self.data).await;
+        run_bootstrap(&self.ledger, false).await.unwrap();
     }
 
     async fn ready() -> Self {
@@ -396,6 +490,12 @@ impl Metastore {
     }
 
     async fn append(&self, mutation: MetastoreMutation) {
+        self.append_only(mutation).await;
+        self.publish().await.unwrap();
+    }
+
+    /// Stops between the ledger and HEAD, as a crash would.
+    async fn append_only(&self, mutation: MetastoreMutation) {
         let sequence = self
             .ledger
             .latest_watermark()
@@ -433,20 +533,32 @@ impl Metastore {
         .await;
     }
 
+    /// Leaves an entry as an interrupted append does: only its intent, or
+    /// everything but the latest watermark.
+    async fn interrupted_append(&self, mutation: MetastoreMutation, landed: bool) {
+        let ledger = format!("tenant={TENANT}/workspace={WORKSPACE}/ledger/");
+        let mut state = self.data.contents(&ledger).await;
+        self.append_only(mutation).await;
+        let newer = self.data.contents(&ledger).await;
+        state.extend(newer.into_iter().filter(|(path, _)| {
+            if landed {
+                !path.ends_with(LATEST_WATERMARK)
+            } else {
+                path.contains("/metastore-intents/")
+            }
+        }));
+        self.data.put_back(&ledger, &state).await;
+    }
+
+    /// Everything but the audit records of requests.
+    async fn unaudited_contents(&self) -> BTreeMap<String, Bytes> {
+        let mut contents = self.data.contents("").await;
+        contents.retain(|path, _| !path.contains("/decision-audit/"));
+        contents
+    }
+
     async fn create_catalog_grant(&self, id: &str, lifecycle_state: LifecycleState) {
-        self.append(MetastoreMutation::GrantUpserted(GrantRecord {
-            grant_id: "create-catalog".into(),
-            object_id: WORKSPACE.into(),
-            object_type: "METASTORE".into(),
-            principal_id: id.into(),
-            privilege: "CREATE_CATALOG".into(),
-            owner: ADMIN.into(),
-            lifecycle_state,
-            updated_at_ms: 1,
-            properties: BTreeMap::new(),
-            identity_cut: None,
-        }))
-        .await;
+        self.append(grant(id, lifecycle_state)).await;
     }
 
     fn config(&self) -> Config {
@@ -490,26 +602,47 @@ impl Metastore {
             .1
     }
 
-    /// Selected audit intents, and the number of selected receipts.
-    async fn selected(&self) -> (Vec<Value>, usize) {
-        let authority = Authority::new(self.indexed.clone(), self.allocation());
+    fn engine(&self) -> Authority {
+        Authority::new(self.indexed.clone(), self.allocation())
+    }
+
+    /// Every cell of the selected revision.
+    async fn cells(&self) -> BTreeMap<String, Value> {
+        let authority = self.engine();
         let current = authority.capture_current().await.unwrap();
-        let intents = authority
-            .scan_at(current.token(), "outbox/", "outbox0", 32)
-            .await
-            .unwrap();
-        let receipts = authority
-            .scan_at(current.token(), "kv/03", "kv/04", 32)
-            .await
-            .unwrap();
-        (
-            intents
-                .entries
-                .iter()
-                .map(|(_, bytes)| serde_json::from_slice(bytes).unwrap())
-                .collect(),
-            receipts.entries.len(),
-        )
+        let mut cells = BTreeMap::new();
+        for (from, to) in [("a", "kv/"), ("kv/", "kv0"), ("kv0", "z")] {
+            let rows = authority.scan_at(current.token(), from, to, 128).await;
+            let rows = rows.unwrap();
+            assert!(rows.complete);
+            for (key, bytes) in rows.entries {
+                cells.insert(key, serde_json::from_slice(&bytes).unwrap_or(Value::Null));
+            }
+        }
+        cells
+    }
+
+    /// Selected audit rows, and the number of selected receipts.
+    async fn selected(&self) -> (Vec<Value>, usize) {
+        let cells = self.cells().await;
+        let family = |prefix: &str| {
+            let rows = cells.iter().filter(|(key, _)| key.starts_with(prefix));
+            rows.map(|(_, row)| row.clone()).collect::<Vec<_>>()
+        };
+        (family("audit/"), family("receipt/").len())
+    }
+
+    /// Replaces the guard of a catalog, or removes it, as a later command would.
+    async fn set_guard(&self, id: &str, guard: Option<(&str, &str)>) {
+        let key = format!("guard/1/{id}");
+        let mut txn = self.engine().begin_points().await.unwrap();
+        if let Some((owner, state)) = guard {
+            let row = format!(r#"{{"version":1,"owner":"{owner}","state":"{state}"}}"#);
+            txn.put(&key, row.into_bytes()).await.unwrap();
+        } else {
+            assert!(txn.remove(&key).await.unwrap());
+        }
+        txn.publish().await.unwrap();
     }
 }
 
@@ -521,7 +654,19 @@ impl Metastore {
 struct Answer {
     status: StatusCode,
     retry_after: bool,
+    /// Every header, in one order.
+    headers: Vec<(String, String)>,
+    /// The body as it was sent, and what it says.
+    raw: String,
     body: Value,
+}
+
+impl Answer {
+    /// Everything a caller sees, with the name they asked for left out.
+    fn without(&self, name: &str) -> (StatusCode, Vec<(String, String)>, String) {
+        let raw = self.raw.replace(name, "NAME");
+        (self.status, self.headers.clone(), raw)
+    }
 }
 
 /// A fresh `UUIDv7` at `ms`, always the same for one label.
@@ -586,10 +731,18 @@ async fn send_as(
         .unwrap();
     let status = response.status();
     let retry_after = response.headers().contains_key("retry-after");
+    let mut headers: Vec<_> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+        .collect();
+    headers.sort();
     let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
     Answer {
         status,
         retry_after,
+        headers,
+        raw: String::from_utf8(bytes.to_vec()).unwrap(),
         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     }
 }
@@ -638,23 +791,53 @@ async fn create_and_get_return_the_same_catalog_and_write_no_legacy_object() {
     for server in [&server, &metastore.server().await] {
         let read = get(server, ADMIN, "sales").await;
         assert_eq!(read.status, StatusCode::OK);
-        assert_eq!(read.body, created.body);
+        assert_eq!(read.raw, created.raw);
     }
     assert_eq!(metastore.data.objects(&legacy_root).await, before);
 
-    let (intents, receipts) = metastore.selected().await;
-    assert_eq!((intents.len(), receipts), (1, 1));
-    let decision = &intents[0]["payload"]["decisionAudit"];
-    assert_eq!(decision["fields"]["principal"], ADMIN);
-    assert_eq!(decision["fields"]["privilege"], "CREATE_CATALOG");
-    assert_eq!(decision["fields"]["operation"], "create_catalog");
+    // Exactly five cells: audit row, guard, catalog, name and receipt.
+    let cells = metastore.cells().await;
+    let id = created.body["id"].as_str().unwrap();
+    let prefixes = [
+        "audit/00000000000000000001/00".to_owned(),
+        format!("guard/1/{id}"),
+        "kv/0101".into(),
+        "kv/0201".into(),
+        format!("receipt/{}/", key("k1").replace('-', "")),
+    ];
+    assert_eq!(cells.len(), prefixes.len());
+    for ((cell, row), prefix) in cells.iter().zip(&prefixes) {
+        assert!(cell.starts_with(prefix), "{cell} {prefix}");
+        assert!(row["version"].is_u64(), "{cell}");
+    }
+    let rows: Vec<_> = cells.values().collect();
+    assert_eq!(
+        *rows[1],
+        json!({"version": 1, "owner": ADMIN, "state": "active"})
+    );
+    assert_eq!(*rows[3], json!({"version": 1, "id": id}));
+    assert_eq!(rows[4]["target"], format!("METASTORE:{WORKSPACE}"));
+    assert_eq!(rows[4]["result"]["type"], "catalog.v1");
+    assert_eq!(rows[4]["result"]["body"], created.body);
+    let audit = rows[0];
+    assert_eq!(audit["principal"], ADMIN);
+    assert_eq!(audit["family"], "create_catalog");
+    assert_eq!(audit["receipt"], key("k1"));
+    assert_eq!(audit["identity"], "unchecked");
+    let latest = metastore.ledger.latest_watermark().await.unwrap().unwrap();
+    assert_eq!(
+        audit["permissions"],
+        json!({"sequence": latest.sequence, "event_id": latest.event_id})
+    );
+    assert_eq!(audit["decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(audit["decisions"][0]["privilege"], "CREATE_CATALOG");
 }
 
 #[tokio::test]
 async fn invalid_requests_publish_nothing() {
     let metastore = Metastore::ready().await;
     let server = metastore.server().await;
-    let head = metastore.head_version().await;
+    let before = metastore.head_version().await;
     for body in [
         json!({"name": "sales", "description": "not supported yet"}),
         json!({"name": " "}),
@@ -664,10 +847,11 @@ async fn invalid_requests_publish_nothing() {
         let answer = send(&server, "POST", "/api/v1/catalogs", ADMIN, &key("k1"), body).await;
         assert!(answer.status.is_client_error(), "{}", answer.status);
     }
-    // The caller's ID is stored in each record, so a long one exceeds the
-    // engine's value limit.
+    assert_eq!(metastore.head_version().await, before);
+    // The caller's ID is stored in each record, so its length has a limit.
     let long = "p".repeat(900);
     metastore.creator(&long).await;
+    let head = metastore.head_version().await;
     let answer = create(&server, &long, "k1", "sales").await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
     assert_eq!(metastore.head_version().await, head);
@@ -688,11 +872,11 @@ async fn a_lost_answer_is_recovered_and_replays_on_a_new_server() {
     for server in [server, metastore.server().await] {
         let replay = create(&server, ADMIN, "k1", "sales").await;
         assert_eq!(replay.status, StatusCode::CREATED);
-        assert_eq!(replay.body, created.body);
+        assert_eq!(replay, created);
     }
     assert_eq!(metastore.head_version().await, head, "a replay wrote");
-    let (intents, receipts) = metastore.selected().await;
-    assert_eq!((intents.len(), receipts), (1, 1));
+    let (audit, receipts) = metastore.selected().await;
+    assert_eq!((audit.len(), receipts), (1, 1));
 }
 
 #[tokio::test]
@@ -724,9 +908,9 @@ async fn a_revoked_caller_learns_nothing_from_a_retry_a_replay_or_a_lost_answer(
     metastore.creator("bob").await;
     let server = metastore.server().await;
 
-    // Revoked between two attempts of one request.
-    let head = metastore.head_version().await;
-    let (reached, resume) = metastore.data.arm_paused(Fault::Conflict);
+    // Revoked while the write of an allowed request is on its way. The new
+    // position is a new HEAD, so the write fails and is authorized again.
+    let (reached, resume) = metastore.data.arm_paused(Fault::Delay);
     let task = tokio::spawn({
         let server = server.clone();
         async move { create(&server, "bob", "k1", "sales").await }
@@ -735,6 +919,7 @@ async fn a_revoked_caller_learns_nothing_from_a_retry_a_replay_or_a_lost_answer(
     metastore
         .create_catalog_grant("bob", LifecycleState::Deleted)
         .await;
+    let head = metastore.head_version().await;
     resume.send(()).unwrap();
     assert_eq!(task.await.unwrap().status, StatusCode::FORBIDDEN);
     assert_eq!(metastore.head_version().await, head);
@@ -772,84 +957,300 @@ async fn a_revoked_caller_learns_nothing_from_a_retry_a_replay_or_a_lost_answer(
     assert_eq!(metastore.selected().await.0.len(), 1);
 }
 
-/// The answer uses permissions that are checked after the last read of the
-/// indexed root, for a read and for a stored result.
+/// A request uses the permissions of the HEAD that it pinned: not an older
+/// position, and not a newer one that the server already has.
 #[tokio::test]
-async fn a_revoke_after_the_last_indexed_read_hides_the_result() {
-    async fn request(server: Router, replay: bool) -> Answer {
-        if replay {
-            create(&server, "bob", "k1", "sales").await
-        } else {
-            get(&server, "bob", "sales").await
+async fn a_request_uses_exactly_the_permissions_of_its_pinned_head() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    let created = create(&server, "bob", "k1", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let request = |replay: bool| {
+        let server = server.clone();
+        async move {
+            if replay {
+                create(&server, "bob", "k1", "sales").await
+            } else {
+                get(&server, "bob", "sales").await
+            }
         }
-    }
+    };
     for (replay, allowed, refused) in [
         (false, StatusCode::OK, StatusCode::NOT_FOUND),
         (true, StatusCode::CREATED, StatusCode::FORBIDDEN),
     ] {
-        let metastore = Metastore::ready().await;
-        metastore.creator("bob").await;
-        let created = create(&metastore.server().await, "bob", "k1", "sales").await;
-        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-        // A new server must read packed records from immutable objects.
-        Authority::new(metastore.indexed.clone(), metastore.allocation())
-            .pack()
-            .await
-            .unwrap();
-
-        let server = metastore.server().await;
-        metastore.data.take_counts();
-        metastore.data.take_root_reads();
-        let answer = request(server, replay).await;
-        assert_eq!((answer.status, &answer.body), (allowed, &created.body));
-        let reads = metastore.data.take_root_reads();
-        assert!(metastore.data.take_counts().get_range > 0);
-
-        let server = metastore.server().await;
-        let (reached, resume) = metastore.data.pause_after_root_read(reads);
-        let task = tokio::spawn(request(server, replay));
+        // Pinned before the revoke. Another request loads the newer position first.
+        let (reached, resume) = metastore.data.pause_after_pin();
+        let task = tokio::spawn(request(replay));
         reached.await.unwrap();
         metastore.principal("bob", LifecycleState::Disabled).await;
+        assert_eq!(request(replay).await.status, refused);
         resume.send(()).unwrap();
         let answer = task.await.unwrap();
-        assert_eq!(answer.status, refused, "{}", answer.body);
-        // Nothing of the indexed root was read after the permissions.
-        assert_eq!(metastore.data.take_root_reads(), reads);
+        assert_eq!((answer.status, &answer.raw), (allowed, &created.raw));
+
+        // Pinned before the grant. The newer position grants it nothing.
+        let (reached, resume) = metastore.data.pause_after_pin();
+        let task = tokio::spawn(request(replay));
+        reached.await.unwrap();
+        metastore.principal("bob", LifecycleState::Active).await;
+        assert_eq!(request(replay).await.status, allowed);
+        resume.send(()).unwrap();
+        assert_eq!(task.await.unwrap().status, refused);
     }
 }
 
-/// The same, for a result that is recovered after a lost answer.
+/// A crash between the ledger and HEAD: the entry exists and has no effect.
 #[tokio::test]
-async fn a_revoke_after_the_last_recovery_read_leaves_the_outcome_unknown() {
-    let mut reads = 0;
-    for revoke in [false, true] {
-        let metastore = Metastore::ready().await;
-        metastore.creator("bob").await;
-        let server = metastore.server().await;
-        metastore.data.take_root_reads();
-        // The first round only counts the reads.
-        let pause = revoke.then(|| metastore.data.pause_after_root_read(reads));
-        metastore.data.arm(Fault::LostAnswer);
-        let task = tokio::spawn(async move { create(&server, "bob", "k1", "sales").await });
-        if let Some((reached, resume)) = pause {
-            reached.await.unwrap();
-            metastore.principal("bob", LifecycleState::Disabled).await;
-            resume.send(()).unwrap();
-            let unknown = task.await.unwrap();
-            assert_eq!(unknown.status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(unknown.body["code"], "CATALOG_AUTHORITY_UNKNOWN_OUTCOME");
-            assert_eq!(metastore.data.take_root_reads(), reads);
-        } else {
-            assert_eq!(task.await.unwrap().status, StatusCode::CREATED);
-            reads = metastore.data.take_root_reads();
+async fn an_entry_has_no_effect_until_head_names_it() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let warm = metastore.server().await;
+    let mut names = ["a", "b", "c"].into_iter();
+    for (state, before, after) in [
+        (
+            LifecycleState::Deleted,
+            StatusCode::CREATED,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            LifecycleState::Active,
+            StatusCode::FORBIDDEN,
+            StatusCode::CREATED,
+        ),
+    ] {
+        let position = metastore.position().await.unwrap();
+        metastore.append_only(grant("bob", state)).await;
+        let entry = metastore.latest().await;
+        assert_ne!(entry, position);
+        for server in [&warm, &metastore.server().await] {
+            let name = names.next().unwrap_or("d");
+            let answer = create(server, "bob", name, name).await;
+            assert_eq!(answer.status, before, "{}", answer.body);
         }
-        // The create was published in both rounds.
-        assert_eq!(metastore.selected().await.0.len(), 1);
+        if before == StatusCode::CREATED {
+            // The records name the prefix that decided, not the newer one.
+            for audit in metastore.selected().await.0 {
+                assert_eq!(audit["permissions"]["event_id"], position.1);
+            }
+        }
+        // Another process finds the entry and publishes it. It adds none.
+        let published = metastore.publish().await.unwrap();
+        assert_eq!((published.sequence, published.event_id), entry);
+        assert_eq!(metastore.latest().await, entry);
+        assert_eq!(metastore.position().await.unwrap(), entry);
+        let head = metastore.head_version().await;
+        metastore.publish().await.unwrap();
+        assert_eq!(metastore.head_version().await, head, "published twice");
+        for server in [&warm, &metastore.server().await] {
+            let label = format!("after-{after}");
+            let answer = create(server, "bob", &label, "later").await;
+            assert_eq!(answer.status, after, "{}", answer.body);
+        }
     }
 }
 
-/// A refused create never reads the indexed root, so neither the answer nor
-/// the work shows whether a receipt or a name exists.
+#[tokio::test]
+async fn a_lost_reply_of_a_position_is_settled_by_head() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    for (fault, state, writes, expected) in [
+        (
+            Fault::LostAnswer,
+            LifecycleState::Deleted,
+            1,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Fault::NotLanded,
+            LifecycleState::Active,
+            2,
+            StatusCode::CREATED,
+        ),
+    ] {
+        metastore.append_only(grant("bob", state)).await;
+        let entry = metastore.latest().await;
+        metastore.data.arm(fault);
+        metastore.data.take_counts();
+        let published = metastore.publish().await.unwrap();
+        assert_eq!(metastore.data.take_counts().put, writes);
+        assert_eq!((published.sequence, published.event_id), entry);
+        assert_eq!(metastore.latest().await, entry, "another entry was added");
+        assert_eq!(metastore.position().await.unwrap(), entry);
+        assert_eq!(create(&server, "bob", "k", "sales").await.status, expected);
+    }
+}
+
+#[tokio::test]
+async fn two_publishers_never_move_the_position_back() {
+    let metastore = Arc::new(Metastore::ready().await);
+    metastore
+        .append_only(grant("bob", LifecycleState::Active))
+        .await;
+    let (reached, resume) = metastore.data.arm_paused(Fault::Delay);
+    let late = tokio::spawn({
+        let metastore = Arc::clone(&metastore);
+        async move { metastore.publish().await }
+    });
+    reached.await.unwrap();
+    metastore
+        .append_only(grant("bob", LifecycleState::Deleted))
+        .await;
+    let last = metastore.latest().await;
+    metastore.publish().await.unwrap();
+    assert_eq!(metastore.position().await.unwrap(), last);
+    let head = metastore.head_version().await;
+    resume.send(()).unwrap();
+    // It pins again and finds that HEAD covers its entry.
+    let published = late.await.unwrap().unwrap();
+    assert_eq!((published.sequence, published.event_id), last);
+    assert_eq!(metastore.head_version().await, head);
+}
+
+/// The publisher reads the ledger in the bucket of the root and no other one.
+#[tokio::test]
+async fn a_ledger_in_another_bucket_is_never_published() {
+    let metastore = Metastore::provisioned().await;
+    mark(&metastore.indexed).await;
+    let other = Arc::new(Backend::default());
+    activate(&other).await;
+    run_bootstrap(&ledger_without_publisher(&other), false)
+        .await
+        .unwrap();
+    other.take_counts();
+    assert!(metastore.publish().await.is_err());
+    assert_eq!(metastore.position().await, None);
+    assert_eq!(other.take_counts(), Counts::default());
+}
+
+/// The reservation and the watermark still name the entry, but it is gone.
+#[tokio::test]
+async fn a_position_whose_entry_is_gone_is_neither_confirmed_nor_extended() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let warm = metastore.server().await;
+    let created = create(&warm, "bob", "k0", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let position = metastore.position().await.unwrap();
+    let workspace = format!("tenant={TENANT}/workspace={WORKSPACE}");
+    let event = format!("{workspace}/ledger/metastore/{}.json", position.1);
+    let intent = format!(
+        "{workspace}/ledger/metastore-intents/{:020}.json",
+        position.0
+    );
+    let head = metastore.head_version().await;
+    for later in [false, true] {
+        if later {
+            metastore
+                .append_only(grant("carol", LifecycleState::Active))
+                .await;
+        }
+        for path in [&event, &intent] {
+            let bytes = metastore.data.inner.get(path).await.unwrap();
+            metastore.data.inner.delete(path).await.unwrap();
+            assert!(metastore.publish().await.is_err(), "{later} {path}");
+            let put = metastore
+                .data
+                .inner
+                .put(path, bytes, WritePrecondition::None);
+            put.await.unwrap();
+        }
+        assert_eq!(metastore.head_version().await, head);
+    }
+    // The same for a running server that extends the prefix it has.
+    metastore.publish().await.unwrap();
+    metastore.data.inner.delete(&event).await.unwrap();
+    let refused = create(&warm, "bob", "k1", "new").await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+}
+
+/// The ledger loses the entry after the first attempt proved it.
+#[tokio::test]
+async fn a_publisher_never_confirms_less_than_it_set_out_to_cover() {
+    let metastore = Arc::new(Metastore::ready().await);
+    metastore.creator("bob").await;
+    let ledger = format!("tenant={TENANT}/workspace={WORKSPACE}/ledger/");
+    let older = metastore.data.contents(&ledger).await;
+    let position = metastore.position().await;
+    for replaced in [false, true] {
+        metastore
+            .append_only(grant("bob", LifecycleState::Deleted))
+            .await;
+        let (reached, resume) = metastore.data.arm_paused(Fault::NotLandedAfter);
+        let publisher = tokio::spawn({
+            let metastore = Arc::clone(&metastore);
+            async move { metastore.publish().await }
+        });
+        reached.await.unwrap();
+        metastore.data.put_back(&ledger, &older).await;
+        if replaced {
+            metastore
+                .append_only(grant("carol", LifecycleState::Active))
+                .await;
+        }
+        resume.send(()).unwrap();
+        assert!(publisher.await.unwrap().is_err(), "replaced: {replaced}");
+        assert_eq!(metastore.position().await, position);
+        metastore.data.put_back(&ledger, &older).await;
+    }
+}
+
+/// A revoke cannot be undone by putting older ledger objects back.
+#[tokio::test]
+async fn an_older_or_other_ledger_never_replaces_the_published_one() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let warm = metastore.server().await;
+    let created = create(&warm, "bob", "k0", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let ledger = format!("tenant={TENANT}/workspace={WORKSPACE}/ledger/");
+    let older = metastore.data.contents(&ledger).await;
+    metastore
+        .create_catalog_grant("bob", LifecycleState::Deleted)
+        .await;
+    assert_eq!(
+        create(&warm, "bob", "k1", "new").await.status,
+        StatusCode::FORBIDDEN
+    );
+    let (head, position) = (
+        metastore.head_version().await,
+        metastore.position().await.unwrap(),
+    );
+
+    metastore.data.put_back(&ledger, &older).await;
+    for other_entry in [false, true] {
+        if other_entry {
+            // The place of the revoke now has another entry, then a later one follows.
+            for id in ["carol", "dave"] {
+                metastore
+                    .append_only(grant(id, LifecycleState::Active))
+                    .await;
+                assert!(metastore.publish().await.is_err());
+            }
+            assert!(metastore.latest().await.0 > position.0);
+        }
+        assert!(metastore.publish().await.is_err());
+        assert_eq!(metastore.head_version().await, head);
+        // The running server has the proven prefix. A new one cannot prove it.
+        assert_eq!(
+            create(&warm, "bob", "k1", "new").await.status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(get(&warm, ADMIN, "sales").await.status, StatusCode::OK);
+        let cold = metastore.server().await;
+        for who in [ADMIN, "bob"] {
+            assert_eq!(
+                create(&cold, who, "k1", "new").await.status,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+}
+
+/// A refused create costs one read of HEAD and the checks around it, so neither
+/// the answer nor the work shows whether a receipt or a name exists.
 #[tokio::test]
 async fn a_refused_create_does_the_same_work_whatever_is_stored() {
     let metastore = Metastore::ready().await;
@@ -860,32 +1261,425 @@ async fn a_refused_create_does_the_same_work_whatever_is_stored() {
     metastore
         .create_catalog_grant("bob", LifecycleState::Deleted)
         .await;
-    // Load the new permissions once, so that each measured request is warm.
-    get(&server, ADMIN, "sales").await;
-
-    let mut seen = Vec::new();
     for packed in [false, true] {
         if packed {
-            Authority::new(metastore.indexed.clone(), metastore.allocation())
-                .pack()
-                .await
-                .unwrap();
+            metastore.engine().pack().await.unwrap();
         }
+        // Loads the permissions, so that each measured request is warm.
+        create(&server, "bob", "k0", "sales").await;
+        let mut seen = Vec::new();
         for (label, name) in [("k1", "sales"), ("k2", "sales"), ("k3", "new")] {
             metastore.data.take_counts();
             metastore.registry.take_counts();
-            metastore.data.take_root_reads();
             let answer = create(&server, "bob", label, name).await;
             assert_eq!(answer.status, StatusCode::FORBIDDEN);
-            assert_eq!(metastore.data.take_root_reads(), 0, "{label} {name}");
-            seen.push((
-                answer,
-                metastore.data.take_counts(),
-                metastore.registry.take_counts(),
-            ));
+            let counts = metastore.data.take_counts();
+            // Once the root page is packed, the check of the allocation reads it
+            // for every request. Nothing else reads a tree.
+            assert_eq!(counts.get_range, u32::from(packed), "a tree was read");
+            seen.push((answer, counts, metastore.registry.take_counts()));
+        }
+        println!(
+            "refused create, packed {packed}: {:?} {:?}",
+            seen[0].1, seen[0].2
+        );
+        assert!(seen.iter().all(|one| *one == seen[0]), "{seen:?}");
+    }
+}
+
+/// Every other operation on the ledger is refused before it settles or writes
+/// anything, because its caller would report a change that no request on the
+/// indexed root uses.
+#[tokio::test]
+async fn other_writers_cannot_change_a_ledger_that_head_does_not_cover() {
+    for state in ["intent", "landed", "settled"] {
+        let metastore = Metastore::ready().await;
+        metastore.creator("bob").await;
+        let position = metastore.position().await;
+        let sequence = metastore.latest().await.0 + 1;
+        let entry = grant("bob", LifecycleState::Deleted);
+        if state == "settled" {
+            // Nothing is left to write, but HEAD does not name the entry.
+            metastore.append_only(entry).await;
+        } else {
+            metastore.interrupted_append(entry, state == "landed").await;
+        }
+        let before = metastore.data.contents("").await;
+        // The ledger as every route and command opens it, a new one each time.
+        let workspace = ScopedStorage::new(metastore.data.clone(), TENANT, WORKSPACE).unwrap();
+        let ledger = || ledger_without_publisher(&metastore.data);
+        let revoke = MetastoreEvent::new_scoped(
+            &scope(),
+            Uuid::new_v4().to_string(),
+            sequence,
+            grant("bob", LifecycleState::Deleted),
+        );
+        let root = key("root");
+        for _ in 0..2 {
+            let mut refused = vec![
+                ledger().append_event(&revoke).await.unwrap_err(),
+                ledger().append_owned(&revoke).await.unwrap_err(),
+                ledger().governance_mutation_view().await.unwrap_err(),
+                ledger().recover_slots().await.unwrap_err(),
+                ledger().repair_head().await.unwrap_err(),
+                ledger().repair_slots("operator").await.unwrap_err(),
+                publish_storage_governance_projection(&workspace)
+                    .await
+                    .unwrap_err(),
+                revoke_managed_root(&workspace, &root, None)
+                    .await
+                    .unwrap_err(),
+                publish_metastore_projection_set(&workspace, &ProjectionSet { files: vec![] }, 0)
+                    .await
+                    .unwrap_err(),
+                // There is no table history, so this run has nothing to deliver.
+                deliver_selected_table_securables(
+                    &workspace,
+                    &CatalogAuthorityBindings::default(),
+                    32,
+                )
+                .await
+                .unwrap_err(),
+            ];
+            if state == "landed" {
+                // A reader would move the watermark over the landed entry.
+                refused.push(ledger().latest_watermark().await.unwrap_err());
+            }
+            for (number, error) in refused.iter().enumerate() {
+                assert!(
+                    error.to_string().contains("indexed root"),
+                    "{state} {number}: {error}"
+                );
+            }
+            assert_eq!(metastore.data.contents("").await, before);
+        }
+        assert_eq!(metastore.position().await, position);
+        // The publisher settles the same entry, and the revoke has its effect.
+        let published = metastore.publish().await.unwrap();
+        assert_eq!(published.sequence, sequence);
+        let answer = create(&metastore.server().await, "bob", "k1", "sales").await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    }
+}
+
+/// A ledger object that is older than the indexed root knows nothing of it.
+#[tokio::test]
+async fn a_ledger_object_notices_an_indexed_root_that_is_created_later() {
+    let metastore = Metastore::ready().await;
+    let root = metastore.indexed.get_raw(arco_indexed_state::HEAD).await;
+    metastore
+        .indexed
+        .delete(arco_indexed_state::HEAD)
+        .await
+        .unwrap();
+    let ledger = ledger_without_publisher(&metastore.data);
+    let first = metastore.latest().await.0 + 1;
+    let event = |sequence| {
+        let entry = grant("bob", LifecycleState::Active);
+        MetastoreEvent::new_scoped(&scope(), Uuid::new_v4().to_string(), sequence, entry)
+    };
+    ledger.append_owned(&event(first)).await.unwrap();
+    metastore.restore_root(root.unwrap()).await;
+    let before = metastore.data.contents("").await;
+    for held in [&ledger, &ledger.clone()] {
+        let error = held.append_owned(&event(first + 1)).await.unwrap_err();
+        assert!(error.to_string().contains("indexed root"), "{error}");
+    }
+    assert_eq!(metastore.data.contents("").await, before);
+}
+
+/// The routes of a server without `ARCO_INDEXED_CATALOG`. The ledger has the
+/// intent of the very revoke that the request asks for.
+#[tokio::test]
+async fn governance_routes_never_confirm_a_change_that_head_does_not_cover() {
+    let metastore = Metastore::ready().await;
+    metastore.principal("bob", LifecycleState::Active).await;
+    let table = key("table");
+    let select = |lifecycle_state| {
+        MetastoreMutation::GrantUpserted(GrantRecord {
+            grant_id: "select-bob".into(),
+            object_id: table.clone(),
+            object_type: "TABLE".into(),
+            principal_id: "bob".into(),
+            privilege: "SELECT".into(),
+            owner: ADMIN.into(),
+            lifecycle_state,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+            identity_cut: None,
+        })
+    };
+    metastore.append(select(LifecycleState::Active)).await;
+    metastore
+        .interrupted_append(select(LifecycleState::Deleted), false)
+        .await;
+    let mut config = metastore.config();
+    config.indexed_catalog = None;
+    config.unity_catalog.enabled = true;
+    let server = Server::with_storage_backend(config, metastore.data.clone()).test_router();
+    let before = metastore.unaudited_contents().await;
+    let grants = format!("extensions/table-select-grants/{table}/bob");
+    let location = json!({
+        "location_id": "location", "name": "location", "url": "s3://bucket/path",
+        "credential_id": "credential", "owner": ADMIN,
+    });
+    let credential = json!({
+        "credential_id": "credential", "name": "credential", "cloud": "aws", "owner": ADMIN,
+    });
+    for (method, path, body) in [
+        ("DELETE", grants.as_str(), Value::Null),
+        ("PUT", grants.as_str(), Value::Null),
+        ("POST", "external-locations", location),
+        ("POST", "storage-credentials", credential),
+        ("POST", "storage-governance/projection/republish", json!({})),
+    ] {
+        let path = format!("/api/2.1/unity-catalog/{path}");
+        for attempt in ["request", "retry"] {
+            let answer = send(&server, method, &path, ADMIN, "", body.clone()).await;
+            let label = format!("{method} {path} {attempt}: {}", answer.raw);
+            assert_eq!(answer.status, StatusCode::CONFLICT, "{label}");
+            assert!(answer.raw.contains("indexed root"), "{label}");
+            assert_eq!(metastore.unaudited_contents().await, before, "{label}");
         }
     }
-    assert!(seen.iter().all(|one| *one == seen[0]), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_bootstrap_of_an_indexed_metastore_must_be_published() {
+    let metastore = Metastore::provisioned().await;
+    mark(&metastore.indexed).await;
+    metastore.bootstrap_ledger().await;
+    // Interrupted before HEAD: nobody is admitted, also not the administrator.
+    assert_eq!(metastore.position().await, None);
+    let server = metastore.server().await;
+    assert_eq!(
+        create(&server, ADMIN, "k1", "sales").await.status,
+        StatusCode::FORBIDDEN
+    );
+    metastore.publish().await.unwrap();
+    assert_eq!(
+        create(&server, ADMIN, "k1", "sales").await.status,
+        StatusCode::CREATED
+    );
+}
+
+/// Without a publisher the first request finds the indexed root, and the run ends.
+async fn assert_bootstrap_needs_a_publisher(metastore: &Metastore, recover: bool) {
+    let before = metastore.data.contents("").await;
+    metastore.data.take_counts();
+    let ledger = ledger_without_publisher(&metastore.data);
+    let error = run_bootstrap(&ledger, recover).await.unwrap_err();
+    let one_request = Counts {
+        head: 1,
+        ..Counts::default()
+    };
+    assert_eq!(metastore.data.take_counts(), one_request);
+    assert!(
+        error.to_string().contains("ARCO_INDEXED_CATALOG"),
+        "{error}"
+    );
+    assert_eq!(metastore.data.contents("").await, before);
+    assert_eq!(metastore.position().await, None);
+}
+
+#[tokio::test]
+async fn a_finished_bootstrap_is_not_reported_before_it_is_published() {
+    for phase in ["committed", "events_committed", "not audited"] {
+        let metastore = Metastore::provisioned().await;
+        mark(&metastore.indexed).await;
+        metastore.bootstrap_ledger().await;
+        if phase != "committed" {
+            // The state after a crash before the last write of the receipt.
+            let ledger = format!("tenant={TENANT}/workspace={WORKSPACE}/");
+            let mut contents = metastore.data.contents(&ledger).await;
+            let mut changed = 0;
+            for (path, bytes) in &mut contents {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                if path.contains("bootstrap") && text.contains(r#""phase":"committed""#) {
+                    let earlier =
+                        text.replacen(r#""phase":"committed""#, r#""phase":"events_committed""#, 1);
+                    *bytes = Bytes::from(earlier.into_bytes());
+                    changed += 1;
+                }
+            }
+            assert_eq!(changed, 1, "one receipt");
+            if phase == "not audited" {
+                // An earlier crash, before the outcome of the run was recorded.
+                let records = contents.len();
+                contents.retain(|path, _| !path.contains("/decision-audit/v1/outcomes/"));
+                assert_eq!(contents.len() + 1, records, "one outcome");
+            }
+            metastore.data.put_back(&ledger, &contents).await;
+            assert!(metastore.ledger.bootstrap_unfinished().await.unwrap());
+        }
+        assert_bootstrap_needs_a_publisher(&metastore, true).await;
+
+        run_bootstrap(&metastore.ledger, true).await.unwrap();
+        let published = metastore.publish().await.unwrap();
+        assert_eq!(
+            metastore.position().await,
+            Some((published.sequence, published.event_id))
+        );
+        let created = create(&metastore.server().await, ADMIN, "k1", "sales").await;
+        assert_eq!(created.status, StatusCode::CREATED, "{phase}");
+    }
+}
+
+#[tokio::test]
+async fn a_first_bootstrap_without_a_publisher_writes_nothing() {
+    let metastore = Metastore::provisioned().await;
+    mark(&metastore.indexed).await;
+    activate(&metastore.data).await;
+    // The whole storage stays the same: no receipt, no audit attempt, no event.
+    assert_bootstrap_needs_a_publisher(&metastore, false).await;
+    run_bootstrap(&metastore.ledger, false).await.unwrap();
+    metastore.publish().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_metastore_without_an_indexed_root_bootstraps_without_a_publisher() {
+    let mut runs = Vec::new();
+    for checked in [false, true] {
+        let data = Arc::new(Backend::default());
+        activate(&data).await;
+        let mut ledger = ledger_without_publisher(&data);
+        if !checked {
+            ledger = ledger.published_by_caller();
+        }
+        let mut counts = Vec::new();
+        for recover in [false, true] {
+            data.take_counts();
+            run_bootstrap(&ledger, recover).await.unwrap();
+            counts.push(data.take_counts());
+        }
+        assert!(!ledger.bootstrap_unfinished().await.unwrap());
+        println!("bootstrap and repeated run, checked {checked}: {counts:?}");
+        runs.push(counts);
+    }
+    // A repeated run appends nothing, so it has only the check at the start.
+    let (unchecked, checked) = (runs[0][1], runs[1][1]);
+    assert_eq!(checked.head, unchecked.head + 1);
+    assert_eq!(checked.get, unchecked.get);
+    assert_eq!(checked.put, unchecked.put);
+}
+
+/// Rewrites the same 16 rows with `size` bytes of values in all, so that the
+/// size alone decides how much longer HEAD gets.
+async fn fill(engine: &Authority, round: u8, size: usize) {
+    let mut txn = engine.begin_points().await.unwrap();
+    for row in 0..16 {
+        let bytes = size.saturating_sub(row * 2_000).min(2_000);
+        let key = format!("fill/{row:02}");
+        txn.put(&key, vec![round; bytes]).await.unwrap();
+    }
+    txn.publish().await.unwrap();
+}
+
+/// The first position makes HEAD longer. If it does not fit, the publisher packs.
+#[tokio::test]
+async fn a_full_head_is_packed_before_its_first_position() {
+    let metastore = Metastore::provisioned().await;
+    mark(&metastore.indexed).await;
+    metastore.bootstrap_ledger().await;
+    let root = format!("tenant={TENANT}/metastore={WORKSPACE}/indexed/");
+    let packs = async || {
+        let paths = metastore.engine().selected_pack_paths().await;
+        paths.unwrap().1.len()
+    };
+    // Each commit is the largest one that does not pack, until one is limited by
+    // the room in HEAD and not by the size of a command.
+    let largest = 32_000;
+    let mut limited = false;
+    for round in 1..=8 {
+        let before = metastore.data.contents(&root).await;
+        let (mut fits, mut too_large) = (0, largest + 1);
+        while too_large - fits > 1 {
+            // The largest command first, because it fits in most rounds.
+            let size = if too_large > largest {
+                largest
+            } else {
+                usize::midpoint(fits, too_large)
+            };
+            fill(&metastore.engine(), round, size).await;
+            if packs().await == 0 {
+                fits = size;
+            } else {
+                too_large = size;
+            }
+            metastore.data.put_back(&root, &before).await;
+        }
+        fill(&metastore.engine(), round, fits).await;
+        assert_eq!(packs().await, 0, "not even empty rows fit");
+        limited = fits < largest;
+        if limited {
+            break;
+        }
+    }
+    assert!(limited, "HEAD is not full");
+
+    let published = metastore.publish().await.unwrap();
+    assert_eq!(packs().await, 1);
+    assert_eq!(
+        metastore.position().await,
+        Some((published.sequence, published.event_id))
+    );
+    assert_eq!(
+        create(&metastore.server().await, ADMIN, "k1", "sales")
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+}
+
+/// Requests for the permission ledger: from nothing, and after one more entry.
+#[tokio::test]
+async fn only_later_entries_are_read_after_a_change() {
+    let metastore = Metastore::ready().await;
+    for entries in [10, 100] {
+        while metastore.latest().await.0 < entries {
+            let id = format!("p{}", metastore.latest().await.0);
+            let state = LifecycleState::Active;
+            metastore.append_only(grant(&id, state)).await;
+        }
+        metastore.publish().await.unwrap();
+        let server = metastore.server().await;
+        let mut loads = Vec::new();
+        for load in ["cold", "same position", "one more entry"] {
+            if load == "one more entry" {
+                metastore.data.take_counts();
+                metastore.data.steps.take();
+                metastore
+                    .append_only(grant("one", LifecycleState::Active))
+                    .await;
+                println!(
+                    "{entries} entries, append one: {:?} in {} steps",
+                    metastore.data.take_counts(),
+                    metastore.data.steps.take()
+                );
+                metastore.registry.take_counts();
+                metastore.publish().await.unwrap();
+                println!(
+                    "{entries} entries, publish one (data, registry): {:?} {:?} in {} steps",
+                    metastore.data.take_counts(),
+                    metastore.registry.take_counts(),
+                    metastore.data.steps.take()
+                );
+            }
+            metastore.data.take_counts();
+            metastore.data.steps.take();
+            let answer = create(&server, "stranger", "k", "sales").await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN);
+            let counts = metastore.data.take_counts();
+            println!(
+                "{entries} entries, {load}: {counts:?} in {} steps",
+                metastore.data.steps.take()
+            );
+            loads.push(counts.get);
+        }
+        assert!(loads[0] >= 3 * u32::try_from(entries).unwrap());
+        // The place, event and intent of the known entry and of the new one.
+        assert_eq!(loads[2] - loads[1], 6);
+    }
 }
 
 #[tokio::test]
@@ -901,8 +1695,8 @@ async fn one_key_sent_to_two_servers_at_once_creates_one_catalog() {
     let other = task.await.unwrap();
     assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
     assert_eq!(other.body, winner.body);
-    let (intents, receipts) = metastore.selected().await;
-    assert_eq!((intents.len(), receipts), (1, 1));
+    let (audit, receipts) = metastore.selected().await;
+    assert_eq!((audit.len(), receipts), (1, 1));
 }
 
 /// A running server checks the allocation record and the bucket's own claim
@@ -1047,17 +1841,86 @@ async fn a_key_belongs_to_one_caller_and_one_body() {
     let server = metastore.server().await;
     let created = create(&server, ADMIN, "k1", "sales").await;
     let head = metastore.head_version().await;
-    for (who, name) in [(ADMIN, "other"), ("bob", "sales"), ("bob", "other")] {
-        let conflict = create(&server, who, "k1", name).await;
-        assert_eq!(conflict.status, StatusCode::PRECONDITION_FAILED);
-        assert!(
-            !conflict
-                .body
-                .to_string()
-                .contains(created.body["id"].as_str().unwrap())
-        );
-    }
+    let conflict = create(&server, ADMIN, "k1", "other").await;
+    assert_eq!(conflict.status, StatusCode::PRECONDITION_FAILED);
+    let id = created.body["id"].as_str().unwrap();
+    assert!(!conflict.body.to_string().contains(id));
+    // The same key of another caller is another request. It neither finds the
+    // first result nor is stopped by it.
+    let taken = create(&server, "bob", "k1", "sales").await;
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
     assert_eq!(metastore.head_version().await, head);
+    let other = create(&server, "bob", "k1", "other").await;
+    assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
+    assert_eq!(metastore.selected().await.1, 2);
+    for (who, name, first) in [(ADMIN, "sales", created), ("bob", "other", other)] {
+        assert_eq!(create(&server, who, "k1", name).await, first);
+    }
+}
+
+#[tokio::test]
+async fn visibility_follows_the_current_guard() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    let created = create(&server, ADMIN, "k1", "sales").await;
+    let id = created.body["id"].as_str().unwrap();
+    let absent = get(&server, "bob", "ghost").await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+    let is_absent = |answer: Answer| {
+        assert_eq!(answer.without("sales"), absent.without("ghost"));
+    };
+    is_absent(get(&server, "bob", "sales").await);
+    metastore.set_guard(id, Some(("bob", "active"))).await;
+    assert_eq!(get(&server, "bob", "sales").await.raw, created.raw);
+    // The row still names the first owner, which gives no access to anyone.
+    for guard in [Some(("bob", "dropped")), Some(("bob", "released")), None] {
+        metastore.set_guard(id, guard).await;
+        for who in [ADMIN, "bob"] {
+            is_absent(get(&server, who, "sales").await);
+        }
+        metastore.set_guard(id, Some(("bob", "active"))).await;
+    }
+    assert_eq!(get(&server, "bob", "sales").await.raw, created.raw);
+}
+
+/// A restore puts the catalog tree back. Guards, receipts and audit rows stay.
+#[tokio::test]
+async fn an_earlier_catalog_tree_keeps_current_owners_and_results() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    let first = create(&server, ADMIN, "k1", "first").await;
+    let engine = metastore.engine();
+    let earlier = engine.capture_current().await.unwrap().token().clone();
+    let second = create(&server, "bob", "k2", "second").await;
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.body);
+    let id = first.body["id"].as_str().unwrap();
+    metastore.set_guard(id, Some(("bob", "active"))).await;
+
+    let restore = engine.begin_restore(&earlier).await.unwrap();
+    restore.publish().await.unwrap();
+    let head = metastore.head_version().await;
+    for server in [server, metastore.server().await] {
+        // The row is the old one and the owner is the current one.
+        assert_eq!(get(&server, "bob", "first").await.raw, first.raw);
+        for who in [ADMIN, "bob"] {
+            let gone = get(&server, who, "second").await;
+            assert_eq!(gone.status, StatusCode::NOT_FOUND);
+        }
+        assert_eq!(create(&server, "bob", "k2", "second").await, second);
+        assert_eq!(create(&server, ADMIN, "k1", "first").await, first);
+    }
+    assert_eq!(metastore.head_version().await, head, "a replay wrote");
+    let (audit, receipts) = metastore.selected().await;
+    assert_eq!((audit.len(), receipts), (2, 2));
+
+    // The next record names the new restore generation.
+    let third = create(&metastore.server().await, "bob", "k3", "second").await;
+    assert_eq!(third.status, StatusCode::CREATED, "{}", third.body);
+    let (audit, _) = metastore.selected().await;
+    let generations: Vec<_> = audit.iter().map(|row| &row["restore_generation"]).collect();
+    assert_eq!(generations, [0, 0, 1]);
 }
 
 #[tokio::test]
@@ -1107,10 +1970,31 @@ async fn hidden_and_absent_catalogs_give_the_same_answer() {
     let absent = get(&server, "bob", "absent").await;
     assert_eq!(hidden.status, StatusCode::NOT_FOUND);
     assert_eq!(absent.status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        hidden.body.to_string().replace("hidden", "NAME"),
-        absent.body.to_string().replace("absent", "NAME")
-    );
+    assert_eq!(hidden.without("hidden"), absent.without("absent"));
+
+    // Both from the same cache state. In HEAD every page is in one object. Once
+    // the pages are packed, only the hidden catalog has a row and a guard to read.
+    for state in ["in HEAD", "packed"] {
+        if state == "packed" {
+            metastore.engine().pack().await.unwrap();
+        }
+        let mut calls = Vec::new();
+        for name in ["hidden", "absent"] {
+            let server = metastore.server().await;
+            metastore.data.take_counts();
+            metastore.registry.take_counts();
+            let answer = get(&server, "bob", name).await;
+            assert_eq!(answer.without(name), absent.without("absent"));
+            calls.push((
+                metastore.data.take_counts(),
+                metastore.registry.take_counts(),
+            ));
+        }
+        println!("{state}, hidden and absent (data, registry): {calls:?}");
+        if state == "in HEAD" {
+            assert_eq!(calls[0], calls[1]);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1434,97 +2318,132 @@ async fn a_conflict_is_decided_again_on_the_new_state() {
     }
 }
 
-/// HEAD does not record a permission revision yet, so it cannot stop a write
-/// that was already sent when a revoke landed. The audit record shows which
-/// permissions allowed it, and the next request is refused.
+/// A new position is a new HEAD. A pending write that is still allowed is
+/// authorized again and names the position that allowed it.
 #[tokio::test]
-async fn a_revoke_during_the_head_write_applies_from_the_next_request() {
+async fn a_pending_write_is_authorized_again_at_a_new_position() {
     let metastore = Metastore::ready().await;
     metastore.creator("bob").await;
     let server = metastore.server().await;
-    let allowed_at = metastore.ledger.latest_watermark().await.unwrap().unwrap();
+    let first = metastore.position().await.unwrap();
     let (reached, resume) = metastore.data.arm_paused(Fault::Delay);
-    let task = tokio::spawn({
-        let server = server.clone();
-        async move { create(&server, "bob", "k1", "sales").await }
-    });
+    let task = tokio::spawn(async move { create(&server, "bob", "k1", "sales").await });
     reached.await.unwrap();
     metastore
-        .create_catalog_grant("bob", LifecycleState::Deleted)
+        .create_catalog_grant("carol", LifecycleState::Active)
         .await;
     resume.send(()).unwrap();
     assert_eq!(task.await.unwrap().status, StatusCode::CREATED);
-    let (intents, _) = metastore.selected().await;
-    let decision = &intents[0]["payload"]["decisionAudit"]["fields"];
-    assert_eq!(decision["watermark"], allowed_at.event_id);
-    for (label, name) in [("k1", "sales"), ("k2", "new")] {
-        assert_eq!(
-            create(&server, "bob", label, name).await.status,
-            StatusCode::FORBIDDEN
-        );
-    }
+    let second = metastore.position().await.unwrap();
+    assert_ne!(first, second);
+    let (audit, _) = metastore.selected().await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(
+        audit[0]["permissions"],
+        json!({"sequence": second.0, "event_id": second.1})
+    );
 }
 
+/// A prefix that cannot be loaded admits nobody. An earlier one is never used.
 #[tokio::test]
-async fn missing_or_broken_permission_evidence_refuses_everyone() {
+async fn a_missing_or_damaged_prefix_refuses_everyone() {
     let metastore = Metastore::ready().await;
-    let warm = metastore.server().await;
-    assert_eq!(
-        create(&warm, ADMIN, "k0", "sales").await.status,
-        StatusCode::CREATED
-    );
-    let head = metastore.head_version().await;
-    let ledger = format!("tenant={TENANT}/workspace={WORKSPACE}/ledger/");
-
-    let events = format!("{ledger}metastore/");
-
-    // The watermark names a missing event.
-    let watermark = metastore.ledger.latest_watermark().await.unwrap().unwrap();
-    let latest = format!("{events}{}.json", watermark.event_id);
-    let bytes = metastore.data.inner.get(&latest).await.unwrap();
-    metastore.data.inner.delete(&latest).await.unwrap();
-    assert_refused(&metastore, &warm).await;
-    metastore
-        .data
-        .inner
-        .put(&latest, bytes, WritePrecondition::DoesNotExist)
-        .await
-        .unwrap();
-    assert_eq!(get(&warm, ADMIN, "sales").await.status, StatusCode::OK);
-
-    // An event before the watermark is missing.
-    let before = metastore.data.objects(&events).await;
     metastore.creator("bob").await;
-    let (added, _) = metastore
+    let created = create(&metastore.server().await, ADMIN, "k0", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let events = format!("tenant={TENANT}/workspace={WORKSPACE}/ledger/metastore/");
+    let last = format!("{events}{}.json", metastore.latest().await.1);
+    let earlier = metastore
         .data
         .objects(&events)
         .await
-        .into_iter()
-        .find(|(path, _)| !before.contains_key(path))
+        .into_keys()
+        .find(|path| *path != last)
         .unwrap();
-    let watermark = metastore.ledger.latest_watermark().await.unwrap().unwrap();
-    let interior = if added.contains(&watermark.event_id) {
-        before.into_keys().next().unwrap()
-    } else {
-        added
-    };
-    metastore.data.inner.delete(&interior).await.unwrap();
-    assert_refused(&metastore, &warm).await;
+    for path in [&last, &earlier] {
+        let bytes = metastore.data.inner.get(path).await.unwrap();
+        for damaged in [None, Some(Bytes::from_static(b"{}"))] {
+            metastore.data.inner.delete(path).await.unwrap();
+            if let Some(bytes) = damaged {
+                let put = metastore
+                    .data
+                    .inner
+                    .put(path, bytes, WritePrecondition::None);
+                put.await.unwrap();
+            }
+            assert_refused(&metastore.server().await).await;
+        }
+        let put = metastore
+            .data
+            .inner
+            .put(path, bytes, WritePrecondition::None);
+        put.await.unwrap();
+    }
+
+    // A running server that had the prefix before the damaged entry.
+    let warm = metastore.server().await;
+    assert_eq!(get(&warm, ADMIN, "sales").await.status, StatusCode::OK);
+    metastore
+        .create_catalog_grant("bob", LifecycleState::Deleted)
+        .await;
+    let last = format!("{events}{}.json", metastore.latest().await.1);
+    let bytes = metastore.data.inner.get(&last).await.unwrap();
+    metastore.data.inner.delete(&last).await.unwrap();
+    let head = metastore.head_version().await;
+    assert_refused(&warm).await;
     assert_eq!(metastore.head_version().await, head);
+    let put = metastore
+        .data
+        .inner
+        .put(&last, bytes, WritePrecondition::None);
+    put.await.unwrap();
+    assert_eq!(get(&warm, ADMIN, "sales").await.raw, created.raw);
 }
 
-/// A running server and a new one both refuse the administrator.
-async fn assert_refused(metastore: &Metastore, warm: &Router) {
-    for server in [warm, &metastore.server().await] {
-        for (label, name) in [("k0", "sales"), ("k1", "new")] {
-            let answer = create(server, ADMIN, label, name).await;
-            assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
-        }
-        assert_eq!(
-            get(server, ADMIN, "sales").await.status,
-            StatusCode::NOT_FOUND
-        );
+/// A request needs the entries up to its position and not the live watermark.
+#[tokio::test]
+async fn a_damaged_live_watermark_does_not_stop_requests() {
+    let metastore = Metastore::ready().await;
+    let warm = metastore.server().await;
+    let created = create(&warm, ADMIN, "k0", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+
+    let (reached, resume) = metastore.data.pause_after_pin();
+    let older_pin = tokio::spawn({
+        let warm = warm.clone();
+        async move { get(&warm, ADMIN, "sales").await }
+    });
+    reached.await.unwrap();
+    metastore.creator("bob").await;
+    let answer = create(&warm, "bob", "k1", "new").await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
+
+    let marker = format!("tenant={TENANT}/workspace={WORKSPACE}{LATEST_WATERMARK}");
+    metastore.data.inner.head(&marker).await.unwrap().unwrap();
+    let put = metastore.data.inner.put(
+        &marker,
+        Bytes::from_static(b"damaged"),
+        WritePrecondition::None,
+    );
+    put.await.unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(older_pin.await.unwrap().raw, created.raw);
+    let cold = metastore.server().await;
+    assert_eq!(get(&cold, ADMIN, "sales").await.raw, created.raw);
+    // Publication still needs the watermark, to settle the ledger.
+    assert!(metastore.publish().await.is_err());
+}
+
+/// The administrator is refused, for a stored result and for a new request.
+async fn assert_refused(server: &Router) {
+    for (label, name) in [("k0", "sales"), ("k1", "new")] {
+        let answer = create(server, ADMIN, label, name).await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
     }
+    assert_eq!(
+        get(server, ADMIN, "sales").await.status,
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]
@@ -1533,13 +2452,18 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
     let warm = metastore.server().await;
     create(&warm, ADMIN, "k1", "first").await;
     get(&warm, ADMIN, "first").await;
+    let steps = std::cell::Cell::new(0);
     let calls = || {
+        steps.set(metastore.data.steps.take());
         (
             metastore.data.take_counts(),
             metastore.registry.take_counts(),
         )
     };
-    for case in ["warm", "cold"] {
+    for case in ["warm", "cold", "packed"] {
+        if case == "packed" {
+            metastore.engine().pack().await.unwrap();
+        }
         // Opening a server is not part of its first request.
         let (for_create, for_get) = if case == "warm" {
             (warm.clone(), warm.clone())
@@ -1549,9 +2473,15 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         calls();
         let created = create(&for_create, ADMIN, case, case).await;
         let create_calls = calls();
+        let create_steps = steps.get();
         assert_eq!(created.status, StatusCode::CREATED);
+        if case == "packed" {
+            metastore.engine().pack().await.unwrap();
+            calls();
+        }
         assert_eq!(get(&for_get, ADMIN, case).await.status, StatusCode::OK);
         let get_calls = calls();
+        let get_steps = steps.get();
         let for_replay = if case == "warm" {
             warm.clone()
         } else {
@@ -1559,19 +2489,23 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         };
         calls();
         let replayed = create(&for_replay, ADMIN, case, case).await;
-        assert_eq!(replayed.body, created.body);
+        assert_eq!(replayed, created);
         let replay_calls = calls();
-        println!("{case} create (data, registry): {create_calls:?}");
-        println!("{case} get (data, registry): {get_calls:?}");
-        println!("{case} replay (data, registry): {replay_calls:?}");
+        let replay_steps = steps.get();
+        println!("{case} create (data, registry): {create_calls:?} in {create_steps} steps");
+        println!("{case} get (data, registry): {get_calls:?} in {get_steps} steps");
+        println!("{case} replay (data, registry): {replay_calls:?} in {replay_steps} steps");
+        if case == "packed" {
+            continue;
+        }
         // (get, get_with_meta, head, put), then the registry's get_with_meta.
         let expected = if case == "warm" {
-            [((6, 3, 14, 1), 2), ((3, 2, 7, 0), 1), ((6, 2, 11, 0), 1)]
+            [((1, 3, 7, 1), 2), ((1, 2, 4, 0), 1), ((1, 2, 4, 0), 1)]
         } else {
             [
-                ((35, 7, 31, 1), 4),
-                ((32, 6, 24, 0), 3),
-                ((35, 6, 28, 0), 3),
+                ((29, 7, 23, 1), 4),
+                ((29, 6, 20, 0), 3),
+                ((29, 6, 20, 0), 3),
             ]
         };
         for ((data, registry), ((get, get_with_meta, head, put), registry_reads)) in

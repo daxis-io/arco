@@ -262,7 +262,11 @@ Version-1 and version-2 records retain their encoding.
 Only unused roots qualify. Existing Tier-1 bootstrap/root state, the catalog
 control-v1 HEAD, or an indexed HEAD prevent reservation. Under the provisioning
 fence, an empty authenticated root is published inline in one create-only framed
-journal HEAD write. Retries keep that original HEAD. A ready allocation with a
+journal HEAD write. The fence must also cover the permission ledger of the
+workspace, including repairs and appends in flight, until this HEAD exists. The
+ledger checks before each write whether there is an indexed root. A writer that
+is between the check and its write would still add its entry and report it,
+although HEAD does not name it. Retries keep that original HEAD. A ready allocation with a
 missing or invalid HEAD requires recovery; it cannot recreate empty state.
 
 The checked backend verifies allocation, claim and selected indexed state before

@@ -1,0 +1,24 @@
+{
+ "scope": "tenant=acme/metastore=main",
+ "request": "{\"family\":\"create_schema\",\"input\":{\"catalog\":\"sales\",\"description\":\"the \\\"raw\\\" data\",\"name\":\"raw\"}}",
+ "request_digest": "5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b",
+ "commit_id": "b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff",
+ "rows": {
+  "name": {
+   "key": "kv/020230313866303030302d303030302d373030302d383030302d30303030303030303030633100007261770000",
+   "value": "{\"version\":1,\"id\":\"019b2dcd-7c00-7000-8000-0000000000d1\"}"
+  },
+  "guard": {
+   "key": "guard/2/019b2dcd-7c00-7000-8000-0000000000d1",
+   "value": "{\"version\":1,\"owner\":\"alice\",\"state\":\"active\"}"
+  },
+  "receipt": {
+   "key": "receipt/019b2dcd7c00700080000000000000aa/2e378933400320a711b5f8c73dbfc4b707562743c45dde565e034efeeb0be0b0",
+   "value": "{\"version\":1,\"key\":\"019b2dcd-7c00-7000-8000-0000000000aa\",\"principal\":\"alice\",\"family\":\"create_schema\",\"request_digest\":\"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b\",\"commit_id\":\"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff\",\"revision\":7,\"command\":0,\"restore_generation\":0,\"target\":\"CATALOG:018f0000-0000-7000-8000-0000000000c1\",\"replayable_until_ms\":1766086400000,\"result\":{\"type\":\"schema.v1\",\"body\":{\"id\":\"019b2dcd-7c00-7000-8000-0000000000d1\",\"catalog\":\"sales\",\"name\":\"raw\",\"description\":\"the \\\"raw\\\" data\",\"created_at\":\"2025-12-17T19:33:20+00:00\",\"updated_at\":\"2025-12-17T19:33:20+00:00\"}}}"
+  },
+  "audit": {
+   "key": "audit/00000000000000000007/00",
+   "value": "{\"version\":1,\"commit_id\":\"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff\",\"revision\":7,\"command\":0,\"restore_generation\":0,\"receipt\":\"019b2dcd-7c00-7000-8000-0000000000aa\",\"operation_id\":\"5d8860f2-b0e9-8c0a-8daf-60695739fb79\",\"principal\":\"alice\",\"family\":\"create_schema\",\"request_id\":\"019b2dcd-7c00-7000-8000-0000000000e1\",\"request_digest\":\"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b\",\"occurred_at_ms\":1766000000000,\"identity\":\"unchecked\",\"permissions\":{\"sequence\":9,\"event_id\":\"event-9\"},\"decisions\":[{\"id\":\"01KCPWTZ000000000000000000\",\"at_ms\":1766000000000,\"securable\":\"CATALOG:018f0000-0000-7000-8000-0000000000c1\",\"privilege\":\"CREATE_SCHEMA\",\"allow_via\":\"v2\",\"reason\":\"requirements_satisfied\"}]}"
+  }
+ }
+}

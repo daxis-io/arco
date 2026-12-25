@@ -134,9 +134,11 @@ Keep request signing enabled and S3 Express disabled. The adapter's R2
 reader profile requires `skip_signature`, `s3_express` and
 `proxy_ca_certificate_configured` to be `false`. Set
 `proxy_ca_certificate_configured` to `false` only if `AWS_PROXY_CA_CERTIFICATE`
-is unset. Supply a JSON boolean and keep certificate contents out of the file.
-A proxy without a configured CA is compatible with this check. The check does
-not inspect CA certificates in the operating system trust store.
+is unset. A blank value counts as set. Supply a JSON boolean and keep
+certificate contents out of the file. A proxy without a configured CA is
+compatible with this check. The reader check does not inspect
+`SSL_CERT_FILE`, `SSL_CERT_DIR`, or CA certificates in the operating system
+trust store.
 The example reads only the JSON file. It takes no credentials and reads no
 provider settings from the environment. See [R2 jurisdictions](https://developers.cloudflare.com/r2/reference/data-location/#jurisdictional-restrictions)
 and [bucket name requirements](https://developers.cloudflare.com/r2/buckets/create-buckets/#bucket-level-operations).

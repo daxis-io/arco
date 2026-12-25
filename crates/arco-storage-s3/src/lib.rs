@@ -395,7 +395,10 @@ pub fn r2_origin(builder: &AmazonS3Builder) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Checks the reader profile settings for an endpoint classified by [`r2_origin`].
+/// Checks client settings for the R2 reader profile.
+///
+/// Callers must also require [`r2_origin`] to return `Ok(Some(_))`. A non-R2
+/// endpoint with region `auto` can satisfy the settings checked here.
 ///
 /// A proxy CA configured on the client can terminate TLS and answer for R2.
 /// This check does not inspect CA certificates in the operating system trust store.

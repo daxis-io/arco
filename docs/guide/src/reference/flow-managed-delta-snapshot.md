@@ -140,11 +140,15 @@ table SELECT and governed path access.
   as shown, with the approved values and without a trailing slash.
   The adapter requires signed path-style access with `AWS_REGION=auto`
   and bounded ordered listing. Leave `AWS_VIRTUAL_HOSTED_STYLE_REQUEST`,
-  `AWS_S3_EXPRESS`, and `AWS_SKIP_SIGNATURE` disabled. Use bucket-scoped Arco
-  credentials. Keep the same endpoint, bucket and scope for the API and
+  `AWS_S3_EXPRESS`, and `AWS_SKIP_SIGNATURE` disabled. Leave
+  `AWS_PROXY_CA_CERTIFICATE` unset. Use bucket-scoped Arco credentials.
+  Keep the same endpoint, bucket and scope for the API and
   every collector or repair process. The physical root is
   `s3://<bucket>/tenant=<tenant>/workspace=<workspace>/`. Leave
-  `ARCO_MANAGED_DELTA_ROOT` and pilot `storagePrefix` unset.
+  `ARCO_MANAGED_DELTA_ROOT` and pilot `storagePrefix` unset. If the storage
+  configuration fails to match the retention profile, the API fails to start
+  with `invalid R2 snapshot reader retention profile`. The message does not
+  identify which setting caused the mismatch.
 - The bucket owner must record the exact account, bucket, workspace, mapping,
   and write/delete principal inventory in the approval evidence. Confirm that
   public access is disabled and that outside principals, including Workers,
@@ -217,7 +221,7 @@ The loopback test below supplies its own synthetic configuration.
 
 ### Loopback verification
 
-Run from the repository root on a clean runner with the repository Rust
+Run from the repository root on a clean Linux runner with the repository Rust
 toolchain, `protoc`, MinIO, AWS CLI, OpenSSL, Python 3, and `jq`. Use a
 temporary filesystem with enough space for MinIO writes. Set `TMPDIR` to
 an isolated scratch volume if the default filesystem cannot meet MinIO's
@@ -248,7 +252,9 @@ python3 crates/arco-api/tests/hosted_delta_reader_retention_minio.py "$test_exec
 The opt-in runner starts a fresh local MinIO process and a loopback-only TLS
 tunnel for a synthetic R2 hostname. It supplies test credentials, the
 synthetic bucket and endpoint, region `auto`, and the loopback proxy.
-The child process trusts the loopback certificate through `SSL_CERT_FILE`.
+The positive retention case is Linux-only. The locked TLS verifier reads the
+child process's `SSL_CERT_FILE` on Linux. On macOS it uses system trust and
+ignores that variable.
 The test builds the pilot JSON with the exact synthetic
 `snapshotRetentionR2` profile and runs through the production S3 adapter.
 The runner first checks that the API refuses the profile with an explicit

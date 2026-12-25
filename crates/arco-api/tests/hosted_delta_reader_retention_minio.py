@@ -28,6 +28,20 @@ def free_port():
         return listener.getsockname()[1]
 
 
+def loopback_trust_bundle(cert):
+    """Append the fixture certificate to the default roots for the test child."""
+    defaults = ssl.get_default_verify_paths().cafile
+    if defaults is None:
+        # A separately installed Python can point at an unpopulated OpenSSL directory.
+        defaults = next((path for path in ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem")
+                         if Path(path).is_file()), None)
+        if defaults is None:
+            raise RuntimeError("a default TLS CA bundle is required for the loopback test")
+    bundle = cert.with_name("ca-bundle.pem")
+    bundle.write_bytes(Path(defaults).read_bytes() + b"\n" + cert.read_bytes())
+    return bundle
+
+
 def run(test_executable):
     executable = str(Path(test_executable).resolve())
     inventory = subprocess.run(
@@ -111,14 +125,22 @@ def run(test_executable):
                          "--create-bucket-configuration", "LocationConstraint=auto"],
                         env=env, check=True, timeout=20,
                     )
-                    subprocess.run(
-                        [executable, "--ignored", "--exact", TEST],
-                        env=dict(env, AWS_ENDPOINT=f"https://{HOST}",
-                                 AWS_PROXY_URL=f"http://127.0.0.1:{proxy.server_port}",
-                                 AWS_PROXY_CA_CERTIFICATE=cert.read_text(),
-                                 ARCO_SNAPSHOT_RETENTION_MINIO_BUCKET=f"s3://{bucket}"),
-                        check=True, timeout=120,
+                    test_env = dict(env, AWS_ENDPOINT=f"https://{HOST}",
+                                    AWS_PROXY_URL=f"http://127.0.0.1:{proxy.server_port}",
+                                    SSL_CERT_FILE=str(loopback_trust_bundle(cert)),
+                                    ARCO_SNAPSHOT_RETENTION_MINIO_BUCKET=f"s3://{bucket}")
+                    command = [executable, "--ignored", "--exact", TEST]
+                    refusal = subprocess.run(
+                        command, env=dict(test_env, AWS_PROXY_CA_CERTIFICATE=cert.read_text(),
+                                          ARCO_EXPECT_R2_PROXY_CA_REFUSAL="1"),
+                        capture_output=True, text=True, timeout=30,
                     )
+                    if refusal.returncode or f"test {TEST} ... ok" not in refusal.stdout.splitlines():
+                        sys.stderr.write(refusal.stdout + refusal.stderr)
+                        raise RuntimeError("the R2 reader profile must refuse the configured proxy CA")
+                    print("R2 snapshot reader retention refused AWS_PROXY_CA_CERTIFICATE at API startup",
+                          flush=True)
+                    subprocess.run(command, env=test_env, check=True, timeout=120)
                 finally:
                     if minio.poll() is None:
                         minio.terminate()

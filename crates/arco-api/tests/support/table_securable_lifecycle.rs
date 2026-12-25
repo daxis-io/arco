@@ -21,7 +21,7 @@ use arco_core::{CatalogDomain, EventId};
 use arco_uc::{CompiledPermissionSource, MetastorePermissionSource};
 use tokio::sync::oneshot;
 
-const ADMIN: &str = "explicit-admin";
+pub const ADMIN: &str = "explicit-admin";
 
 #[tokio::test]
 #[allow(
@@ -365,7 +365,7 @@ async fn assert_inert_grant_after_slot_recovery(drop_first: bool) {
     assert_retired_grant_is_inert(&ledger, backend, &table.id, &unaffected.id).await;
 }
 
-async fn assert_retired_grant_is_inert(
+pub async fn assert_retired_grant_is_inert(
     ledger: &MetastoreLedger,
     backend: Arc<dyn StorageBackend>,
     retired: &str,
@@ -579,14 +579,14 @@ async fn cascade_drop_witness_retires_even_if_create_delivery_is_late() {
     assert!(state.table_securables.get(&table.id).unwrap().retired);
 }
 
-fn open(storage: &ScopedStorage) -> CatalogAuthority {
+pub fn open(storage: &ScopedStorage) -> CatalogAuthority {
     CatalogAuthority::legacy_existing(
         storage.clone(),
         Arc::new(Tier1Compactor::new(storage.clone())),
     )
 }
 
-async fn create(
+pub async fn create(
     authority: &CatalogAuthority,
     name: &str,
     opts: WriteOptions,
@@ -655,7 +655,7 @@ async fn provision_scope(storage: &ScopedStorage, authority: &CatalogAuthority) 
     publish(storage).await;
 }
 
-async fn selected_event(storage: &ScopedStorage) -> EventId {
+pub async fn selected_event(storage: &ScopedStorage) -> EventId {
     Tier1Writer::new(storage.clone())
         .read_manifest()
         .await
@@ -667,7 +667,7 @@ async fn selected_event(storage: &ScopedStorage) -> EventId {
         .unwrap()
 }
 
-async fn activate_owned_ledger(storage: &ScopedStorage) {
+pub async fn activate_owned_ledger(storage: &ScopedStorage) {
     let record = LedgerProtocolActivationV1::first(
         storage.scope(),
         LedgerDrainAttestation {
@@ -705,7 +705,10 @@ async fn activate_owned_ledger(storage: &ScopedStorage) {
         .unwrap();
 }
 
-async fn append(storage: &ScopedStorage, mutations: impl IntoIterator<Item = MetastoreMutation>) {
+pub async fn append(
+    storage: &ScopedStorage,
+    mutations: impl IntoIterator<Item = MetastoreMutation>,
+) {
     let ledger = MetastoreLedger::new(storage.clone()).unwrap();
     let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).unwrap();
     for mutation in mutations {
@@ -722,7 +725,7 @@ async fn append(storage: &ScopedStorage, mutations: impl IntoIterator<Item = Met
     }
 }
 
-fn explicit_grant(id: &str, kind: &str, principal: &str, privilege: &str) -> MetastoreMutation {
+pub fn explicit_grant(id: &str, kind: &str, principal: &str, privilege: &str) -> MetastoreMutation {
     MetastoreMutation::GrantUpserted(GrantRecord {
         grant_id: format!("{id}-{privilege}-{principal}"),
         object_id: id.into(),

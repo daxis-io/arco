@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An offline Cloudflare R2 storage preflight checks the endpoint and reader
+  settings, requires operator attestations for backup, lifecycle rules and
+  bucket locks, and identifies the input file by its SHA-256 digest. See
+  [R2 storage preflight](docs/guide/src/operations/live-provider-suites.md#offline-r2-storage-preflight).
+
+- CI runs the catalog table lifecycle on the R2 emulation: keyed create, update,
+  drop and grant by table ID, crash recovery, managed Delta commits, retirement
+  evidence and audit. No case may send a version-addressed request or delete
+  table data. This does not qualify R2. See
+  [storage emulator fidelity](docs/guide/src/reference/storage-emulator-fidelity.md#catalog-table-lifecycle-on-the-same-emulation).
+
+- CI proves governed Delta range reads with the S3 adapter in its R2 mode. An
+  external delta-rs and DataFusion engine reads one authorized version through
+  the `delta-preview` routes. The storage is an emulation of R2, so this does
+  not qualify R2. The external reader now also refuses `R2_*`, `CLOUDFLARE_*`
+  and `CF_*` variables. See
+  [storage emulator fidelity](docs/guide/src/reference/storage-emulator-fidelity.md#governed-delta-range-reads-on-an-r2-emulation).
+
 - A build with the default-off `experimental-indexed-catalog` feature can serve
   catalog create and get from one indexed metastore. See
   [configuration](docs/guide/src/reference/configuration.md#experimental-indexed-catalog-server).
@@ -401,6 +419,40 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- An API configured with the worker-pull R2 snapshot retention profile and
+  `AWS_PROXY_CA_CERTIFICATE` refuses to start with `invalid R2 snapshot reader
+  retention profile`. Other governed reads, including the Delta descriptor,
+  bundle and range routes, are unchanged. The offline preflight requires
+  an explicit `"proxy_ca_certificate_configured": false`.
+  The loopback R2 acceptance harnesses use a child-only CA bundle and verify
+  that the API rejects the retention profile with an explicit proxy CA.
+
+- The S3 adapter now uses ETag-only tokens for Cloudflare R2 endpoints in
+  `eu`, `us` and `fedramp`. Reader authority remains specific to the exact
+  account, jurisdiction and bucket. Unsupported R2 endpoints now fail at
+  startup. Use the HTTPS account endpoint with path-style bucket addressing.
+  **Upgrade for R2 jurisdiction endpoints and R2 endpoints that need to be
+  respelled:** first inventory stored references. A non-null `version` in the
+  token JSON means the reference will no longer match, so reads can fail.
+  Verify each affected object's content against a trusted checksum or an ETag
+  recorded before the upgrade. Never just copy the current ETag. Then regenerate
+  the reference with the new token. Defer the upgrade if you cannot verify the
+  content and regenerate the reference. There is no automatic migration.
+  AWS S3 buckets with versioning enabled are unaffected.
+- The S3 adapter decides exact-version deletes and R2 handling from the endpoint
+  that its client uses. It ignored `AWS_ENDPOINT_URL_S3` before, so it could
+  allow an exact delete on a store that is not AWS S3, and it did not recognize
+  R2 configured that way. It also refuses exact deletes, and reads uploads back,
+  when a proxy CA certificate is configured or when the region or bucket name
+  could change the request host. A trailing slash, letter case or the default
+  port in an R2 endpoint no longer changes how it is handled. R2 reader
+  authority is refused when invalid certificates are allowed. The production
+  adapter no longer takes buckets with the `--xa-s3` suffix to list objects in
+  order.
+  **Breaking for R2 set only by `AWS_ENDPOINT_URL_S3`:** version tokens now hold
+  only the ETag, as for R2 set by `AWS_ENDPOINT`. Stored references that carry
+  a provider version no longer match, so reads that depend on them fail.
+  References with only an ETag can still match. There is no migration.
 - Native table update and drop and UC table delete commit only against the table
   ID they authorized. A table dropped and recreated under the same name during
   the request is refused (412 native, 409 UC) and keeps its catalog state and

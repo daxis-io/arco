@@ -32,7 +32,11 @@ def loopback_trust_bundle(cert):
     """Append the fixture certificate to the default roots for the test child."""
     defaults = ssl.get_default_verify_paths().cafile
     if defaults is None:
-        raise RuntimeError("a default TLS CA bundle is required for the loopback test")
+        # A separately installed Python can point at an unpopulated OpenSSL directory.
+        defaults = next((path for path in ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem")
+                         if Path(path).is_file()), None)
+        if defaults is None:
+            raise RuntimeError("a default TLS CA bundle is required for the loopback test")
     bundle = cert.with_name("ca-bundle.pem")
     bundle.write_bytes(Path(defaults).read_bytes() + b"\n" + cert.read_bytes())
     return bundle

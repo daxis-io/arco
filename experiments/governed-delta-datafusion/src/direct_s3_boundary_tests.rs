@@ -18,7 +18,7 @@ use tokio_rustls::rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 
-const STAGING_HOST: &str = "staging.example.invalid";
+pub(super) const STAGING_HOST: &str = "staging.example.invalid";
 const READ_WIRE: &str =
     include_str!("../../../crates/arco-uc/tests/fixtures/catalog-sts-read-response.json");
 
@@ -148,7 +148,7 @@ fn openssl(dir: &FsPath, args: &[&str]) {
     );
 }
 
-fn tls_fixture(dir: &FsPath) -> (TlsAcceptor, reqwest::Certificate) {
+pub(super) fn tls_fixture(dir: &FsPath) -> (TlsAcceptor, reqwest::Certificate) {
     openssl(
         dir,
         &[

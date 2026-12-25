@@ -257,7 +257,14 @@
         },
         {
           "file": "crates/arco-catalog/src/tier1_writer.rs",
-          "item": "fn append_ledger_event_after",
+          "item": "fn append_ledger_event_recorded",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn put_exact_catalog_event",
           "shows": [
             "create"
           ]

@@ -1,4 +1,5 @@
-//! Read-only access to authenticated tenant principal cuts for offline bootstrap.
+//! Tenant principal events, their replay, and exact cuts for offline bootstrap.
+//! Servers read current identity through [`super::tenant_identity`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +16,7 @@ use crate::metastore::events::PrincipalKind;
 use bytes::Bytes;
 
 // ponytail: one replay log fits the test-only 15-commit cap; use segmented events when identity layout maintenance is admitted.
-const PRINCIPAL_EVENTS_KEY: &[u8] = b"principal/events-v1";
+pub(super) const PRINCIPAL_EVENTS_KEY: &[u8] = b"principal/events-v1";
 
 /// Optional request provenance; tenant authority is recorded on the event itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +109,14 @@ pub struct IdentityState {
 }
 
 impl IdentityState {
+    /// The principal that an exact issuer and subject are bound to, active or not.
+    pub(super) fn bound_principal_id(&self, issuer: &str, subject: &str) -> Option<&str> {
+        self.subject_bindings
+            .get(issuer)?
+            .get(subject)
+            .map(String::as_str)
+    }
+
     /// Resolve an approved issuer and subject at this identity cut.
     #[must_use]
     #[cfg(feature = "test-utils")]
@@ -116,7 +125,7 @@ impl IdentityState {
         issuer: &str,
         subject: &str,
     ) -> Option<&IdentityPrincipal> {
-        let principal_id = self.subject_bindings.get(issuer)?.get(subject)?;
+        let principal_id = self.bound_principal_id(issuer, subject)?;
         self.principals
             .get(principal_id)
             .filter(|principal| principal.active)

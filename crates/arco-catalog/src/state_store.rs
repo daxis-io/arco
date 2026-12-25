@@ -37,6 +37,7 @@ pub(crate) mod principal_authority;
 pub mod projection_outbox_acks;
 pub mod promotion_gate;
 pub mod shadow_replay;
+pub mod tenant_identity;
 #[allow(
     dead_code,
     reason = "Phase 6 metadata stays crate-internal until its public activation gate"

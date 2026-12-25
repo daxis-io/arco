@@ -32,15 +32,13 @@ class Wire(Fixture):
         if not row["path"].endswith("/" + HEAD):
             return super().dispatch(actor, row, body)
         if (
-            row["method"] == "HEAD"
+            row["method"] == "GET"
             and fault == "after-readback"
             and actor.rejected_create
         ):
-            # First HEAD supplies the adapter's current_version. Hold the publisher's HEAD.
-            actor.readbacks += 1
-            if actor.readbacks == 2:
-                actor.held.set()
-                assert actor.release.wait(15), actor.label
+            # The adapter has read the version. Pause the publisher before it pins the image.
+            actor.held.set()
+            assert actor.release.wait(15), actor.label
         if row["method"] != "PUT":
             return super().dispatch(actor, row, body)
         image = json.loads(body)
@@ -431,9 +429,7 @@ def changed_before_retry(t):
         # The adapter HEAD and a successful fresh pin admit the permit.
         assert rejection_reads(writer, rejected) == [
             ("HEAD", version),
-            ("HEAD", version),
             ("GET", version),
-            ("HEAD", version),
         ]
         t.empty_activation(activation)
 
@@ -460,7 +456,6 @@ def rejection_race(t, after_readback):
     with t.server("writer") as writer, ThreadPoolExecutor(1) as pool:
         writer.fault = "after-readback" if after_readback else "hold"
         writer.rejected_create = False
-        writer.readbacks = 0
         original = pool.submit(t.send, writer)
         try:
             assert writer.held.wait(5), (
@@ -486,9 +481,7 @@ def rejection_race(t, after_readback):
         if after_readback:
             assert rejection_reads(writer, rejected) == [
                 ("HEAD", version),
-                ("HEAD", current),
                 ("GET", current),
-                ("HEAD", current),
             ]
         else:
             assert rejection_reads(writer, rejected) == [("HEAD", current)]

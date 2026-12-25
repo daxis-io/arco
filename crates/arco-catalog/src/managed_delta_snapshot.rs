@@ -1058,7 +1058,7 @@ mod tests {
             .collect()
     }
 
-    async fn advance_fixture_snapshot(
+    pub(super) async fn advance_fixture_snapshot(
         storage: &ScopedStorage,
         descriptor: &Descriptor,
         s1: &ManagedDeltaSnapshotRef,
@@ -1097,7 +1097,7 @@ mod tests {
         s2
     }
 
-    async fn count_exact_protections(
+    pub(super) async fn count_exact_protections(
         root: &RootStorage,
         now: DateTime<Utc>,
         snapshot: &ManagedDeltaSnapshotRef,

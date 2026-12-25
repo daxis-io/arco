@@ -396,6 +396,7 @@ pub fn r2_origin(builder: &AmazonS3Builder) -> Result<Option<String>> {
 }
 
 /// Checks the reader profile settings for an endpoint classified by [`r2_origin`].
+///
 /// A proxy CA configured on the client can terminate TLS and answer for R2.
 /// This check does not inspect CA certificates in the operating system trust store.
 #[must_use]

@@ -8,9 +8,12 @@ on:
       - '.cargo/**'
       - 'crates/**'
       - 'docker-compose.yml'
+      - 'experiments/governed-delta-datafusion/**'
       - 'proto/**'
+      - 'scripts/governed_delta_datafusion_read.py'
       - 'scripts/storage-emulators/**'
       - 'scripts/tests/test_minio_acceptance.py'
+      - 'scripts/tests/test_r2_governed_range.py'
       - 'vendor/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -73,4 +76,54 @@ jobs:
         with:
           name: uc-minio-acceptance
           path: ${{ runner.temp }}/uc-minio-acceptance
+          if-no-files-found: error
+
+  # Emulated R2 behaviour on loopback MinIO. No R2 account, credential or endpoint is used.
+  governed-range-r2-emulation:
+    name: Governed Delta range (R2 emulation)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: governed-range-r2-emulation
+          cache-targets: 'false'
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y openssl protobuf-compiler
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.13'
+      - name: Check the R2 emulation
+        run: python -m unittest discover -s scripts/tests -p test_r2_governed_range.py -v
+      - name: Build the governed range cases
+        run: |
+          cargo test --locked -p arco-api --features aws,test-utils \
+            --test unity_catalog_table_read_production --no-run --message-format=json-render-diagnostics \
+            > "$RUNNER_TEMP/governed-range-build.jsonl"
+      - name: Build the delta-rs DataFusion engine
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/governed-delta-datafusion-target
+        run: cargo build --locked --manifest-path experiments/governed-delta-datafusion/Cargo.toml
+      - name: Run the governed range cases on each R2 emulation profile
+        id: proofs
+        run: |
+          python scripts/storage-emulators/r2_governed_range.py \
+            "$RUNNER_TEMP/governed-range-build.jsonl" \
+            "$RUNNER_TEMP/governed-delta-datafusion-target/debug/governed-delta-datafusion" \
+            "$RUNNER_TEMP/governed-range-r2-emulation"
+      - name: Retain the JSON case receipts
+        if: always() && steps.proofs.outputs.receipts != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: governed-range-r2-emulation
+          path: ${{ steps.proofs.outputs.receipts }}/**/*.json
           if-no-files-found: error

@@ -1,0 +1,217 @@
+# Measurement only. Builds arco_flow_worker the way the Dockerfile worker
+# stage does and records the dependency graph, build timing, binary size and
+# identity, and toolchain metadata. No source change. Read-only permissions.
+# Publishes only this run's own artifact and job summary.
+#
+# Triggers:
+# - push to polly/worker-baseline: runs the measurement automatically on every
+#   push to this branch. This is the intended baseline trigger. GitHub only
+#   starts a workflow_dispatch run for a workflow file that already exists on
+#   the default branch, so dispatch cannot start a run from this branch until
+#   the file lands on main; the push trigger covers that gap.
+# - workflow_dispatch: kept for manual reruns once the file is on main.
+# No pull_request or schedule trigger.
+#
+# The source-pin step requires a9e62b76 to be an ancestor of HEAD and that
+# only this workflow file differs from it, so the same check works for the
+# branch's later commits.
+name: Worker baseline (measurement)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [polly/worker-baseline]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: never
+  PINNED_SOURCE_SHA: a9e62b76853f5ecbaa24222d17fbd9dd11e7a86b
+  OUT_DIR: worker-baseline
+
+jobs:
+  worker-baseline:
+    name: Worker release build baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Assert pinned source and only this workflow file changed
+        run: |
+          set -eu
+          git merge-base --is-ancestor a9e62b76853f5ecbaa24222d17fbd9dd11e7a86b HEAD \
+            || { echo "pinned source a9e62b76 is not an ancestor of HEAD" >&2; exit 1; }
+          changed="$(git diff --name-only a9e62b76853f5ecbaa24222d17fbd9dd11e7a86b HEAD)"
+          test "$changed" = ".github/workflows/worker-baseline.yml" \
+            || { echo "unexpected changes since pin: $changed" >&2; exit 1; }
+          echo "source pin ok: a9e62b76 is an ancestor and only worker-baseline.yml differs"
+
+      - name: Free preinstalled runner disk (unused paths only)
+        run: |
+          set -u
+          avail() { df -B1 --output=avail / | tail -n 1 | tr -d ' '; }
+          echo "--- df -h / before"; df -h /
+          before="$(avail)"
+          for p in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL; do
+            echo "removing $p"
+            sudo rm -rf "$p" || true
+          done
+          after="$(avail)"
+          echo "--- df -h / after"; df -h /
+          freed=$((after - before))
+          echo "avail before=$before after=$after freed=$freed bytes"
+          {
+            echo "## Runner disk freed before build"
+            echo
+            echo "- avail before: $before bytes"
+            echo "- avail after: $after bytes"
+            echo "- freed: $freed bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+
+      - name: Install worker build dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates clang cmake libprotobuf-dev \
+            pkg-config protobuf-compiler
+
+      - name: Install cargo-auditable (Dockerfile pin)
+        run: cargo install --locked --version 0.7.7 cargo-auditable
+
+      - name: Record toolchain and runner metadata
+        run: |
+          set -eu
+          mkdir -p "$GITHUB_WORKSPACE/$OUT_DIR"
+          {
+            echo "pinned_source_sha=$PINNED_SOURCE_SHA"
+            echo "head_sha=$(git rev-parse HEAD)"
+            echo "runner_image_os=${ImageOS:-unknown}"
+            echo "runner_image_version=${ImageVersion:-unknown}"
+            echo "runner_os=${RUNNER_OS:-unknown} runner_arch=${RUNNER_ARCH:-unknown}"
+            echo "--- os-release"
+            grep -E '^(NAME|VERSION)=' /etc/os-release || true
+            echo "--- rustc -Vv"
+            rustc -Vv || true
+            echo "--- cargo -V"
+            cargo -V || true
+            echo "--- cargo-auditable (run through cargo; standalone call refuses)"
+            cargo auditable --version || true
+          } > "$GITHUB_WORKSPACE/$OUT_DIR/metadata.txt" 2>&1
+          cat "$GITHUB_WORKSPACE/$OUT_DIR/metadata.txt"
+
+      - name: Dependency graph for arco-api full
+        run: |
+          set -eu
+          cd "$GITHUB_WORKSPACE"
+          out="$OUT_DIR"
+          cargo tree -e normal --locked -p arco-api --features full > "$out/worker-tree-normal.txt"
+          set +e
+          cargo tree -e normal --locked -p arco-api --features full -i datafusion > "$out/datafusion-inverse.txt" 2>&1
+          echo "exit=$?" >> "$out/datafusion-inverse.txt"
+          set -e
+          echo "datafusion inverse lookup: $(tail -n 1 "$out/datafusion-inverse.txt")"
+
+      - name: Time the worker release build
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/worker-baseline-target
+        run: |
+          set -u
+          cd "$GITHUB_WORKSPACE"
+          out="$OUT_DIR"
+          test ! -e "$CARGO_TARGET_DIR" || { echo "target dir not fresh" >&2; exit 1; }
+          {
+            echo "nproc=$(nproc)"
+            echo "--- free -h before"; free -h
+            echo "--- df -h before"; df -h
+          } > "$out/host-before.txt"
+          timer=()
+          if [ -x /usr/bin/time ]; then
+            timer=(/usr/bin/time -v -o "$out/build-time-v.txt")
+          fi
+          start="$(date +%s)"
+          set +e
+          "${timer[@]}" cargo auditable build --release --locked \
+            -p arco-api --features arco-api/full --bin arco_flow_worker
+          status=$?
+          set -e
+          end="$(date +%s)"
+          {
+            echo "build_exit=$status"
+            echo "wall_clock_seconds=$((end - start))"
+          } > "$out/build-timing.txt"
+          cat "$out/build-timing.txt"
+          {
+            echo "nproc=$(nproc)"
+            echo "--- free -h after"; free -h
+            echo "--- df -h after"; df -h
+          } > "$out/host-after.txt"
+          exit "$status"
+
+      - name: Record binary size and identity
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/worker-baseline-target
+        run: |
+          set -eu
+          cd "$GITHUB_WORKSPACE"
+          out="$OUT_DIR"
+          bin="$CARGO_TARGET_DIR/release/arco_flow_worker"
+          test -f "$bin" || { echo "worker binary missing at $bin" >&2; exit 1; }
+          {
+            echo "--- ls -l"; ls -l "$bin"
+            echo "--- stat -c %s (bytes)"; stat -c %s "$bin"
+            echo "--- sha256sum"; sha256sum "$bin"
+            echo "--- file"; file "$bin" || true
+            if command -v size >/dev/null 2>&1; then
+              echo "--- size"; size "$bin" || true
+            else
+              echo "--- size: binutils not present"
+            fi
+          } > "$out/binary.txt" 2>&1
+          cat "$out/binary.txt"
+
+      - name: Write job summary
+        if: always()
+        run: |
+          set -u
+          cd "$GITHUB_WORKSPACE"
+          out="$OUT_DIR"
+          {
+            echo "## Worker baseline (measurement only)"
+            echo
+            for f in metadata.txt build-timing.txt host-before.txt host-after.txt binary.txt datafusion-inverse.txt; do
+              if [ -f "$out/$f" ]; then
+                echo "### $f"
+                echo '```'
+                cat "$out/$f"
+                echo '```'
+              fi
+            done
+            if [ -f "$out/worker-tree-normal.txt" ]; then
+              echo "### worker-tree-normal.txt (first 200 lines; full file in artifact)"
+              echo '```'
+              head -n 200 "$out/worker-tree-normal.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload worker baseline artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: worker-baseline
+          path: ${{ env.OUT_DIR }}/
+          retention-days: 7
+          if-no-files-found: warn

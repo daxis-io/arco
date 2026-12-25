@@ -314,8 +314,7 @@ const fn authority_name(authority: CatalogAuthorityKind) -> &'static str {
 )]
 pub(crate) struct ValidatedPlan {
     plan_id: String,
-    scope: BoundScope,
-    pre_state: PreState,
+    plan: Plan,
 }
 
 impl ValidatedPlan {
@@ -328,13 +327,108 @@ impl ValidatedPlan {
         storage: &ScopedStorage,
         activation_id: &str,
     ) -> Result<(&str, Option<&MetastoreLedgerWatermark>)> {
-        if !self.scope.is(storage.scope())
-            || self.pre_state.protocol_activation_id.as_deref() != Some(activation_id)
-            || self.pre_state.format_marker_id.is_none()
+        let pre_state = &self.plan.pre_state;
+        if !self.plan.scope.is(storage.scope())
+            || pre_state.protocol_activation_id.as_deref() != Some(activation_id)
+            || pre_state.format_marker_id.is_none()
         {
             return Err(invalid("authz migration plan scope or activation mismatch"));
         }
-        Ok((&self.plan_id, self.pre_state.metastore_head.as_ref()))
+        Ok((&self.plan_id, pre_state.metastore_head.as_ref()))
+    }
+
+    pub(crate) fn validate_stage_mapping(
+        &self,
+        source_id: &str,
+        grant: &GrantRecord,
+    ) -> Result<()> {
+        let plan = &self.plan;
+        if !plan.pre_state.metastore_history_complete {
+            return Err(invalid(
+                "authz migration stage requires complete ledger history",
+            ));
+        }
+        if plan.blockers.iter().any(|finding| {
+            finding.grant_id.is_none() && finding.principal_id.is_none() && finding.object.is_none()
+        }) {
+            return Err(invalid(
+                "authz migration stage has unresolved scope-wide evidence",
+            ));
+        }
+        let mut mappings = plan
+            .history_derived_mappings
+            .iter()
+            .chain(&plan.operator_approved_mappings)
+            .filter(|mapping| mapping.pre_state.legacy_grant.grant_id == source_id);
+        let Some(mapping) = mappings.next() else {
+            return Err(invalid(
+                "authz migration stage source has no validated mapping",
+            ));
+        };
+        let source = &mapping.pre_state.legacy_grant;
+        if mappings.next().is_some()
+            || plan.blockers.iter().any(|finding| {
+                finding.grant_id.as_deref() == Some(source_id)
+                    || (finding.grant_id.is_none()
+                        && (finding.principal_id.as_ref() == Some(&source.principal_id)
+                            || finding.object.as_ref() == Some(&mapping.target)))
+            })
+        {
+            return Err(invalid(
+                "authz migration stage source or target has ambiguous or incomplete evidence",
+            ));
+        }
+        let source_privilege = source
+            .privilege
+            .parse::<Privilege>()
+            .map_err(|_| invalid("authz migration stage source privilege is invalid"))?;
+        let candidate_privilege = grant
+            .privilege
+            .parse::<Privilege>()
+            .map_err(|_| invalid("authz migration stage candidate privilege is invalid"))?;
+        if grant.privilege != candidate_privilege.as_str() {
+            return Err(invalid(
+                "authz migration stage candidate privilege must be canonical",
+            ));
+        }
+        if candidate_privilege != source_privilege {
+            return Err(invalid(
+                "authz migration stage candidate privilege differs from its mapping",
+            ));
+        }
+        // The plan binds the tuple. The exact predecessor proof checks that
+        // the caller's chosen grant ID is new.
+        if grant.grant_id.trim().is_empty()
+            || grant.object_type != mapping.target.kind.as_str()
+            || grant.object_id != mapping.target.id
+            || grant.principal_id != source.principal_id
+            || grant.owner != source.owner
+            || grant.properties != source.properties
+        {
+            return Err(invalid(
+                "authz migration stage candidate differs from its mapping",
+            ));
+        }
+        if grant.identity_cut != source.identity_cut {
+            return Err(invalid(
+                "authz migration stage candidate identity cut differs from its source",
+            ));
+        }
+        if !mapping.destination_rows.is_empty() {
+            return Err(invalid(
+                "authz migration stage destination tuple is occupied",
+            ));
+        }
+        if plan
+            .duplicate_destination_evidence
+            .iter()
+            .any(|duplicate| duplicate.grant_ids.iter().any(|id| id == source_id))
+        {
+            return Err(invalid(
+                "authz migration stage destination tuple has competing mappings",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -385,8 +479,7 @@ pub(crate) async fn preflight(
     }
     Ok(ValidatedPlan {
         plan_id: digest,
-        scope: current.plan.scope,
-        pre_state: current.plan.pre_state,
+        plan: current.plan,
     })
 }
 

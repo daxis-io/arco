@@ -4,15 +4,16 @@
 use arco_core::BoundScope;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::protocol::{LedgerProtocolActivationV1, require_ledger_protocol};
 use super::slots::{ExactPut, ExactSlotMode};
 use super::{MetastoreLedger, MetastoreLedgerWatermark, event_path};
 use crate::authz::formats::require_new_format_writes;
-use crate::authz::migration::ValidatedPlan;
+use crate::authz::migration::{PlanOptions, ValidatedPlan, preflight};
 use crate::error::{CatalogError, Result};
 use crate::manifest::compute_manifest_hash;
-use crate::metastore::events::{LifecycleState, MetastoreEvent, MetastoreMutation};
+use crate::metastore::events::{GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,12 +63,79 @@ fn encode(record: &impl Serialize) -> Result<Bytes> {
 }
 
 impl MetastoreLedger {
+    /// Read-only field validation of a fresh name-keyed grant candidate at the
+    /// observed frozen cut. JSON formatting and key order are immaterial.
+    ///
+    /// Checkpoint preparation and intent claim have no call to this check.
+    /// Success authorizes neither operation.
+    /// An intent alone can be adopted by ordinary ledger recovery. A future
+    /// publication protocol must fence catalog, identity, and deployment
+    /// changes through the write and decide which publication policy generic
+    /// adopters must enforce.
+    pub(crate) async fn validate_fresh_migration_stage(
+        &self,
+        options: PlanOptions,
+        report: &Value,
+        activation: &LedgerProtocolActivationV1,
+        source_id: &str,
+        event_json: &str,
+    ) -> Result<()> {
+        let event: MetastoreEvent = serde_json::from_str(event_json)
+            .map_err(|_| conflict("invalid stage candidate JSON"))?;
+        let mut supplied: Value = serde_json::from_str(event_json)
+            .map_err(|_| conflict("invalid stage candidate JSON"))?;
+        // The shared reader ignores unknown fields. New stage candidates must
+        // round-trip by value, including nested fields. Explicit null is the
+        // same as an omitted optional identity cut.
+        if let Some(grant) = supplied.get_mut("mutation").and_then(Value::as_object_mut)
+            && grant.get("identity_cut").is_some_and(Value::is_null)
+        {
+            grant.remove("identity_cut");
+        }
+        if supplied
+            != serde_json::to_value(&event)
+                .map_err(|_| conflict("invalid stage candidate fields"))?
+        {
+            return Err(conflict("stage candidate contains unknown fields"));
+        }
+        let plan = preflight(self.storage.clone(), options, report).await?;
+        let (_, predecessor) = plan.stage_pre_state(&self.storage, &activation.activation_id)?;
+        let grant = self.validate_stage_event(predecessor, &event)?;
+        plan.validate_stage_mapping(source_id, grant)?;
+        self.require_migration_stage_activation(activation).await?;
+        self.prove_exact_slot_prefix(
+            predecessor,
+            &event,
+            activation.legacy_boundary.as_ref(),
+            ExactSlotMode::RecoverStage,
+        )
+        .await?;
+
+        // Reobserve the head and its next slot after the prefix scan. The
+        // head guard probes the next reservation and intent by key. A bare
+        // event key can exist independently of both.
+        let head = self.migration_head().await?;
+        if head.watermark.as_ref() != predecessor || head.activation.as_ref() != Some(activation) {
+            return Err(conflict("expected predecessor or activation changed"));
+        }
+        if self
+            .storage
+            .head_raw(&event_path(&event.event_id))
+            .await?
+            .is_some()
+        {
+            return Err(conflict("stage candidate event key is occupied"));
+        }
+        Ok(())
+    }
+
     /// Persists the exact candidate before a caller can claim its ledger intent.
     ///
     /// The caller must hold the deployment drain and stage admission fence
     /// from preflight through any later claim, excluding changes to the
-    /// pre-state and format. The caller also selects and validates the event
-    /// against the frozen plan step. Preparation does not authorize an intent.
+    /// pre-state and format. This path does not call the separate read-only
+    /// stage candidate check. An idempotent preparation acknowledges the
+    /// receipt only.
     pub(crate) async fn prepare_migration_stage(
         &self,
         plan: &ValidatedPlan,
@@ -183,30 +251,39 @@ impl MetastoreLedger {
         prepared: &Prepared,
         event: &MetastoreEvent,
     ) -> Result<()> {
-        self.validate_event_scope(event)?;
+        self.validate_stage_event(prepared.predecessor.as_ref(), event)?;
         if prepared.version != 1
             || !prepared.scope.is(self.storage.scope())
             || prepared.plan_id != plan_id
             || prepared.target.sequence != event.sequence
             || prepared.target.event_id != event.event_id
-            || prepared
-                .predecessor
-                .as_ref()
-                .is_some_and(|w| w.sequence == 0 || w.event_id.is_empty())
-            || prepared
-                .predecessor
-                .as_ref()
-                .map_or(0, |w| w.sequence)
-                .checked_add(1)
-                != Some(event.sequence)
-            || event.event_id.trim().is_empty()
-            || event.event_id.contains('/')
-            || !matches!(&event.mutation, MetastoreMutation::GrantUpserted(grant)
-                if grant.lifecycle_state == LifecycleState::Disabled)
         {
             return Err(conflict("invalid scope, stage event, or slot"));
         }
         Ok(())
+    }
+
+    fn validate_stage_event<'a>(
+        &self,
+        predecessor: Option<&MetastoreLedgerWatermark>,
+        event: &'a MetastoreEvent,
+    ) -> Result<&'a GrantRecord> {
+        self.validate_event_scope(event)?;
+        if predecessor.is_some_and(|w| w.sequence == 0 || w.event_id.is_empty())
+            || predecessor.map_or(0, |w| w.sequence).checked_add(1) != Some(event.sequence)
+            || event.event_id.trim().is_empty()
+            || event.event_id.contains('/')
+        {
+            return Err(conflict("invalid scope, stage event, or slot"));
+        }
+        match &event.mutation {
+            MetastoreMutation::GrantUpserted(grant)
+                if grant.lifecycle_state == LifecycleState::Disabled =>
+            {
+                Ok(grant)
+            }
+            _ => Err(conflict("stage requires a disabled grant upsert")),
+        }
     }
 
     async fn require_migration_stage_activation(

@@ -114,6 +114,7 @@ cargo run --locked -p arco-storage-s3 --example r2_storage_preflight -- r2-prefl
   "region": "auto",
   "path_style": true,
   "validate_certificates": true,
+  "proxy_ca_certificate_configured": false,
   "skip_signature": false,
   "s3_express": false,
   "endpoint_override": null,
@@ -130,7 +131,12 @@ effective override, which must resolve to the same account origin. When
 inventorying the deployment, check `AWS_ENDPOINT_URL_S3` as well as the general
 endpoint setting. The S3-specific override takes precedence, even if blank.
 Keep request signing enabled and S3 Express disabled. The adapter's R2
-reader profile requires both `skip_signature` and `s3_express` to be `false`.
+reader profile requires `skip_signature`, `s3_express` and
+`proxy_ca_certificate_configured` to be `false`. Set
+`proxy_ca_certificate_configured` to `false` only if `AWS_PROXY_CA_CERTIFICATE`
+is unset. Supply a JSON boolean and keep certificate contents out of the file.
+A proxy without a configured CA is compatible with this check. The check does
+not inspect CA certificates in the operating system trust store.
 The example reads only the JSON file. It takes no credentials and reads no
 provider settings from the environment. See [R2 jurisdictions](https://developers.cloudflare.com/r2/reference/data-location/#jurisdictional-restrictions)
 and [bucket name requirements](https://developers.cloudflare.com/r2/buckets/create-buckets/#bucket-level-operations).

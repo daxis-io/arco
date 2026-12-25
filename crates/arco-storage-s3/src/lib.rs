@@ -395,7 +395,11 @@ pub fn r2_origin(builder: &AmazonS3Builder) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn supports_r2_reader(builder: &AmazonS3Builder) -> bool {
+/// Checks the reader profile settings for an endpoint classified by [`r2_origin`].
+/// A proxy CA configured on the client can terminate TLS and answer for R2.
+/// This check does not inspect CA certificates in the operating system trust store.
+#[must_use]
+pub fn supports_r2_reader(builder: &AmazonS3Builder) -> bool {
     // In virtual-host mode the configured endpoint is the entire bucket URL,
     // so matching the account host would not identify the requested bucket.
     for key in [
@@ -412,6 +416,11 @@ fn supports_r2_reader(builder: &AmazonS3Builder) -> bool {
         .get_config_value(&AmazonS3ConfigKey::Region)
         .as_deref()
         == Some("auto")
+        && builder
+            .get_config_value(&AmazonS3ConfigKey::Client(
+                ClientConfigKey::ProxyCaCertificate,
+            ))
+            .is_none()
 }
 
 fn configured_s3_builder(bucket: &str) -> AmazonS3Builder {

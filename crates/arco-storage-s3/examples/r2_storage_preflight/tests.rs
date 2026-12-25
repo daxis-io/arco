@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use arco_storage_s3::supports_r2_reader;
 
 const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
 const R2: &str = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
@@ -16,6 +17,7 @@ fn config() -> Value {
         "region": "auto",
         "path_style": true,
         "validate_certificates": true,
+        "proxy_ca_certificate_configured": false,
         "skip_signature": false,
         "s3_express": false,
         "endpoint_override": null,
@@ -117,6 +119,8 @@ fn false_and_mismatched_fields_are_named() {
         ("region", json!("us-east-1")),
         ("path_style", json!(false)),
         ("validate_certificates", json!(false)),
+        ("proxy_ca_certificate_configured", json!(true)),
+        ("proxy_ca_certificate_configured", json!("false")),
         ("skip_signature", json!(true)),
         ("s3_express", json!(true)),
         ("endpoint_override", json!(EU)),
@@ -140,7 +144,8 @@ fn false_and_mismatched_fields_are_named() {
 }
 
 #[test]
-fn endpoint_verdict_matches_adapter_on_shared_cases() {
+fn reader_verdict_matches_adapter_on_shared_cases() {
+    const CA: &str = include_str!("../../src/tests/r2_proxy_test_ca.crt");
     for (endpoint, jurisdiction, accepted) in [
         (R2.to_owned(), "default", true),
         (format!("{R2}:443/").to_ascii_uppercase(), "default", true),
@@ -164,13 +169,29 @@ fn endpoint_verdict_matches_adapter_on_shared_cases() {
             false,
         ),
     ] {
-        let adapter_result = r2_origin(&AmazonS3Builder::new().with_endpoint(&endpoint));
-        let adapter_accepts = matches!(adapter_result, Ok(Some(_)));
-        assert_eq!(adapter_accepts, accepted, "{endpoint}");
-        let mut input = config();
-        input["endpoint"] = json!(&endpoint);
-        input["jurisdiction"] = json!(jurisdiction);
-        assert_eq!(check(&input).is_ok(), adapter_accepts, "{endpoint}");
+        let builder = AmazonS3Builder::new()
+            .with_endpoint(&endpoint)
+            .with_region("auto")
+            .with_proxy_url("http://127.0.0.1:1");
+        for proxy_ca_configured in [false, true] {
+            let builder = if proxy_ca_configured {
+                builder.clone().with_proxy_ca_certificate(CA)
+            } else {
+                builder.clone()
+            };
+            let adapter_accepts =
+                matches!(r2_origin(&builder), Ok(Some(_))) && supports_r2_reader(&builder);
+            assert_eq!(
+                adapter_accepts,
+                accepted && !proxy_ca_configured,
+                "{endpoint}"
+            );
+            let mut input = config();
+            input["endpoint"] = json!(&endpoint);
+            input["jurisdiction"] = json!(jurisdiction);
+            input["proxy_ca_certificate_configured"] = json!(proxy_ca_configured);
+            assert_eq!(check(&input).is_ok(), adapter_accepts, "{endpoint}");
+        }
     }
 }
 

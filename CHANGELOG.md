@@ -406,6 +406,12 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- R2 deployments that set `AWS_PROXY_CA_CERTIFICATE` lose the R2 reader
+  authority needed for governed reads. An API configured with the worker-pull
+  R2 snapshot retention profile refuses to start with `invalid R2 snapshot
+  reader retention profile`. The offline preflight requires an explicit
+  `"proxy_ca_certificate_configured": false`.
+
 - The S3 adapter now uses ETag-only tokens for Cloudflare R2 endpoints in
   `eu`, `us` and `fedramp`. Reader authority remains specific to the exact
   account, jurisdiction and bucket. Unsupported R2 endpoints now fail at

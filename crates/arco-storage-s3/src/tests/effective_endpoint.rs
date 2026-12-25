@@ -26,7 +26,7 @@ type Settings = &'static [(&'static str, &'static str)];
 
 /// Applies named settings as `AmazonS3Builder::from_env` does, but without
 /// the process environment, which other tests share.
-fn configured(settings: Settings) -> AmazonS3Builder {
+fn configured(settings: &[(&str, &str)]) -> AmazonS3Builder {
     let builder = AmazonS3Builder::new()
         .with_bucket_name(BUCKET)
         .with_region("us-east-1")
@@ -254,6 +254,48 @@ impl HttpService for R2Responses {
             method => panic!("unexpected method {method}"),
         }
         Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn r2_proxy_ca_refuses_reader_authority_but_keeps_etag_tokens() {
+    const CA: &str = include_str!("r2_proxy_test_ca.crt");
+    const PROXY: (&str, &str) = ("AWS_PROXY_URL", "http://127.0.0.1:1");
+    for endpoint in ["AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"] {
+        let builder = configured(&[AUTO, (endpoint, R2), PROXY]);
+        assert_eq!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::ProxyUrl))
+                .as_deref(),
+            Some(PROXY.1)
+        );
+        let proxy = S3StorageBackend::from_builder(BUCKET, builder).unwrap();
+        assert!(proxy.matches_r2_authority(R2, BUCKET), "{endpoint}");
+
+        let builder = configured(&[
+            AUTO,
+            (endpoint, R2),
+            PROXY,
+            ("AWS_PROXY_CA_CERTIFICATE", CA),
+        ]);
+        let proxy_ca = S3StorageBackend::from_builder(BUCKET, builder.clone()).unwrap();
+        assert!(!proxy_ca.matches_r2_authority(R2, BUCKET), "{endpoint}");
+
+        let backend =
+            S3StorageBackend::from_builder(BUCKET, builder.with_http_connector(R2Responses))
+                .unwrap();
+        let result = backend
+            .put(
+                "key",
+                Bytes::from_static(b"v1"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        let WriteResult::Success { version } = result else {
+            panic!("initial write must succeed");
+        };
+        assert_eq!(version, r#"{"e_tag":"\"content\"","version":null}"#);
     }
 }
 

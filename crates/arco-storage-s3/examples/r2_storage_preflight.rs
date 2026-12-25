@@ -23,6 +23,7 @@ struct Config {
     region: Value,
     path_style: Value,
     validate_certificates: Value,
+    proxy_ca_certificate_configured: Value,
     skip_signature: Value,
     s3_express: Value,
     #[serde(deserialize_with = "present_override")]
@@ -89,6 +90,9 @@ fn preflight(input: &[u8]) -> Result<Value, &'static str> {
     }
     if config.validate_certificates.as_bool() != Some(true) {
         return Err("validate_certificates: must be true");
+    }
+    if config.proxy_ca_certificate_configured.as_bool() != Some(false) {
+        return Err("proxy_ca_certificate_configured: must be false");
     }
     if config.skip_signature.as_bool() != Some(false) {
         return Err("skip_signature: must be false");

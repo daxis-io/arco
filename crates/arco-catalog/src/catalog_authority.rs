@@ -76,9 +76,13 @@ pub mod commit_records;
 #[cfg(feature = "experimental-indexed-capture")]
 mod indexed_catalog;
 #[cfg(feature = "experimental-indexed-capture")]
+mod indexed_records;
+#[cfg(feature = "experimental-indexed-capture")]
 mod indexed_schema;
 #[cfg(feature = "experimental-indexed-capture")]
 pub use indexed_catalog::{IndexedCatalog, catalog_create_forbidden, catalog_not_found};
+#[cfg(feature = "experimental-indexed-capture")]
+pub use indexed_records::{CatalogBody, SchemaBody};
 #[cfg(feature = "experimental-indexed-capture")]
 pub use indexed_schema::{IndexedSchemaCommit, IndexedSchemaWriter};
 

@@ -426,7 +426,8 @@ impl CompiledPermissionSource for MetastorePermissionSource {
             view.clone()
         } else {
             let state = Box::pin(ledger.enforcing_state(&head)).await?;
-            let view = compile_enforcing_view(scope, &state, &head.event_id)?;
+            let view =
+                compile_enforcing_view(scope, &state, &head.event_id)?.with_sequence(head.sequence);
             *proven = Some((head, view.clone()));
             view
         };

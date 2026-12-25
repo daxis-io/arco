@@ -236,12 +236,12 @@ impl Arm {
         arm.owner().provision().await.unwrap();
         activate(&arm.raw).await;
         let authority = Authority::new(arm.raw.clone(), arm.allocation());
-        let rows: Vec<_> = schema_fixture_rows(schemas).unwrap().into_iter().collect();
+        let rows: Vec<_> = indexed_rows(schemas).into_iter().collect();
         for batch in rows.chunks(112) {
             for chunk in batch.chunks(16) {
                 let mut txn = authority.begin_points().await.unwrap();
-                for (raw, bytes) in chunk {
-                    txn.put(&key(raw), bytes.to_vec()).await.unwrap();
+                for (name, bytes) in chunk {
+                    txn.put(name, bytes.clone()).await.unwrap();
                 }
                 txn.publish().await.unwrap();
             }
@@ -284,17 +284,15 @@ async fn readback(arm: &Arm, created: &IndexedSchemaCommit) -> (u128, Wire) {
     let target = TARGET.get().unwrap();
     target.take_wire();
     let fresh = Authority::new(arm.raw.clone(), arm.allocation());
-    let schema_key = key(&super::super::super::object_key(
-        super::super::super::SCHEMA_KIND,
-        &created.schema.id,
-    ));
+    let id = schema(created).id;
+    let schema_key = key(&object_key(SCHEMA_KIND, &id));
     let started = Instant::now();
     let (value, _) = fresh.get_at(&created.revision, &schema_key).await.unwrap();
     let fresh_read_ns = started.elapsed().as_nanos();
     let stored: serde_json::Value = serde_json::from_slice(&value.unwrap()).unwrap();
     assert_eq!(
         stored.get("id").and_then(serde_json::Value::as_str),
-        Some(created.schema.id.as_str())
+        Some(id.as_str())
     );
     let read = target.take_wire();
     assert_eq!(read.methods.get("PUT"), None);
@@ -460,7 +458,7 @@ async fn checked_schema_s3_serial() {
     for (created, ack_ns, write) in committed {
         let (fresh_read_ns, read) = readback(&arm, &created).await;
         samples.push(
-            json!({"name":created.schema.name,"revision":created.revision.revision(),
+            json!({"name":schema(&created).name,"revision":created.revision.revision(),
             "ack_ns":ack_ns,"fresh_read_ns":fresh_read_ns,"write_wire":write,
             "read_wire":read,"engine":created.work}),
         );

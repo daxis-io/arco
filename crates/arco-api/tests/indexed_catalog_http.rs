@@ -490,26 +490,47 @@ impl Metastore {
             .1
     }
 
-    /// Selected audit intents, and the number of selected receipts.
-    async fn selected(&self) -> (Vec<Value>, usize) {
-        let authority = Authority::new(self.indexed.clone(), self.allocation());
+    fn engine(&self) -> Authority {
+        Authority::new(self.indexed.clone(), self.allocation())
+    }
+
+    /// Every cell of the selected revision.
+    async fn cells(&self) -> BTreeMap<String, Value> {
+        let authority = self.engine();
         let current = authority.capture_current().await.unwrap();
-        let intents = authority
-            .scan_at(current.token(), "outbox/", "outbox0", 32)
-            .await
-            .unwrap();
-        let receipts = authority
-            .scan_at(current.token(), "kv/03", "kv/04", 32)
-            .await
-            .unwrap();
-        (
-            intents
-                .entries
-                .iter()
-                .map(|(_, bytes)| serde_json::from_slice(bytes).unwrap())
-                .collect(),
-            receipts.entries.len(),
-        )
+        let mut cells = BTreeMap::new();
+        for (from, to) in [("a", "kv/"), ("kv/", "kv0"), ("kv0", "z")] {
+            let rows = authority.scan_at(current.token(), from, to, 128).await;
+            let rows = rows.unwrap();
+            assert!(rows.complete);
+            for (key, bytes) in rows.entries {
+                cells.insert(key, serde_json::from_slice(&bytes).unwrap_or(Value::Null));
+            }
+        }
+        cells
+    }
+
+    /// Selected audit rows, and the number of selected receipts.
+    async fn selected(&self) -> (Vec<Value>, usize) {
+        let cells = self.cells().await;
+        let family = |prefix: &str| {
+            let rows = cells.iter().filter(|(key, _)| key.starts_with(prefix));
+            rows.map(|(_, row)| row.clone()).collect::<Vec<_>>()
+        };
+        (family("audit/"), family("receipt/").len())
+    }
+
+    /// Replaces the guard of a catalog, or removes it, as a later command would.
+    async fn set_guard(&self, id: &str, guard: Option<(&str, &str)>) {
+        let key = format!("guard/1/{id}");
+        let mut txn = self.engine().begin_points().await.unwrap();
+        if let Some((owner, state)) = guard {
+            let row = format!(r#"{{"version":1,"owner":"{owner}","state":"{state}"}}"#);
+            txn.put(&key, row.into_bytes()).await.unwrap();
+        } else {
+            assert!(txn.remove(&key).await.unwrap());
+        }
+        txn.publish().await.unwrap();
     }
 }
 
@@ -521,7 +542,19 @@ impl Metastore {
 struct Answer {
     status: StatusCode,
     retry_after: bool,
+    /// Every header, in one order.
+    headers: Vec<(String, String)>,
+    /// The body as it was sent, and what it says.
+    raw: String,
     body: Value,
+}
+
+impl Answer {
+    /// Everything a caller sees, with the name they asked for left out.
+    fn without(&self, name: &str) -> (StatusCode, Vec<(String, String)>, String) {
+        let raw = self.raw.replace(name, "NAME");
+        (self.status, self.headers.clone(), raw)
+    }
 }
 
 /// A fresh `UUIDv7` at `ms`, always the same for one label.
@@ -586,10 +619,18 @@ async fn send_as(
         .unwrap();
     let status = response.status();
     let retry_after = response.headers().contains_key("retry-after");
+    let mut headers: Vec<_> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+        .collect();
+    headers.sort();
     let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
     Answer {
         status,
         retry_after,
+        headers,
+        raw: String::from_utf8(bytes.to_vec()).unwrap(),
         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     }
 }
@@ -638,16 +679,46 @@ async fn create_and_get_return_the_same_catalog_and_write_no_legacy_object() {
     for server in [&server, &metastore.server().await] {
         let read = get(server, ADMIN, "sales").await;
         assert_eq!(read.status, StatusCode::OK);
-        assert_eq!(read.body, created.body);
+        assert_eq!(read.raw, created.raw);
     }
     assert_eq!(metastore.data.objects(&legacy_root).await, before);
 
-    let (intents, receipts) = metastore.selected().await;
-    assert_eq!((intents.len(), receipts), (1, 1));
-    let decision = &intents[0]["payload"]["decisionAudit"];
-    assert_eq!(decision["fields"]["principal"], ADMIN);
-    assert_eq!(decision["fields"]["privilege"], "CREATE_CATALOG");
-    assert_eq!(decision["fields"]["operation"], "create_catalog");
+    // Exactly five cells: audit row, guard, catalog, name and receipt.
+    let cells = metastore.cells().await;
+    let id = created.body["id"].as_str().unwrap();
+    let prefixes = [
+        "audit/00000000000000000001/00".to_owned(),
+        format!("guard/1/{id}"),
+        "kv/0101".into(),
+        "kv/0201".into(),
+        format!("receipt/{}/", key("k1").replace('-', "")),
+    ];
+    assert_eq!(cells.len(), prefixes.len());
+    for ((cell, row), prefix) in cells.iter().zip(&prefixes) {
+        assert!(cell.starts_with(prefix), "{cell} {prefix}");
+        assert!(row["version"].is_u64(), "{cell}");
+    }
+    let rows: Vec<_> = cells.values().collect();
+    assert_eq!(
+        *rows[1],
+        json!({"version": 1, "owner": ADMIN, "state": "active"})
+    );
+    assert_eq!(*rows[3], json!({"version": 1, "id": id}));
+    assert_eq!(rows[4]["target"], format!("METASTORE:{WORKSPACE}"));
+    assert_eq!(rows[4]["result"]["type"], "catalog.v1");
+    assert_eq!(rows[4]["result"]["body"], created.body);
+    let audit = rows[0];
+    assert_eq!(audit["principal"], ADMIN);
+    assert_eq!(audit["family"], "create_catalog");
+    assert_eq!(audit["receipt"], key("k1"));
+    assert_eq!(audit["identity"], "unchecked");
+    let latest = metastore.ledger.latest_watermark().await.unwrap().unwrap();
+    assert_eq!(
+        audit["permissions"],
+        json!({"sequence": latest.sequence, "event_id": latest.event_id})
+    );
+    assert_eq!(audit["decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(audit["decisions"][0]["privilege"], "CREATE_CATALOG");
 }
 
 #[tokio::test]
@@ -664,8 +735,7 @@ async fn invalid_requests_publish_nothing() {
         let answer = send(&server, "POST", "/api/v1/catalogs", ADMIN, &key("k1"), body).await;
         assert!(answer.status.is_client_error(), "{}", answer.status);
     }
-    // The caller's ID is stored in each record, so a long one exceeds the
-    // engine's value limit.
+    // The caller's ID is stored in each record, so its length has a limit.
     let long = "p".repeat(900);
     metastore.creator(&long).await;
     let answer = create(&server, &long, "k1", "sales").await;
@@ -688,11 +758,11 @@ async fn a_lost_answer_is_recovered_and_replays_on_a_new_server() {
     for server in [server, metastore.server().await] {
         let replay = create(&server, ADMIN, "k1", "sales").await;
         assert_eq!(replay.status, StatusCode::CREATED);
-        assert_eq!(replay.body, created.body);
+        assert_eq!(replay, created);
     }
     assert_eq!(metastore.head_version().await, head, "a replay wrote");
-    let (intents, receipts) = metastore.selected().await;
-    assert_eq!((intents.len(), receipts), (1, 1));
+    let (audit, receipts) = metastore.selected().await;
+    assert_eq!((audit.len(), receipts), (1, 1));
 }
 
 #[tokio::test]
@@ -901,8 +971,8 @@ async fn one_key_sent_to_two_servers_at_once_creates_one_catalog() {
     let other = task.await.unwrap();
     assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
     assert_eq!(other.body, winner.body);
-    let (intents, receipts) = metastore.selected().await;
-    assert_eq!((intents.len(), receipts), (1, 1));
+    let (audit, receipts) = metastore.selected().await;
+    assert_eq!((audit.len(), receipts), (1, 1));
 }
 
 /// A running server checks the allocation record and the bucket's own claim
@@ -1047,17 +1117,86 @@ async fn a_key_belongs_to_one_caller_and_one_body() {
     let server = metastore.server().await;
     let created = create(&server, ADMIN, "k1", "sales").await;
     let head = metastore.head_version().await;
-    for (who, name) in [(ADMIN, "other"), ("bob", "sales"), ("bob", "other")] {
-        let conflict = create(&server, who, "k1", name).await;
-        assert_eq!(conflict.status, StatusCode::PRECONDITION_FAILED);
-        assert!(
-            !conflict
-                .body
-                .to_string()
-                .contains(created.body["id"].as_str().unwrap())
-        );
-    }
+    let conflict = create(&server, ADMIN, "k1", "other").await;
+    assert_eq!(conflict.status, StatusCode::PRECONDITION_FAILED);
+    let id = created.body["id"].as_str().unwrap();
+    assert!(!conflict.body.to_string().contains(id));
+    // The same key of another caller is another request. It neither finds the
+    // first result nor is stopped by it.
+    let taken = create(&server, "bob", "k1", "sales").await;
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
     assert_eq!(metastore.head_version().await, head);
+    let other = create(&server, "bob", "k1", "other").await;
+    assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
+    assert_eq!(metastore.selected().await.1, 2);
+    for (who, name, first) in [(ADMIN, "sales", created), ("bob", "other", other)] {
+        assert_eq!(create(&server, who, "k1", name).await, first);
+    }
+}
+
+#[tokio::test]
+async fn visibility_follows_the_current_guard() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    let created = create(&server, ADMIN, "k1", "sales").await;
+    let id = created.body["id"].as_str().unwrap();
+    let absent = get(&server, "bob", "ghost").await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+    let is_absent = |answer: Answer| {
+        assert_eq!(answer.without("sales"), absent.without("ghost"));
+    };
+    is_absent(get(&server, "bob", "sales").await);
+    metastore.set_guard(id, Some(("bob", "active"))).await;
+    assert_eq!(get(&server, "bob", "sales").await.raw, created.raw);
+    // The row still names the first owner, which gives no access to anyone.
+    for guard in [Some(("bob", "dropped")), Some(("bob", "released")), None] {
+        metastore.set_guard(id, guard).await;
+        for who in [ADMIN, "bob"] {
+            is_absent(get(&server, who, "sales").await);
+        }
+        metastore.set_guard(id, Some(("bob", "active"))).await;
+    }
+    assert_eq!(get(&server, "bob", "sales").await.raw, created.raw);
+}
+
+/// A restore puts the catalog tree back. Guards, receipts and audit rows stay.
+#[tokio::test]
+async fn an_earlier_catalog_tree_keeps_current_owners_and_results() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    let first = create(&server, ADMIN, "k1", "first").await;
+    let engine = metastore.engine();
+    let earlier = engine.capture_current().await.unwrap().token().clone();
+    let second = create(&server, "bob", "k2", "second").await;
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.body);
+    let id = first.body["id"].as_str().unwrap();
+    metastore.set_guard(id, Some(("bob", "active"))).await;
+
+    let restore = engine.begin_restore(&earlier).await.unwrap();
+    restore.publish().await.unwrap();
+    let head = metastore.head_version().await;
+    for server in [server, metastore.server().await] {
+        // The row is the old one and the owner is the current one.
+        assert_eq!(get(&server, "bob", "first").await.raw, first.raw);
+        for who in [ADMIN, "bob"] {
+            let gone = get(&server, who, "second").await;
+            assert_eq!(gone.status, StatusCode::NOT_FOUND);
+        }
+        assert_eq!(create(&server, "bob", "k2", "second").await, second);
+        assert_eq!(create(&server, ADMIN, "k1", "first").await, first);
+    }
+    assert_eq!(metastore.head_version().await, head, "a replay wrote");
+    let (audit, receipts) = metastore.selected().await;
+    assert_eq!((audit.len(), receipts), (2, 2));
+
+    // The next record names the new restore generation.
+    let third = create(&metastore.server().await, "bob", "k3", "second").await;
+    assert_eq!(third.status, StatusCode::CREATED, "{}", third.body);
+    let (audit, _) = metastore.selected().await;
+    let generations: Vec<_> = audit.iter().map(|row| &row["restore_generation"]).collect();
+    assert_eq!(generations, [0, 0, 1]);
 }
 
 #[tokio::test]
@@ -1107,10 +1246,31 @@ async fn hidden_and_absent_catalogs_give_the_same_answer() {
     let absent = get(&server, "bob", "absent").await;
     assert_eq!(hidden.status, StatusCode::NOT_FOUND);
     assert_eq!(absent.status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        hidden.body.to_string().replace("hidden", "NAME"),
-        absent.body.to_string().replace("absent", "NAME")
-    );
+    assert_eq!(hidden.without("hidden"), absent.without("absent"));
+
+    // Both from the same cache state. In HEAD every page is in one object. Once
+    // the pages are packed, only the hidden catalog has a row and a guard to read.
+    for state in ["in HEAD", "packed"] {
+        if state == "packed" {
+            metastore.engine().pack().await.unwrap();
+        }
+        let mut calls = Vec::new();
+        for name in ["hidden", "absent"] {
+            let server = metastore.server().await;
+            metastore.data.take_counts();
+            metastore.registry.take_counts();
+            let answer = get(&server, "bob", name).await;
+            assert_eq!(answer.without(name), absent.without("absent"));
+            calls.push((
+                metastore.data.take_counts(),
+                metastore.registry.take_counts(),
+            ));
+        }
+        println!("{state}, hidden and absent (data, registry): {calls:?}");
+        if state == "in HEAD" {
+            assert_eq!(calls[0], calls[1]);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1454,9 +1614,11 @@ async fn a_revoke_during_the_head_write_applies_from_the_next_request() {
         .await;
     resume.send(()).unwrap();
     assert_eq!(task.await.unwrap().status, StatusCode::CREATED);
-    let (intents, _) = metastore.selected().await;
-    let decision = &intents[0]["payload"]["decisionAudit"]["fields"];
-    assert_eq!(decision["watermark"], allowed_at.event_id);
+    let (audit, _) = metastore.selected().await;
+    assert_eq!(
+        audit[0]["permissions"],
+        json!({"sequence": allowed_at.sequence, "event_id": allowed_at.event_id})
+    );
     for (label, name) in [("k1", "sales"), ("k2", "new")] {
         assert_eq!(
             create(&server, "bob", label, name).await.status,
@@ -1539,7 +1701,10 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
             metastore.registry.take_counts(),
         )
     };
-    for case in ["warm", "cold"] {
+    for case in ["warm", "cold", "packed"] {
+        if case == "packed" {
+            metastore.engine().pack().await.unwrap();
+        }
         // Opening a server is not part of its first request.
         let (for_create, for_get) = if case == "warm" {
             (warm.clone(), warm.clone())
@@ -1550,6 +1715,10 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         let created = create(&for_create, ADMIN, case, case).await;
         let create_calls = calls();
         assert_eq!(created.status, StatusCode::CREATED);
+        if case == "packed" {
+            metastore.engine().pack().await.unwrap();
+            calls();
+        }
         assert_eq!(get(&for_get, ADMIN, case).await.status, StatusCode::OK);
         let get_calls = calls();
         let for_replay = if case == "warm" {
@@ -1559,11 +1728,14 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         };
         calls();
         let replayed = create(&for_replay, ADMIN, case, case).await;
-        assert_eq!(replayed.body, created.body);
+        assert_eq!(replayed, created);
         let replay_calls = calls();
         println!("{case} create (data, registry): {create_calls:?}");
         println!("{case} get (data, registry): {get_calls:?}");
         println!("{case} replay (data, registry): {replay_calls:?}");
+        if case == "packed" {
+            continue;
+        }
         // (get, get_with_meta, head, put), then the registry's get_with_meta.
         let expected = if case == "warm" {
             [((6, 3, 14, 1), 2), ((3, 2, 7, 0), 1), ((6, 2, 11, 0), 1)]

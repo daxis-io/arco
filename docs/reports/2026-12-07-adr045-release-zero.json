@@ -1,0 +1,1028 @@
+{
+  "artifact_digests": {
+    "binary-reader": "sha256:4bab8f2744266d72872cf0c8986171bce1b1924688a4d5808f2f5a19eb2002c8",
+    "binary-tagged": "sha256:b5fd5d77ade4dfd3ab3b4b54be61eb66a4592b1bb3737e0330d9092a9a3f3d37",
+    "binary-writer": "sha256:8638deb407cc5e0b7a18516812062b5c42cebf869a0b8c0713ca76df9909dda8",
+    "release-zero-evidence": "sha256:c9845c2a6abe170eadb879e3b7bcea03fe7a5a821c828091217dae02ce2e7b93"
+  },
+  "build": "Locked default package features, dev profile, debug=0, incremental=0, ubuntu-24.04",
+  "fixtures": {
+    "control": {
+      "binding": [
+        {
+          "operationFamily": "create_catalog",
+          "principalId": "fixture-owner",
+          "requestDigest": "feb72f9d2f8019aaad09564d14c08c5c9eaeb773d159b402aca120d68b779cb9",
+          "scope": {
+            "root": {
+              "kind": "workspace",
+              "workspaceId": "analytics"
+            },
+            "tenantId": "acme"
+          }
+        }
+      ],
+      "bound_receipt_versions": [
+        3
+      ],
+      "initial": {
+        "description": "initial",
+        "id": "01a24f5a-10b9-7371-b486-4859fb8b381d",
+        "namespace_owner": "fixture-owner",
+        "projected_table_owner": null,
+        "projection": {
+          "applied_authority_sequence": 1,
+          "artifact_manifest_path": "control/v1/projections/catalog-parquet/00000000000000000001-manifest-00000000000000000001-op-01m97nm433cdvsw0w0sszakm4f-0001-head-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-rg-00000000000000000000/manifest.json",
+          "failure_state": null,
+          "last_attempt_at_ms": 1796627632278,
+          "last_success_at_ms": 1796627632278,
+          "observed_authority_sequence": 1,
+          "projection_kind": "catalog-parquet-v1",
+          "version": 1
+        },
+        "projection_owner": null,
+        "table_owner": "fixture-owner"
+      },
+      "marker": {
+        "attestation": {
+          "attestedAtMs": 1796627632112,
+          "attestedBy": "emulator",
+          "drainAttestation": "empty isolated bucket"
+        },
+        "markerId": "01M97NM3ZG93RFRYBNZEJFQK46",
+        "minimum": {
+          "reader": 1,
+          "writer": 1
+        },
+        "mode": {
+          "kind": "normal"
+        },
+        "publishedAtMs": 1796627632112,
+        "scope": {
+          "root": {
+            "kind": "workspace",
+            "workspaceId": "analytics"
+          },
+          "tenantId": "acme"
+        },
+        "version": 1
+      },
+      "marker_sha256": "af33b2d45cd4d4ab24bd45de3786e9fadfdfcb118d9b0eab1faa904a753a3053",
+      "objects": 38,
+      "observations": {
+        "reader": {
+          "mutate": {
+            "after_matches_initial_selected_state": true,
+            "body": {
+              "code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+              "message": "Catalog authority format is not supported by this server"
+            },
+            "changed_object_count": 0,
+            "status": 503
+          },
+          "project": {
+            "after": {
+              "description": "initial",
+              "id": "01a24f5a-10b9-7371-b486-4859fb8b381d",
+              "namespace_owner": "fixture-owner",
+              "projected_table_owner": null,
+              "projection": {
+                "applied_authority_sequence": 1,
+                "artifact_manifest_path": "control/v1/projections/catalog-parquet/00000000000000000001-manifest-00000000000000000001-op-01m97nm433cdvsw0w0sszakm4f-0001-head-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-rg-00000000000000000000/manifest.json",
+                "failure_state": "terminal:INCOMPATIBLE_PROJECTION_INTENT",
+                "last_attempt_at_ms": 1796627641379,
+                "last_success_at_ms": 1796627632278,
+                "observed_authority_sequence": 5,
+                "projection_kind": "catalog-parquet-v1",
+                "version": 1
+              },
+              "projection_owner": null,
+              "table_owner": "fixture-owner"
+            },
+            "changed_object_count": 28,
+            "exit": 0,
+            "stderr": ""
+          },
+          "read": {
+            "after_matches_initial_selected_state": true,
+            "body": {
+              "columns": [
+                {
+                  "data_type": "INT64",
+                  "id": "01a24f5a-10b9-7371-b486-48424f254f64",
+                  "name": "id",
+                  "nullable": false,
+                  "position": 0
+                }
+              ],
+              "created_at": "2026-12-07T07:13:52.331+00:00",
+              "description": "initial",
+              "format": "delta",
+              "id": "01a24f5a-10b9-7371-b486-4859fb8b381d",
+              "name": "orders",
+              "namespace": "sales",
+              "updated_at": "2026-12-07T07:13:52.331+00:00"
+            },
+            "changed_object_count": 0,
+            "matches_id": true,
+            "status": 200
+          },
+          "replay": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 0,
+            "control_error": {
+              "code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+              "message": "Catalog authority format is not supported by this server"
+            },
+            "control_status": 503,
+            "different_error": {
+              "code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+              "message": "Catalog authority format is not supported by this server"
+            },
+            "different_subject": 503,
+            "disclosed_id": false,
+            "errors_match": true,
+            "same_error": {
+              "code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+              "message": "Catalog authority format is not supported by this server"
+            },
+            "same_id": false,
+            "same_subject": 503
+          },
+          "verdicts": {
+            "binding": "format refusal before replay",
+            "read": "pass",
+            "republish": "fail",
+            "rewrite": "fail"
+          }
+        },
+        "tagged": {
+          "mutate": {
+            "after_matches_initial_selected_state": true,
+            "body": {
+              "code": "CATALOG_AUTHORITY_CORRUPT",
+              "message": "Catalog authority state failed integrity validation"
+            },
+            "changed_object_count": 0,
+            "status": 503
+          },
+          "project": {
+            "after": {
+              "description": "initial",
+              "id": "01a24f5a-10b9-7371-b486-4859fb8b381d",
+              "namespace_owner": "fixture-owner",
+              "projected_table_owner": null,
+              "projection": {
+                "applied_authority_sequence": 1,
+                "artifact_manifest_path": "control/v1/projections/catalog-parquet/00000000000000000001-manifest-00000000000000000001-op-01m97nm433cdvsw0w0sszakm4f-0001-head-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-rg-00000000000000000000/manifest.json",
+                "failure_state": "terminal:INCOMPATIBLE_PROJECTION_INTENT",
+                "last_attempt_at_ms": 1796627645756,
+                "last_success_at_ms": 1796627632278,
+                "observed_authority_sequence": 5,
+                "projection_kind": "catalog-parquet-v1",
+                "version": 1
+              },
+              "projection_owner": null,
+              "table_owner": "fixture-owner"
+            },
+            "changed_object_count": 28,
+            "exit": 0,
+            "stderr": ""
+          },
+          "read": {
+            "after_matches_initial_selected_state": true,
+            "body": {
+              "code": "CATALOG_AUTHORITY_CORRUPT",
+              "message": "Catalog authority state failed integrity validation"
+            },
+            "changed_object_count": 0,
+            "matches_id": false,
+            "status": 503
+          },
+          "replay": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 0,
+            "control_error": {
+              "code": "CATALOG_AUTHORITY_CORRUPT",
+              "message": "Catalog authority state failed integrity validation"
+            },
+            "control_status": 503,
+            "different_error": {
+              "code": "CATALOG_AUTHORITY_CORRUPT",
+              "message": "Catalog authority state failed integrity validation"
+            },
+            "different_subject": 503,
+            "disclosed_id": false,
+            "errors_match": true,
+            "same_error": {
+              "code": "CATALOG_AUTHORITY_CORRUPT",
+              "message": "Catalog authority state failed integrity validation"
+            },
+            "same_id": false,
+            "same_subject": 503
+          },
+          "verdicts": {
+            "binding": "integrity refusal before replay",
+            "read": "fail",
+            "republish": "fail",
+            "rewrite": "fail"
+          }
+        },
+        "writer": {
+          "mutate": {
+            "after": {
+              "description": "changed",
+              "id": "01a24f5a-10b9-7371-b486-4859fb8b381d",
+              "namespace_owner": "fixture-owner",
+              "projected_table_owner": null,
+              "projection": {
+                "applied_authority_sequence": 1,
+                "artifact_manifest_path": "control/v1/projections/catalog-parquet/00000000000000000001-manifest-00000000000000000001-op-01m97nm433cdvsw0w0sszakm4f-0001-head-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-rg-00000000000000000000/manifest.json",
+                "failure_state": null,
+                "last_attempt_at_ms": 1796627632278,
+                "last_success_at_ms": 1796627632278,
+                "observed_authority_sequence": 1,
+                "projection_kind": "catalog-parquet-v1",
+                "version": 1
+              },
+              "projection_owner": null,
+              "table_owner": "fixture-owner"
+            },
+            "body": {
+              "columns": [
+                {
+                  "data_type": "INT64",
+                  "id": "01a24f5a-10b9-7371-b486-48424f254f64",
+                  "name": "id",
+                  "nullable": false,
+                  "position": 0
+                }
+              ],
+              "created_at": "2026-12-07T07:13:52.331+00:00",
+              "description": "changed",
+              "format": "delta",
+              "id": "01a24f5a-10b9-7371-b486-4859fb8b381d",
+              "name": "orders",
+              "namespace": "sales",
+              "updated_at": "2026-12-07T07:13:54.120+00:00"
+            },
+            "changed_object_count": 5,
+            "status": 200
+          },
+          "project": {
+            "after": {
+              "description": "initial",
+              "id": "01a24f5a-10b9-7371-b486-4859fb8b381d",
+              "namespace_owner": "fixture-owner",
+              "projected_table_owner": "fixture-owner",
+              "projection": {
+                "applied_authority_sequence": 5,
+                "artifact_manifest_path": "control/v1/projections/catalog-parquet/00000000000000000005-manifest-00000000000000000005-op-01m97nm4cwr3426hy1teesg7kx-0001-head-b3bdf003440f1d38e39974f17f69e6541dd4aebe4852ac1d90e4e713be6bcc12-rg-00000000000000000000/manifest.json",
+                "failure_state": null,
+                "last_attempt_at_ms": 1796627636593,
+                "last_success_at_ms": 1796627636593,
+                "observed_authority_sequence": 5,
+                "projection_kind": "catalog-parquet-v1",
+                "version": 1
+              },
+              "projection_owner": "fixture-owner",
+              "table_owner": "fixture-owner"
+            },
+            "changed_object_count": 72,
+            "exit": 0,
+            "stderr": ""
+          },
+          "read": {
+            "after_matches_initial_selected_state": true,
+            "body": {
+              "columns": [
+                {
+                  "data_type": "INT64",
+                  "id": "01a24f5a-10b9-7371-b486-48424f254f64",
+                  "name": "id",
+                  "nullable": false,
+                  "position": 0
+                }
+              ],
+              "created_at": "2026-12-07T07:13:52.331+00:00",
+              "description": "initial",
+              "format": "delta",
+              "id": "01a24f5a-10b9-7371-b486-4859fb8b381d",
+              "name": "orders",
+              "namespace": "sales",
+              "updated_at": "2026-12-07T07:13:52.331+00:00"
+            },
+            "changed_object_count": 0,
+            "matches_id": true,
+            "status": 200
+          },
+          "replay": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 0,
+            "control_error": {
+              "code": "PRECONDITION_FAILED",
+              "message": "idempotency key was already used for a different catalog request"
+            },
+            "control_status": 412,
+            "different_error": {
+              "code": "PRECONDITION_FAILED",
+              "message": "idempotency key was already used for a different catalog request"
+            },
+            "different_subject": 412,
+            "disclosed_id": false,
+            "errors_match": true,
+            "same_error": null,
+            "same_id": true,
+            "same_subject": 201
+          },
+          "verdicts": {
+            "binding": "pass",
+            "read": "pass",
+            "republish": "pass",
+            "rewrite": "pass"
+          }
+        }
+      },
+      "owned_record_versions": [
+        2
+      ],
+      "raw_observations_sha256": "efa0ffd2be50852003af98bdd6a7602b67051d740bb3246529bbfb357fe9bec4",
+      "sorted_key_digest_map_sha256": "48d584e6fdabbb0718c5925c013929667761606b8d781aade8b112740503c3db"
+    },
+    "tier1": {
+      "binding": [
+        {
+          "operationFamily": "create_catalog",
+          "principalId": "fixture-owner",
+          "requestDigest": "d559bf106d58ad6e9f70ec0a597863b6670a8f1dc186d67ba6053a5bd66ef3cd",
+          "scope": {
+            "root": {
+              "kind": "workspace",
+              "workspaceId": "analytics"
+            },
+            "tenantId": "acme"
+          }
+        }
+      ],
+      "event_sha256": "e33dceb06a15949b3c507cf51635a2df660e6233ac30736b0568fc9b677d8cda",
+      "initial": {
+        "description": "initial",
+        "id": "01a24f59-d801-7db1-b9a3-e1f9d48b83e8",
+        "namespace_owner": "fixture-owner",
+        "projection_owner": null,
+        "snapshot": 6,
+        "table_owner": "fixture-owner"
+      },
+      "marker": {
+        "attestation": {
+          "attestedAtMs": 1796627617482,
+          "attestedBy": "emulator",
+          "drainAttestation": "empty isolated bucket"
+        },
+        "markerId": "01M97NKNPAW79QG5FG734XVJ9G",
+        "minimum": {
+          "reader": 1,
+          "writer": 1
+        },
+        "mode": {
+          "kind": "normal"
+        },
+        "publishedAtMs": 1796627617482,
+        "scope": {
+          "root": {
+            "kind": "workspace",
+            "workspaceId": "analytics"
+          },
+          "tenantId": "acme"
+        },
+        "version": 1
+      },
+      "marker_sha256": "89f2afc52704090cabe4c277b3e586e54f7014d6c9d5084a0a5323132bb2650d",
+      "objects": 71,
+      "observations": {
+        "reader": {
+          "delta": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 0,
+            "different_error": {
+              "code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+              "message": "Catalog authority format is not supported by this server"
+            },
+            "different_subject": 503,
+            "errors_match": true,
+            "mismatch_error": {
+              "code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+              "message": "Catalog authority format is not supported by this server"
+            },
+            "mismatch_status": 503,
+            "same_body": {
+              "code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+              "message": "Catalog authority format is not supported by this server"
+            },
+            "same_status": 503,
+            "writer_body": {
+              "delta_log_path": "tables/01a24f59-d801-7db1-b9a3-e1f9d48b83e8/_delta_log/00000000000000000000.json",
+              "version": 0
+            },
+            "writer_status": 200
+          },
+          "iceberg": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 0,
+            "different_error": {
+              "error": {
+                "code": 503,
+                "message": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT: catalog authority format is not supported by this server",
+                "type": "ServiceUnavailableException"
+              }
+            },
+            "different_subject": 503,
+            "errors_match": true,
+            "mismatch_error": {
+              "error": {
+                "code": 503,
+                "message": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT: catalog authority format is not supported by this server",
+                "type": "ServiceUnavailableException"
+              }
+            },
+            "mismatch_status": 503,
+            "same_body": {
+              "error": {
+                "code": 503,
+                "message": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT: catalog authority format is not supported by this server",
+                "type": "ServiceUnavailableException"
+              }
+            },
+            "same_status": 503,
+            "writer_body": {
+              "namespace": [
+                "ice_bound"
+              ],
+              "properties": {
+                "arco.id": "01a24f59-d9fd-7832-bef5-dfa2e935a7c2"
+              }
+            },
+            "writer_status": 200
+          },
+          "mutate": {
+            "after_matches_initial_selected_state": true,
+            "body": {
+              "code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+              "message": "Catalog authority format is not supported by this server"
+            },
+            "changed_object_count": 0,
+            "status": 503
+          },
+          "project": {
+            "after_matches_initial_selected_state": true,
+            "body": {
+              "error": "processing_error",
+              "message": "event processing error: unsupported authority format: this binary does not write ADR-045 format level 1"
+            },
+            "changed_object_count": 1,
+            "status": 500
+          },
+          "read": {
+            "after_matches_initial_selected_state": true,
+            "body": {
+              "columns": [
+                {
+                  "data_type": "INT64",
+                  "id": "01a24f59-d816-74d3-a133-305a8aeb68ef",
+                  "name": "id",
+                  "nullable": false,
+                  "position": 0
+                }
+              ],
+              "created_at": "2026-12-07T07:13:37.814+00:00",
+              "description": "initial",
+              "format": "delta",
+              "id": "01a24f59-d801-7db1-b9a3-e1f9d48b83e8",
+              "name": "orders",
+              "namespace": "sales",
+              "updated_at": "2026-12-07T07:13:37.814+00:00"
+            },
+            "changed_object_count": 0,
+            "matches_id": true,
+            "status": 200
+          },
+          "replay": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 0,
+            "control_error": {
+              "code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+              "message": "Catalog authority format is not supported by this server"
+            },
+            "control_status": 503,
+            "different_error": {
+              "code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+              "message": "Catalog authority format is not supported by this server"
+            },
+            "different_subject": 503,
+            "disclosed_id": false,
+            "errors_match": true,
+            "same_error": {
+              "code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+              "message": "Catalog authority format is not supported by this server"
+            },
+            "same_id": false,
+            "same_subject": 503
+          },
+          "uc": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 0,
+            "different_error": {
+              "error": {
+                "error_code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+                "message": "Catalog authority format is not supported by this server"
+              }
+            },
+            "different_subject": 503,
+            "errors_match": true,
+            "mismatch_error": {
+              "error": {
+                "error_code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+                "message": "Catalog authority format is not supported by this server"
+              }
+            },
+            "mismatch_status": 503,
+            "same_body": {
+              "error": {
+                "error_code": "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+                "message": "Catalog authority format is not supported by this server"
+              }
+            },
+            "same_status": 503,
+            "writer_body": {
+              "comment": null,
+              "name": "uc_bound",
+              "properties": null,
+              "storage_root": null
+            },
+            "writer_status": 200
+          },
+          "verdicts": {
+            "binding": "format refusal before replay",
+            "delta_replay": "format refusal before replay",
+            "iceberg_replay": "format refusal before replay",
+            "read": "pass",
+            "republish": "fail",
+            "rewrite": "fail",
+            "uc_replay": "format refusal before replay"
+          }
+        },
+        "tagged": {
+          "delta": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 0,
+            "different_subject": "untested",
+            "same_body": {
+              "delta_log_path": "tables/01a24f59-d801-7db1-b9a3-e1f9d48b83e8/_delta_log/00000000000000000000.json",
+              "version": 0
+            },
+            "same_status": 200,
+            "writer_body": {
+              "delta_log_path": "tables/01a24f59-d801-7db1-b9a3-e1f9d48b83e8/_delta_log/00000000000000000000.json",
+              "version": 0
+            },
+            "writer_status": 200
+          },
+          "iceberg": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 1,
+            "different_subject": "untested",
+            "same_body": {
+              "namespace": [
+                "ice_bound"
+              ],
+              "properties": {
+                "arco.id": "01a24f59-d9fd-7832-bef5-dfa2e935a7c2"
+              }
+            },
+            "same_status": 200,
+            "writer_body": {
+              "namespace": [
+                "ice_bound"
+              ],
+              "properties": {
+                "arco.id": "01a24f59-d9fd-7832-bef5-dfa2e935a7c2"
+              }
+            },
+            "writer_status": 200
+          },
+          "mutate": {
+            "after": {
+              "description": "changed",
+              "id": "01a24f59-d801-7db1-b9a3-e1f9d48b83e8",
+              "namespace_owner": null,
+              "projection_owner": null,
+              "snapshot": 7,
+              "table_owner": null
+            },
+            "body": {
+              "columns": [
+                {
+                  "data_type": "INT64",
+                  "id": "01a24f59-d816-74d3-a133-305a8aeb68ef",
+                  "name": "id",
+                  "nullable": false,
+                  "position": 0
+                }
+              ],
+              "created_at": "2026-12-07T07:13:37.814+00:00",
+              "description": "changed",
+              "format": "delta",
+              "id": "01a24f59-d801-7db1-b9a3-e1f9d48b83e8",
+              "name": "orders",
+              "namespace": "sales",
+              "updated_at": "2026-12-07T07:13:48.621+00:00"
+            },
+            "changed_object_count": 9,
+            "status": 200
+          },
+          "project": {
+            "after": {
+              "description": "initial",
+              "id": "01a24f59-d801-7db1-b9a3-e1f9d48b83e8",
+              "namespace_owner": null,
+              "projection_owner": null,
+              "snapshot": 7,
+              "table_owner": null
+            },
+            "body": {
+              "commit_ulid": "01M97NM1VE78R4RD8WQHSDTNNG",
+              "events_processed": 1,
+              "manifest_id": "00000000000000000007",
+              "manifest_version": "{\"e_tag\":\"\\\"edaa4a1cd9ec0a4107b86988103fbf0f\\\"\",\"version\":null}",
+              "repair_pending": false,
+              "snapshot_version": 7,
+              "visibility_status": "visible"
+            },
+            "changed_object_count": 8,
+            "status": 200
+          },
+          "read": {
+            "after_matches_initial_selected_state": true,
+            "body": {
+              "columns": [
+                {
+                  "data_type": "INT64",
+                  "id": "01a24f59-d816-74d3-a133-305a8aeb68ef",
+                  "name": "id",
+                  "nullable": false,
+                  "position": 0
+                }
+              ],
+              "created_at": "2026-12-07T07:13:37.814+00:00",
+              "description": "initial",
+              "format": "delta",
+              "id": "01a24f59-d801-7db1-b9a3-e1f9d48b83e8",
+              "name": "orders",
+              "namespace": "sales",
+              "updated_at": "2026-12-07T07:13:37.814+00:00"
+            },
+            "changed_object_count": 0,
+            "matches_id": true,
+            "status": 200
+          },
+          "replay": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 0,
+            "different_subject": "untested",
+            "same_error": null,
+            "same_id": true,
+            "same_subject": 201
+          },
+          "uc": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 1,
+            "different_subject": "untested",
+            "same_body": {
+              "comment": null,
+              "name": "uc_bound",
+              "properties": null,
+              "storage_root": null
+            },
+            "same_status": 200,
+            "writer_body": {
+              "comment": null,
+              "name": "uc_bound",
+              "properties": null,
+              "storage_root": null
+            },
+            "writer_status": 200
+          },
+          "verdicts": {
+            "binding": "untested",
+            "delta_replay": "untested",
+            "iceberg_replay": "untested",
+            "read": "pass",
+            "republish": "fail",
+            "rewrite": "fail",
+            "uc_replay": "untested"
+          }
+        },
+        "writer": {
+          "delta": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 0,
+            "different_error": {
+              "code": "CONFLICT",
+              "message": "Idempotency-Key already used with different request body"
+            },
+            "different_subject": 409,
+            "errors_match": true,
+            "mismatch_error": {
+              "code": "CONFLICT",
+              "message": "Idempotency-Key already used with different request body"
+            },
+            "mismatch_status": 409,
+            "same_body": {
+              "delta_log_path": "tables/01a24f59-d801-7db1-b9a3-e1f9d48b83e8/_delta_log/00000000000000000000.json",
+              "version": 0
+            },
+            "same_status": 200,
+            "writer_body": {
+              "delta_log_path": "tables/01a24f59-d801-7db1-b9a3-e1f9d48b83e8/_delta_log/00000000000000000000.json",
+              "version": 0
+            },
+            "writer_status": 200
+          },
+          "iceberg": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 1,
+            "different_error": {
+              "error": {
+                "code": 409,
+                "message": "Idempotency-Key already used with different request body",
+                "type": "CommitFailedException"
+              }
+            },
+            "different_subject": 409,
+            "errors_match": true,
+            "mismatch_error": {
+              "error": {
+                "code": 409,
+                "message": "Idempotency-Key already used with different request body",
+                "type": "CommitFailedException"
+              }
+            },
+            "mismatch_status": 409,
+            "same_body": {
+              "namespace": [
+                "ice_bound"
+              ],
+              "properties": {
+                "arco.id": "01a24f59-d9fd-7832-bef5-dfa2e935a7c2"
+              }
+            },
+            "same_status": 200,
+            "writer_body": {
+              "namespace": [
+                "ice_bound"
+              ],
+              "properties": {
+                "arco.id": "01a24f59-d9fd-7832-bef5-dfa2e935a7c2"
+              }
+            },
+            "writer_status": 200
+          },
+          "mutate": {
+            "after": {
+              "description": "changed",
+              "id": "01a24f59-d801-7db1-b9a3-e1f9d48b83e8",
+              "namespace_owner": "fixture-owner",
+              "projection_owner": null,
+              "snapshot": 7,
+              "table_owner": "fixture-owner"
+            },
+            "body": {
+              "columns": [
+                {
+                  "data_type": "INT64",
+                  "id": "01a24f59-d816-74d3-a133-305a8aeb68ef",
+                  "name": "id",
+                  "nullable": false,
+                  "position": 0
+                }
+              ],
+              "created_at": "2026-12-07T07:13:37.814+00:00",
+              "description": "changed",
+              "format": "delta",
+              "id": "01a24f59-d801-7db1-b9a3-e1f9d48b83e8",
+              "name": "orders",
+              "namespace": "sales",
+              "updated_at": "2026-12-07T07:13:39.737+00:00"
+            },
+            "changed_object_count": 9,
+            "status": 200
+          },
+          "project": {
+            "after": {
+              "description": "initial",
+              "id": "01a24f59-d801-7db1-b9a3-e1f9d48b83e8",
+              "namespace_owner": "fixture-owner",
+              "projection_owner": "fixture-owner",
+              "snapshot": 7,
+              "table_owner": "fixture-owner"
+            },
+            "body": {
+              "commit_ulid": "01M97NKS6G4EG9VMS6J32V911F",
+              "events_processed": 1,
+              "manifest_id": "00000000000000000007",
+              "manifest_version": "{\"e_tag\":\"\\\"9a7bea6baf170d9a2a63c739f7503993\\\"\",\"version\":null}",
+              "repair_pending": false,
+              "snapshot_version": 7,
+              "visibility_status": "visible"
+            },
+            "changed_object_count": 8,
+            "status": 200
+          },
+          "read": {
+            "after_matches_initial_selected_state": true,
+            "body": {
+              "columns": [
+                {
+                  "data_type": "INT64",
+                  "id": "01a24f59-d816-74d3-a133-305a8aeb68ef",
+                  "name": "id",
+                  "nullable": false,
+                  "position": 0
+                }
+              ],
+              "created_at": "2026-12-07T07:13:37.814+00:00",
+              "description": "initial",
+              "format": "delta",
+              "id": "01a24f59-d801-7db1-b9a3-e1f9d48b83e8",
+              "name": "orders",
+              "namespace": "sales",
+              "updated_at": "2026-12-07T07:13:37.814+00:00"
+            },
+            "changed_object_count": 0,
+            "matches_id": true,
+            "status": 200
+          },
+          "replay": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 0,
+            "control_error": {
+              "code": "CONFLICT",
+              "message": "Idempotency-Key already used with different request body"
+            },
+            "control_status": 409,
+            "different_error": {
+              "code": "CONFLICT",
+              "message": "Idempotency-Key already used with different request body"
+            },
+            "different_subject": 409,
+            "disclosed_id": false,
+            "errors_match": true,
+            "same_error": null,
+            "same_id": true,
+            "same_subject": 201
+          },
+          "uc": {
+            "after_matches_initial_selected_state": true,
+            "changed_object_count": 1,
+            "different_error": {
+              "error": {
+                "error_code": "CONFLICT",
+                "message": "Idempotency-Key already used with different request body"
+              }
+            },
+            "different_subject": 409,
+            "errors_match": true,
+            "mismatch_error": {
+              "error": {
+                "error_code": "CONFLICT",
+                "message": "Idempotency-Key already used with different request body"
+              }
+            },
+            "mismatch_status": 409,
+            "same_body": {
+              "comment": null,
+              "name": "uc_bound",
+              "properties": null,
+              "storage_root": null
+            },
+            "same_status": 200,
+            "writer_body": {
+              "comment": null,
+              "name": "uc_bound",
+              "properties": null,
+              "storage_root": null
+            },
+            "writer_status": 200
+          },
+          "verdicts": {
+            "binding": "pass",
+            "delta_replay": "pass",
+            "iceberg_replay": "pass",
+            "read": "pass",
+            "republish": "pass",
+            "rewrite": "pass",
+            "uc_replay": "pass"
+          }
+        }
+      },
+      "raw_observations_sha256": "e35a82a5e95a45cfab3b4c1bd115ab353d3f6f2dfef7e556a04140b85e087f62",
+      "sorted_key_digest_map_sha256": "92dd8e845b46b7fbbb4ef91667f739792a0365c3b3164b704415f3dc81571d8c"
+    }
+  },
+  "qualification": "failed",
+  "run": "https://github.com/daxis-io/arco/actions/runs/47769059214",
+  "suite_revision": "71329a5b47eea2f37a4cde09a001178cb78bf95a",
+  "targets": {
+    "reader": {
+      "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+      "cargo_lock_sha256": "9f19de0e4b11d406751881734dcb744e78b7b41bcdb24ede6feda12f1055b08a",
+      "compiler_commit": "59807616e1fa2540724bfbac14d7976d7e4a3860",
+      "host": "x86_64-unknown-linux-gnu",
+      "product_features": {
+        "arco-api": [
+          "default",
+          "jwt-aws-lc"
+        ],
+        "arco-compactor": [
+          "default",
+          "jwt-aws-lc"
+        ],
+        "arco_control_store_worker": [
+          "default",
+          "jwt-aws-lc"
+        ]
+      },
+      "rust_toolchain_toml_sha256": "b92c83714be2b9e2d73533f0de2fa3f4a55f31a3ba5ddf95ff13889536de81a8",
+      "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+      "sha256": {
+        "arco-api": "f86785b1498965e7842108ea331c9ee842d82a6902195a8bb16cf23718eb7852",
+        "arco-compactor": "d1a0b34539ad3b869caed8c1a7e906cced37aaee9bd38a312ed0d8ccbea4c911",
+        "arco_control_store_worker": "7c30233dd1d6d7fe0efc42c9b37fe01ea56ee6e5e49c1fdc79ccaf399e717a0b",
+        "features.txt": "bd7f05bd3464823c03f20c502f6066956725cde97025b5634e182310404bfb9c",
+        "identity.txt": "e89787f1bdcb8957f50e7b58bdba8bc6b8aaf238dcc00301e1aabf277493e2eb"
+      },
+      "source": "5ab02089341ee5cb569ec288dc55e370c003c4e6"
+    },
+    "tagged": {
+      "cargo": "cargo 1.88.0 (873a06493 2025-05-10)",
+      "cargo_lock_sha256": "f9045ac19d7aa85800e63709cd2424947c1f6cb42370a541ee5e1f165ff5a4d0",
+      "compiler_commit": "6b00bc3880198600130e1cf62b8f8a93494488cc",
+      "host": "x86_64-unknown-linux-gnu",
+      "product_features": {
+        "arco-api": [
+          "default",
+          "jwt-aws-lc"
+        ],
+        "arco-compactor": [
+          "default",
+          "jwt-aws-lc"
+        ],
+        "arco_control_store_worker": [
+          "default",
+          "jwt-aws-lc"
+        ]
+      },
+      "rust_toolchain_toml_sha256": "4ead1dab6070e04963977697ec6a1998975271d84d09e7ca9e48017a32d9f96c",
+      "rustc": "rustc 1.88.0 (6b00bc388 2025-06-23)",
+      "sha256": {
+        "arco-api": "f12887b3a858b4d0a04ae4e115d65c9deb54d453ae95285d4e8e169cba07e4e8",
+        "arco-compactor": "19b9b0d37a53bc68e48f63954a6557973ad2a19db14ada246336fab1e64bb595",
+        "arco_control_store_worker": "207febaba48ff457b94915e973df22d494c6d0553949ccccdf1e689c2dbf50ab",
+        "features.txt": "7527a0d3a5c7df95b9c3614803c23815ecb231f75a56b18363bad10e43272c57",
+        "identity.txt": "4777e8f0eecd639c27546f06f26dc994e41132404f58626b6629d4e1ca8a6583"
+      },
+      "source": "7eb60dcf1e8a3f3906b238d45ea66cf436ffd93b"
+    },
+    "writer": {
+      "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+      "cargo_lock_sha256": "e1f078a999de98f464678b264f34843b0c91bac78074a04aebea29d2200f85f4",
+      "compiler_commit": "59807616e1fa2540724bfbac14d7976d7e4a3860",
+      "host": "x86_64-unknown-linux-gnu",
+      "product_features": {
+        "arco-api": [
+          "default",
+          "jwt-aws-lc"
+        ],
+        "arco-compactor": [
+          "default",
+          "jwt-aws-lc"
+        ],
+        "arco_control_store_worker": [
+          "default",
+          "jwt-aws-lc"
+        ]
+      },
+      "rust_toolchain_toml_sha256": "b92c83714be2b9e2d73533f0de2fa3f4a55f31a3ba5ddf95ff13889536de81a8",
+      "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+      "sha256": {
+        "arco-api": "7ea7e713940963f3d078e749e2e2f24da7834c22b6f05318f796271b3d7df27c",
+        "arco-compactor": "9dcc997193689401f5dd14ff96227cc2397723ef4705cfe62aad2377f5c63be3",
+        "arco_control_store_worker": "08d6d833f6319e21ce9e1425da0c328abcc56cb2312331b758bd87f0b45b7cad",
+        "features.txt": "bd7f05bd3464823c03f20c502f6066956725cde97025b5634e182310404bfb9c",
+        "identity.txt": "8acac3fccd9bd2e4a2e41b930e8b5c7fa527b41289da760d806a5fa5aff00aa5",
+        "release_zero_fixture": "9c5a7ce17eddcf6e9104dc5b3bc7fea21204a788522dc3f7a7360c9d0acf9229"
+      },
+      "source": "1e6835867114f8ca0932f1c199ceaaef090e50e2"
+    }
+  }
+}

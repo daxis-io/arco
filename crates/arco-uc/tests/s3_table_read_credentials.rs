@@ -551,6 +551,11 @@ async fn nonissuance_paths_and_invalid_bindings_never_call_issuer() {
         assert_eq!(status, expected, "{body}");
     }
 
+    let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
+    let mut binding = fixture.binding;
+    binding.url = "s3://orders--use2-az1--xa-s3/warehouse/orders/".into();
+    assert!(S3TableReadVending::new(binding, issuer.clone()).is_err());
+
     assert!(issuer.calls.lock().unwrap().is_empty());
 }
 
@@ -1054,6 +1059,9 @@ async fn rejects_ambiguous_registered_s3_keys_before_minting() {
         "https://s3.us-east-2.amazonaws.com/%65xample-bucket/warehouse/orders/",
         "https://s3.us-east-2.amazonaws.com/another-bucket/../example-bucket/warehouse/orders/",
         "https://s3.us-east-2.amazonaws.com//example-bucket/warehouse/orders/",
+        "s3://orders--use2-az1--xa-s3/warehouse/orders/",
+        "S3A://orders--use2-az1--XA-S3/warehouse/orders/",
+        "https://s3.us-east-2.amazonaws.com/orders--use2-az1--xa-s3/warehouse/orders/",
     ] {
         register_parquet(&fixture, "ambiguous", location, None).await;
         let (status, _, body) = request(
@@ -1086,6 +1094,7 @@ async fn rejects_ambiguous_registered_s3_keys_before_minting() {
             "https://s3.us-east-2.amazonaws.com/example-bucket/warehouse/orders-archive/",
         ),
         ("other_provider", "gs://example-bucket/warehouse/orders/"),
+        ("other_bucket", "s3://example-xa-s3/warehouse/orders/"),
     ] {
         register_parquet(&fixture, name, location, None).await;
     }

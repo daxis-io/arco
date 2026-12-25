@@ -93,6 +93,17 @@ pub(crate) fn valid_region(region: &str) -> bool {
         && parts.next().is_none()
 }
 
+/// Name suffixes that AWS reserves for access point aliases, directory buckets
+/// and their access points, and table buckets. None names a general-purpose bucket.
+pub(crate) const S3_RESERVED_SUFFIXES: [&str; 6] = [
+    "-s3alias",
+    "--ol-s3",
+    ".mrap",
+    "--x-s3",
+    "--xa-s3",
+    "--table-s3",
+];
+
 /// Validates the raw URI before the generic governance normalizer can alias it.
 /// The supported ASCII subset needs no URI decoding or IAM escaping.
 pub(crate) fn s3_directory(uri: &str) -> Option<String> {
@@ -106,7 +117,7 @@ pub(crate) fn s3_directory(uri: &str) -> Option<String> {
         || bucket.starts_with("xn--")
         || bucket.starts_with("sthree-")
         || bucket.starts_with("amzn-s3-demo-")
-        || ["-s3alias", "--ol-s3", "--x-s3", "--table-s3", ".mrap"]
+        || S3_RESERVED_SUFFIXES
             .iter()
             .any(|suffix| bucket.ends_with(suffix))
         || path.split('/').any(|segment| {
@@ -298,6 +309,7 @@ mod tests {
             "s3://example-bucket/",
             "s3://EXAMPLE-bucket/orders/",
             "s3://example-bucket--x-s3/orders/",
+            "s3://example--use2-az1--xa-s3/orders/",
             "s3://example-bucket-s3alias/orders/",
             "s3://example-bucket:443/orders/",
             "s3://user@example-bucket/orders/",
@@ -322,6 +334,7 @@ mod tests {
             s3_directory("s3://example-bucket/orders/year=2026").as_deref(),
             Some("s3://example-bucket/orders/year=2026/")
         );
+        assert!(s3_directory("s3://example-xa-s3/orders/").is_some());
         assert!(session_policy(&format!("s3://example-bucket/{}/", "x".repeat(1024))).is_none());
     }
 }

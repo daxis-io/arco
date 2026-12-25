@@ -29,7 +29,9 @@ Logfood helpers exercise synthetic Activity and Usage seeding and scoped
 Parquet staging with readback. The full packaged Logfood process scenario
 uses the separately pinned `packaged_logfood_launcher.py` driver.
 `hosted_delta_reader_retention_minio.py` exercises the R2-profile router and
-retention path through a loopback TLS tunnel. The event-stream performance
+retention path through a loopback TLS tunnel. It also repeats the startup
+check with `AWS_PROXY_CA_CERTIFICATE` set and expects the API to refuse the
+reader retention profile. The event-stream performance
 profile, legacy Logfood replay, and local governed preview cases are listed
 as `NOT RUN` with their fixture requirements.
 
@@ -76,6 +78,11 @@ behaviours:
 | No object versioning | `GetBucketVersioning` is listed as unimplemented in the [S3 compatibility table](https://developers.cloudflare.com/r2/api/s3/api/) | Version-addressed requests return 501 |
 | Whether a full GET and a ranged GET return a version ID | Not documented | Both omit it: `get-omits-version`. Both return it: `get-returns-version`. Only one does: `only-full-get-returns-version` and `only-range-get-returns-version` |
 | Whether `If-Match` applies to a ranged GET | Both headers are listed for `GetObject`; the combination is not documented | Enforced, except in profile `range-ignores-if-match` |
+
+Both R2 harnesses append their loopback certificate to the default CA bundle
+and set `SSL_CERT_FILE` for the child test process. The reader authority check
+does not inspect this process trust store. If Arco later refuses proxies
+trusted through that store, the harnesses will need another route.
 
 `prepare` takes each object's identity from a full GET, and every range
 compares the ETag, size and version ID in its own response with it. HEAD and

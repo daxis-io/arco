@@ -247,11 +247,12 @@ python3 crates/arco-api/tests/hosted_delta_reader_retention_minio.py "$test_exec
 
 The opt-in runner starts a fresh local MinIO process and a loopback-only TLS
 tunnel for a synthetic R2 hostname. It supplies test credentials, the
-synthetic bucket and endpoint, region `auto`, and the loopback proxy and
-its CA. The test builds the pilot JSON with the exact synthetic
+synthetic bucket and endpoint, region `auto`, and the loopback proxy.
+The child process trusts the loopback certificate through `SSL_CERT_FILE`.
+The test builds the pilot JSON with the exact synthetic
 `snapshotRetentionR2` profile and runs through the production S3 adapter.
-The runner checks that the executable contains the ignored test before
-running that one case.
+The runner first checks that the API refuses the profile with an explicit
+`AWS_PROXY_CA_CERTIFICATE`, then runs the retention case without that setting.
 
 The test finalizes S1 and S2, then rebuilds the API router and S3 client twice
 in one test process against the same MinIO process. It reopens the exact S1

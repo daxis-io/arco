@@ -729,6 +729,7 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
         STORAGE_ROOT,
         || backend.clone(),
         None,
+        false,
     ))
     .await;
 }
@@ -746,22 +747,27 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot_on_r2_profile_mini
     assert_eq!(proxy.host(), Some("127.0.0.1"));
     assert!(proxy.port().is_some());
     assert!(std::env::var_os("AWS_PROXY_EXCLUDES").is_none());
-    assert!(
-        !std::env::var("AWS_PROXY_CA_CERTIFICATE")
-            .unwrap()
-            .is_empty()
+    assert!(Path::new(&std::env::var_os("SSL_CERT_FILE").unwrap()).is_file());
+    let expect_proxy_ca_refusal = std::env::var_os("ARCO_EXPECT_R2_PROXY_CA_REFUSAL").is_some();
+    assert_eq!(
+        std::env::var_os("AWS_PROXY_CA_CERTIFICATE").is_some(),
+        expect_proxy_ca_refusal
     );
     assert!(root.starts_with("s3://arco-snapshot-retention-"));
     let open = || arco_storage::from_bucket(&root).unwrap();
-    assert!(arco_storage::matches_r2_authority(
-        open().as_ref(),
-        &expected_endpoint,
-        root.strip_prefix("s3://").unwrap(),
-    ));
+    assert_eq!(
+        arco_storage::matches_r2_authority(
+            open().as_ref(),
+            &expected_endpoint,
+            root.strip_prefix("s3://").unwrap(),
+        ),
+        !expect_proxy_ca_refusal
+    );
     Box::pin(exercise_worker_snapshot_retention(
         &root,
         open,
         Some(SYNTHETIC_R2_ACCOUNT),
+        expect_proxy_ca_refusal,
     ))
     .await;
 }
@@ -774,6 +780,7 @@ async fn exercise_worker_snapshot_retention(
     storage_root: &str,
     open: impl Fn() -> Arc<dyn StorageBackend> + Send + Sync,
     r2_account: Option<&str>,
+    expect_proxy_ca_refusal: bool,
 ) {
     use arco_api::context::RequestContext;
     use arco_catalog::gc::load_protection_set;
@@ -790,21 +797,6 @@ async fn exercise_worker_snapshot_retention(
     const SESSION: &str = "synthetic-snapshot-worker-session-32";
     const OTHER_SESSION: &str = "synthetic-snapshot-other-session-32";
     const CLAIM: &str = "/worker-pull/api/v1/tasks/claim";
-    let (fixture, uc, paths) = managed_delta_fixture(open(), storage_root, WORKSPACE).await;
-    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
-    let txn = delta_orders_commit(&fixture, &paths, 0, &[1_000], None).await;
-    commit_delta(&uc, &fixture.table_id, &token, 0, &txn).await;
-    let descriptor_path = extension_path("table-descriptors", &fixture.table_id);
-    let (status, s1) = post_json(&uc, &descriptor_path, &token, json!({"delta_version": 0})).await;
-    assert_eq!(status, StatusCode::OK, "{s1}");
-    let s1_id = s1
-        .pointer("/input_identity/snapshot_id")
-        .and_then(Value::as_str)
-        .unwrap();
-
-    MicroCompactor::provision_workspace(&fixture.storage)
-        .await
-        .unwrap();
     let product_scope = json!({
         "organization_id": "product-org",
         "application_id": "product-app",
@@ -844,13 +836,54 @@ async fn exercise_worker_snapshot_retention(
         }
         pilot_config
     };
-    let flow_router = |mapping: Option<&Value>, r2_account: Option<&str>| {
+    let flow_config = |mapping: Option<&Value>, r2_account: Option<&str>| {
         let pilot_config = pilot_json(mapping, r2_account);
         std::fs::write(pilot.path(), serde_json::to_vec(&pilot_config).unwrap()).unwrap();
         let mut config = production_rs256_config(storage_root);
         config.worker_pull_pilot_path = Some(pilot.path().into());
-        ServerBuilder::new()
+        config
+    };
+    if expect_proxy_ca_refusal {
+        use arco_core::lifecycle::{Lifecycle, LifecycleConfig};
+
+        let mut config = flow_config(Some(&product_scope), r2_account);
+        config.task_token.hs256_secret = "synthetic-snapshot-task-secret-32".to_string().into();
+        config.task_token.issuer = Some(JWT_ISSUER.into());
+        config.task_token.audience = Some(JWT_AUDIENCE.into());
+        let server = ServerBuilder::new()
             .config(config)
+            .storage_backend(open())
+            .build();
+        let error = Box::pin(server.bind(Lifecycle::new(LifecycleConfig::default())))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, arco_core::Error::InvalidInput(ref message)
+                if message == "invalid R2 snapshot reader retention profile"),
+            "{error}"
+        );
+        return;
+    }
+
+    let (fixture, uc, paths) = managed_delta_fixture(open(), storage_root, WORKSPACE).await;
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let txn = delta_orders_commit(&fixture, &paths, 0, &[1_000], None).await;
+    commit_delta(&uc, &fixture.table_id, &token, 0, &txn).await;
+    let descriptor_path = extension_path("table-descriptors", &fixture.table_id);
+    let (status, s1) = post_json(&uc, &descriptor_path, &token, json!({"delta_version": 0})).await;
+    assert_eq!(status, StatusCode::OK, "{s1}");
+    let s1_id = s1
+        .pointer("/input_identity/snapshot_id")
+        .and_then(Value::as_str)
+        .unwrap();
+
+    MicroCompactor::provision_workspace(&fixture.storage)
+        .await
+        .unwrap();
+    let flow_router = |mapping: Option<&Value>, r2_account: Option<&str>| {
+        ServerBuilder::new()
+            .config(flow_config(mapping, r2_account))
             .storage_backend(open())
             .audit_emitter(Arc::new(arco_core::audit::AuditEmitter::new(
                 interrupt_read.clone(),

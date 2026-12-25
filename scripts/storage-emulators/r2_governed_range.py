@@ -50,7 +50,7 @@ from uuid import uuid4
 import minio_acceptance as acceptance
 
 sys.path.insert(0, str(acceptance.RETENTION_DRIVER.parent))
-from hosted_delta_reader_retention_minio import HOST  # noqa: E402
+from hosted_delta_reader_retention_minio import HOST, loopback_trust_bundle  # noqa: E402
 
 
 VERSION_HEADER = "x-amz-version-id"
@@ -299,7 +299,7 @@ def emulate_r2(s3, profile, log, hold):
         try:
             yield {**s3, "AWS_ENDPOINT": f"https://{HOST}", "AWS_REGION": "auto",
                    "AWS_PROXY_URL": f"http://127.0.0.1:{server.server_port}",
-                   "AWS_PROXY_CA_CERTIFICATE": cert.read_text()}
+                   "SSL_CERT_FILE": str(loopback_trust_bundle(cert))}
         finally:
             server.shutdown()
 

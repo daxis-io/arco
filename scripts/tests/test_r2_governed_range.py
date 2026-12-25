@@ -84,6 +84,20 @@ class R2EmulationTest(unittest.TestCase):
 
         return exchange
 
+    def test_emulation_child_trust_bundle_preserves_default_roots(self):
+        defaults = self.hold / "default-roots.pem"
+        defaults.write_bytes(b"synthetic default roots\n")
+        host, port = self.upstream.server_address
+        storage = {"AWS_ENDPOINT": f"http://{host}:{port}", "AWS_ACCESS_KEY_ID": "test-user",
+                   "AWS_SECRET_ACCESS_KEY": "synthetic"}
+        with patch("ssl.get_default_verify_paths") as paths:
+            paths.return_value.cafile = str(defaults)
+            with r2.emulate_r2(storage, r2.PROFILES["get-omits-version"], self.log, self.hold) as child:
+                bundle = Path(child["SSL_CERT_FILE"])
+                cert = bundle.with_name("public.crt")
+                self.assertEqual(bundle.read_bytes(), defaults.read_bytes() + b"\n" + cert.read_bytes())
+                self.assertNotIn("AWS_PROXY_CA_CERTIFICATE", child)
+
     def test_put_returns_a_fresh_id_that_head_and_list_omit(self):
         for profile in r2.PROFILES:
             with self.subTest(profile=profile):

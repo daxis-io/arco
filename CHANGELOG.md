@@ -424,6 +424,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   R2 snapshot retention profile refuses to start with `invalid R2 snapshot
   reader retention profile`. The offline preflight requires an explicit
   `"proxy_ca_certificate_configured": false`.
+  The loopback R2 acceptance harnesses use a child-only CA bundle and verify
+  that the API rejects the retention profile with an explicit proxy CA.
 
 - The S3 adapter now uses ETag-only tokens for Cloudflare R2 endpoints in
   `eu`, `us` and `fedramp`. Reader authority remains specific to the exact

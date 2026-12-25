@@ -125,6 +125,10 @@ such repairs (eight at the default). A conditional acquisition for the
 proposed batch can follow each repair. One workspace per bucket is the
 supported dogfood topology until the D1 per-workspace lock.
 
+`POST /api/v1/workspaces/{workspace_id}/backfills/preview` reports the
+partitions, chunks and runs that a fresh create would plan against the
+deployed manifest, and writes nothing.
+
 Operators control a backfill with `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause`,
 `/resume`, and `/cancel`. Pause stops new chunks and child-run admissions. In-flight
 runs continue. Resume continues planning from the existing chunks. Cancel makes

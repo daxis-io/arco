@@ -208,7 +208,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
           cargo test --locked -p arco-api --all-features --test unity_catalog_table_read_production \
-            mounted_s3_table_read::mounted_s3_table_read_credentials_follow_the_bearer_scope -- --exact
+            mounted_s3_table_read::
       - name: Check out the standard CI revision
         if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

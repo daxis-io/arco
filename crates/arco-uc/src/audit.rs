@@ -158,10 +158,18 @@ pub(crate) async fn admit_s3_table_read(
     ) {
         return Ok(attempt);
     }
+    Err(s3_mint_audit_unavailable(state, ctx, table_id))
+}
+
+pub(crate) fn s3_mint_audit_unavailable(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    table_id: &str,
+) -> UnityCatalogError {
     emit_credentials_deny(state, ctx, table_id, "audit_unavailable");
-    Err(UnityCatalogError::ServiceUnavailable {
+    UnityCatalogError::ServiceUnavailable {
         message: "audit_unavailable".into(),
-    })
+    }
 }
 
 /// Records a known mint outcome when the sink is available.
@@ -169,20 +177,22 @@ pub(crate) async fn record_s3_mint_outcome(
     state: &UnityCatalogState,
     attempt: &DecisionAuditRecord,
     outcome: DecisionAuditOutcome,
-) {
-    if !matches!(
+) -> bool {
+    let acknowledged = matches!(
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             state.durable_audit.record_outcome(attempt, outcome),
         )
         .await,
         Ok(Ok(_))
-    ) {
+    );
+    if !acknowledged {
         tracing::warn!(
             attempt_id = attempt.id(),
             "S3 mint audit outcome was not acknowledged"
         );
     }
+    acknowledged
 }
 
 /// Emits a credential vending deny event for a denial made before the

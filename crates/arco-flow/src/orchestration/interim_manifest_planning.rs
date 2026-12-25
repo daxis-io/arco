@@ -1819,7 +1819,11 @@ impl DependencyRelease<'static> {
     /// A remote compactor owns the refresh lock so an older server can refuse without opening a fence.
     ///
     /// # Errors
-    /// Returns an error if a pointer envelope refuses legacy effects.
+    /// Returns a refusal if preflight observes a pointer envelope that refuses
+    /// legacy effects (a claimed pointer, a claimed pointer on a store without
+    /// bounded metadata reads, or an invalid pointer envelope). Other barrier
+    /// read or refresh failures keep the legacy rule and return
+    /// `Ok(Self::Preflight(false))`.
     pub async fn preflight(
         storage: &ScopedStorage,
         compactor: &MicroCompactor,

@@ -25,6 +25,7 @@ use crate::parquet_util::{
     CatalogAuditRow, CatalogRecord, ColumnRecord, NamespaceRecord, TableRecord, write_audit_records,
 };
 use crate::read_model::{CatalogReadModel, CatalogSnapshotIdentity};
+use crate::shared_snapshots::SharedCatalogSnapshots;
 use crate::state::CatalogState;
 use crate::state_store::projection_outbox_acks::{
     PROJECTION_OUTBOX_ACK_DOMAIN, ProjectionMaterializationStatus, ProjectionOutboxAckWriter,
@@ -3414,6 +3415,28 @@ impl CatalogAuthority {
         Self::Legacy {
             writer: Arc::new(CatalogWriter::new(storage.clone()).with_sync_compactor(compactor)),
             reader: Arc::new(CatalogReader::new(storage)),
+        }
+    }
+
+    /// Constructs a legacy authority for a request that only reads the catalog.
+    ///
+    /// Like [`Self::legacy_existing`], but its reader shares decoded catalog
+    /// snapshots with other requests in this process. Every lookup still reads
+    /// the current pointer and manifest from `storage`, so it observes the
+    /// latest published snapshot and any refusal by the storage backend.
+    /// The writer it holds does not share snapshots. Requests that read before
+    /// they write use [`Self::legacy_existing`].
+    #[must_use]
+    pub fn legacy_existing_shared(
+        storage: ScopedStorage,
+        compactor: Arc<dyn SyncCompactor>,
+    ) -> Self {
+        Self::Legacy {
+            writer: Arc::new(CatalogWriter::new(storage.clone()).with_sync_compactor(compactor)),
+            reader: Arc::new(
+                CatalogReader::new(storage)
+                    .with_shared_snapshots(SharedCatalogSnapshots::process()),
+            ),
         }
     }
 

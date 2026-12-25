@@ -106,6 +106,7 @@ pub mod reader;
 pub mod reconciler;
 pub mod retention_coordination;
 pub mod search_tombstone;
+mod shared_snapshots;
 mod state;
 pub mod state_store;
 pub mod storage_allocation;

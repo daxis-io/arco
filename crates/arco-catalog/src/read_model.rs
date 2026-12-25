@@ -1,6 +1,6 @@
 //! Immutable catalog read models pinned to published snapshot identity.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use arco_core::ScopedStorage;
 
@@ -148,6 +148,32 @@ impl CatalogReadModel {
             tables_by_namespace_id,
             columns_by_table_id,
         }
+    }
+
+    /// Estimates the memory this decoded model owns, rounded up.
+    ///
+    /// Counts every copy of every row, since the maps clone rows, and charges
+    /// vector and map capacity rather than length. The size of the Parquet
+    /// files is not a usable proxy: they are compressed and hold each row once.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let Self {
+            snapshot_version: _,
+            catalogs,
+            namespaces,
+            catalogs_by_name,
+            namespaces_by_name,
+            tables_by_id,
+            tables_by_namespace_id,
+            columns_by_table_id,
+        } = self;
+        size_of::<Self>()
+            + rows(catalogs, catalog_heap)
+            + rows(namespaces, schema_heap)
+            + map(catalogs_by_name, catalog_heap)
+            + map(namespaces_by_name, schema_heap)
+            + map(tables_by_id, table_heap)
+            + map(tables_by_namespace_id, |tables| rows(tables, table_heap))
+            + map(columns_by_table_id, |columns| rows(columns, column_heap))
     }
 
     /// Lists catalogs from this snapshot.
@@ -322,4 +348,132 @@ impl CatalogReadModel {
 
 fn join_snapshot_path(dir: &str, file: &str) -> String {
     format!("{}/{file}", dir.trim_end_matches('/'))
+}
+
+/// Allocator bookkeeping and rounding charged to each heap block.
+const BLOCK_OVERHEAD: usize = 16;
+
+const fn block(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        bytes + BLOCK_OVERHEAD
+    }
+}
+
+fn text(value: &String) -> usize {
+    block(value.capacity())
+}
+
+fn optional_text(value: Option<&String>) -> usize {
+    value.map_or(0, text)
+}
+
+fn rows<T>(values: &Vec<T>, heap: impl Fn(&T) -> usize) -> usize {
+    block(values.capacity() * size_of::<T>()) + values.iter().map(heap).sum::<usize>()
+}
+
+/// A hash map has at most 4/3 as many buckets as its capacity, plus one control
+/// byte for each bucket and a trailing group.
+fn map<V>(values: &HashMap<String, V>, heap: impl Fn(&V) -> usize) -> usize {
+    let buckets = values.capacity() + values.capacity() / 2;
+    block(buckets * (size_of::<(String, V)>() + 1))
+        + BLOCK_OVERHEAD
+        + values
+            .iter()
+            .map(|(key, value)| text(key) + heap(value))
+            .sum::<usize>()
+}
+
+/// B-tree nodes hold up to 11 entries and, apart from the root, at least 5.
+/// Charging two nodes for every 5 entries also covers the inner nodes.
+fn properties(values: Option<&BTreeMap<String, String>>) -> usize {
+    const NODE: usize = 11 * size_of::<(String, String)>() + 128;
+    values.map_or(0, |values| {
+        2 * values.len().div_ceil(5) * block(NODE)
+            + values
+                .iter()
+                .map(|(key, value)| text(key) + text(value))
+                .sum::<usize>()
+    })
+}
+
+// The row functions name every field, so a new field must be accounted for here.
+
+fn catalog_heap(catalog: &Catalog) -> usize {
+    let Catalog {
+        id,
+        name,
+        description,
+        properties: values,
+        storage_root,
+        created_at: _,
+        updated_at: _,
+        owner_principal_id,
+    } = catalog;
+    text(id)
+        + text(name)
+        + optional_text(description.as_ref())
+        + properties(values.as_ref())
+        + optional_text(storage_root.as_ref())
+        + optional_text(owner_principal_id.as_ref())
+}
+
+fn schema_heap(schema: &Schema) -> usize {
+    let Schema {
+        id,
+        catalog_id,
+        name,
+        description,
+        properties: values,
+        storage_root,
+        created_at: _,
+        updated_at: _,
+        owner_principal_id,
+    } = schema;
+    text(id)
+        + optional_text(catalog_id.as_ref())
+        + text(name)
+        + optional_text(description.as_ref())
+        + properties(values.as_ref())
+        + optional_text(storage_root.as_ref())
+        + optional_text(owner_principal_id.as_ref())
+}
+
+fn table_heap(table: &Table) -> usize {
+    let Table {
+        id,
+        namespace_id,
+        name,
+        description,
+        location,
+        format,
+        table_type,
+        properties: values,
+        created_at: _,
+        updated_at: _,
+        owner_principal_id,
+    } = table;
+    text(id)
+        + text(namespace_id)
+        + text(name)
+        + optional_text(description.as_ref())
+        + optional_text(location.as_ref())
+        + optional_text(format.as_ref())
+        + optional_text(table_type.as_ref())
+        + properties(values.as_ref())
+        + optional_text(owner_principal_id.as_ref())
+}
+
+fn column_heap(column: &Column) -> usize {
+    let Column {
+        id,
+        table_id,
+        name,
+        data_type,
+        is_nullable: _,
+        ordinal: _,
+        description,
+    } = column;
+    text(id) + text(table_id) + text(name) + text(data_type) + optional_text(description.as_ref())
 }

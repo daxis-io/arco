@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use arco_api::config::{Config, ControlV1CatalogRootConfig, ControlV1CursorKeyConfig};
 use arco_api::server::Server;
-use arco_catalog::{CatalogAuthority, CatalogListRequest, StateScope};
+use arco_catalog::{
+    CatalogAuthority, CatalogDomainManifest, CatalogListRequest, DomainManifestPointer, StateScope,
+};
 use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use arco_test_utils::{StorageOp, TracingMemoryBackend};
 use axum::body::Bytes;
@@ -203,7 +205,8 @@ async fn measure(app: &Router, backend: &ObservedReads, uri: &str) -> (Value, Co
 
 /// Permission watermark (3 HEAD, 2 GET), format gate (1 HEAD), catalog pointer
 /// and manifest (2 GET), then four concurrent snapshot files. Tables and columns
-/// share that snapshot, so the cost does not depend on the rows returned.
+/// share that snapshot, so the cost does not depend on the rows returned. This
+/// is the first read of a snapshot in the process.
 const fn legacy_cost() -> Cost {
     Cost {
         head: 4,
@@ -230,7 +233,8 @@ async fn legacy_table_reads_storage_cost_by_rows() {
     let backend =
         ObservedReads::copy_of(&source, TracingMemoryBackend::with_latency(LATENCY)).await;
     let app = backend.router();
-    // Compile the permission view once; every measured request then reuses it.
+    // Compile the permission view and decode the snapshot once; every measured
+    // request then reuses both.
     measure(&app, &backend, TABLES).await;
 
     for rows in [1, 10, 100] {
@@ -238,7 +242,7 @@ async fn legacy_table_reads_storage_cost_by_rows() {
         let expected = created.iter().take(rows).cloned().collect::<Vec<_>>();
         assert_eq!(body["tables"], Value::from(expected), "{rows} rows");
         assert_eq!(body["next_cursor"].is_string(), rows < 100, "{rows} rows");
-        assert_eq!(cost, legacy_cost(), "{rows} rows");
+        assert_eq!(cost, legacy_warm_cost(), "{rows} rows");
     }
 
     let (first, _) = measure(&app, &backend, &format!("{TABLES}?limit=10")).await;
@@ -252,11 +256,78 @@ async fn legacy_table_reads_storage_cost_by_rows() {
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(second["tables"], Value::from(expected));
-    assert_eq!(cost, legacy_cost(), "continuation page");
+    assert_eq!(cost, legacy_warm_cost(), "continuation page");
 
     let (table, cost) = measure(&app, &backend, &format!("{TABLES}/table_042")).await;
     assert_eq!(Some(&table), created.get(42));
-    assert_eq!(cost, legacy_cost(), "point read");
+    assert_eq!(cost, legacy_warm_cost(), "point read");
+}
+
+/// Republishes the current catalog manifest with a new timestamp, so the next
+/// read selects a snapshot identity that no earlier request has seen. The
+/// permission ledger does not change, so only the catalog read is cold.
+async fn republish_catalog_manifest(backend: &ObservedReads) {
+    let scoped = |path: &str| format!("tenant={TENANT}/workspace={WORKSPACE}/{path}");
+    let pointer_path = scoped(CATALOG_POINTER.trim_start_matches('/'));
+    let bytes = backend.inner.get(&pointer_path).await.expect("pointer");
+    let mut pointer: DomainManifestPointer = serde_json::from_slice(&bytes).expect("pointer JSON");
+    let bytes = backend.inner.get(&scoped(&pointer.manifest_path)).await;
+    let mut manifest: CatalogDomainManifest =
+        serde_json::from_slice(&bytes.expect("manifest")).expect("manifest JSON");
+    manifest.updated_at += Duration::from_secs(1);
+    pointer.manifest_path = pointer.manifest_path.replace(".json", "-republished.json");
+    for (path, bytes) in [
+        (
+            scoped(&pointer.manifest_path),
+            serde_json::to_vec(&manifest),
+        ),
+        (pointer_path, serde_json::to_vec(&pointer)),
+    ] {
+        let bytes = Bytes::from(bytes.expect("encode"));
+        backend
+            .inner
+            .put(&path, bytes, WritePrecondition::None)
+            .await
+            .expect("republish");
+    }
+}
+
+/// A repeated read of an unchanged catalog still reads the permission watermark,
+/// the format gate, the catalog pointer and the manifest. Only the four
+/// immutable snapshot files come from an earlier request.
+const fn legacy_warm_cost() -> Cost {
+    Cost {
+        head: 4,
+        get: 4,
+        other: 0,
+        peak: 1,
+        round_trips: 8,
+    }
+}
+
+/// Each HTTP request builds its own authority and reader. The permission view
+/// is compiled beforehand, so `cold` and `warm` differ only in whether an
+/// earlier request has already read this catalog snapshot.
+#[allow(clippy::print_stdout)] // The log is the before/after record.
+#[tokio::test(start_paused = true)]
+async fn legacy_table_reads_storage_cost_cold_and_warm() {
+    let source = Arc::new(MemoryBackend::new());
+    let storage = seed_scope(&source, TENANT).await;
+    create_sales(&router(&source), &storage, TENANT).await;
+
+    for uri in [TABLES.to_string(), format!("{TABLES}/orders")] {
+        let backend =
+            ObservedReads::copy_of(&source, TracingMemoryBackend::with_latency(LATENCY)).await;
+        let app = backend.router();
+        let (expected, _) = measure(&app, &backend, &uri).await;
+        republish_catalog_manifest(&backend).await;
+        for (round, expected_cost) in [("cold", legacy_cost()), ("warm", legacy_warm_cost())] {
+            let (body, cost) = measure(&app, &backend, &uri).await;
+            println!("legacy_table_read_cost {round} {uri}: {cost:?}");
+            assert_eq!(body, expected, "{round} {uri}");
+            assert_eq!(cost, expected_cost, "{round} {uri}");
+        }
+    }
 }
 
 /// Drops `orders` after a request has captured the catalog pointer. The
@@ -331,7 +402,9 @@ async fn legacy_table_reads_keep_authorization_and_error_precedence() {
         assert!(backend.inner.operations().is_empty(), "{uri}");
     }
 
-    // An unreadable snapshot is a catalog error for both reads.
+    // An unreadable snapshot is a catalog error for both reads. The reads above
+    // left the current one decoded in memory, so publish one no request has read.
+    republish_catalog_manifest(&backend).await;
     for path in backend.inner.paths() {
         if path.ends_with("/columns.parquet") {
             backend.inner.inject_failure(path);

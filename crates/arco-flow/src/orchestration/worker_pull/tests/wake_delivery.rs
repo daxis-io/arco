@@ -552,13 +552,17 @@ async fn assert_settled(
 /// acknowledgement candidate exists and before the CAS applies. Delivery B, a separate host
 /// with the same configuration and key, takes a newer pointer claim and delivers the same wake.
 /// A's resumed CAS must fail closed and leave B's selection in place.
-#[tokio::test]
+///
+/// Tokio time is paused, so a stalled run cannot spend A's invocation deadline. Paused time
+/// advances only when every task is idle; the test checks that it did not during the takeover.
+#[tokio::test(start_paused = true)]
 async fn stale_wake_delivery_fails_closed_under_pointer_takeover() {
     let backend = backend();
     let (first, wake, accepted) = accepted_wake(&backend).await;
     let second = ready(&backend);
 
     backend.arm(Fault::ArmPausePublication);
+    let invoked = tokio::time::Instant::now();
     let (late, (paused_version, won_version, writes, delivered, won)) = tokio::join!(
         first.deliver_wake(&wake),
         Box::pin(async {
@@ -623,6 +627,7 @@ async fn stale_wake_delivery_fails_closed_under_pointer_takeover() {
             assert_eq!(won.proof, accepted.proof);
             backend.take_lock_acquisitions();
             let writes = backend.pointer_writes.lock().unwrap().len();
+            assert_eq!(invoked.elapsed(), Duration::ZERO);
             backend.resume.notify_one();
             (paused_version, won_version, writes, delivered, won)
         })
@@ -648,13 +653,17 @@ async fn stale_wake_delivery_fails_closed_under_pointer_takeover() {
 /// Pause point: delivery A's selection CAS has applied, but A has not replied. Delivery B,
 /// under a newer pointer claim, recovers A's recorded outcome without a second dispatch or
 /// acknowledgement, and A's late reply is refused.
-#[tokio::test]
+///
+/// Tokio time is paused, so a stalled run cannot spend A's invocation deadline. Paused time
+/// advances only when every task is idle; the test checks that it did not during the takeover.
+#[tokio::test(start_paused = true)]
 async fn lost_wake_delivery_reply_is_recovered_under_a_newer_claim() {
     let backend = backend();
     let (first, wake, accepted) = accepted_wake(&backend).await;
     let second = ready(&backend);
 
     backend.arm(Fault::ArmPausePublicationAck);
+    let invoked = tokio::time::Instant::now();
     let (late, (selected_by_a, recovered)) = tokio::join!(
         first.deliver_wake(&wake),
         Box::pin(async {
@@ -683,6 +692,7 @@ async fn lost_wake_delivery_reply_is_recovered_under_a_newer_claim() {
             assert!(taken.claim().unwrap().0 > paused.claim().unwrap().0);
             assert_eq!(selected_wake(&second).await, selected_by_a);
             assert_eq!(second.deliver_wake(&wake).await.unwrap(), recovered);
+            assert_eq!(invoked.elapsed(), Duration::ZERO);
             backend.resume.notify_one();
             (selected_by_a, recovered)
         })

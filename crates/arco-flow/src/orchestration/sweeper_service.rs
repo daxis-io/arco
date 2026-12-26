@@ -338,53 +338,79 @@ async fn run_handler(
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| deterministic_attempt_id(&original_dispatch_id));
 
-                let callback_task_id = callback_task_id(&run_id, &task_key);
-                let minted = mint_task_token_for_attempt(
-                    &state.task_token_config,
-                    callback_task_id.clone(),
-                    state.tenant_id.clone(),
-                    state.workspace_id.clone(),
-                    run_id.clone(),
-                    attempt,
-                    attempt_id.clone(),
-                    Utc::now(),
-                )
-                .map_err(|e| Error::configuration(format!("task token minting failed: {e}")))?;
-
-                let task_row = fold_state
-                    .tasks
-                    .get(&(run_id.clone(), task_key.clone()))
-                    .ok_or_else(|| {
-                        Error::dispatch(format!(
-                            "refusing unscoped redispatch for missing task row: run={run_id} task={task_key}"
-                        ))
-                    })?;
-                let mut envelope = dispatch_envelope_for_attempt(
-                    DispatchEnvelopeSpec {
-                        tenant_id: state.tenant_id.clone(),
-                        workspace_id: state.workspace_id.clone(),
-                        run_id: run_id.clone(),
-                        task_key: task_key.clone(),
+                // Preparation only mints a token and reads frozen state, so its errors
+                // belong to this row. Loading, appending and folding stay outside.
+                let prepared = async {
+                    let callback_task_id = callback_task_id(&run_id, &task_key);
+                    let minted = mint_task_token_for_attempt(
+                        &state.task_token_config,
+                        callback_task_id,
+                        state.tenant_id.clone(),
+                        state.workspace_id.clone(),
+                        run_id.clone(),
                         attempt,
-                        attempt_id,
-                        dispatch_id: original_dispatch_id.clone(),
-                        worker_queue: "default-queue".to_string(),
-                        callback_base_url: state.callback_base_url.clone(),
-                        task_token: minted.token.into_inner(),
-                        token_expires_at: minted.expires_at,
-                    },
-                    Some(task_row),
-                );
-                let run = fold_state
-                    .runs
-                    .get(&run_id)
-                    .ok_or_else(|| Error::dispatch("dispatch run is missing"))?;
-                crate::orchestration::accepted_plan::populate_accepted_payload(
-                    &state.ledger.storage(),
-                    run,
-                    &mut envelope,
-                )
-                .await?;
+                        attempt_id.clone(),
+                        Utc::now(),
+                    )
+                    .map_err(|e| Error::configuration(format!("task token minting failed: {e}")))?;
+
+                    let task_row = fold_state
+                        .tasks
+                        .get(&(run_id.clone(), task_key.clone()))
+                        .ok_or_else(|| {
+                            Error::dispatch("refusing unscoped redispatch for missing task row")
+                        })?;
+                    let mut envelope = dispatch_envelope_for_attempt(
+                        DispatchEnvelopeSpec {
+                            tenant_id: state.tenant_id.clone(),
+                            workspace_id: state.workspace_id.clone(),
+                            run_id: run_id.clone(),
+                            task_key: task_key.clone(),
+                            attempt,
+                            attempt_id: attempt_id.clone(),
+                            dispatch_id: original_dispatch_id.clone(),
+                            worker_queue: "default-queue".to_string(),
+                            callback_base_url: state.callback_base_url.clone(),
+                            task_token: minted.token.into_inner(),
+                            token_expires_at: minted.expires_at,
+                        },
+                        Some(task_row),
+                    );
+                    let run = fold_state
+                        .runs
+                        .get(&run_id)
+                        .ok_or_else(|| Error::dispatch("dispatch run is missing"))?;
+                    crate::orchestration::accepted_plan::populate_accepted_payload(
+                        &state.ledger.storage(),
+                        run,
+                        &mut envelope,
+                    )
+                    .await?;
+                    Ok::<_, Error>(envelope)
+                }
+                .await;
+                let envelope = match prepared {
+                    Ok(envelope) => envelope,
+                    Err(err) => {
+                        redispatch_failed += 1;
+                        tracing::warn!(
+                            dispatch_id = %original_dispatch_id,
+                            %run_id,
+                            %task_key,
+                            attempt,
+                            error = %err,
+                            "redispatch preparation failed"
+                        );
+                        metrics::counter!(crate::metrics::names::DISPATCH_PREPARATION_FAILED_TOTAL)
+                            .increment(1);
+                        errors.push(RunError {
+                            kind: "redispatch_prepare_failed".to_string(),
+                            id: original_dispatch_id,
+                            message: format!("run={run_id} task={task_key}: {err}"),
+                        });
+                        continue;
+                    }
+                };
 
                 let repair_epoch = outbox_by_id
                     .get(&original_dispatch_id)

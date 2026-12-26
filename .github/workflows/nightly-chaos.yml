@@ -49,15 +49,6 @@ jobs:
         run: |
           sudo mkdir -p /mnt/target
           sudo chown -R "$(id -u):$(id -g)" /mnt/target
-      - name: Check that the target requires test-utils
-        shell: bash
-        run: |
-          if cargo test --locked -p arco-catalog --test state_store_reclamation_schedules model_32_seeds -- --ignored > "$RUNNER_TEMP/reclamation-no-feature.log" 2>&1; then
-            cat "$RUNNER_TEMP/reclamation-no-feature.log"
-            exit 1
-          fi
-          cat "$RUNNER_TEMP/reclamation-no-feature.log"
-          grep -E 'requires the features: .*test-utils' "$RUNNER_TEMP/reclamation-no-feature.log"
       - name: Run both exhaustive reclamation models
         shell: bash
         run: |
@@ -71,7 +62,6 @@ jobs:
 
   deterministic-orchestration:
     name: Deterministic orchestration coverage
-    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:

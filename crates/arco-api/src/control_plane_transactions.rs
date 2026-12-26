@@ -935,7 +935,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             tracing::warn!(
                 error = %error,
                 tx_id,
-                "failed to release root transaction lock after execution; relying on TTL cleanup"
+                "failed to release root transaction lock after execution; relying on lease expiry"
             );
         }
         result
@@ -1641,7 +1641,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             tracing::warn!(
                 error = %error,
                 tx_id = %existing.tx_id,
-                "failed to release orchestration transaction resume lock; relying on TTL cleanup"
+                "failed to release orchestration transaction resume lock; relying on lease expiry"
             );
         }
         result
@@ -1681,7 +1681,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             tracing::warn!(
                 error = %error,
                 tx_id = %existing.tx_id,
-                "failed to release orchestration transaction repair lock; relying on TTL cleanup"
+                "failed to release orchestration transaction repair lock; relying on lease expiry"
             );
         }
         result

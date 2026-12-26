@@ -2781,15 +2781,18 @@ async fn verify_workspace(
         warnings.push("Search manifest missing; skipping search checks".to_string());
     }
 
-    print!("  Lock freshness... ");
-    let (lock_errors, lock_warnings) = verify_locks(&storage, verbose, lock_strict).await;
-    if lock_errors.is_empty() {
+    print!("  Lock records... ");
+    let locks = verify_locks(&storage, verbose, lock_strict).await;
+    if locks.errors.is_empty() {
         println!("[ok]");
     } else {
         println!("[FAIL]");
-        errors.extend(lock_errors);
     }
-    warnings.extend(lock_warnings);
+    for message in locks.info {
+        println!("    [info] {message}");
+    }
+    errors.extend(locks.errors);
+    warnings.extend(locks.warnings);
 
     Ok((errors, warnings))
 }
@@ -3142,9 +3145,15 @@ async fn verify_catalog_manifest_history(
     (errors, count)
 }
 
-async fn verify_locks(storage: &ScopedStorage, verbose: bool, lock_strict: bool) -> CheckResult {
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
+#[derive(Default)]
+struct LockCheck {
+    errors: Vec<String>,
+    warnings: Vec<String>,
+    info: Vec<String>,
+}
+
+async fn verify_locks(storage: &ScopedStorage, verbose: bool, lock_strict: bool) -> LockCheck {
+    let mut check = LockCheck::default();
 
     for domain in CatalogDomain::all() {
         let path = CatalogPaths::domain_lock(*domain);
@@ -3152,7 +3161,9 @@ async fn verify_locks(storage: &ScopedStorage, verbose: bool, lock_strict: bool)
             Ok(bytes) => bytes,
             Err(e) if is_not_found(&e) => continue,
             Err(e) => {
-                errors.push(format!("Failed to read lock '{path}': {e}"));
+                check
+                    .errors
+                    .push(format!("Failed to read lock '{path}': {e}"));
                 continue;
             }
         };
@@ -3160,30 +3171,19 @@ async fn verify_locks(storage: &ScopedStorage, verbose: bool, lock_strict: bool)
         let info: LockInfo = match serde_json::from_slice(&bytes) {
             Ok(info) => info,
             Err(e) => {
-                errors.push(format!("Invalid lock JSON at '{path}': {e}"));
+                check
+                    .errors
+                    .push(format!("Invalid lock JSON at '{path}': {e}"));
                 continue;
             }
         };
 
         if info.is_expired() {
-            // Expired locks are typically debris from crashed processes.
-            // Only treat as error if expired > 1 hour ago (very stale).
-            let expired_duration = Utc::now() - info.expires_at;
-            let stale_threshold = chrono::Duration::hours(1);
-
-            if expired_duration > stale_threshold {
-                errors.push(format!(
-                    "Lock '{}' expired {} ago (stale - consider cleanup)",
-                    path,
-                    format_duration(expired_duration)
-                ));
-            } else {
-                warnings.push(format!(
-                    "Lock '{}' expired {} ago (likely crashed process)",
-                    path,
-                    format_duration(expired_duration)
-                ));
-            }
+            check.info.push(format!(
+                "Lock '{}' expired {} ago. The next acquirer takes over and increments the fencing sequence.",
+                path,
+                format_duration(Utc::now() - info.expires_at)
+            ));
         } else {
             let message = if verbose {
                 format!(
@@ -3196,14 +3196,14 @@ async fn verify_locks(storage: &ScopedStorage, verbose: bool, lock_strict: bool)
                 format!("Lock '{}' is active (held by {})", path, info.holder_id)
             };
             if lock_strict {
-                errors.push(message);
+                check.errors.push(message);
             } else {
-                warnings.push(message);
+                check.warnings.push(message);
             }
         }
     }
 
-    (errors, warnings)
+    check
 }
 
 async fn read_json<T: DeserializeOwned>(storage: &ScopedStorage, path: &str) -> Result<T> {
@@ -3576,13 +3576,24 @@ mod tests {
         assert!(matches!(result, arco_core::WriteResult::Success { .. }));
 
         for lock_strict in [false, true] {
-            let (errors, warnings) = verify_locks(&storage, false, lock_strict).await;
-            let output = [errors.as_slice(), warnings.as_slice()].concat().join("\n");
+            let LockCheck {
+                errors,
+                warnings,
+                info,
+            } = verify_locks(&storage, false, lock_strict).await;
+            let output = [errors.as_slice(), warnings.as_slice(), info.as_slice()]
+                .concat()
+                .join("\n");
             assert!(output.contains(&path), "{output}");
             assert!(!output.contains("cleanup"), "{output}");
             assert!(!output.contains("delete"), "{output}");
             assert!(errors.is_empty(), "{errors:?}");
             assert!(warnings.is_empty(), "{warnings:?}");
+            assert!(output.contains("expired"), "{output}");
+            assert!(
+                output.contains("The next acquirer takes over and increments the fencing sequence"),
+                "{output}"
+            );
         }
     }
 

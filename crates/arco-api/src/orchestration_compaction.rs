@@ -219,7 +219,7 @@ pub async fn append_events_and_compact_with_result(
     if let Err(error) = guard.release().await {
         tracing::warn!(
             error = %error,
-            "failed to release orchestration compaction lock after compaction; relying on TTL cleanup"
+            "failed to release orchestration compaction lock after compaction; relying on lease expiry"
         );
     }
 
@@ -286,7 +286,7 @@ pub async fn compact_event_paths_with_result(
     if let Err(error) = guard.release().await {
         tracing::warn!(
             error = %error,
-            "failed to release orchestration compaction lock after repair compaction; relying on TTL cleanup"
+            "failed to release orchestration compaction lock after repair compaction; relying on lease expiry"
         );
     }
 

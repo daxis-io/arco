@@ -291,6 +291,31 @@ curl --fail-with-body --silent --show-error \
 `repairScope=current_head_only` remains accepted for compatibility, but it should no longer find
 new work after legacy mirror and catalog commit-record removal.
 
+## Manual Anti-Entropy
+
+`arco-compactor serve` runs an anti-entropy pass over the `lineage` and `executions` ledgers when it
+is idle. It does not cover `catalog`. `arco-compactor anti-entropy --domain <domain>` runs one pass
+by hand and accepts `catalog`, as does `POST /internal/anti-entropy`.
+
+> **Warning: a manual `catalog` pass can revert an acknowledged update.** A writer that stalls past
+> its lock can leave an event in the ledger that compaction refused for a stale fencing token. The
+> event records no token, so the pass treats it as missed and applies it under a new lock. A refused
+> table update replaces the whole table record, including changes acknowledged after the stalled
+> writer read it (#890). Sending such an event to `POST /internal/notify` has the same effect.
+
+A `catalog` pass is not needed to recover acknowledged writes: a catalog request succeeds only after
+its own event is compacted. If a catalog request failed, read the current state and send the request
+again. Retry a catalog transaction with its original idempotency key.
+
+If you still need a `catalog` pass:
+
+1. Stop catalog writers for the workspace.
+2. List the events in `ledger/catalog/` with IDs above `watermarkEventId` in the current catalog
+   manifest. These are the events the pass would apply.
+3. Compare each one with the current catalog state. Do not run the pass if any of them would undo a
+   newer change or came from a request that failed and should stay failed. The pass cannot skip
+   individual events.
+
 ## Orchestration Manifest Chain
 
 The orchestration check walks the manifest chain from the snapshot that the pointer selects,

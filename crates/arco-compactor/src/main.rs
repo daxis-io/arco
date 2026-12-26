@@ -90,11 +90,14 @@ use crate::notification_consumer::{
 // ============================================================================
 
 const COMPACTION_DOMAINS: [&str; 4] = ["catalog", "lineage", "executions", "search"];
-const AUTO_ANTI_ENTROPY_DOMAINS: [CatalogDomain; 3] = [
-    CatalogDomain::Catalog,
-    CatalogDomain::Lineage,
-    CatalogDomain::Executions,
-];
+/// Domains the automatic anti-entropy pass repairs.
+///
+/// `catalog` is left out on purpose. A pass cannot tell a missed catalog event
+/// from one that compaction refused for a stale fencing token, and applying a
+/// refused event can revert a newer acknowledged update (#890). Catalog writers
+/// wait for their own compaction, so an unapplied event was never acknowledged.
+const AUTO_ANTI_ENTROPY_DOMAINS: [CatalogDomain; 2] =
+    [CatalogDomain::Lineage, CatalogDomain::Executions];
 const COMPACTION_LAG_UPDATE_SECS: u64 = 30;
 const ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV: &str = "ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE";
 const ARCO_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV: &str =

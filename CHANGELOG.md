@@ -401,6 +401,15 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- The compactor's automatic anti-entropy pass no longer covers the `catalog`
+  domain (#890). It could apply an event that compaction had refused for a stale
+  fencing token and so revert a newer acknowledged update. Catalog requests
+  succeed only after their own compaction, so no acknowledged write relied on the
+  pass. A catalog event whose request failed is no longer applied later in the
+  background; send the request again. A failing catalog pass also no longer keeps
+  `lineage` and `executions` from being processed. `arco-compactor anti-entropy
+  --domain catalog` is unchanged and still carries this risk: see the warning in
+  `docs/runbooks/control-plane-repair-and-dark-launch.md`.
 - A catalog transaction whose reply was lost is no longer reported as
   `ABORTED`, and a retry with the same idempotency key no longer runs it again
   (#889). The transaction record now stores the exact event before it is

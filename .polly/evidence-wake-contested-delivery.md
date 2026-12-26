@@ -1,9 +1,11 @@
 # Evidence: contested wake delivery fails closed under pointer takeover
 
-Status: **verified by hosted CI (`pull_request` event) on code head `6832191a`.** A different vendor's review APPROVED code `98abe371` (PR head `9981f08e`) with no blockers. Its two non-blocking items are applied:
+Status: **verified by hosted CI (`pull_request` event) on code head `bc8d15c1`.** A different vendor's review APPROVED code `98abe371` (PR head `9981f08e`) with no blockers. Its two non-blocking items are applied:
 
 - `3fe537d0` adds the staged-candidate assertions in case 1: `pending` is cleared, the acceptance revision is the captured one, and the recorded dispatch ID is the candidate's single attempt-1 dispatch.
 - A docs-only commit fixes the response-lost wording in this note.
+
+A later independent review asked for the tests not to depend on real time. `bc8d15c1` does that (see "Timing"). The approval above predates it.
 
 This is draft PR [#865](https://github.com/daxis-io/arco/pull/865) against `main`. The change is test-only. It adds two tests to `crates/arco-flow/src/orchestration/worker_pull/tests/wake_delivery.rs` and changes no production code. The #642 fence, the pointer envelope, claim semantics, the #814 proofs, #832 delivery semantics and default-off behavior are unchanged.
 
@@ -20,15 +22,17 @@ This is draft PR [#865](https://github.com/daxis-io/arco/pull/865) against `main
 | First code commit | `7bc946413b6cf0afc7d4b33438bdd8597ef51553` (tree `8846854b2a28b4e2fc2034cfdfbdde404a2aa073`). Run [51428658320](https://github.com/daxis-io/arco/actions/runs/51428658320), `pull_request`, failure: Clippy only (see "Earlier runs"). Both new tests passed in that run. |
 | Approved code head | `98abe371fa5f4a60080ad0f6d394961650d626bf` (tree `7e7bb668c5fa6b1eb3282c82a8c790fa48fe1627`). Run [51433519644](https://github.com/daxis-io/arco/actions/runs/51433519644), `pull_request`, success. A different vendor's review APPROVED it with no blockers. |
 | Review follow-up commit | `3fe537d0b033848c62dcf7097e583746676120e7` (tree `f399e1f9e4c3bdb51d0e8fcbac73b3584cadd452`). Run [51444794359](https://github.com/daxis-io/arco/actions/runs/51444794359), `pull_request`, failure: Core Tests only, from a breakage on `main` (see "Earlier runs"). Both tests passed in that run. |
-| Verified code head | `6832191ae5cd0bff8bd56f4d4fe0845e6477af8e` (tree `b6204fcfd647c9e0fd2276545ef7899c86a89949`), the merge of `origin/main` `ae115bd1` (#877) into the branch. It changes no file of this PR. |
-| Verifying run | [51654621108](https://github.com/daxis-io/arco/actions/runs/51654621108) (CI), `pull_request`, success |
+| Earlier verified code head | `6832191ae5cd0bff8bd56f4d4fe0845e6477af8e` (tree `b6204fcfd647c9e0fd2276545ef7899c86a89949`), the merge of `origin/main` `ae115bd1` (#877) into the branch. It changes no file of this PR. |
+| Earlier verifying run | [51654621108](https://github.com/daxis-io/arco/actions/runs/51654621108) (CI), `pull_request`, success on `6832191a` |
+| Verified code head | `bc8d15c1561d669a017f5f00d0db561fcc35b301` (tree `7da61f5cef75868fec8f77f7754c362b9fb343c3`). It runs both tests on paused tokio time. |
+| Verifying run | [52012535218](https://github.com/daxis-io/arco/actions/runs/52012535218) (CI), `pull_request`, success |
 | Evidence commits | Docs-only commits that add or update this file. The latest SHA is reported with the PR, not inside this file. |
 
-Per-job conclusions of CI run 51654621108: Check, Format, Clippy, Gates, Docs, Doc Tests, Core Tests, API and Flow Tests, Indexed HTTP Tests, Python Tests, Proto Compatibility, Compile-Negative Tests, Cargo Deny, Cargo Deny (Advisories), Dependency Review, Test: success. User Acceptance Tests, Release Tag Discipline: skipped.
+Per-job conclusions of CI run 52012535218: Check, Format, Clippy, Gates, Docs, Doc Tests, Core Tests, API and Flow Tests, Indexed HTTP Tests, Python Tests, Proto Compatibility, Compile-Negative Tests, Cargo Deny, Cargo Deny (Advisories), Dependency Review, Test: success. User Acceptance Tests, Release Tag Discipline: skipped.
 
-Other `pull_request` workflows on the same head: Engine Quickstart [51654621104](https://github.com/daxis-io/arco/actions/runs/51654621104), Storage Emulator Acceptance [51654621288](https://github.com/daxis-io/arco/actions/runs/51654621288), Independent Integration Profile [51654621175](https://github.com/daxis-io/arco/actions/runs/51654621175), Container Image [51654621206](https://github.com/daxis-io/arco/actions/runs/51654621206): success.
+Other `pull_request` workflows on the same head: Engine Quickstart [52012535363](https://github.com/daxis-io/arco/actions/runs/52012535363), Storage Emulator Acceptance [52012535296](https://github.com/daxis-io/arco/actions/runs/52012535296), Independent Integration Profile [52012535271](https://github.com/daxis-io/arco/actions/runs/52012535271), Container Image [52012535474](https://github.com/daxis-io/arco/actions/runs/52012535474): success.
 
-## Test output (verbatim, job "API and Flow Tests", run 51654621108)
+## Test output (verbatim, job "API and Flow Tests", run 52012535218)
 
 `cargo test -p arco-flow --features test-utils --lib`:
 
@@ -36,7 +40,7 @@ Other `pull_request` workflows on the same head: Engine Quickstart [51654621104]
      Running unittests src/lib.rs (/mnt/target/debug/deps/arco_flow-da74dd86676a0ac6)
 test orchestration::worker_pull::tests::wake_delivery::lost_wake_delivery_reply_is_recovered_under_a_newer_claim ... ok
 test orchestration::worker_pull::tests::wake_delivery::stale_wake_delivery_fails_closed_under_pointer_takeover ... ok
-test result: ok. 959 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.44s
+test result: ok. 959 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 68.82s
 ```
 
 `cargo test -p arco-flow --features "test-utils,legacy-scheduler" --lib`:
@@ -45,10 +49,10 @@ test result: ok. 959 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fi
      Running unittests src/lib.rs (/mnt/target/debug/deps/arco_flow-809fc429ab0ac5e7)
 test orchestration::worker_pull::tests::wake_delivery::lost_wake_delivery_reply_is_recovered_under_a_newer_claim ... ok
 test orchestration::worker_pull::tests::wake_delivery::stale_wake_delivery_fails_closed_under_pointer_takeover ... ok
-test result: ok. 987 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.78s
+test result: ok. 987 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 68.33s
 ```
 
-The `--tests` step of the same job runs the lib target again: both lines `... ok`, `test result: ok. 959 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.71s`. The counts are collected test cases in one lib test binary, not test functions across the crate.
+The `--tests` step of the same job runs the lib target again: both lines `... ok`, `test result: ok. 959 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 69.69s`. The counts are collected test cases in one lib test binary, not test functions across the crate.
 
 ## Setup (both tests)
 
@@ -59,6 +63,15 @@ The `--tests` step of the same job runs the lib target again: both lines `... ok
 - Before delivery: the wake is pending with no acknowledgement, a selection proof is present, and the selected outbox is empty.
 
 All comparisons use logical pointer values and selected manifests read through the claim-aware reader, never raw pointer bytes, because each pointer claim rewrites the claim envelope.
+
+## Timing
+
+Each delivery has a five-second invocation deadline (`OPERATION_TIMEOUT`), measured in tokio time. Delivery A is parked inside it while B takes over. On real time, a stalled runner could use it up, and A would return the timeout error instead of the fence error.
+
+- Both tests use `#[tokio::test(start_paused = true)]`, so real time does not count against the deadline.
+- Paused time auto-advances only when the runtime is idle. While A is parked, B's work on the in-memory store keeps the runtime busy.
+- Each test asserts that no tokio time passed between A's call and its resume, so an auto-advance would fail the test.
+- Production timeouts are unchanged. The 30-second lock lease still uses the wall clock. A's own lease does not matter here, because the test force-breaks it.
 
 ## Case 1: stale CAS (`stale_wake_delivery_fails_closed_under_pointer_takeover`)
 

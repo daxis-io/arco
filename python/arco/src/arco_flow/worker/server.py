@@ -41,6 +41,7 @@ from arco_flow.manifest.discovery import AssetDiscovery, AssetDiscoveryError
 from arco_flow.types import AssetIn, AssetOut, PartitionKey
 from arco_flow.worker.inputs import InputScope, TaskInputError, TaskInputs, read_input
 from arco_flow.worker.output import (
+    PERMANENT_UPLOAD_CONFLICTS,
     TaskOutputError,
     TaskOutputUploadError,
     is_tabular,
@@ -428,6 +429,23 @@ def _is_lease_lost(error: ApiError) -> bool:
         "attempt_not_found",
         "attempt_not_active",
     }
+
+
+def _is_attempt_fenced(error: ApiError) -> bool:
+    """Whether an input read, output upload or log upload says the attempt is over.
+
+    These routes send their 409 attempt fences without a ``reason``, so only
+    these exact codes count. Any other 409 is an ordinary failure. Heartbeats
+    and completions use `_is_lease_lost` instead: there, a 409 without a reason
+    deliberately does not report lease loss.
+    """
+    if _is_lease_lost(error):
+        return True
+    return (
+        error.status_code == HTTPStatus.CONFLICT
+        and (error.body or {}).get("reason") is None
+        and _error_code(error) in PERMANENT_UPLOAD_CONFLICTS
+    )
 
 
 def _is_terminal_attempt_conflict(error: ApiError) -> bool:
@@ -835,7 +853,7 @@ class DispatchWorker:
                         callback_base_url=payload.callback_base_url,
                     )
                 except Exception as err:
-                    if isinstance(err, ApiError) and _is_lease_lost(err):
+                    if isinstance(err, ApiError) and _is_attempt_fenced(err):
                         heartbeat.fence()
                     logger.warning(
                         "worker_log_upload_failed",
@@ -1046,17 +1064,10 @@ class DispatchWorker:
         try:
             response = self._send_output(payload, data, task_token, heartbeat)
         except ApiError as err:
-            body = err.body or {}
-            if (
-                err.status_code == HTTPStatus.GONE
-                or (
-                    err.status_code == HTTPStatus.NOT_FOUND
-                    and body.get("error") == "task_not_found"
-                )
-                or isinstance(body.get("reason"), str)
-            ):
+            if _is_attempt_fenced(err):
                 heartbeat.fence()
                 raise LeaseLostError from err
+            body = err.body or {}
             limit = body.get("limitBytes")
             code = body.get("error")
             raise TaskOutputUploadError.from_status(
@@ -1220,7 +1231,7 @@ class DispatchWorker:
             try:
                 return read_input(self._client, scope, upstream)
             except TaskInputError as err:
-                if isinstance(err.__cause__, ApiError) and _is_lease_lost(err.__cause__):
+                if isinstance(err.__cause__, ApiError) and _is_attempt_fenced(err.__cause__):
                     heartbeat.fence()
                     raise LeaseLostError from err
                 raise

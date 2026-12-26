@@ -347,14 +347,31 @@ acknowledges the dispatch. The control plane may still have recorded the report,
 in which case the task is `CANCELLED`. If it did not, the task stays `RUNNING`
 until its lease expires.
 
-A refusal that fences the attempt counts as lease loss on every call made before
-the report: heartbeats, input reads, output uploads and log uploads. Any other log
-upload failure is not fatal.
+Heartbeats report lease loss as described in section 7. Input reads, output
+uploads and log uploads refuse an attempt that is over without a `reason`, so the
+worker also treats these exact codes from them as lease loss:
+
+| Refusal | Input read | Output upload | Log upload |
+| --- | --- | --- | --- |
+| 404 `task_not_found` | yes | yes | yes |
+| 409 `attempt_mismatch`, `attempt_id_mismatch` | yes | yes | yes |
+| 409 `attempt_already_completed` (retry wait) | yes | yes | yes |
+| 409 `attempt_not_active` | yes | yes | yes |
+| 409 `task_already_terminal` | yes | yes | — |
+| 409 `publication_already_bound` | — | yes | — |
+| 410 `task_expired` (terminal task) | — | — | yes |
+
+Every other refusal is an ordinary failure, including an unknown 409 and a 401,
+which also covers an expired token. A failed input read or required output upload
+fails the attempt. A failed log upload is not fatal.
 
 **Grace period:**
 - The Python push worker keeps sending heartbeats for 30 seconds after it first
   sees `shouldCancel`, then stops sending them. A reply that lands after the 30
-  seconds does not renew the lease, but it can still report lease loss. The value
+  seconds does not extend the worker's local lease deadline, but it can still
+  report lease loss. The cutoff bounds only that local deadline: a heartbeat sent
+  before it can reach the control plane later and still update the liveness
+  recorded there. The value
   is fixed in the worker (`CANCEL_GRACE_SECONDS`); the dispatch envelope does not
   carry one.
 - Code that stops later can still be reported as `CANCELLED` until the worker's

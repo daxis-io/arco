@@ -26,7 +26,7 @@ from arco_flow.client import (
 )
 from arco_flow.context import AssetContext
 from arco_flow.types import AssetIn
-from arco_flow.worker.inputs import TaskInputError, TaskInputs
+from arco_flow.worker.inputs import PERMANENT_ATTEMPT_CONFLICTS, TaskInputError, TaskInputs
 from arco_flow.worker.server import DispatchWorker, WorkerDispatchEnvelope
 
 JOINED = "mart.joined"
@@ -474,11 +474,6 @@ def test_persistently_unverified_input_fails_the_attempt_as_retryable(
             "INFRASTRUCTURE",
             "does not serve task inputs",
         ),
-        (
-            _api_error(409, "task_already_terminal", "terminal"),
-            "INFRASTRUCTURE",
-            "can no longer read inputs",
-        ),
     ],
 )
 def test_refusals_fail_the_task_without_retry(
@@ -544,6 +539,20 @@ def test_bytes_that_do_not_match_the_checksum_are_not_used() -> None:
     assert completed["error"]["retryable"] is True
     assert "did not arrive intact" in completed["error"]["message"]
     assert client.uploads == []
+
+
+@pytest.mark.parametrize("code", sorted(PERMANENT_ATTEMPT_CONFLICTS))
+def test_attempt_conflicts_are_classified_as_permanent(code: str) -> None:
+    """The worker treats these as a lost lease; other callers use the classification."""
+    error = TaskInputError.from_status(
+        asset_key="mart.joined",
+        input_name="raw.orders",
+        status_code=409,
+        detail="409: refused",
+        error_code=code,
+    )
+    assert error.retryable is False
+    assert "can no longer read inputs" in str(error)
 
 
 def test_classification_is_exported_for_other_workers() -> None:

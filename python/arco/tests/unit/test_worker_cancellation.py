@@ -13,7 +13,7 @@ import pyarrow as pa
 import pytest
 
 from arco_flow.cli.config import ArcoFlowConfig
-from arco_flow.client import ApiError, ApiResponse
+from arco_flow.client import ApiError, ApiResponse, ArcoFlowApiClient
 from arco_flow.context import AssetContext
 from arco_flow.types import AssetIn, AssetOut
 from arco_flow.worker.server import (
@@ -252,7 +252,8 @@ class _InFlight(_Client):
     def task_heartbeat(self, **kwargs: Any) -> ApiResponse:
         self._thread = threading.current_thread()
         self._sent.set()
-        assert self._answered.wait(timeout=GATE_TIMEOUT)
+        # The sender swallows errors, so only the recorded gate can fail the test.
+        _gate(self._answered.wait(timeout=GATE_TIMEOUT))
         return super().task_heartbeat(**kwargs)
 
     def answer(self) -> None:
@@ -568,21 +569,194 @@ def test_process_exit_requests_are_not_swallowed(stop: type[BaseException]) -> N
     assert client.completed == []
 
 
-TASK_EXPIRED = ApiError(410, "gone", {"error": "task_expired", "state": "FAILED"})
-TASK_NOT_FOUND = ApiError(404, "not found", {"error": "task_not_found"})
+def _refusal(status: int, body: dict[str, Any] | None) -> ApiError:
+    """Parse a refusal exactly as the client parses the HTTP response."""
+    response = httpx.Response(status, json=body) if body else httpx.Response(status, text="refused")
+    with pytest.raises(ApiError) as raised:
+        ArcoFlowApiClient._raise_for_status(response)
+    return raised.value
 
 
-@pytest.mark.parametrize("heartbeats", [[CONTINUE], [CANCEL]], ids=["running", "cancelled"])
-@pytest.mark.parametrize("fence", [TASK_EXPIRED, TASK_NOT_FOUND], ids=["expired", "not found"])
-def test_input_read_fence_is_a_lost_lease_even_if_the_asset_hides_it(
-    fence: ApiError, heartbeats: list[ApiResponse | Exception]
+# Bodies as the API serializes them: the `CallbackError` constructors in
+# crates/arco-flow/src/orchestration/callbacks/types.rs, rendered as
+# `CallbackErrorResponse`, which omits absent fields. None carries a `reason`.
+ATTEMPT_MISMATCH = (
+    409,
+    {
+        "error": "attempt_mismatch",
+        "message": "Expected attempt 2, received 1",
+        "expectedAttempt": 2,
+        "receivedAttempt": 1,
+    },
+)
+ATTEMPT_ID_MISMATCH = (
+    409,
+    {
+        "error": "attempt_id_mismatch",
+        "message": "Expected attempt_id att-2, received att-1",
+        "expectedAttemptId": "att-2",
+        "receivedAttemptId": "att-1",
+    },
+)
+ATTEMPT_ALREADY_COMPLETED = (
+    409,
+    {
+        "error": "attempt_already_completed",
+        "message": "Attempt 1 already reported a terminal result; task state is RETRY_WAIT",
+        "state": "RETRY_WAIT",
+        "expectedAttempt": 1,
+        "receivedAttempt": 1,
+    },
+)
+TASK_ALREADY_TERMINAL = (
+    409,
+    {
+        "error": "task_already_terminal",
+        "message": "Task is already in terminal state: CANCELLED",
+        "state": "CANCELLED",
+    },
+)
+ATTEMPT_NOT_ACTIVE = (
+    409,
+    {
+        "error": "attempt_not_active",
+        "message": "No attempt is executing; task state is READY",
+        "state": "READY",
+    },
+)
+PUBLICATION_ALREADY_BOUND = (
+    409,
+    {
+        "error": "publication_already_bound",
+        "message": "This attempt already succeeded with a publication; no further task output "
+        "can be published for it",
+        "state": "SUCCEEDED",
+    },
+)
+TASK_NOT_FOUND = (
+    404,
+    {"error": "task_not_found", "message": "Task not found: ct1_run-123_daily-sales"},
+)
+TASK_EXPIRED = (
+    410,
+    {"error": "task_expired", "message": "Task is no longer active", "state": "FAILED"},
+)
+
+_SHARED_FENCES = [
+    ATTEMPT_MISMATCH,
+    ATTEMPT_ID_MISMATCH,
+    ATTEMPT_ALREADY_COMPLETED,
+    ATTEMPT_NOT_ACTIVE,
+    TASK_NOT_FOUND,
+]
+# Every refusal of each route that says the attempt is over:
+# `task_input_read_authority`, `task_output_publication_authority` and
+# `TaskLogScope::authorize`.
+ROUTE_FENCES = {
+    "input": [*_SHARED_FENCES, TASK_ALREADY_TERMINAL],
+    "output": [*_SHARED_FENCES, TASK_ALREADY_TERMINAL, PUBLICATION_ALREADY_BOUND],
+    "logs": [*_SHARED_FENCES, TASK_EXPIRED],
+}
+
+# A 401 also covers an expired token, so it does not prove the attempt is over.
+INVALID_TOKEN = (401, {"error": "invalid_token", "message": "attempt_mismatch"})
+CONCURRENT_PUBLISH = (
+    409,
+    {"code": "CONCURRENT_PUBLISH", "message": "another writer published first"},
+)
+_SHARED_FAILURES = [
+    INVALID_TOKEN,
+    CONCURRENT_PUBLISH,
+    (409, {"code": "CONFLICT", "message": "conflict"}),
+    (409, {"error": "concurrent_publish", "message": "another writer published first"}),
+    (409, {"error": "task_already_terminal", "message": "refused", "reason": "unrelated"}),
+    (409, None),
+    (403, None),
+    (404, None),
+    (410, None),
+]
+ROUTE_FAILURES = {
+    "input": [
+        *_SHARED_FAILURES,
+        (404, {"error": "input_not_found", "message": "No input named raw.orders"}),
+    ],
+    "output": [
+        *_SHARED_FAILURES,
+        (409, {"error": "output_conflict", "message": "A different output was already uploaded"}),
+    ],
+    "logs": [
+        *_SHARED_FAILURES,
+        (409, {"error": "logs_already_exist", "message": "Logs already exist"}),
+    ],
+}
+
+
+def _cases(table: dict[str, list[tuple[int, dict[str, Any] | None]]]) -> list[Any]:
+    return [
+        pytest.param(
+            route,
+            status,
+            body,
+            id=f"{route}-{status}-{(body or {}).get('error') or (body or {}).get('code')}"
+            + ("-unknown-reason" if body and "reason" in body else ""),
+        )
+        for route, refusals in table.items()
+        for status, body in refusals
+    ]
+
+
+def _refused_on(route: str, error: ApiError) -> tuple[DispatchWorker, _Client]:
+    """A worker whose ``route`` refuses, with an asset that uses all three routes."""
+    client = _Client([CONTINUE])
+
+    def refuse(**_kwargs: Any) -> None:
+        raise error
+
+    method = {
+        "input": "read_task_input",
+        "output": "upload_task_output",
+        "logs": "upload_task_logs",
+    }[route]
+    setattr(client, method, refuse)
+
+    def asset(_ctx: AssetContext, orders: Orders) -> pa.Table:
+        if route == "input":
+            orders.read()
+        return pa.table({"value": [1]})
+
+    return _worker(asset, client), client
+
+
+@pytest.mark.parametrize(("route", "status", "body"), _cases(ROUTE_FENCES))
+def test_attempt_fence_on_any_route_is_a_lost_lease(
+    route: str, status: int, body: dict[str, Any]
 ) -> None:
+    worker, client = _refused_on(route, _refusal(status, body))
+
+    assert worker.handle_dispatch(_envelope()) is DispatchOutcome.LEASE_LOST
+    assert client.completed == []
+
+
+@pytest.mark.parametrize(("route", "status", "body"), _cases(ROUTE_FAILURES))
+def test_other_refusals_are_not_a_lost_lease(
+    route: str, status: int, body: dict[str, Any] | None
+) -> None:
+    worker, client = _refused_on(route, _refusal(status, body))
+    envelope = _envelope()
+    envelope.requires_visible_output = True
+
+    assert worker.handle_dispatch(envelope) is DispatchOutcome.EXECUTED
+    expected = "SUCCEEDED" if route == "logs" else "FAILED"
+    assert [call["outcome"] for call in client.completed] == [expected]
+
+
+def test_input_fence_is_a_lost_lease_even_if_the_run_is_cancelled_and_the_asset_hides_it() -> None:
     client = _Client([CONTINUE])
 
     def read(**_kwargs: Any) -> None:
-        client.heartbeats = heartbeats
+        client.heartbeats = [CANCEL]
         client.wait_until_processed(client._beats + 1)
-        raise fence
+        raise _refusal(*TASK_ALREADY_TERMINAL)
 
     client.read_task_input = read  # type: ignore[method-assign]
 
@@ -593,28 +767,3 @@ def test_input_read_fence_is_a_lost_lease_even_if_the_asset_hides_it(
 
     assert _worker(asset, client).handle_dispatch(_envelope()) is DispatchOutcome.LEASE_LOST
     assert client.completed == []
-
-
-@pytest.mark.parametrize(
-    ("error", "outcome", "reports"),
-    [
-        (TASK_EXPIRED, "lease_lost", []),
-        (TASK_NOT_FOUND, "lease_lost", []),
-        (ApiError(410, "gone"), "executed", ["SUCCEEDED"]),
-        (ApiError(409, "conflict", {"error": "logs_conflict"}), "executed", ["SUCCEEDED"]),
-    ],
-    ids=["expired", "not found", "gone without a code", "ordinary conflict"],
-)
-def test_log_upload_fence_is_a_lost_lease(
-    error: ApiError, outcome: str, reports: list[str]
-) -> None:
-    client = _Client([CONTINUE])
-
-    def upload_logs(**_kwargs: Any) -> None:
-        raise error
-
-    client.upload_task_logs = upload_logs  # type: ignore[method-assign]
-    worker = _worker(lambda _ctx: AssetOut([], row_count=1), client)
-
-    assert worker.handle_dispatch(_envelope()).value == outcome
-    assert [call["outcome"] for call in client.completed] == reports

@@ -425,8 +425,9 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   cancel the worker heartbeats for at most 30 more seconds, so code that never
   stops still loses its lease. After a lost lease it still reports nothing. That
   case, a crashed worker and an undelivered report still need lease expiry
-  (#338). A log upload or input read refused because the attempt is over now
-  counts as a lost lease, so no completion follows. An async asset that ends in
+  (#338). An input read, output upload or log upload refused because the attempt
+  is over, such as `409 task_already_terminal`, now counts as a lost lease, so no
+  completion follows. Other refusals stay ordinary failures. An async asset that ends in
   `asyncio.CancelledError` without a run cancel is reported as `FAILED`; before,
   nothing was reported.
 - The Flow sweeper retries verification of a successful attempt’s uploaded output

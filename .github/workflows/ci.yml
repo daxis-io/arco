@@ -150,9 +150,9 @@ jobs:
         run: |
           sudo mkdir -p /mnt/target
           sudo chown -R "$(id -u):$(id -g)" /mnt/target
+      - name: Catalog enrollment, restore advance, and request trace
+        run: cargo test --locked -p arco-catalog --all-features --test storage_allocation_io -- --nocapture
       - run: cargo test --workspace --all-features --exclude arco-flow --exclude arco-api
-      - name: Catalog enrollment request trace (no latency thresholds)
-        run: cargo test --locked -p arco-catalog --all-features --test storage_allocation_io namespace_trace_separates_guard_reads_from_catalog_operations -- --nocapture
       - name: Control state operation-cost smoke (no latency thresholds)
         run: cargo test -p arco-catalog --test control_cost_smoke --locked
       - name: Authority-8 GC transport and process-restart rehearsal
@@ -183,7 +183,11 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the exact source head for the credential test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
@@ -198,9 +202,19 @@ jobs:
         run: |
           sudo mkdir -p /mnt/target
           sudo chown -R "$(id -u):$(id -g)" /mnt/target
-      - run: cargo test -p arco-api --all-features --tests -- --skip parity_m1_ --skip parity_m2_ --skip parity_m3_
-      - name: Trace enrollment backend calls through the namespace API
+      - name: Verify mounted Unity Catalog S3 READ credentials offline
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          cargo test --locked -p arco-api --all-features --test unity_catalog_table_read_production \
+            mounted_s3_table_read::mounted_s3_table_read_credentials_follow_the_bearer_scope -- --exact
+      - name: Check out the standard CI revision
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify enrollment restore and trace backend calls through the namespace API
         run: cargo test --locked -p arco-api --all-features --test storage_allocation_http_io -- --nocapture
+      - run: cargo test -p arco-api --all-features --tests -- --skip parity_m1_ --skip parity_m2_ --skip parity_m3_
       - run: cargo test -p arco-api --all-features --lib
       - run: cargo test -p arco-api --all-features --test orchestration_parity_gates_m1
       - run: cargo test -p arco-flow --features test-utils --lib
@@ -210,13 +224,18 @@ jobs:
       - run: cargo test -p arco-flow --features test-utils --test orchestration_parity_gates_m1
       - run: cargo test -p arco-flow --features test-utils --test orchestration_parity_gates_m2
       - run: cargo test -p arco-flow --features test-utils --test orchestration_parity_gates_m3
-      - run: scripts/run_user_acceptance_pipeline_uat.sh --deterministic
-        if: github.event_name == 'push'
       - name: Check out the exact head for the S3 qualification
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           clean: false
+      - name: Validate the offline UC STS staging preflight
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          cargo test --locked --all-features -p arco-uc --example catalog_sts_preflight --no-run
+          cargo test --locked --offline --all-features -p arco-uc --example catalog_sts_preflight
       - name: Start the versioned loopback S3 fixture
         run: |
           docker compose up --detach --wait --wait-timeout 180 minio-init
@@ -242,6 +261,40 @@ jobs:
           python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
             "$binary" "$digest" "$actor" "$root" "conformance/s3/terminal-restart-${{ github.run_id }}-${{ github.run_attempt }}"
           printf 'binary=%s\ndigest=%s\nactor=%s\nactor_digest=%s\n' "$binary" "$digest" "$actor" "$actor_digest" >> "$GITHUB_OUTPUT"
+      - name: Keyed accepted wake across packaged API restart before any advance
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          CURRENT_BINARY: ${{ steps.terminal-restart.outputs.binary }}
+          CURRENT_DIGEST: ${{ steps.terminal-restart.outputs.digest }}
+          FIXTURE_ACTOR: ${{ steps.terminal-restart.outputs.actor }}
+          FIXTURE_ACTOR_SHA256: ${{ steps.terminal-restart.outputs.actor_digest }}
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+        run: |
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          root="$(mktemp -d "$RUNNER_TEMP/worker-pull-accepted-wake.XXXXXX")"
+          timeout 180s python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
+            "$CURRENT_BINARY" "$CURRENT_DIGEST" "$FIXTURE_ACTOR" "$root" \
+            "conformance/s3/terminal-accepted-wake-${{ github.run_id }}-${{ github.run_attempt }}" --accepted-wake
+      - name: Accepted wake delivery and acknowledgement across packaged API restart
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          CURRENT_BINARY: ${{ steps.terminal-restart.outputs.binary }}
+          CURRENT_DIGEST: ${{ steps.terminal-restart.outputs.digest }}
+          FIXTURE_ACTOR: ${{ steps.terminal-restart.outputs.actor }}
+          FIXTURE_ACTOR_SHA256: ${{ steps.terminal-restart.outputs.actor_digest }}
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+        run: |
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          root="$(mktemp -d "$RUNNER_TEMP/worker-pull-wake-delivery.XXXXXX")"
+          timeout 180s python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
+            "$CURRENT_BINARY" "$CURRENT_DIGEST" "$FIXTURE_ACTOR" "$root" \
+            "conformance/s3/terminal-accepted-wake-delivery-${{ github.run_id }}-${{ github.run_attempt }}" --accepted-wake-delivery
       - name: Rehearse catalog reconciliation against versioned loopback S3
         id: recovery-s3-proof
         env:
@@ -360,17 +413,79 @@ jobs:
             "conformance/s3/terminal-rollback-base-${{ github.run_id }}-${{ github.run_attempt }}" \
             "$OLD_BINARY" "$OLD_DIGEST" --direct-base
 
+  # The indexed HTTP tests run only here. Their target sets `test = false`, so
+  # the API job's `--tests` run and the lint job's `--all-targets` skip it.
+  test-indexed-http:
+    name: Indexed HTTP Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: /mnt/target
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: "false"
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Prepare cargo target dir
+        run: |
+          sudo mkdir -p /mnt/target
+          sudo chown -R "$(id -u):$(id -g)" /mnt/target
+      - run: cargo test --locked -p arco-api --features experimental-indexed-catalog --test indexed_catalog_http -- --nocapture
+      - run: cargo clippy --locked -p arco-api --features experimental-indexed-catalog --test indexed_catalog_http -- -D warnings
+
+  # Runs on pushes only. The Test job accepts a skip on any other event.
+  test-user-acceptance:
+    name: User Acceptance Tests
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: /mnt/target
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: "false"
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+      - name: Prepare cargo target dir
+        run: |
+          sudo mkdir -p /mnt/target
+          sudo chown -R "$(id -u):$(id -g)" /mnt/target
+      - run: scripts/run_user_acceptance_pipeline_uat.sh --deterministic
+
   test:
     name: Test
     if: always()
-    needs: [test-core, test-api-flow]
+    needs: [test-core, test-api-flow, test-indexed-http, test-user-acceptance]
     runs-on: ubuntu-latest
     steps:
-      - name: Require both Rust suites
+      - name: Require the Rust suites
         env:
           CORE_RESULT: ${{ needs.test-core.result }}
           API_FLOW_RESULT: ${{ needs.test-api-flow.result }}
-        run: test "$CORE_RESULT" = success && test "$API_FLOW_RESULT" = success
+          INDEXED_HTTP_RESULT: ${{ needs.test-indexed-http.result }}
+          USER_ACCEPTANCE_RESULT: ${{ needs.test-user-acceptance.result }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          test "$CORE_RESULT" = success && test "$API_FLOW_RESULT" = success && test "$INDEXED_HTTP_RESULT" = success &&
+            { test "$USER_ACCEPTANCE_RESULT" = success ||
+              { test "$USER_ACCEPTANCE_RESULT" = skipped && test "$EVENT_NAME" != push; }; }
 
   python-tests:
     name: Python Tests

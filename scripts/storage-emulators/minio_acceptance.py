@@ -21,6 +21,8 @@ RETENTION_DRIVER = (
     Path(__file__).resolve().parents[2] / "crates/arco-api/tests/hosted_delta_reader_retention_minio.py"
 )
 EXCLUSIONS = (
+    ("datafusion_delta_read::external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http",
+     "The governed-delta-preview workflow runs this in-memory proof with pinned DataFusion wheels."),
     ("event_streams::performance::event_stream_append_cost",
      "Performance measurement, not a correctness proof."),
     ("event_streams::production_event_stream_replays_legacy_logfood_minio",

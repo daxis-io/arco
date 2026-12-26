@@ -269,6 +269,10 @@ Use `BTreeMap`/`BTreeSet` and a caller-supplied `now`. Return one validated
 `ProtectionSet` with exact-object and prefix checks. Validate all root records
 before checking expiry and before returning candidates.
 
+The collector steps below record the original plan. The legacy collector has
+since been removed. Its read-only protection loader remains in use by the
+catalog reconciler.
+
 **Step 4: Add failing collector integration tests**
 
 Using a recording memory backend, prove:

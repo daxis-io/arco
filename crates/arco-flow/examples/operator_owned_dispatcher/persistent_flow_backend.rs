@@ -81,6 +81,29 @@ impl PersistentFlowBackend {
 
 #[async_trait::async_trait]
 impl StorageBackend for PersistentFlowBackend {
+    #[cfg(test)]
+    fn has_non_reusable_version_cas(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    async fn get_bounded_with_meta(&self, path: &str, limit: usize) -> Result<(Bytes, ObjectMeta)> {
+        let guard = self.state.lock().expect("Flow state lock");
+        let object = guard
+            .objects
+            .get(path)
+            .ok_or_else(|| Error::NotFound(path.into()))?;
+        if object.bytes.len() > limit {
+            return Err(Error::storage(
+                "persisted Flow object exceeds its read limit",
+            ));
+        }
+        Ok((
+            Bytes::copy_from_slice(&object.bytes),
+            Self::meta(path, object),
+        ))
+    }
+
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.state
             .lock()
@@ -123,7 +146,10 @@ impl StorageBackend for PersistentFlowBackend {
             return Ok(WriteResult::PreconditionFailed { current_version });
         }
         let mut next = guard.clone();
-        next.version += 1;
+        next.version = next
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::storage("persisted Flow version sequence exhausted"))?;
         let version = next.version.to_string();
         next.objects.insert(
             path.to_string(),

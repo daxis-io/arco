@@ -4,10 +4,54 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
+use arco_catalog::catalog_authority::CatalogAuthorityBindings;
 use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerSlotRepairOutcome};
+use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
 use arco_core::{ControlPlaneScope, ScopedStorage};
 
-const USAGE: &str = "arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR [--metastore ID]";
+use arco_api::config::Config;
+
+const USAGE: &str = "arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR [--metastore ID]
+arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR --reconcile-table-securables MAX_EVENTS";
+
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Repair { metastore: Option<&'a str> },
+    ReconcileTableSecurables { max_events: usize },
+}
+
+fn parse_args(args: &[String]) -> Result<(&str, &str, &str, Mode<'_>)> {
+    let (tenant, workspace, operator, mode) = match args {
+        [tenant, workspace, operator] => (
+            tenant,
+            workspace,
+            operator,
+            Mode::Repair { metastore: None },
+        ),
+        [tenant, workspace, operator, flag, id] if flag == "--metastore" => (
+            tenant,
+            workspace,
+            operator,
+            Mode::Repair {
+                metastore: Some(id),
+            },
+        ),
+        [tenant, workspace, operator, flag, limit] if flag == "--reconcile-table-securables" => {
+            let max_events = limit.parse().context("MAX_EVENTS must be an integer")?;
+            (
+                tenant,
+                workspace,
+                operator,
+                Mode::ReconcileTableSecurables { max_events },
+            )
+        }
+        _ => bail!("usage: {USAGE}"),
+    };
+    if operator.trim().is_empty() {
+        bail!("an operator identity is required");
+    }
+    Ok((tenant, workspace, operator, mode))
+}
 
 /// Runs repair with the operator credentials configured for the storage bucket.
 pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
@@ -15,30 +59,47 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     if args.as_slice() == ["--help"] {
         writeln!(
             io::stdout().lock(),
-            "{USAGE}\n\nOffline repair requires an active protocol record. P3a cannot activate or retire a scope (P3d cutover), or recover a pre-marker orphan (P3b bootstrap). OPERATOR is a self-declared audit label. Storage credentials authorize repair."
+            "{USAGE}\n\nOffline repair requires an active protocol record. P3a cannot activate or retire a scope (P3d cutover), or recover a pre-marker orphan (P3b bootstrap). OPERATOR is a self-declared audit label. Storage credentials authorize repair.
+The reconciliation mode processes 1 to 32 selected legacy workspace-alias events per invocation. It repairs witnessed drops and projection publication. Parquet registrations are deferred pending the format transition contract."
         )?;
         return Ok(ExitCode::SUCCESS);
     }
-    let (tenant, workspace, operator, metastore) = match args.as_slice() {
-        [tenant, workspace, operator] => (tenant, workspace, operator, None),
-        [tenant, workspace, operator, flag, id] if flag == "--metastore" => {
-            (tenant, workspace, operator, Some(id))
-        }
-        _ => bail!("usage: {USAGE}"),
-    };
-    if operator.trim().is_empty() {
-        bail!("an operator identity is required");
-    }
+    let (tenant, workspace, operator, mode) = parse_args(&args)?;
     let bucket =
         std::env::var("ARCO_STORAGE_BUCKET").context("repair requires ARCO_STORAGE_BUCKET")?;
     let backend = arco_storage::from_bucket(&bucket)?;
-    let storage = if let Some(id) = metastore {
+    let storage = if let Mode::Repair {
+        metastore: Some(id),
+    } = mode
+    {
         let scope = ControlPlaneScope::new(tenant, workspace, id)?;
         ScopedStorage::new_metastore_scoped(backend, &scope)?
     } else {
         ScopedStorage::new(backend, tenant, workspace)?
     };
-    let report = MetastoreLedger::new(storage)?
+    let bindings = match mode {
+        Mode::ReconcileTableSecurables { .. } => {
+            Config::from_env()?.catalog_authority_bindings()?
+        }
+        Mode::Repair { .. } => CatalogAuthorityBindings::default(),
+    };
+    let (exit, report) = run_scoped(&storage, &bindings, operator, mode).await?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    writeln!(io::stdout().lock())?;
+    Ok(exit)
+}
+
+async fn run_scoped(
+    storage: &ScopedStorage,
+    bindings: &CatalogAuthorityBindings,
+    operator: &str,
+    mode: Mode<'_>,
+) -> Result<(ExitCode, serde_json::Value)> {
+    if let Mode::ReconcileTableSecurables { max_events } = mode {
+        let report = deliver_selected_table_securables(storage, bindings, max_events).await?;
+        return Ok((ExitCode::SUCCESS, serde_json::to_value(report)?));
+    }
+    let report = MetastoreLedger::new(storage.clone())?
         .repair_slots(operator)
         .await
         .map_err(|error| match error {
@@ -47,15 +108,12 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
             }
             other => other.into(),
         })?;
-    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
-    writeln!(io::stdout().lock())?;
-    Ok(
-        if report.outcome == MetastoreLedgerSlotRepairOutcome::Resolved {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        },
-    )
+    let exit = if report.outcome == MetastoreLedgerSlotRepairOutcome::Resolved {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    };
+    Ok((exit, serde_json::to_value(report)?))
 }
 
 #[cfg(test)]
@@ -165,3 +223,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod table_securable_tests;

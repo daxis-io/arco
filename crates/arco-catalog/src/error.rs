@@ -90,6 +90,15 @@ pub enum CatalogError {
         message: String,
     },
 
+    /// A request carried an idempotency key without a stored result, and the key
+    /// is outside its retry window. The result may have expired, so the server
+    /// cannot tell whether the request already ran, and did not run it.
+    #[error("outcome unavailable: {message}")]
+    OutcomeUnavailable {
+        /// What the caller should do instead.
+        message: String,
+    },
+
     /// A mandatory bounded-replay anchor cannot fit the supported immutable
     /// segment format, so publication must stop before writing candidates.
     #[error("maintenance backpressure: {message}")]
@@ -177,9 +186,10 @@ impl CatalogError {
     pub const fn http_status_code(&self) -> Option<u16> {
         match self {
             Self::Validation { .. } => Some(400),
-            Self::AlreadyExists { .. } | Self::CasFailed { .. } | Self::StaleWriterEpoch { .. } => {
-                Some(409)
-            }
+            Self::AlreadyExists { .. }
+            | Self::CasFailed { .. }
+            | Self::OutcomeUnavailable { .. }
+            | Self::StaleWriterEpoch { .. } => Some(409),
             Self::NotFound { .. } => Some(404),
             Self::PreconditionFailed { .. } => Some(412),
             Self::RequestFailed { http_status, .. } => Some(*http_status),

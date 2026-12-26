@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use arco_catalog::authz::compiler::CompiledPermissionSet;
-use arco_catalog::{CatalogAuthority, CatalogError};
+use arco_catalog::{CatalogAuthority, CatalogError, KeyedTableReplay, TableExpectation};
 use arco_core::ControlPlaneScope;
 use arco_uc::catalog_access::{CatalogAccess, TableVisibility};
 
@@ -119,32 +119,75 @@ impl TableReadView {
     }
 }
 
-/// Returns the access required to update or drop a table addressed by name.
+/// Authorizes a table update or drop addressed by name and returns the table
+/// identity the mutation must bind at commit.
 ///
-/// A resolvable table is authorized by its stable ID. A table that does not
-/// resolve (absent, or already dropped by an earlier attempt of an idempotent
-/// retry) is authorized at its schema, so the authority's not-found or replay
-/// outcome is only reachable by a principal that could manage the schema.
-pub async fn table_access(
+/// `replay` is the read-only receipt probe for this request's key. When it
+/// finds a receipt that admits the caller, the target is the table that
+/// receipt recorded, not whatever the name resolves to now. A receipt that
+/// records no table is authorized at the schema, which covers any table the
+/// name resolved to. Without a receipt the target is the table the name
+/// resolves to, and an absent name is authorized at its schema, so the
+/// authority's not-found outcome is only reachable by a principal that could
+/// manage the schema. The returned expectation carries that decision into the
+/// mutation, which admits only that live identity, and only a receipt the
+/// decision covers.
+///
+/// The mutation looks the receipt up again. One committed after the probe may
+/// need a different decision than the one made here; the mutation then refuses
+/// it, and a new request finds it and is authorized for it.
+///
+/// The name is resolved before the probe runs, so a name that a concurrent
+/// attempt with the same key already dropped always has a receipt to find.
+/// Both are reads, and no write authority exists until this returns.
+pub async fn authorize_table_mutation(
+    state: &AppState,
+    ctx: &RequestContext,
     reader: &CatalogAuthority,
-    catalog: &str,
+    replay: impl Future<Output = Result<Option<KeyedTableReplay>, CatalogError>>,
     schema: &str,
     table: &str,
-) -> Result<CatalogAccess, ApiError> {
-    let resolved = if catalog == NATIVE_CATALOG {
-        reader.get_native_table(schema, table).await
-    } else {
-        reader.get_table(catalog, schema, table).await
-    };
-    let resolved = match resolved {
-        Ok(resolved) => resolved,
-        Err(CatalogError::NotFound { .. }) => None,
+    operation: &str,
+) -> Result<TableExpectation, ApiError> {
+    let current = current_table_id(reader, schema, table).await?;
+    let target = match replay.await {
+        Ok(Some(replay)) => replay.table_id().map(str::to_string),
+        // A receipt that does not admit this request is not disclosed here.
+        // The mutation meets the same receipt after authorization and reports
+        // the conflict.
+        Ok(None) | Err(CatalogError::PreconditionFailed { .. }) => current,
         Err(error) => return Err(ApiError::from(error)),
     };
-    Ok(resolved.map_or_else(
-        || CatalogAccess::manage_schema(catalog, schema),
-        |resolved| CatalogAccess::manage_table(catalog, schema, &resolved.id),
-    ))
+    let (access, expectation) = target.map_or_else(
+        || {
+            (
+                CatalogAccess::manage_schema(NATIVE_CATALOG, schema),
+                TableExpectation::Absent,
+            )
+        },
+        |id| {
+            (
+                CatalogAccess::manage_table(NATIVE_CATALOG, schema, &id),
+                TableExpectation::Existing(id),
+            )
+        },
+    );
+    require(state, ctx, &access, operation).await?;
+    Ok(expectation)
+}
+
+/// The stable ID a native table name resolves to now, or `None` when it does
+/// not resolve.
+async fn current_table_id(
+    reader: &CatalogAuthority,
+    schema: &str,
+    table: &str,
+) -> Result<Option<String>, ApiError> {
+    match reader.get_native_table(schema, table).await {
+        Ok(resolved) => Ok(resolved.map(|table| table.id)),
+        Err(CatalogError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(ApiError::from(error)),
+    }
 }
 
 /// The not-found answer for a listing whose schema is hidden. It matches the

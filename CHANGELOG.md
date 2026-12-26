@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A build with the default-off `experimental-indexed-catalog` feature can serve
+  catalog create and get from one indexed metastore. See
+  [configuration](docs/guide/src/reference/configuration.md#experimental-indexed-catalog-server).
+
+- The server can build an enforcing catalog authorizer from the metastore
+  ledger. Only the experimental indexed catalog server uses it, so other
+  routes keep their decisions.
+  `arco-api bootstrap-metastore` now requires `--issuer` and
+  `--principal-claim` on every run. On a new root that already has its format
+  marker it binds the administrator to that identity. **Breaking:** `--recover`
+  only resumes the existing receipt and no longer replaces an administrator,
+  and a receipt without an identity is refused, so its root must be created
+  again. On a scope with its format marker, existing routes refuse permissions
+  while a bootstrap is unfinished. See
+  [catalog authorization operations](docs/guide/src/reference/catalog-authorization-operations.md).
+
+- `MicroCompactor::compact_events_claimed_renewing_requiring` runs one ordinary
+  claimed push compaction while renewing its original lease, so a batch can
+  outlast the 30-second lock TTL under one acquisition. It is an opt-in
+  in-process API. No service calls it, and existing entry points keep their
+  fixed lease. `LockGuard::renew_confirmed` resolves a lost renewal reply by
+  reading back the exact record, and requires storage whose version tokens are
+  never reused. `LockGuard::extend` is unchanged.
+
 - ADR-045 P3a ships the slot-ownership ledger APIs and audited offline `arco-api metastore-ledger-repair` for an already active scope. New deployments stay on legacy settlement. P3d owns the offline cutover command for activation and pre-marker retirement. P3b owns bootstrap recovery for a pre-marker orphan. Neither administrative command ships in P3a. The API needs intent read access on every deployment and intent create access for governance writers. Runtime roles cannot write the activation record. See [metastore ledger head recovery](docs/runbooks/metastore-ledger-head.md).
 
 - Flow push workspaces with recorded replay inputs from genesis can export a
@@ -377,6 +401,21 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- A catalog transaction whose reply was lost is no longer reported as
+  `ABORTED`, and a retry with the same idempotency key no longer runs it again
+  (#889). The transaction record now stores the exact event before it is
+  appended. If the outcome is unknown, the record stays `PREPARED` with
+  `repair_pending`, and a retry settles that same event: it returns the original
+  receipt, publishes the event if it is still pending, or runs the change again
+  only if the event can no longer be applied. If the catalog changed under a
+  pending event, the retry returns `412` and the transaction stays `PREPARED`.
+- Native table update and drop and UC table delete commit only against the table
+  ID they authorized. A table dropped and recreated under the same name during
+  the request is refused (412 native, 409 UC) and keeps its catalog state and
+  Iceberg pointer. A keyed native drop retry on `control/v1` is authorized on the
+  table the original drop removed, so a table-scoped caller gets its 204 again.
+  This needs a receipt written after the scope's format-capability marker.
+  Earlier receipts name no table, and their replay needs `MANAGE` on the schema.
 - Flow backfill planning checks the published compaction epoch in place of the
   30-second watermark limit. A time-granularity change fails a pinned backfill
   before accepting a run under the new partitioning.
@@ -418,6 +457,9 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Breaking (Rust API)
 
+- Removed the public legacy catalog collector API (`arco_catalog::gc::GarbageCollector`,
+  `GcReport`, and `GcResult`), including collection and dry-run methods and
+  collector-only retention settings.
 - `OrchestrationManifest` adds `fold_capabilities` and
   `fold_capability_base_schema_version`; `OrchestrationEvent` adds
   `server_heartbeat_version`; `MANIFEST_SCHEMA_VERSION_MAX` increases from 3 to 4;

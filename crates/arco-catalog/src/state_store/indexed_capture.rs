@@ -37,9 +37,17 @@ struct Record {
     deadline: DateTime<Utc>,
     epoch: u64,
     head_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected: Option<Token>,
 }
 
-/// Deadline-checked, in-process preparation of a captured current-state closure.
+impl Record {
+    fn valid_revision_encoding(&self) -> bool {
+        matches!((self.version, &self.selected), (1, None) | (2, Some(_)))
+    }
+}
+
+/// Deadline-checked, in-process preparation of a captured revision's closure.
 /// This is not a registered root and must not authorize garbage collection.
 pub struct IndexedCaptureInventory {
     store: IndexedCaptureStore,
@@ -128,7 +136,7 @@ fn path(id: &str) -> Result<String> {
         return Err(invalid("capture identifier byte bound"));
     }
     Ok(format!(
-        "experiments/indexed-journal-v3/captures/{}.json",
+        "indexed/captures/{}",
         hex::encode(Sha256::digest(id.as_bytes()))
     ))
 }
@@ -176,10 +184,8 @@ impl IndexedCaptureStore {
                 let now = now().timestamp_millis();
                 let window = Duration::days(super::control_mvp::CONTROL_MVP_TOKEN_RETENTION_DAYS);
                 let cutoff = now.saturating_sub(window.num_milliseconds());
-                if token
-                    .committed_at_ms()
-                    .is_some_and(|time| time > cutoff && time <= now)
-                {
+                let time = token.committed_at_ms();
+                if time > cutoff && time <= now {
                     Ok(())
                 } else {
                     Err(arco_indexed_state::Error::Invalid(
@@ -215,7 +221,7 @@ impl IndexedCaptureStore {
 
     fn decode_record(&self, id: &str, now: DateTime<Utc>, bytes: &[u8]) -> Result<Record> {
         let record: Record = serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))?;
-        if record.version != 1
+        if !record.valid_revision_encoding()
             || record.epoch == 0
             || record.capture_id != id
             || record.scope != self.storage.scope().prefix()
@@ -236,7 +242,9 @@ impl IndexedCaptureStore {
         if STANDARD.encode(&bytes) != record.head_base64 {
             return Err(invalid("capture HEAD encoding"));
         }
-        self.authority.decode_capture(&bytes).map_err(engine_error)
+        self.authority
+            .decode_capture_at(&bytes, record.selected.as_ref())
+            .map_err(engine_error)
     }
 
     /// Resolves an unexpired capture without selecting live HEAD or renewing it.
@@ -245,14 +253,20 @@ impl IndexedCaptureStore {
     /// Rejects missing, malformed, expired, wrong-scope or incompatible records.
     pub async fn resolve(&self, id: &str) -> Result<CapturedRevision> {
         let record = self.read_record(id, Utc::now()).await?;
-        let selected = self.decode(&record)?;
+        let mut selected = self.decode(&record)?;
+        if record.selected.is_some() {
+            selected
+                .verify_selected_root()
+                .await
+                .map_err(engine_error)?;
+        }
         if record.deadline <= Utc::now() {
             return Err(invalid("capture expired during resolution"));
         }
         Ok(selected)
     }
 
-    /// Inventories the capture record and dependencies for its exact current revision.
+    /// Inventories the capture record and dependencies for its exact revision.
     ///
     /// Uses a cold engine traversal, returns sorted scope-relative object paths,
     /// and never publishes a root or authorizes deletion. The caller must hold
@@ -276,7 +290,7 @@ impl IndexedCaptureStore {
         Ok((paths, work))
     }
 
-    /// Starts bounded resumable preparation of the current captured revision.
+    /// Starts bounded resumable preparation of the exact captured revision.
     /// The cursor is process-local; process death requires restarting preparation.
     ///
     /// # Errors
@@ -300,6 +314,30 @@ impl IndexedCaptureStore {
     /// # Errors
     /// Rejects invalid deadlines/IDs, conflicts, unfinished epochs and storage errors.
     pub async fn capture(&self, id: &str, deadline: DateTime<Utc>) -> Result<CapturedRevision> {
+        self.capture_selection(id, deadline, None).await
+    }
+
+    /// Captures an exact committed indexed revision, using the same retention window
+    /// and coordinator as current capture. Packing and checkpointing preserve its identity.
+    /// Use `protect` to register dependencies before relying on the capture for GC protection.
+    ///
+    /// # Errors
+    /// Rejects missing or mismatched revisions, conflicting retries and invalid deadlines.
+    pub async fn capture_at(
+        &self,
+        id: &str,
+        token: &Token,
+        deadline: DateTime<Utc>,
+    ) -> Result<CapturedRevision> {
+        self.capture_selection(id, deadline, Some(token)).await
+    }
+
+    async fn capture_selection(
+        &self,
+        id: &str,
+        deadline: DateTime<Utc>,
+        token: Option<&Token>,
+    ) -> Result<CapturedRevision> {
         let object = path(id)?;
         let now = Utc::now();
         let maximum = now
@@ -341,23 +379,31 @@ impl IndexedCaptureStore {
         let result = async {
             if self.storage.head_raw(&object).await?.is_some() {
                 let record = self.read_record(id, Utc::now()).await?;
-                if record.deadline != deadline {
-                    return Err(invalid("capture retry deadline differs"));
+                if record.deadline != deadline || record.selected.as_ref() != token {
+                    return Err(invalid("capture retry revision or deadline differs"));
                 }
-                return self.decode(&record);
+                let mut selected = self.decode(&record)?;
+                if token.is_some() {
+                    selected
+                        .verify_selected_root()
+                        .await
+                        .map_err(engine_error)?;
+                }
+                return Ok(selected);
             }
-            let selected = self
-                .authority
-                .capture_current()
-                .await
-                .map_err(engine_error)?;
+            let selected = match token {
+                Some(token) => self.authority.capture_at(token).await,
+                None => self.authority.capture_current().await,
+            }
+            .map_err(engine_error)?;
             let record = Record {
-                version: 1,
+                version: if token.is_some() { 2 } else { 1 },
                 capture_id: id.into(),
                 scope: self.storage.scope().prefix(),
                 deadline,
                 epoch: epoch.epoch(),
                 head_base64: STANDARD.encode(selected.encoded()),
+                selected: token.cloned(),
             };
             let bytes = serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
             if bytes.len() > RECORD_LIMIT {
@@ -387,18 +433,19 @@ impl IndexedCaptureStore {
 
 #[cfg(test)]
 #[path = "../../../arco-indexed-state/tests/support/mod.rs"]
-mod test_support;
+pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
     use arco_core::storage::WritePrecondition;
+    use arco_indexed_state::{Allocation, FIXTURE_ALLOCATION};
     use test_support::Backend;
 
     #[tokio::test]
     async fn historical_window_rechecks_expiry_before_releasing_values() {
-        let (backend, _, authority, store) = fixture(true).await;
+        let (backend, _, authority, store) = fixture().await;
         let time = Utc::now();
         let mut first = authority.begin_points().await.unwrap();
         first.put("key", b"before".to_vec()).await.unwrap();
@@ -406,7 +453,7 @@ mod tests {
             .publish_successor_at(time.timestamp_millis())
             .await
             .unwrap();
-        let mut next = authority.begin_successor(next).unwrap();
+        let mut next = authority.begin_successor(next.unwrap()).unwrap();
         next.put("key", b"after".to_vec()).await.unwrap();
         let (current, _, _) = next
             .publish_successor_at(time.timestamp_millis())
@@ -445,76 +492,69 @@ mod tests {
 
     #[tokio::test]
     async fn inventory_keeps_cold_exact_reads_after_unlisted_objects_are_removed() {
-        for framed in [false, true] {
-            let (backend, storage, authority, store) = fixture(framed).await;
-            for i in 0..4 {
-                authority
-                    .create_schema("catalog", &format!("n{i}"), &format!("r{i}"))
-                    .await
-                    .unwrap();
-                authority.pack().await.unwrap();
-            }
-            authority.checkpoint().await.unwrap();
-            let expected = store
-                .capture("closure", Utc::now() + Duration::hours(1))
-                .await
-                .unwrap()
-                .token()
-                .clone();
-            // Warm the original authority; inventory must still observe dependencies cold.
-            store
-                .resolve("closure")
-                .await
-                .unwrap()
-                .get_many(&["catalog/catalog"])
+        let (backend, storage, authority, store) = fixture().await;
+        for i in 0..4 {
+            authority
+                .create_schema("catalog", &format!("n{i}"), &format!("r{i}"))
                 .await
                 .unwrap();
-            backend.counts.reset();
-            let (paths, work) = store.dependency_paths("closure").await.unwrap();
-            assert!(paths.windows(2).all(|p| p[0] < p[1]));
-            assert!(paths.contains(&path("closure").unwrap()));
-            assert!(paths.iter().any(|p| p.contains("/checkpoints/")));
-            assert!(paths.iter().any(|p| p.contains("/packs/")));
-            assert!(work.range_reads > 0 && work.range_reads <= 32);
-            assert_eq!(work.head_reads, 0);
-            assert_eq!(backend.counts.snapshot()[0], 1);
-            assert_eq!(backend.counts.snapshot()[4], 0);
-            // This is destructive only inside the isolated in-memory fixture.
-            for object in storage
-                .list("experiments/indexed-journal-v3/")
-                .await
-                .unwrap()
-            {
-                if !paths.iter().any(|p| p == object.as_str()) {
-                    storage.delete(object.as_str()).await.unwrap();
-                }
-            }
-            let cold = if framed {
-                Authority::new_framed_fixture(storage.clone())
-            } else {
-                Authority::new(storage.clone())
-            };
-            let reader = IndexedCaptureStore::new(storage, cold).unwrap();
-            let mut exact = reader.resolve("closure").await.unwrap();
-            assert_eq!(exact.token(), &expected);
-            let mut keys: Vec<String> = (0..100)
-                .map(|i| format!("schema/name/catalog/existing_{i:06}"))
-                .collect();
-            keys.extend((0..4).map(|i| format!("schema/name/catalog/n{i}")));
-            keys.push("missing".into());
-            let refs: Vec<_> = keys.iter().map(String::as_str).collect();
-            let values = exact.get_many(&refs).await.unwrap();
-            for (i, value) in values[..100].iter().enumerate() {
-                assert_eq!(value.as_deref(), Some(format!("seed_{i:06}").as_bytes()));
-            }
-            assert!(values[100..104].iter().all(Option::is_some));
-            assert!(values[104].is_none());
+            authority.pack().await.unwrap();
         }
+        authority.checkpoint().await.unwrap();
+        let expected = store
+            .capture("closure", Utc::now() + Duration::hours(1))
+            .await
+            .unwrap()
+            .token()
+            .clone();
+        // Warm the original authority; inventory must still observe dependencies cold.
+        store
+            .resolve("closure")
+            .await
+            .unwrap()
+            .get_many(&["kv/catalog/catalog"])
+            .await
+            .unwrap();
+        backend.counts.reset();
+        let (paths, work) = store.dependency_paths("closure").await.unwrap();
+        assert!(paths.windows(2).all(|p| p[0] < p[1]));
+        assert!(paths.contains(&path("closure").unwrap()));
+        assert!(paths.iter().any(|p| p.contains("/checkpoints/")));
+        assert!(paths.iter().any(|p| p.contains("/packs/")));
+        assert!(work.range_reads > 0 && work.range_reads <= 4);
+        assert_eq!(work.head_reads, 0);
+        assert_eq!(backend.counts.snapshot()[0], 1);
+        assert_eq!(backend.counts.snapshot()[4], 0);
+        // This is destructive only inside the isolated in-memory fixture.
+        for object in storage.list("indexed/").await.unwrap() {
+            if !paths.iter().any(|p| p == object.as_str()) {
+                storage.delete(object.as_str()).await.unwrap();
+            }
+        }
+        let cold = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
+        let reader = IndexedCaptureStore::new(storage, cold).unwrap();
+        let mut exact = reader.resolve("closure").await.unwrap();
+        assert_eq!(exact.token(), &expected);
+        let mut keys: Vec<String> = (0..100)
+            .map(|i| format!("kv/schema/name/catalog/existing_{i:06}"))
+            .collect();
+        keys.extend((0..4).map(|i| format!("kv/schema/name/catalog/n{i}")));
+        keys.push("missing".into());
+        let refs: Vec<_> = keys.iter().map(String::as_str).collect();
+        let mut values = Vec::new();
+        for refs in refs.chunks(32) {
+            values.extend(exact.get_many(refs).await.unwrap());
+        }
+        for (i, value) in values[..100].iter().enumerate() {
+            assert_eq!(value.as_deref(), Some(format!("seed_{i:06}").as_bytes()));
+        }
+        assert!(values[100..104].iter().all(Option::is_some));
+        assert!(values[104].is_none());
     }
 
     #[tokio::test]
     async fn inventory_fails_for_missing_dependencies_even_with_a_warm_reader() {
-        let (_, storage, authority, store) = fixture(false).await;
+        let (_, storage, authority, store) = fixture().await;
         authority.pack().await.unwrap();
         store
             .capture("lost", Utc::now() + Duration::hours(1))
@@ -534,7 +574,7 @@ mod tests {
     async fn inventory_rejects_large_sources_instead_of_returning_partial_paths() {
         let backend = Arc::new(Backend::default());
         let storage = backend.storage("large");
-        let authority = Authority::new(storage.clone());
+        let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         authority
             .initialize_fixture("catalog", 10_000)
             .await
@@ -546,7 +586,10 @@ mod tests {
             .unwrap();
         backend.counts.reset();
         assert!(store.dependency_paths("large").await.is_err());
-        assert!(backend.counts.snapshot()[1] <= 32);
+        // One pack index, and one read for each of the 256 pages that the engine
+        // visits before it refuses. No page is in HEAD after a bulk load.
+        let counts = backend.counts.snapshot();
+        assert_eq!(counts[1], 257, "{counts:?}");
         assert_eq!(backend.counts.snapshot()[4], 0);
     }
 
@@ -566,7 +609,7 @@ mod tests {
 
     #[tokio::test]
     async fn resumable_inventory_checks_record_and_deadline_between_steps() {
-        let (_, storage, _, store) = fixture(true).await;
+        let (_, storage, _, store) = fixture().await;
         store
             .capture("steps", Utc::now() + Duration::hours(1))
             .await
@@ -575,7 +618,7 @@ mod tests {
         assert!(inventory.paths().is_none());
         while inventory.paths().is_none() {
             let work = inventory.advance().await.unwrap();
-            assert!(work.range_reads <= 32 && work.bytes_read <= 512 * 1024);
+            assert!(work.range_reads <= 1 && work.bytes_read <= 40_000);
         }
         assert!(inventory.paths().unwrap().contains(&path("steps").unwrap()));
         let object = path("steps").unwrap();
@@ -592,16 +635,10 @@ mod tests {
         assert!(inventory.advance().await.is_err());
     }
 
-    async fn fixture(
-        framed: bool,
-    ) -> (Arc<Backend>, ScopedStorage, Authority, IndexedCaptureStore) {
+    async fn fixture() -> (Arc<Backend>, ScopedStorage, Authority, IndexedCaptureStore) {
         let backend = Arc::new(Backend::default());
         let storage = backend.storage("workspace");
-        let authority = if framed {
-            Authority::new_framed_fixture(storage.clone())
-        } else {
-            Authority::new(storage.clone())
-        };
+        let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         authority.initialize_fixture("catalog", 100).await.unwrap();
         let store = IndexedCaptureStore::new(storage.clone(), authority.clone()).unwrap();
         (backend, storage, authority, store)
@@ -609,138 +646,126 @@ mod tests {
 
     #[tokio::test]
     async fn frozen_capture_reopens_after_packing_and_live_head_removal() {
-        for framed in [false, true] {
-            let (backend, storage, authority, store) = fixture(framed).await;
-            let first = authority
-                .create_schema("catalog", "first", "first")
+        let (backend, storage, authority, store) = fixture().await;
+        let first = authority
+            .create_schema("catalog", "first", "first")
+            .await
+            .unwrap();
+        let deadline = Utc::now() + Duration::hours(1);
+        let captured = store.capture("snapshot", deadline).await.unwrap();
+        assert_eq!(captured.token(), &first.token);
+        assert_eq!(captured.work().head_reads, 1);
+        assert_eq!(captured.work().range_reads, 0);
+        assert_eq!(captured.work().rows_examined, 0);
+        assert_eq!(captured.work().nodes_hashed, 0);
+        let saved = storage.get_raw(&path("snapshot").unwrap()).await.unwrap();
+        authority.pack().await.unwrap();
+        authority
+            .create_schema("catalog", "later", "later")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.capture("snapshot", deadline).await.unwrap().token(),
+            &first.token
+        );
+        assert_eq!(
+            storage.get_raw(&path("snapshot").unwrap()).await.unwrap(),
+            saved
+        );
+        assert!(
+            store
+                .capture("snapshot", deadline + Duration::minutes(1))
                 .await
-                .unwrap();
-            let deadline = Utc::now() + Duration::hours(1);
-            let captured = store.capture("snapshot", deadline).await.unwrap();
-            assert_eq!(captured.token(), &first.token);
-            assert_eq!(captured.work().head_reads, 1);
-            assert_eq!(captured.work().range_reads, 0);
-            assert_eq!(captured.work().rows_examined, 0);
-            assert_eq!(captured.work().nodes_hashed, 0);
-            let saved = storage.get_raw(&path("snapshot").unwrap()).await.unwrap();
-            authority.pack().await.unwrap();
-            authority
-                .create_schema("catalog", "later", "later")
+                .is_err()
+        );
+        storage.delete("indexed/head").await.unwrap();
+        let reader = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
+        let reopened = IndexedCaptureStore::new(storage, reader).unwrap();
+        backend.counts.reset();
+        let mut resolved = reopened.resolve("snapshot").await.unwrap();
+        assert_eq!(resolved.token(), &first.token);
+        assert_eq!(
+            resolved
+                .get_many(&[
+                    "kv/schema/name/catalog/first",
+                    "kv/schema/name/catalog/later"
+                ])
                 .await
-                .unwrap();
-            assert_eq!(
-                store.capture("snapshot", deadline).await.unwrap().token(),
-                &first.token
-            );
-            assert_eq!(
-                storage.get_raw(&path("snapshot").unwrap()).await.unwrap(),
-                saved
-            );
-            assert!(
-                store
-                    .capture("snapshot", deadline + Duration::minutes(1))
-                    .await
-                    .is_err()
-            );
-            storage
-                .delete("experiments/indexed-journal-v3/head.json")
-                .await
-                .unwrap();
-            let reader = if framed {
-                Authority::new_framed_fixture(storage.clone())
-            } else {
-                Authority::new(storage.clone())
-            };
-            let reopened = IndexedCaptureStore::new(storage, reader).unwrap();
-            backend.counts.reset();
-            let mut resolved = reopened.resolve("snapshot").await.unwrap();
-            assert_eq!(resolved.token(), &first.token);
-            assert_eq!(
-                resolved
-                    .get_many(&["schema/name/catalog/first", "schema/name/catalog/later"])
-                    .await
-                    .unwrap(),
-                vec![Some(first.schema.id.into_bytes()), None]
-            );
-            assert_eq!(resolved.work().head_reads, 0);
-            assert_eq!(backend.counts.snapshot()[0], 1);
-            assert_eq!(backend.counts.snapshot()[4], 0);
-        }
+                .unwrap(),
+            vec![Some(first.schema.id.into_bytes()), None]
+        );
+        assert_eq!(resolved.work().head_reads, 0);
+        assert_eq!(backend.counts.snapshot()[0], 1);
+        assert_eq!(backend.counts.snapshot()[4], 0);
     }
 
     #[tokio::test]
     async fn packed_capture_survives_checkpoint_and_cold_reopen() {
-        for framed in [false, true] {
-            let (backend, storage, authority, store) = fixture(framed).await;
-            let first = authority
-                .create_schema("catalog", "first", "first")
+        let (backend, storage, authority, store) = fixture().await;
+        let first = authority
+            .create_schema("catalog", "first", "first")
+            .await
+            .unwrap();
+        authority.pack().await.unwrap();
+        store
+            .capture("packed", Utc::now() + Duration::hours(1))
+            .await
+            .unwrap();
+        for i in 0..3 {
+            authority
+                .create_schema("catalog", &format!("later_{i}"), &format!("later_{i}"))
                 .await
                 .unwrap();
             authority.pack().await.unwrap();
-            store
-                .capture("packed", Utc::now() + Duration::hours(1))
-                .await
-                .unwrap();
-            for i in 0..3 {
-                authority
-                    .create_schema("catalog", &format!("later_{i}"), &format!("later_{i}"))
-                    .await
-                    .unwrap();
-                authority.pack().await.unwrap();
-            }
-            authority.checkpoint().await.unwrap();
-            let archived = store
-                .capture("archived", Utc::now() + Duration::hours(1))
-                .await
-                .unwrap();
-            let archived_token = archived.token().clone();
-            storage
-                .delete("experiments/indexed-journal-v3/head.json")
-                .await
-                .unwrap();
-            let reader = if framed {
-                Authority::new_framed_fixture(storage.clone())
-            } else {
-                Authority::new(storage.clone())
-            };
-            let reopened = IndexedCaptureStore::new(storage, reader).unwrap();
-            let mut resolved = reopened.resolve("packed").await.unwrap();
-            assert_eq!(resolved.token(), &first.token);
-            assert_eq!(
-                resolved
-                    .get_many(&["schema/name/catalog/first", "schema/name/catalog/later_0"])
-                    .await
-                    .unwrap(),
-                vec![Some(first.schema.id.into_bytes()), None]
-            );
-            assert!(resolved.work().range_reads > 0);
-            assert!(resolved.work().nodes_authenticated > 0);
-            assert_eq!(resolved.work().head_reads, 0);
-            backend.paths.lock().unwrap().clear();
-            let mut archived = reopened.resolve("archived").await.unwrap();
-            assert_eq!(archived.token(), &archived_token);
-            assert_eq!(
-                archived
-                    .get_many(&["schema/name/catalog/existing_000050"])
-                    .await
-                    .unwrap(),
-                vec![Some(b"seed_000050".to_vec())]
-            );
-            assert_eq!(archived.work().head_reads, 0);
-            assert!(
-                backend
-                    .paths
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|p| p.contains("/checkpoints/"))
-            );
         }
+        authority.checkpoint().await.unwrap();
+        let archived = store
+            .capture("archived", Utc::now() + Duration::hours(1))
+            .await
+            .unwrap();
+        let archived_token = archived.token().clone();
+        storage.delete("indexed/head").await.unwrap();
+        let reader = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
+        let reopened = IndexedCaptureStore::new(storage, reader).unwrap();
+        let mut resolved = reopened.resolve("packed").await.unwrap();
+        assert_eq!(resolved.token(), &first.token);
+        assert_eq!(
+            resolved
+                .get_many(&[
+                    "kv/schema/name/catalog/first",
+                    "kv/schema/name/catalog/later_0"
+                ])
+                .await
+                .unwrap(),
+            vec![Some(first.schema.id.into_bytes()), None]
+        );
+        assert!(resolved.work().range_reads > 0);
+        assert!(resolved.work().nodes_authenticated > 0);
+        assert_eq!(resolved.work().head_reads, 0);
+        backend.paths.lock().unwrap().clear();
+        let mut archived = reopened.resolve("archived").await.unwrap();
+        assert_eq!(archived.token(), &archived_token);
+        assert_eq!(
+            archived
+                .get_many(&["kv/schema/name/catalog/existing_000050"])
+                .await
+                .unwrap(),
+            vec![Some(b"seed_000050".to_vec())]
+        );
+        assert_eq!(archived.work().head_reads, 0);
+        assert!(
+            backend
+                .paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("/checkpoints/"))
+        );
     }
 
     #[tokio::test]
     async fn missing_packed_capture_dependency_fails_instead_of_proving_absence() {
-        let (backend, storage, authority, store) = fixture(false).await;
+        let (backend, storage, authority, store) = fixture().await;
         authority.pack().await.unwrap();
         // Initialization has one recent root, so packing selects its inventory.
         store
@@ -752,12 +777,14 @@ mod tests {
         for object in packs {
             storage.delete(&object).await.unwrap();
         }
-        let reopened = IndexedCaptureStore::new(storage.clone(), Authority::new(storage)).unwrap();
+        let reopened =
+            IndexedCaptureStore::new(storage.clone(), Authority::new(storage, FIXTURE_ALLOCATION))
+                .unwrap();
         let mut resolved = reopened.resolve("missing-input").await.unwrap();
         backend.counts.reset();
         assert!(
             resolved
-                .get_many(&["catalog/catalog", "missing"])
+                .get_many(&["kv/catalog/catalog", "missing"])
                 .await
                 .is_err()
         );
@@ -765,43 +792,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn captured_lookup_bounds_and_wrong_codec_fail_closed() {
-        let (backend, storage, _, store) = fixture(false).await;
+    async fn a_capture_of_another_allocation_is_refused_and_never_replaced() {
+        let (_, storage, _, store) = fixture().await;
+        let deadline = Utc::now() + Duration::hours(1);
+        store.capture("saved", deadline).await.unwrap();
+        let saved = storage.get_raw(&path("saved").unwrap()).await.unwrap();
+        for other in [
+            Allocation::new(uuid::Uuid::from_u128(7), 1),
+            Allocation::new(FIXTURE_ALLOCATION.operation_id(), 2),
+        ] {
+            storage.delete("indexed/head").await.unwrap();
+            let foreign = Authority::new(storage.clone(), other);
+            foreign.initialize_fixture("catalog", 1).await.unwrap();
+            let foreign = IndexedCaptureStore::new(storage.clone(), foreign).unwrap();
+            assert!(foreign.resolve("saved").await.is_err());
+            assert!(foreign.dependency_paths("saved").await.is_err());
+            assert!(foreign.capture("saved", deadline).await.is_err());
+            assert_eq!(
+                storage.get_raw(&path("saved").unwrap()).await.unwrap(),
+                saved
+            );
+            // The owner of the old root keeps its record but cannot capture this HEAD.
+            assert!(store.resolve("saved").await.is_ok());
+            assert!(store.capture("new", deadline).await.is_err());
+            let new = storage.head_raw(&path("new").unwrap()).await.unwrap();
+            assert!(new.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn captured_lookup_bounds_and_foreign_heads_fail_closed() {
+        let (backend, storage, _, store) = fixture().await;
         store
             .capture("bounds", Utc::now() + Duration::hours(1))
             .await
             .unwrap();
         let mut resolved = store.resolve("bounds").await.unwrap();
-        let oversized = "x".repeat(1025);
+        let oversized = "x".repeat(641);
         backend.counts.reset();
         for keys in [
             vec![],
-            vec!["key"; 129],
-            vec!["catalog/catalog", &oversized],
+            vec!["key"; 33],
+            vec!["kv/catalog/catalog", &oversized],
         ] {
             assert!(resolved.get_many(&keys).await.is_err());
         }
         assert_eq!(backend.counts.snapshot(), [0; 7]);
         assert_eq!(
             resolved
-                .get_many(&vec!["catalog/catalog"; 128])
+                .get_many(&vec!["kv/catalog/catalog"; 32])
                 .await
                 .unwrap(),
-            vec![Some(b"catalog".to_vec()); 128]
+            vec![Some(b"catalog".to_vec()); 32]
         );
-        let wrong_codec = IndexedCaptureStore::new(
-            storage.clone(),
-            Authority::new_framed_fixture(storage.clone()),
-        )
-        .unwrap();
-        assert!(wrong_codec.resolve("bounds").await.is_err());
         let mut record: Record =
             serde_json::from_slice(&storage.get_raw(&path("bounds").unwrap()).await.unwrap())
                 .unwrap();
-        let mut head: serde_json::Value =
-            serde_json::from_slice(&STANDARD.decode(&record.head_base64).unwrap()).unwrap();
-        head["scope"] = "tenant=tenant/workspace=foreign".into();
-        record.head_base64 = STANDARD.encode(serde_json::to_vec(&head).unwrap());
+        let head = STANDARD.decode(&record.head_base64).unwrap();
+        let scope = b"workspace=workspace";
+        let at = head.windows(scope.len()).position(|w| w == scope).unwrap();
+        let mut foreign = head;
+        foreign.splice(at..at + scope.len(), *b"workspace=elsewhere");
+        record.head_base64 = STANDARD.encode(&foreign);
         storage
             .put_raw(
                 &path("bounds").unwrap(),
@@ -825,7 +877,7 @@ mod tests {
 
     #[tokio::test]
     async fn capture_rejects_bad_inputs_expiry_and_corrupt_records() {
-        let (backend, storage, authority, store) = fixture(false).await;
+        let (backend, storage, authority, store) = fixture().await;
         let deadline = Utc::now() + Duration::hours(1);
         backend.counts.reset();
         assert!(IndexedCaptureStore::new(backend.storage("other"), authority).is_err());
@@ -876,7 +928,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_capture_lost_response_reconciles_and_settles_existing_epoch() {
-        let (backend, storage, _, store) = fixture(false).await;
+        let (backend, storage, _, store) = fixture().await;
         let (reached, release) = backend.arm("captures/", true);
         let operation = tokio::spawn(async move {
             store
@@ -901,7 +953,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_capture_leaves_durable_epoch_in_flight() {
-        let (backend, storage, _, store) = fixture(false).await;
+        let (backend, storage, _, store) = fixture().await;
         let (reached, _release) = backend.arm("captures/", false);
         let operation = tokio::spawn(async move {
             store
@@ -926,7 +978,7 @@ mod tests {
 
     #[tokio::test]
     async fn unfinished_epoch_blocks_new_capture_before_record_publication() {
-        let (_, storage, _, store) = fixture(false).await;
+        let (_, storage, _, store) = fixture().await;
         let root: RootStorage = storage.clone().into();
         let mut guard = DistributedLock::new(Arc::new(root.clone()), RETENTION_GC_LOCK_PATH)
             .acquire_with_operation(

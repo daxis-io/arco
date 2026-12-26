@@ -94,6 +94,7 @@ pub fn catalog_error_string_capacity(error: &CatalogError) -> Option<usize> {
         | CatalogError::CasFailed { message }
         | CatalogError::StaleWriterEpoch { message }
         | CatalogError::AmbiguousAuthorityOutcome { message }
+        | CatalogError::OutcomeUnavailable { message }
         | CatalogError::MaintenanceBackpressure { message }
         | CatalogError::LockContended { message }
         | CatalogError::ConflictBudgetExhausted { message }
@@ -598,6 +599,7 @@ pub mod tests {
             CatalogError::CasFailed { message: message() },
             CatalogError::StaleWriterEpoch { message: message() },
             CatalogError::AmbiguousAuthorityOutcome { message: message() },
+            CatalogError::OutcomeUnavailable { message: message() },
             CatalogError::MaintenanceBackpressure { message: message() },
             CatalogError::UnsupportedAuthorityFormat { message: message() },
             CatalogError::RequestFailed {

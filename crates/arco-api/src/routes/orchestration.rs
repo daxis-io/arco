@@ -4282,6 +4282,13 @@ pub(crate) fn pilot_acceptance_error(
     }
 }
 
+/// Claim-aware reads apply only when the pilot's host takes the pointer claim.
+fn pilot_pointer_claims(state: &AppState) -> bool {
+    state
+        .worker_pull_pilot()
+        .is_some_and(|pilot| pilot.host.pointer_claims_enabled())
+}
+
 // None denotes the PENDING fallback after successful worker-pull acceptance.
 async fn reconcile_reserved_plan(
     state: &AppState,
@@ -4289,14 +4296,15 @@ async fn reconcile_reserved_plan(
     storage: &ScopedStorage,
     reservation: &RunKeyReservation,
 ) -> Result<Option<RunStateResponse>, ApiError> {
+    let claims = pilot_pointer_claims(state);
     let accepted = if state.worker_pull_pilot().is_some() {
-        crate::worker_pull_pilot::require_submission_pointer(storage).await?;
+        crate::worker_pull_pilot::require_submission_pointer(storage, claims).await?;
         // Validate the reservation's immutable bytes and exact event IDs even after publication.
         Some(recover_reserved_plan(state, ctx, storage, reservation).await?)
     } else {
         None
     };
-    let projection = load_orchestration_projection(ctx, state, true);
+    let projection = load_orchestration_projection(ctx, state, !claims);
     #[cfg(all(test, feature = "test-utils"))]
     let projection = crate::worker_pull_pilot_tests::REPLAY_STATUS_LOOKUP.scope((), projection);
     match projection.await {
@@ -4743,7 +4751,11 @@ pub(crate) async fn trigger_run(
     }
     let release = if pilot {
         if snapshot_binding.is_none() {
-            crate::worker_pull_pilot::require_submission_pointer(&storage).await?;
+            crate::worker_pull_pilot::require_submission_pointer(
+                &storage,
+                pilot_pointer_claims(&state),
+            )
+            .await?;
         }
         DependencyRelease::Atomic
     } else {

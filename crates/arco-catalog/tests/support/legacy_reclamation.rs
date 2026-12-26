@@ -1,7 +1,7 @@
-//! Legacy deletion schedules use the same backend-owned remote tasks as control GC.
+//! Reconciler deletion schedules use the same backend-owned remote tasks as control GC.
 use super::*;
 use arco_catalog::Tier1Writer;
-use arco_catalog::gc::{GarbageCollector, RetentionPolicy};
+use arco_catalog::gc::{RetentionPolicy, load_protection_set};
 use arco_catalog::manifest::{
     CatalogDomainManifest, DomainManifestPointer, SnapshotFile, SnapshotInfo, format_manifest_id,
 };
@@ -143,31 +143,18 @@ fn require_compatibility_object(f: &mut Fixture, candidate: &str, bytes: &Bytes)
     );
 }
 
-#[derive(Clone, Copy, Debug)]
-enum LegacyCollector {
-    Repair,
-    Gc,
-}
-impl LegacyCollector {
-    async fn collect(self, storage: ScopedStorage) -> Result<()> {
-        // Keep the current version; only old-v1 is eligible. Its timestamp is
-        // eight days old, so both real collectors clear their minimum-age guard.
-        let policy = RetentionPolicy::new(1, 24, 24, 30);
-        match self {
-            Self::Repair => {
-                let repair = Reconciler::new(storage).with_retention_policy(&policy);
-                let report = repair.check(CatalogDomain::Catalog).await?;
-                repair
-                    .repair_with_scope(&report, RepairScope::Full)
-                    .await
-                    .map(|_| ())
-            }
-            Self::Gc => GarbageCollector::new(storage, policy)
-                .collect()
-                .await
-                .map(|_| ()),
-        }
-    }
+async fn repair_legacy_snapshots(storage: ScopedStorage) -> Result<()> {
+    // Keep the current version. The old candidate is eight days old.
+    let policy = RetentionPolicy {
+        keep_snapshots: 1,
+        delay_hours: 24,
+    };
+    let repair = Reconciler::new(storage).with_retention_policy(&policy);
+    let report = repair.check(CatalogDomain::Catalog).await?;
+    repair
+        .repair_with_scope(&report, RepairScope::Full)
+        .await
+        .map(|_| ())
 }
 
 async fn assert_readable(f: &Fixture, export: bool, path: &str, bytes: &Bytes) {
@@ -192,130 +179,140 @@ async fn assert_readable(f: &Fixture, export: bool, path: &str, bytes: &Bytes) {
 
 #[tokio::test]
 async fn legacy_delete_uncertainty_blocks_publication_even_after_stale_recovery_attempts() {
-    for collector in [LegacyCollector::Repair, LegacyCollector::Gc] {
-        for class in [
-            Class::Snapshot,
-            Class::SnapshotRetry,
-            Class::Export,
-            Class::ExportRetry,
-        ] {
-            for fault in [Fault::DelayedError, Fault::PauseBefore, Fault::PauseAfter] {
-                // Snapshot finalization/retry would retain the retiring object.
-                // Exports use an already valid independent source: an active
-                // source containing the candidate would itself exclude deletion.
-                let (f, candidate, bytes) = legacy_fixture(!class.export()).await;
-                let original = class.setup(&f).await;
-                let schedule = f.backend.arm(candidate.clone(), 0, fault);
-                let storage = f.storage.clone();
-                let task = tokio::spawn(async move { collector.collect(storage).await });
-                schedule.issued().await;
-                if matches!(fault, Fault::PauseAfter) {
-                    guard(schedule.applied.notified()).await;
-                }
-                if matches!(fault, Fault::DelayedError) {
-                    assert!(
-                        guard(task).await.unwrap().is_err(),
-                        "{collector:?}: unresolved DELETE must prevent settlement"
-                    );
-                } else {
-                    task.abort();
-                    assert!(task.await.unwrap_err().is_cancelled());
-                }
-                f.backend.expire_lease(&f.storage).await;
-                f.age_epoch().await;
-                let before = f
-                    .storage
-                    .get_raw(RETENTION_MUTATION_EPOCH_PATH)
-                    .await
-                    .unwrap();
-                assert_eq!(f.epoch().await, "IN_FLIGHT");
-                // Retry each reclamation entry point after the 600-second
-                // adoption threshold. No caller may reinterpret a legacy epoch
-                // as the generation-fenced control protocol.
-                let restart = collector.collect(f.storage.clone()).await;
-                // Repair may return a read-only no-op after the sole candidate
-                // has already disappeared. It must still leave exclusion intact.
-                if !matches!(
-                    (collector, fault),
-                    (LegacyCollector::Repair, Fault::PauseAfter)
-                ) {
-                    assert!(
-                        restart.is_err(),
-                        "{collector:?} {class:?} {fault:?}: restart must be excluded"
-                    );
-                }
-                assert!(f.worker.collect_gc_at(f.start, Vec::new()).await.is_err());
+    for class in [
+        Class::Snapshot,
+        Class::SnapshotRetry,
+        Class::Export,
+        Class::ExportRetry,
+    ] {
+        for fault in [Fault::DelayedError, Fault::PauseBefore, Fault::PauseAfter] {
+            // Snapshot finalization/retry would retain the retiring object.
+            // Exports use an already valid independent source: an active
+            // source containing the candidate would itself exclude deletion.
+            let (f, candidate, bytes) = legacy_fixture(!class.export()).await;
+            let original = class.setup(&f).await;
+            let schedule = f.backend.arm(candidate.clone(), 0, fault);
+            let storage = f.storage.clone();
+            let task = tokio::spawn(repair_legacy_snapshots(storage));
+            schedule.issued().await;
+            if matches!(fault, Fault::PauseAfter) {
+                guard(schedule.applied.notified()).await;
+            }
+            if matches!(fault, Fault::DelayedError) {
                 assert!(
-                    class
-                        .publish(&f.service, &f.snapshot(), &f.export())
-                        .await
-                        .is_err()
+                    guard(task).await.unwrap().is_err(),
+                    "unresolved DELETE must prevent settlement"
                 );
-                assert_eq!(
-                    f.storage
-                        .get_raw(RETENTION_MUTATION_EPOCH_PATH)
-                        .await
-                        .unwrap(),
-                    before
-                );
-                let pin = if class.export() { EPIN } else { PIN };
-                assert!(
-                    f.storage
-                        .head_raw(&retention_pin_latest_path(pin).unwrap())
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                if !matches!(fault, Fault::PauseAfter) {
-                    assert_eq!(f.storage.get_raw(&candidate).await.unwrap(), bytes);
-                }
-                // Every remote mutation completes before operator recovery.
-                schedule.finish().await;
-                assert!(f.storage.head_raw(&candidate).await.unwrap().is_none());
-                recover_stale_retention_epoch(
-                    &RootStorage::from(f.storage.clone()),
-                    "all legacy DELETE requests completed; affected closure reconciled",
-                )
+            } else {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+            f.backend.expire_lease(&f.storage).await;
+            f.age_epoch().await;
+            let before = f
+                .storage
+                .get_raw(RETENTION_MUTATION_EPOCH_PATH)
                 .await
                 .unwrap();
-                let result = class.publish(&f.service, &f.snapshot(), &f.export()).await;
-                assert_eq!(
-                    result.is_ok(),
-                    class.export(),
-                    "missing legacy bytes cannot be revived after recovery"
+            assert_eq!(f.epoch().await, "IN_FLIGHT");
+            // Retry repair and control GC after the 600-second adoption
+            // threshold. Neither may adopt a legacy epoch.
+            let restart = repair_legacy_snapshots(f.storage.clone()).await;
+            // Repair may return a read-only no-op after the sole candidate
+            // has already disappeared. It must still leave exclusion intact.
+            if !matches!(fault, Fault::PauseAfter) {
+                assert!(
+                    restart.is_err(),
+                    "{class:?} {fault:?}: restart must be excluded"
                 );
-                if let Some(original) = original {
-                    let path = if class.export() {
-                        export_record_path(EXP).unwrap()
-                    } else {
-                        snapshot_record_path(SNAP).unwrap()
-                    };
-                    assert_eq!(f.storage.get_raw(&path).await.unwrap(), original);
-                }
-                if class.export() {
-                    f.assert_protected(true).await;
-                }
+            }
+            assert!(f.worker.collect_gc_at(f.start, Vec::new()).await.is_err());
+            assert!(
+                class
+                    .publish(&f.service, &f.snapshot(), &f.export())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                f.storage
+                    .get_raw(RETENTION_MUTATION_EPOCH_PATH)
+                    .await
+                    .unwrap(),
+                before
+            );
+            let pin = if class.export() { EPIN } else { PIN };
+            assert!(
+                f.storage
+                    .head_raw(&retention_pin_latest_path(pin).unwrap())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            if !matches!(fault, Fault::PauseAfter) {
+                assert_eq!(f.storage.get_raw(&candidate).await.unwrap(), bytes);
+            }
+            // Every remote mutation completes before operator recovery.
+            schedule.finish().await;
+            assert!(f.storage.head_raw(&candidate).await.unwrap().is_none());
+            recover_stale_retention_epoch(
+                &RootStorage::from(f.storage.clone()),
+                "all legacy DELETE requests completed; affected closure reconciled",
+            )
+            .await
+            .unwrap();
+            let result = class.publish(&f.service, &f.snapshot(), &f.export()).await;
+            assert_eq!(
+                result.is_ok(),
+                class.export(),
+                "missing legacy bytes cannot be revived after recovery"
+            );
+            if let Some(original) = original {
+                let path = if class.export() {
+                    export_record_path(EXP).unwrap()
+                } else {
+                    snapshot_record_path(SNAP).unwrap()
+                };
+                assert_eq!(f.storage.get_raw(&path).await.unwrap(), original);
+            }
+            if class.export() {
+                f.assert_protected(true).await;
             }
         }
     }
 }
 
 #[tokio::test]
-async fn legacy_collectors_preserve_acknowledged_snapshot_and_export_closures() {
-    for collector in [LegacyCollector::Repair, LegacyCollector::Gc] {
-        let (f, candidate, bytes) = legacy_fixture(true).await;
-        f.service.create_snapshot(&f.snapshot()).await.unwrap();
-        f.service.export_snapshot(&f.export()).await.unwrap();
-        collector.collect(f.storage.clone()).await.unwrap();
-        assert_readable(&f, false, &candidate, &bytes).await;
-        assert_readable(&f, true, &candidate, &bytes).await;
-        release_pin(&f, PIN, f.start).await;
-        collector.collect(f.storage.clone()).await.unwrap();
-        assert_readable(&f, true, &candidate, &bytes).await;
-        release_pin(&f, EPIN, f.start).await;
-        collector.collect(f.storage.clone()).await.unwrap();
-        assert!(f.storage.head_raw(&candidate).await.unwrap().is_none());
-    }
+async fn repair_preserves_acknowledged_snapshot_and_export_closures() {
+    let (f, candidate, bytes) = legacy_fixture(true).await;
+    f.service.create_snapshot(&f.snapshot()).await.unwrap();
+    f.service.export_snapshot(&f.export()).await.unwrap();
+    assert!(
+        load_protection_set(&f.storage, f.start)
+            .await
+            .unwrap()
+            .protects_object(&candidate)
+    );
+    repair_legacy_snapshots(f.storage.clone()).await.unwrap();
+    assert_readable(&f, false, &candidate, &bytes).await;
+    assert_readable(&f, true, &candidate, &bytes).await;
+    release_pin(&f, PIN, f.start).await;
+    assert!(
+        load_protection_set(&f.storage, f.start)
+            .await
+            .unwrap()
+            .protects_object(&candidate)
+    );
+    repair_legacy_snapshots(f.storage.clone()).await.unwrap();
+    assert_readable(&f, true, &candidate, &bytes).await;
+    release_pin(&f, EPIN, f.start).await;
+    assert!(
+        !load_protection_set(&f.storage, f.start)
+            .await
+            .unwrap()
+            .protects_object(&candidate)
+    );
+    repair_legacy_snapshots(f.storage.clone()).await.unwrap();
+    assert!(f.storage.head_raw(&candidate).await.unwrap().is_none());
 }
 
 // Seed records accepted by the older publisher, preserving their immutable pin

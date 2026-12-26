@@ -233,7 +233,9 @@ impl Component {
         match self {
             Self::Api => "arco-api",
             Self::Bootstrap => "arco-api bootstrap-metastore",
-            Self::CatalogProvisioner => "arco-api provision-catalog",
+            Self::CatalogProvisioner => {
+                "arco-api provision-catalog / advance-catalog-authorization"
+            }
             Self::ControlStoreWorker => "arco_control_store_worker",
             Self::Compactor => "arco-compactor serve",
             Self::AntiEntropy => "arco-compactor anti-entropy",
@@ -255,7 +257,7 @@ impl Component {
                 "offline operator only: bootstrap and forward-only orphan recovery; never grant these permissions to the serving API"
             }
             Self::CatalogProvisioner => {
-                "offline allocation and enrollment in an independently retained registry; runtime receives read-only registry credentials"
+                "offline allocation, enrollment and restore authorization advance in an independently retained registry; runtime receives read-only registry credentials"
             }
             Self::ControlStoreWorker => {
                 "scheduled maintenance job for the bound control/v1 root: projection drain and trim, durable maintenance, retention, garbage collection and catalog audit expiry"
@@ -1039,6 +1041,7 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
                 "bootstrap-watermark",
                 "bootstrap-pending",
                 "bootstrap-receipts",
+                "bootstrap-orphan-receipts",
                 "bootstrap-audit-attempts",
                 "bootstrap-audit-outcomes",
                 "bootstrap-audit-probes",
@@ -1050,13 +1053,22 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
                 "metastore-bootstrap-watermark",
                 "metastore-bootstrap-pending",
                 "metastore-bootstrap-receipts",
+                "metastore-bootstrap-orphan-receipts",
                 "metastore-bootstrap-audit-attempts",
                 "metastore-bootstrap-audit-outcomes",
                 "metastore-bootstrap-audit-probes",
             ],
         ),
     ] {
-        let [latest, pending, receipts, attempts, outcomes, probes] = suffixes;
+        let [
+            latest,
+            pending,
+            receipts,
+            orphan,
+            attempts,
+            outcomes,
+            probes,
+        ] = suffixes;
         for (id, path) in [
             (latest, "ledger/metastore-latest/watermark.json"),
             (pending, "ledger/metastore-latest/pending.json"),
@@ -1069,23 +1081,75 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
                 note: "bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record",
             });
         }
-        families.push(Family {
-            id: receipts, root, prefix: "admin/metastore-bootstrap/".into(),
-            key_template: "admin/metastore-bootstrap/{initial.json|orphan-recovery.json|successors/{previous_id}.json}",
-            samples: strings([BOOTSTRAP_RECEIPT_PATH, ORPHAN_RECOVERY_RECEIPT_PATH, "admin/metastore-bootstrap/successors/01ARZ3NDEKTSV4RRFFQ69G5FAV.json"]),
-            access: vec![always(Bootstrap, &[Read, Create, Overwrite])],
-            create: CREATE_ONLY, overwrite: COMPARE_AND_SWAP, unreached: None,
-            shared_prefix_group: None,
-            anchors: vec![
-                key(BOOTSTRAP, Item::Const("BOOTSTRAP_RECEIPT_PATH"), BOOTSTRAP_RECEIPT_PATH),
-                key(ORPHAN, Item::Const("ORPHAN_RECOVERY_RECEIPT_PATH"), ORPHAN_RECOVERY_RECEIPT_PATH),
-                key(BOOTSTRAP, Item::Fn("successor_path"), r#"format!("{SUCCESSORS}{id}.json")"#),
-                does(Create, LEDGER_SLOTS, Item::Fn("put_exact"), "WritePrecondition::DoesNotExist"),
-                caller(BOOTSTRAP, Item::Fn("create_record"), "self.put_exact(path, &bytes)"),
-                does(Overwrite, BOOTSTRAP, Item::Fn("save_record"), "WritePrecondition::MatchesVersion(stored.version.clone())"),
-            ],
-            note: "offline operation receipts are created once and advance by version match",
-        });
+        for (id, path, mut anchors) in [
+            (
+                receipts,
+                BOOTSTRAP_RECEIPT_PATH,
+                vec![
+                    key(
+                        BOOTSTRAP,
+                        Item::Const("BOOTSTRAP_RECEIPT_PATH"),
+                        BOOTSTRAP_RECEIPT_PATH,
+                    ),
+                    caller(
+                        BOOTSTRAP,
+                        Item::Fn("enforcing_state"),
+                        ".read_record::<Receipt>(BOOTSTRAP_RECEIPT_PATH)",
+                    ),
+                    caller(
+                        BOOTSTRAP,
+                        Item::Fn("bootstrap_unfinished"),
+                        ".read_record::<BootstrapProgress>(BOOTSTRAP_RECEIPT_PATH)",
+                    ),
+                ],
+            ),
+            (
+                orphan,
+                ORPHAN_RECOVERY_RECEIPT_PATH,
+                vec![
+                    key(
+                        ORPHAN,
+                        Item::Const("ORPHAN_RECOVERY_RECEIPT_PATH"),
+                        ORPHAN_RECOVERY_RECEIPT_PATH,
+                    ),
+                    caller(
+                        ORPHAN,
+                        Item::Fn("orphan_recovery_pending"),
+                        ".read_record::<RecoveryReceipt>(ORPHAN_RECOVERY_RECEIPT_PATH)",
+                    ),
+                ],
+            ),
+        ] {
+            let mut access = vec![always(Bootstrap, &[Read, Create, Overwrite])];
+            if root == Root::Workspace {
+                access.push(always(Component::Api, &[Read]));
+            }
+            anchors.extend([
+                does(
+                    Create,
+                    LEDGER_SLOTS,
+                    Item::Fn("put_exact"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                caller(
+                    BOOTSTRAP,
+                    Item::Fn("create_record"),
+                    "self.put_exact(path, &bytes)",
+                ),
+                does(
+                    Overwrite,
+                    BOOTSTRAP,
+                    Item::Fn("save_record"),
+                    "WritePrecondition::MatchesVersion(stored.version.clone())",
+                ),
+            ]);
+            families.push(Family {
+                id, root, prefix: path.into(), key_template: path, samples: strings([path]), access,
+                create: CREATE_ONLY, overwrite: COMPARE_AND_SWAP, unreached: None,
+                shared_prefix_group: None, anchors,
+                note: "offline operation receipts are created once and advance by version match; the API reads them to refuse the grants of an unfinished bootstrap",
+            });
+        }
         for (id, prefix, path, ops, item, create_anchor) in [
             (
                 attempts,
@@ -1206,8 +1270,14 @@ fn ledger_families() -> Vec<Family> {
                 does(
                     Create,
                     TIER1_WRITER,
-                    Item::Fn("append_ledger_event_after"),
+                    Item::Fn("append_ledger_event_recorded"),
                     ".put_ledger(&key, Bytes::from(json.clone()))",
+                ),
+                does(
+                    Create,
+                    TIER1_WRITER,
+                    Item::Fn("put_exact_catalog_event"),
+                    ".put_raw(path, payload.clone(), WritePrecondition::DoesNotExist)",
                 ),
                 does(
                     Read,
@@ -2272,8 +2342,14 @@ fn manifest_families() -> Vec<Family> {
                     Item::Fn("provision"),
                     "WritePrecondition::MatchesVersion(version)",
                 ),
+                does(
+                    Overwrite,
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Fn("advance_authorization"),
+                    "WritePrecondition::MatchesVersion(version)",
+                ),
             ],
-            note: "the offline provisioner reserves one operation create-only and marks it ready by version match; enrolled runtime only reads the independent record",
+            note: "the offline provisioner reserves an allocation create-only and uses version match to mark it ready or advance its authorization generation after a restore; enrolled runtime only reads the independent record",
         },
         Family {
             id: "catalog-storage-identity",

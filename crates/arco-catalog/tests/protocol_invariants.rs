@@ -8,6 +8,8 @@
     clippy::too_many_lines
 )]
 
+#[path = "protocol_invariants/legacy_snapshot_uploads.rs"]
+mod legacy_snapshot_uploads;
 #[path = "../../arco-core/tests/support/scripted_backend.rs"]
 mod scripted_backend;
 #[path = "../../arco-core/tests/support/spy_backend.rs"]

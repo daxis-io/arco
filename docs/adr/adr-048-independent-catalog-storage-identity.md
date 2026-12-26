@@ -6,9 +6,11 @@ Proposed
 
 Initial allocation and explicit enrollment are implemented by the
 on-demand `arco-api provision-catalog` command. `serve-enrolled` consumes that
-allocation for one legacy catalog root. Replacement and generation transitions
-below remain requirements for a later fenced recovery implementation, not
-available commands. No deployment or real-provider qualification is claimed.
+allocation for one legacy catalog root. The offline
+`advance-catalog-authorization` command confirms an authorization generation
+advance after a fenced same-allocation workspace restore. Replacement remains
+a requirement for later recovery work. No deployment or real-provider
+qualification is claimed.
 
 ## Context
 
@@ -43,8 +45,9 @@ second restore coordinator.
 The deployment-owned `arco-api provision-catalog` command owns the expected allocation.
 It durably binds an exact logical authority root to a non-recycled allocation
 identity and a lifecycle state. The first implementation uses one non-recycled
-operation UUID as its allocation identity and supports no replacement or generation
-change. The future replacement protocol additionally requires a monotonically
+operation UUID as its allocation identity. Same-allocation restore advances a
+separate authorization generation in the registry. The future replacement
+protocol additionally requires a monotonically
 advancing generation and retained successor operation identities.
 Bucket names, endpoints, prefixes, and backend pointers are
 locators, not storage identities.
@@ -89,7 +92,7 @@ this contract without Turntable or a new mandatory service dependency.
    A lost completion response is reconciled against that same record and claim.
 4. **Open an enrolled root.** Arco compares the supplied completed allocation to
    the local claim and validates the required catalog heads. Missing, malformed,
-   wrong-scope, wrong-instance, or different-generation claims fail before catalog
+   wrong-scope or wrong-instance claims fail before catalog
    access or mutation. A valid claim does not authorize resetting missing heads.
 
 Ordinary opening must never recreate a claim. Privileged recovery must not use
@@ -108,6 +111,23 @@ be fenced externally, and this contract does not claim atomicity against it.
 Repair within the existing allocation retains its identity and uses the existing
 fenced recovery protocol. Restoring a claim alone never marks missing data as
 recovered; required heads and the selected restore contents must validate.
+
+For a same-allocation workspace restore, drain, restore, confirm the offline
+advance, then reopen. Finish the drain before restoring. Already-authorized
+storage calls must settle or become impossible to complete because the registry
+advance cannot cancel them. Exclude the registry from the restore set and upgrade
+all registry readers before advancing. Older binaries cannot serve a stamped
+allocation. The provisioner compares the exact ready allocation and original
+claim, then conditionally writes a version-4 ready record with generation and
+restore UUID. The version-1 claim remains permanent. The command confirms the
+current successor before returning success. On uncertain authority, keep the
+fence held and reconcile with the same predecessor and UUID.
+Each new physical restore requires a fresh UUID and the explicit current
+predecessor. The previous pair only replays the prior operation and does not
+invalidate again. Only the current restore operation is retained in the record.
+The command checks the existing enrollment preconditions. The operator still
+owns the drain and recovery-point validation. A manual restore that skips the
+advance is undetected, and saved-row disclosure remains closed.
 
 Deliberate replacement reserves a successor allocation generation while the old
 scope is closed. The operation binds the old allocation, exact destination, and
@@ -150,15 +170,17 @@ as protected merely because they share a storage backend.
 
 The initial implementation tests fresh allocation, explicit enrollment, lost
 responses, conflicting operations, missing registry, wrong backend, and total
-prefix loss through an already-open backend and the HTTP API. Generation and
-replacement cases remain future requirements.
+prefix loss through an already-open backend and the HTTP API. The same-allocation
+advance adds coverage for lost acknowledgments, concurrent operations, stale retry,
+and reopening a restored workspace with fresh authority. Replacement cases remain
+future requirements.
 
 | Scenario | Required result |
 |---|---|
 | Remove the entire enrolled catalog prefix; restart and mutate with the original expectation | Recovery error; no claim, marker, root, or head is recreated. |
 | Remove the prefix while a process is already serving | Next catalog operation refuses missing state; it cannot bootstrap a replacement. |
 | Point the same scope at an empty backend or another scope's populated backend | Refusal before catalog access or writes. |
-| Claim has an older or newer generation than the expectation | Refusal; no automatic generation adjustment. |
+| A live backend observes a different registry authorization generation | Refusal; reopen with fresh authority after confirmed advance. |
 | External expectation is missing, stale, or unreadable | Enrolled scope remains closed; no legacy fallback. |
 | Lose responses at reserve, claim creation, completion, or replacement activation | Reconcile the same operation; never create a second allocation or open pending state. |
 | Concurrent provisioning or replacement attempts | One retained operation wins; the other cannot overwrite its claim or activation. |
@@ -186,8 +208,8 @@ Other offline writers must remain fenced or use the same checked backend. Signed
 URLs already issued retain their normal lifetime; this is not credential revocation.
 
 Replacement remains unavailable until the deployment proves drain/fencing and
-restore-source authority. Neither the owner nor ordinary serving can increment or
-replace an existing allocation. Deployment-specific bindings and qualification
+restore-source authority. Only the offline owner can advance the independent
+authorization generation. Deployment-specific bindings and qualification
 belong in the deployment's private repository; reusable Arco validation and generic
 regression tests belong here.
 

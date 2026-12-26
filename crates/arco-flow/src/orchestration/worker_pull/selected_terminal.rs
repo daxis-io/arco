@@ -1,4 +1,7 @@
-use super::{AcceptedIdentity, Phase, PullState, WorkerPull, validate_pull_plan};
+use super::{
+    AcceptedIdentity, Phase, PullState, WorkerPull, publication_fold_capabilities,
+    validate_pull_plan,
+};
 use crate::orchestration::{
     accepted_plan::{AcceptedRunPlan, accepted_delta_snapshot, load_accepted_run_plan},
     compactor::{
@@ -179,11 +182,14 @@ pub(super) async fn settled_compute_trigger_millis(
     let OrchestrationEventData::PlanCreated { tasks, .. } = &created.data else {
         return None;
     };
+    // Exact sets: the folded rows carry the published capabilities, which may add the wake.
+    let run_capabilities = publication_fold_capabilities(identity, &trigger.fold_capabilities);
+    let task_capabilities = publication_fold_capabilities(identity, &created.fold_capabilities);
     if frozen.key != identity.key
         || run.run_key != *run_key
         || frozen.retry_policy != identity.retry_policy.as_deref()
         || run.labels.get(super::RETRY_POLICY_LABEL) != identity.retry_policy.as_ref()
-        || run.fold_capabilities != trigger.fold_capabilities
+        || run.fold_capabilities != run_capabilities
         || plan.native_delta.is_some()
         || frozen.task_count != identity.tasks
         || plan
@@ -202,7 +208,7 @@ pub(super) async fn settled_compute_trigger_millis(
         if row_run != run_id
             || task.run_id != run_id
             || task.task_key != *key
-            || task.fold_capabilities != created.fold_capabilities
+            || task.fold_capabilities != task_capabilities
             || !tasks.iter().any(|def| def.key == *key)
             || !settled_computation(task)
         {

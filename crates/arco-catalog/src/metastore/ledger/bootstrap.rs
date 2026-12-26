@@ -9,9 +9,10 @@ use arco_core::audit::{
     DecisionAuditRecord, DecisionAuditScope, DecisionAuditSubmission, DurableAuditSink,
 };
 use arco_core::storage::{WritePrecondition, WriteResult};
-use arco_core::{AuthorityRoot, BoundScope, ControlPlaneScope, IdentityStorage};
+use arco_core::{AuthorityRoot, BoundScope, ControlPlaneScope, Error, IdentityStorage};
 use bytes::Bytes;
 use chrono::Utc;
+use futures::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ulid::Ulid;
 
@@ -19,10 +20,9 @@ use crate::authz::decision::IdentityBinding;
 use crate::authz::formats::{FormatAccess, load_format_gate};
 use crate::authz::privileges::Privilege;
 use crate::error::{CatalogError, Result};
-use crate::identity::memberships::{GroupMembership, IdentitySnapshot};
 use crate::metastore::events::{
-    GrantIdentityCut, GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
-    PrincipalKind, PrincipalRecord, deterministic_hash,
+    GrantIdentityCut, GrantRecord, LifecycleState, MetastoreEvent, MetastoreEventScope,
+    MetastoreMutation, PrincipalKind, PrincipalRecord, deterministic_hash,
 };
 use crate::metastore::publish::{
     load_published_storage_governance, publish_storage_governance_projection,
@@ -30,18 +30,17 @@ use crate::metastore::publish::{
 use crate::metastore::replay::MetastoreState;
 use crate::state_store::principal_authority::{IdentityState, PrincipalIdentityStore};
 
-use super::protocol::{LedgerProtocolActivationV1, require_ledger_protocol};
+use super::protocol::{LedgerLegacyBoundary, LedgerProtocolActivationV1, require_ledger_protocol};
 use super::slots::{ExactPut, OwnedFailure};
-use super::{MetastoreLedger, event_path};
+use super::{EVENT_READ_CONCURRENCY, MetastoreLedger, MetastoreLedgerWatermark, event_path};
 
 pub use orphan::{
     BOOTSTRAP_SCOPE_EVIDENCE_PATH, BootstrapScopeEvidence, ORPHAN_RECOVERY_RECEIPT_PATH,
     OrphanRecovery, OrphanRecoveryReport,
 };
 
-/// Initial per-scope bootstrap receipt. Explicit principal recovery uses a successor.
+/// The scope's only bootstrap receipt.
 pub const BOOTSTRAP_RECEIPT_PATH: &str = "admin/metastore-bootstrap/initial.json";
-const SUCCESSORS: &str = "admin/metastore-bootstrap/successors/";
 const ADMIN_PRIVILEGES: [Privilege; 2] = [Privilege::Manage, Privilege::CreateCatalog];
 
 /// Authenticated tenant principal authority revision, named by the operator.
@@ -58,7 +57,7 @@ pub struct NamedIdentityCut {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootstrapSpec {
-    /// Initial or replacement administrator ID.
+    /// Administrator ID.
     pub principal: String,
     /// Explicit additional administrators.
     #[serde(default)]
@@ -71,7 +70,7 @@ pub struct BootstrapSpec {
     pub starter_grants: Vec<StarterGrant>,
     /// Named tenant identity cut, required on metastore roots and forbidden in the pilot.
     pub identity_cut: Option<NamedIdentityCut>,
-    /// Current issuer and principal claim. Required for principal/orphan recovery.
+    /// Issuer and principal claim the administrators authenticate with. Required by every run.
     pub binding: Option<IdentityBinding>,
 }
 
@@ -148,21 +147,13 @@ pub struct BootstrapReport {
 #[serde(rename_all = "snake_case")]
 enum Mode {
     Initial,
-    Replace {
-        previous: String,
-        principal: String,
-        evidence_id: String,
-    },
-    Orphan {
-        recovery: String,
-    },
+    Orphan { recovery: String },
 }
 
 impl Mode {
     fn audit_reason(&self) -> &'static str {
         match self {
             Self::Initial => "offline_bootstrap",
-            Self::Replace { .. } => "bootstrap_principal_recovery",
             Self::Orphan { .. } => orphan::REASON,
         }
     }
@@ -194,6 +185,17 @@ struct Receipt {
 }
 
 impl Receipt {
+    /// Refuses a receipt that names no identity configuration. Older commands
+    /// could write one. It proves nothing about who the administrator is.
+    fn require_identity(&self) -> Result<()> {
+        if self.spec.binding.is_none() {
+            return Err(refusal(
+                "bootstrap_receipt_without_identity: create a new root and bootstrap it",
+            ));
+        }
+        Ok(())
+    }
+
     fn report(&self) -> Result<BootstrapReport> {
         Ok(BootstrapReport {
             receipt_id: self.id.clone(),
@@ -207,6 +209,12 @@ impl Receipt {
                 .map(|event| event.sequence),
         })
     }
+}
+
+/// The one receipt field that says whether a bootstrap has finished.
+#[derive(Deserialize)]
+struct BootstrapProgress {
+    phase: Phase,
 }
 
 // Exact bytes are persisted before the corresponding slot intent can exist.
@@ -239,22 +247,6 @@ impl Identity {
                     && eligible_kind(principal.principal_kind)
             }),
             Self::Tenant { current, .. } => tenant_principal_active(current, id),
-        }
-    }
-
-    fn recorded_lifecycle(&self, state: &MetastoreState, id: &str) -> Option<LifecycleState> {
-        match self {
-            Self::Pilot => state
-                .principals
-                .get(id)
-                .map(|record| record.lifecycle_state),
-            Self::Tenant { current, .. } => current.principals.get(id).map(|record| {
-                if record.active {
-                    LifecycleState::Active
-                } else {
-                    LifecycleState::Disabled
-                }
-            }),
         }
     }
 
@@ -326,11 +318,22 @@ fn eligible_kind(kind: PrincipalKind) -> bool {
 }
 
 impl MetastoreLedger {
-    /// Runs or resumes one audited offline bootstrap, or explicitly replaces an ineligible admin.
+    /// Runs or resumes one audited offline bootstrap.
+    ///
+    /// The first receipt fixes the principals and their identity. `recover`
+    /// only resumes that receipt with the same inputs: it never starts a run,
+    /// and nothing here replaces an administrator.
+    ///
+    /// Every run names the identity configuration its administrators authenticate with. In a
+    /// scope that already has its format marker, the first bootstrap needs an empty ledger and
+    /// binds each administrator in the same batch as its grants. In a scope without a marker the
+    /// identity is recorded in the receipt only: the ADR-045 cutover binds it later, and until
+    /// then enforcing authorization refuses the administrator.
     ///
     /// # Errors
-    /// Refuses inactive protocols, changed receipts, inactive principals, unauthorized recovery
-    /// of an eligible admin, unresolved slots, and unacknowledged audit or storage effects.
+    /// Refuses a missing identity configuration, inactive protocols, changed receipts, inactive
+    /// principals, any other principal or identity than the receipt's, another writer's event in a
+    /// binding run, unresolved slots, and unacknowledged audit or storage effects.
     pub async fn bootstrap_metastore(
         &self,
         spec: &BootstrapSpec,
@@ -346,190 +349,94 @@ impl MetastoreLedger {
             return Err(refusal("orphan_recovery_owns_scope"));
         }
         spec.validate()?;
-        if !valid_label(operator) || (recover && spec.binding.is_none()) {
+        if !valid_label(operator) || spec.binding.is_none() {
             return Err(refusal(
-                "bootstrap operator and recovery identity configuration required",
+                "bootstrap operator and identity configuration required",
             ));
         }
         let activation = require_ledger_protocol(&self.storage).await?;
         let gate = load_format_gate(&self.storage, FormatAccess::Write).await?;
-        let (path, stored) = self.bootstrap_tip().await?;
-        let mode = match stored.as_ref() {
-            None if recover => {
-                return Err(refusal("bootstrap_recovery_requires_committed_receipt"));
-            }
-            None if gate.is_active() => {
-                return Err(refusal("ordinary_bootstrap_requires_pre_marker_scope"));
-            }
-            None => Mode::Initial,
-            Some(existing)
-                if recover
-                    && existing.record.phase == Phase::Committed
-                    && existing.record.spec.principal != spec.principal =>
-            {
-                let old = &existing.record;
-                if old.version != 1 || !old.scope.is(self.storage.scope()) {
-                    return Err(refusal("bootstrap_receipt_mismatch"));
-                }
-                self.verify_batch(&old.batch, true).await?;
-                let identity = self.bootstrap_identity(spec).await?;
-                let (state, _) = self.bootstrap_view(false).await?;
-                let previous = old.spec.principal.as_str();
-                let evidence = self
-                    .require_bootstrap_scope_evidence(&activation, spec)
-                    .await?;
-                self.ensure_replacement_allowed(
-                    &identity,
-                    &state,
-                    &evidence.binding,
-                    previous,
-                    gate.is_active(),
-                )?;
-                let mode = Mode::Replace {
-                    previous: old.id.clone(),
-                    principal: previous.into(),
-                    evidence_id: evidence.evidence_id,
-                };
-                let path = successor_path(&old.id)?;
-                return self
-                    .run_bootstrap(
-                        &path,
-                        None,
-                        BootstrapRun {
-                            activation: &activation,
-                            spec,
-                            operator,
-                            mode: &mode,
-                            bind: gate.is_active(),
-                        },
-                    )
-                    .await;
-            }
-            Some(existing) => match (&existing.record.mode, recover) {
-                (Mode::Initial, false) => Mode::Initial,
-                (mode @ Mode::Replace { .. }, true) => mode.clone(),
-                _ => return Err(refusal("bootstrap_principal_mismatch")),
-            },
-        };
-        let bind = stored.as_ref().is_some_and(|stored| stored.record.bound);
+        let stored = self.read_record::<Receipt>(BOOTSTRAP_RECEIPT_PATH).await?;
+        if recover && stored.is_none() {
+            return Err(refusal("bootstrap_recovery_requires_a_receipt"));
+        }
+        // A receipt fixes whether its run binds; only a new run follows the marker.
+        let bind = stored
+            .as_ref()
+            .map_or_else(|| gate.is_active(), |stored| stored.record.bound);
         self.run_bootstrap(
-            &path,
+            BOOTSTRAP_RECEIPT_PATH,
             stored,
             BootstrapRun {
                 activation: &activation,
                 spec,
                 operator,
-                mode: &mode,
+                mode: &Mode::Initial,
                 bind,
             },
         )
         .await
     }
 
-    fn ensure_replacement_allowed(
-        &self,
-        identity: &Identity,
-        state: &MetastoreState,
-        binding: &IdentityBinding,
-        previous: &str,
-        post_marker: bool,
-    ) -> Result<()> {
-        match identity.recorded_lifecycle(state, previous) {
-            Some(LifecycleState::Disabled | LifecycleState::Deleted) => return Ok(()),
-            Some(LifecycleState::Active) if identity.active(state, previous) => {}
-            _ => return Err(refusal("bootstrap_recorded_principal_status_unproven")),
+    /// Replays the ledger up to `head` for enforcing authorization.
+    ///
+    /// Grants of an unfinished bootstrap must give no access, so this first
+    /// needs the committed receipt. It then proves the whole prefix: each slot
+    /// must hold the exact event its reservation and intent name, for exactly
+    /// this tenant, workspace and metastore. A missing or changed event, such
+    /// as a revoke, refuses instead of being skipped. Only slots inside the
+    /// legacy boundary that the protocol activation recorded may lack an intent.
+    ///
+    /// # Errors
+    /// Refuses an inactive ledger protocol, a missing, unfinished or
+    /// identity-free bootstrap receipt, and a prefix that cannot be proven.
+    /// Only a failed storage request returns [`CatalogError::Storage`].
+    pub async fn enforcing_state(&self, head: &MetastoreLedgerWatermark) -> Result<MetastoreState> {
+        let activation = require_ledger_protocol(&self.storage).await?;
+        let receipt = self
+            .read_record::<Receipt>(BOOTSTRAP_RECEIPT_PATH)
+            .await?
+            .ok_or_else(|| refusal("bootstrap_required"))?
+            .record;
+        if receipt.version != 1 || !receipt.scope.is(self.storage.scope()) {
+            return Err(refusal("bootstrap_receipt_mismatch"));
         }
-        if !self.has_effective_manage(identity, state, previous) {
-            return Ok(());
+        receipt.require_identity()?;
+        if receipt.phase != Phase::Committed || self.orphan_recovery_pending().await? {
+            return Err(refusal("bootstrap_not_committed"));
         }
-        // An absent binding is normal before cutover and does not prove loss even
-        // after the marker, which can precede the binding step.
-        if !post_marker {
-            return Err(refusal("bootstrap_recorded_principal_still_eligible"));
-        }
-        match state.principal_bindings.get(previous) {
-            Some(recorded) if recorded == binding => {
-                Err(refusal("bootstrap_recorded_principal_still_eligible"))
-            }
-            Some(recorded)
-                if valid_label(&recorded.issuer) && valid_label(&recorded.principal_claim) =>
-            {
-                Ok(())
-            }
-            _ => Err(refusal("bootstrap_recorded_principal_binding_unproven")),
-        }
-    }
-
-    fn has_effective_manage(&self, identity: &Identity, state: &MetastoreState, id: &str) -> bool {
-        if self.has_admin_grant(state, id, Privilege::Manage)
-            || state
-                .catalog_objects
-                .get(self.metastore_id())
-                .is_some_and(|root| {
-                    root.lifecycle_state == LifecycleState::Active
-                        && root.object_type.eq_ignore_ascii_case("metastore")
-                        && root.owner == id
-                })
+        self.verify_batch(&receipt.batch, true).await?;
+        if activation
+            .legacy_boundary
+            .as_ref()
+            .is_some_and(|boundary| boundary.sequence() > head.sequence)
         {
-            return true;
+            return Err(refusal("ledger_watermark_mismatch"));
         }
-        let Identity::Tenant { current, .. } = identity else {
-            return false;
+        let scope = MetastoreEventScope::from_control_plane_scope(&self.exact_scope()?);
+        let exact = ExactPrefix {
+            scope: &scope,
+            boundary: activation.legacy_boundary.as_ref(),
         };
-        let active_group = |id: &str| {
-            current
-                .principals
-                .get(id)
-                .is_some_and(|record| record.active && record.kind == PrincipalKind::Group)
-        };
-        let memberships = current
-            .principals
-            .values()
-            .filter(|record| record.active)
-            .flat_map(|record| {
-                record
-                    .group_ids
-                    .iter()
-                    .filter(|group| active_group(group))
-                    .map(|group| GroupMembership::new(&record.principal_id, group))
-            })
-            .collect();
-        let snapshot = IdentitySnapshot::new("bootstrap-recovery", memberships);
-        current
-            .principals
-            .keys()
-            .filter(|group| active_group(group))
-            .any(|group| {
-                self.has_admin_grant(state, group, Privilege::Manage)
-                    && snapshot
-                        .effective_members(group)
-                        .iter()
-                        .any(|member| member == id)
-            })
+        self.verified_prefix(Some(head), Some(exact)).await
     }
 
-    async fn bootstrap_tip(&self) -> Result<(String, Option<Stored<Receipt>>)> {
-        let mut path = BOOTSTRAP_RECEIPT_PATH.to_string();
-        let mut stored = self.read_record::<Receipt>(&path).await?;
-        let mut visited = BTreeSet::new();
-        while let Some(current) = &stored {
-            if !visited.insert(current.record.id.clone()) {
-                return Err(refusal("bootstrap_receipt_chain_invalid"));
-            }
-            let next = successor_path(&current.record.id)?;
-            let Some(successor) = self.read_record::<Receipt>(&next).await? else {
-                break;
-            };
-            if current.record.phase != Phase::Committed
-                || !matches!(&successor.record.mode, Mode::Replace { previous, principal, .. }
-                    if previous == &current.record.id && principal == &current.record.spec.principal)
-            {
-                return Err(refusal("bootstrap_receipt_chain_invalid"));
-            }
-            path = next;
-            stored = Some(successor);
-        }
-        Ok((path, stored))
+    /// Whether a bootstrap or orphan recovery has started and not finished.
+    ///
+    /// Its grants land one event at a time, so until then the ledger holds only
+    /// part of what the operator approved. The receipt is created before the
+    /// first event: without one, no event read earlier came from a bootstrap.
+    ///
+    /// # Errors
+    /// Returns an error when a receipt cannot be read.
+    pub async fn bootstrap_unfinished(&self) -> Result<bool> {
+        let Some(receipt) = self
+            .read_record::<BootstrapProgress>(BOOTSTRAP_RECEIPT_PATH)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(receipt.record.phase != Phase::Committed || self.orphan_recovery_pending().await?)
     }
 
     async fn run_bootstrap(
@@ -551,7 +458,6 @@ impl MetastoreLedger {
         {
             self.require_bootstrap_format(&run).await?;
         }
-        self.require_replacement_evidence(&run).await?;
         let mut stored = if let Some(stored) = stored {
             self.check_receipt(&stored.record, activation, mode, spec, operator)?;
             if stored.record.bound != bind {
@@ -560,11 +466,12 @@ impl MetastoreLedger {
             stored
         } else {
             let identity = self.bootstrap_identity(spec).await?;
-            let (before, _) = self.bootstrap_view(false).await?;
+            let (before, next) = self.bootstrap_view(false).await?;
+            require_fresh_ledger(&run, next)?;
             identity.admit(&before, spec)?;
             let id = match mode {
                 Mode::Orphan { recovery } => recovery.clone(),
-                _ => Ulid::new().to_string(),
+                Mode::Initial => Ulid::new().to_string(),
             };
             let attempt = self
                 .start_audit(
@@ -576,6 +483,7 @@ impl MetastoreLedger {
                 )
                 .await?;
             let (state, next) = self.bootstrap_view(true).await?;
+            require_fresh_ledger(&run, next)?;
             identity.admit(&state, spec)?;
             let batch = self.plan_bootstrap(&state, next, &identity, &run)?;
             let receipt = Receipt {
@@ -663,6 +571,7 @@ impl MetastoreLedger {
         spec: &BootstrapSpec,
         operator: &str,
     ) -> Result<()> {
+        receipt.require_identity()?;
         if receipt.spec.principal != spec.principal {
             return Err(refusal("bootstrap_principal_mismatch"));
         }
@@ -722,35 +631,75 @@ impl MetastoreLedger {
                 .await?
                 .map(|marker| marker.watermark)
         };
-        let mut state = MetastoreState::empty();
-        let sequence = head.as_ref().map_or(0, |head| head.sequence);
-        for slot in 1..=sequence {
-            let Some(id) = self.read_reservation(slot).await? else {
-                return Err(refusal("bootstrap_ledger_reservation_missing"));
-            };
-            let bytes = self.storage.get_raw(&event_path(&id)).await?;
-            let event: MetastoreEvent = decode(&bytes)?;
-            self.validate_event_scope(&event)?;
-            if event.sequence != slot
-                || event.event_id != id
-                || !matches!(self.read_intent(slot).await?, Ok(intent) if intent.as_ref().is_none_or(|i| i.event_json.as_bytes() == bytes.as_ref()))
-            {
-                return Err(refusal("bootstrap_ledger_prefix_mismatch"));
-            }
-            state.apply_event(&event);
-        }
-        if state.ledger_watermark.as_deref() != head.as_ref().map(|head| head.event_id.as_str()) {
-            return Err(refusal("bootstrap_watermark_mismatch"));
-        }
-        Ok((
-            state,
-            sequence
-                .checked_add(1)
-                .ok_or_else(|| refusal("ledger_sequence_exhausted"))?,
-        ))
+        // Slots from before the protocol was activated have no intent.
+        let state = self.verified_prefix(head.as_ref(), None).await?;
+        let next = head
+            .map_or(0, |head| head.sequence)
+            .checked_add(1)
+            .ok_or_else(|| refusal("ledger_sequence_exhausted"))?;
+        Ok((state, next))
     }
 
-    fn metastore_id(&self) -> &str {
+    /// Replays slots `1..=head` by exact key. An intent, where there is one,
+    /// must have the event's exact bytes. `exact` adds the enforcing checks.
+    async fn verified_prefix(
+        &self,
+        head: Option<&MetastoreLedgerWatermark>,
+        exact: Option<ExactPrefix<'_>>,
+    ) -> Result<MetastoreState> {
+        let mut state = MetastoreState::empty();
+        let mut events = stream::iter(1..=head.map_or(0, |head| head.sequence))
+            .map(|slot| self.verified_slot(slot, exact))
+            .buffered(EVENT_READ_CONCURRENCY);
+        while let Some(event) = events.try_next().await? {
+            state.apply_event(&event);
+        }
+        if state.ledger_watermark.as_deref() != head.map(|head| head.event_id.as_str()) {
+            return Err(refusal("ledger_watermark_mismatch"));
+        }
+        Ok(state)
+    }
+
+    async fn verified_slot(
+        &self,
+        slot: u64,
+        exact: Option<ExactPrefix<'_>>,
+    ) -> Result<MetastoreEvent> {
+        let id = self
+            .read_reservation(slot)
+            .await?
+            .ok_or_else(|| refusal("ledger_reservation_missing"))?;
+        let bytes = match self.storage.get_raw(&event_path(&id)).await {
+            Ok(bytes) => bytes,
+            Err(Error::NotFound(_)) => return Err(refusal("ledger_event_missing")),
+            Err(error) => return Err(error.into()),
+        };
+        let event: MetastoreEvent = decode(&bytes)?;
+        self.validate_event_scope(&event)?;
+        if exact.is_some_and(|exact| event.scope.as_ref() != Some(exact.scope)) {
+            return Err(refusal("ledger_event_scope_mismatch"));
+        }
+        let intent_matches = match self.read_intent(slot).await? {
+            Ok(Some(intent)) => intent.event_json.as_bytes() == bytes.as_ref(),
+            Ok(None) => exact.is_none_or(|exact| exact.is_legacy(slot, &id)),
+            Err(_) => false,
+        };
+        if event.sequence != slot || event.event_id != id || !intent_matches {
+            return Err(refusal("ledger_prefix_mismatch"));
+        }
+        Ok(event)
+    }
+
+    /// The one scope this ledger's own events carry.
+    fn exact_scope(&self) -> Result<ControlPlaneScope> {
+        Ok(ControlPlaneScope::new(
+            self.storage.tenant_id(),
+            self.storage.workspace_id(),
+            self.metastore_id(),
+        )?)
+    }
+
+    pub(super) fn metastore_id(&self) -> &str {
         self.storage
             .scope()
             .metastore_id()
@@ -860,11 +809,7 @@ impl MetastoreLedger {
     }
 
     fn plan_batch(&self, mut next: u64, mutations: Vec<MetastoreMutation>) -> Result<Batch> {
-        let scope = ControlPlaneScope::new(
-            self.storage.tenant_id(),
-            self.storage.workspace_id(),
-            self.metastore_id(),
-        )?;
+        let scope = self.exact_scope()?;
         let mut events = Vec::with_capacity(mutations.len());
         for mutation in mutations {
             events.push(event_json(&MetastoreEvent::new_scoped(
@@ -899,22 +844,22 @@ impl MetastoreLedger {
             if event_json(&event)? != *json {
                 return Err(refusal("bootstrap_event_bytes_mismatch"));
             }
+            // On a retry this comes before the checks on ledger state, which
+            // the other writer may have changed.
+            if run.bind
+                && self
+                    .read_reservation(event.sequence)
+                    .await?
+                    .is_some_and(|owner| owner != event.event_id)
+            {
+                return Err(interrupted());
+            }
             let identity = self.bootstrap_identity(run.spec).await?;
             self.require_same_activation(run.activation).await?;
             self.require_bootstrap_format(run).await?;
-            let evidence = self.require_replacement_evidence(run).await?;
             self.require_orphan_batch_authority(run, path).await?;
             let (state, _) = self.bootstrap_view(false).await?;
             identity.admit(&state, run.spec)?;
-            if let (Mode::Replace { principal, .. }, Some(evidence)) = (run.mode, evidence) {
-                self.ensure_replacement_allowed(
-                    &identity,
-                    &state,
-                    &evidence.binding,
-                    principal,
-                    run.bind,
-                )?;
-            }
             if matches!(run.mode, Mode::Orphan { .. }) {
                 let head = self.inspect_head().await?;
                 if head.watermark.as_ref().map_or(0, |head| head.sequence) > event.sequence
@@ -937,6 +882,12 @@ impl MetastoreLedger {
             // Recovery can adopt a previously acknowledged intent, but never skip an unresolved slot.
             match self.owned_append(&event).await {
                 Ok(()) => stored.record.batch_mut().applied += 1,
+                // A binding run starts the ledger, so each event must directly
+                // follow the previous one. Another writer's event may have
+                // changed who the administrator is: stop, never step over it.
+                Err(OwnedFailure::Collision { .. }) if run.bind => {
+                    return Err(interrupted());
+                }
                 Err(OwnedFailure::Collision { .. })
                     if replans < 8 && !matches!(run.mode, Mode::Orphan { .. }) =>
                 {
@@ -1066,22 +1017,6 @@ impl MetastoreLedger {
         Ok(())
     }
 
-    async fn require_replacement_evidence(
-        &self,
-        run: &BootstrapRun<'_>,
-    ) -> Result<Option<BootstrapScopeEvidence>> {
-        let Mode::Replace { evidence_id, .. } = run.mode else {
-            return Ok(None);
-        };
-        let evidence = self
-            .require_bootstrap_scope_evidence(run.activation, run.spec)
-            .await?;
-        if evidence.privileged_apis_closed || &evidence.evidence_id != evidence_id {
-            return Err(refusal("bootstrap_scope_evidence_mismatch"));
-        }
-        Ok(Some(evidence))
-    }
-
     async fn require_same_activation(&self, expected: &LedgerProtocolActivationV1) -> Result<()> {
         if require_ledger_protocol(&self.storage).await? != *expected {
             return Err(refusal("bootstrap_activation_changed"));
@@ -1172,8 +1107,10 @@ impl MetastoreLedger {
     }
 
     async fn read_record<T: DeserializeOwned>(&self, path: &str) -> Result<Option<Stored<T>>> {
-        let Some(before) = self.storage.head_raw(path).await? else {
-            return Ok(None);
+        let before = match self.storage.head_raw(path).await {
+            Ok(Some(before)) => before,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(unreadable_record(path, error)),
         };
         let bytes = self.storage.get_raw(path).await?;
         if self
@@ -1230,6 +1167,15 @@ struct BootstrapRun<'a> {
     bind: bool,
 }
 
+/// A first bootstrap that binds identities must start the ledger. Otherwise it
+/// could bind a principal that another writer created.
+fn require_fresh_ledger(run: &BootstrapRun<'_>, next_sequence: u64) -> Result<()> {
+    if run.bind && matches!(run.mode, Mode::Initial) && next_sequence != 1 {
+        return Err(refusal("bound_bootstrap_requires_empty_ledger"));
+    }
+    Ok(())
+}
+
 trait BatchReceipt {
     fn batch(&self) -> &Batch;
     fn batch_mut(&mut self) -> &mut Batch;
@@ -1244,17 +1190,54 @@ impl BatchReceipt for Receipt {
     }
 }
 
-fn successor_path(id: &str) -> Result<String> {
-    id.parse::<Ulid>()
-        .map_err(|_| refusal("invalid bootstrap receipt ID"))?;
-    Ok(format!("{SUCCESSORS}{id}.json"))
-}
-
 fn valid_label(label: &str) -> bool {
     !label.is_empty()
         && label.len() <= 256
         && label == label.trim()
         && !label.chars().any(char::is_control)
+}
+
+/// The enforcing checks on a ledger prefix.
+#[derive(Clone, Copy)]
+struct ExactPrefix<'a> {
+    scope: &'a MetastoreEventScope,
+    boundary: Option<&'a LedgerLegacyBoundary>,
+}
+
+impl ExactPrefix<'_> {
+    /// Whether the slot was settled before the protocol was activated, and so
+    /// may lack an intent. The boundary slot must still hold the recorded event.
+    fn is_legacy(&self, slot: u64, owner: &str) -> bool {
+        match self.boundary {
+            Some(LedgerLegacyBoundary::Settled { sequence, event_id }) => {
+                slot < *sequence || (slot == *sequence && owner == event_id)
+            }
+            Some(LedgerLegacyBoundary::Empty) | None => false,
+        }
+    }
+}
+
+/// Names a cause that is easy to miss: on S3, a missing key looks like a denied
+/// one to a role that may not list it.
+fn unreadable_record(path: &str, error: Error) -> CatalogError {
+    match CatalogError::from(error) {
+        CatalogError::Storage { message } => CatalogError::Storage {
+            message: format!(
+                "cannot check {path}: {message}. If access was denied, this role needs read access \
+                 to this exact key. On S3 it also needs s3:ListBucket for the key: without it, a \
+                 missing key returns 403 instead of 404"
+            ),
+        },
+        error => error,
+    }
+}
+
+fn interrupted() -> CatalogError {
+    refusal(
+        "bootstrap_interrupted_by_another_writer: another writer added an event to this ledger \
+         during the bootstrap. Running the command again cannot finish it. Stop that writer, \
+         then create a new root and bootstrap it",
+    )
 }
 
 fn refusal(message: &str) -> CatalogError {

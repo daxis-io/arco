@@ -204,13 +204,15 @@ impl AcceptedRunPlan {
     /// Persists the plan before reserving a run key or publishing run events.
     ///
     /// # Errors
-    /// Refuses noncanonical payloads, inconsistent identity, or a different existing plan.
+    /// Refuses noncanonical payloads, inconsistent identity, a different existing plan,
+    /// or a workspace owned by durable push.
     pub async fn persist(
         &self,
         storage: &ScopedStorage,
         run_id: &str,
         plan_id: &str,
     ) -> Result<String> {
+        super::compactor::service::refuse_durable_push_journal(storage).await?;
         self.validate(storage, run_id, plan_id)?;
         let bytes = arco_core::canonical_json::to_canonical_bytes(self)
             .map_err(|e| Error::serialization(e.to_string()))?;

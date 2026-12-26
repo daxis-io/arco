@@ -565,12 +565,17 @@ pub(crate) async fn delete_table(
     common::require_catalog_access(&state, &ctx, &access, "delete_table_denied").await?;
     let table = table.ok_or_else(|| table_not_found(&catalog_name, &schema_name, &table_name))?;
 
+    // The commit drops only the table that was authorized. A replacement that
+    // took the name since the read is refused, and so is the replay of a
+    // receipt for another table, so the pointer cleanup below runs only for
+    // the table this delete dropped.
     let authority = common::catalog_authority(&state, &ctx).await?;
     authority
-        .drop_table(
+        .drop_table_by_id(
             &catalog_name,
             &schema_name,
             &table_name,
+            &table.id,
             common::writer_options(&state, &ctx),
         )
         .await

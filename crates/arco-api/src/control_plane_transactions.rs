@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -22,8 +23,12 @@ use ulid::Ulid;
 
 use arco_catalog::idempotency::canonical_request_hash;
 use arco_catalog::manifest::CommitRecord;
-use arco_catalog::write_options::{CatalogTransactionIdentity, WriteOptions};
-use arco_catalog::writer::{CatalogTransactionCommit, CatalogTransactionRequest};
+use arco_catalog::write_options::{
+    CatalogAppendRecorder, CatalogTransactionAppend, CatalogTransactionIdentity, WriteOptions,
+};
+use arco_catalog::writer::{
+    CatalogTransactionCommit, CatalogTransactionRequest, CatalogTransactionSettlement,
+};
 use arco_catalog::{
     CatalogAuthorityKind, CatalogWriter, ColumnDefinition, RegisterTableInSchemaRequest,
     TablePatch, Tier1Compactor,
@@ -38,7 +43,7 @@ use arco_core::control_plane_transactions::{
     RootTxManifest, RootTxManifestDomain, RootTxReceipt, RootTxRecord,
 };
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
-use arco_core::storage::WritePrecondition;
+use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData, SourceRef};
 use arco_flow::orchestration::ledger::LedgerWriter;
 use arco_flow::orchestration::proto::event_from_proto_envelope;
@@ -1070,7 +1075,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             ControlPlaneTxDomain::Catalog,
             meta.idempotency_key.as_str(),
         );
-        let claim = self
+        let mut claim = self
             .claim_idempotency(
                 ControlPlaneTxDomain::Catalog,
                 ControlPlaneTxKind::CatalogDdl,
@@ -1080,6 +1085,30 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 None,
             )
             .await?;
+
+        if !claim_policy.is_frozen()
+            && let IdempotencyClaim::ExistingRepairPending(existing) = &claim
+        {
+            // The first attempt recorded an event and lost its outcome. Settle
+            // that event; never run the mutation again while it may be live.
+            let settled = self
+                .settle_catalog_transaction(meta, &command, &idempotency_path, &existing.tx_id)
+                .await?;
+            if let Some(outcome) = settled {
+                return Ok(outcome);
+            }
+            // Never applied, or another request settled it first.
+            claim = self
+                .claim_idempotency(
+                    ControlPlaneTxDomain::Catalog,
+                    ControlPlaneTxKind::CatalogDdl,
+                    meta,
+                    &request_hash,
+                    claim_policy,
+                    None,
+                )
+                .await?;
+        }
 
         if let IdempotencyClaim::ExistingVisible(existing) = &claim {
             let record = self
@@ -1159,7 +1188,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
         } else {
             None
         };
-        let options = self.catalog_write_options(meta, transaction_identity.as_ref());
+        let mut options = self.catalog_write_options(meta, transaction_identity.as_ref());
+        let recorder = Arc::new(TransactionAppendRecorder::new(self.storage.clone(), &tx_id));
+        if !claim_policy.is_frozen() {
+            options = options.with_append_recorder(recorder.clone());
+        }
         let recovered = if let Some(identity) = &transaction_identity {
             writer
                 .recover_catalog_transaction(identity, Some(meta.request_id.clone()))
@@ -1178,7 +1211,28 @@ impl<'a> ControlPlaneTransactionService<'a> {
         } {
             Ok(commit) => commit,
             Err(error) => {
-                if !claim_policy.is_frozen() {
+                if claim_policy.is_frozen() {
+                    return Err(error);
+                }
+                if recorder.append_attempted() {
+                    // The event may already be visible, or be published later.
+                    if let Err(mark_error) = self
+                        .mark_prepared_repair_pending::<CatalogTxReceipt>(
+                            ControlPlaneTxDomain::Catalog,
+                            &tx_id,
+                            None,
+                        )
+                        .await
+                    {
+                        // The record still holds the event, so a retry after
+                        // the stale timeout settles it all the same.
+                        tracing::warn!(
+                            error = ?mark_error,
+                            tx_id,
+                            "failed to mark ambiguous catalog transaction repair_pending"
+                        );
+                    }
+                } else {
                     self.abort_transaction(ControlPlaneTxDomain::Catalog, &tx_id)
                         .await;
                 }
@@ -1186,10 +1240,27 @@ impl<'a> ControlPlaneTransactionService<'a> {
             }
         };
 
-        let visible_at = Utc::now();
+        self.finalize_catalog_commit(
+            &tx_id,
+            &idempotency_path,
+            commit,
+            Utc::now(),
+            claim_policy.visible_marker_policy(),
+        )
+        .await
+    }
+
+    async fn finalize_catalog_commit(
+        &self,
+        tx_id: &str,
+        idempotency_path: &str,
+        commit: CatalogTransactionCommit,
+        visible_at: DateTime<Utc>,
+        visible_marker_policy: VisibleMarkerPolicy,
+    ) -> Result<TxExecutionOutcome<CatalogTxReceipt>, ApiError> {
         let read_token = format!("catalog:{}", commit.manifest_id);
         let proposed_receipt = CatalogTxReceipt {
-            tx_id: tx_id.clone(),
+            tx_id: tx_id.to_string(),
             event_id: commit.event_id,
             commit_id: commit.commit_id,
             manifest_id: commit.manifest_id,
@@ -1202,14 +1273,14 @@ impl<'a> ControlPlaneTransactionService<'a> {
         let winner = self
             .finalize_visible(
                 ControlPlaneTxDomain::Catalog,
-                &tx_id,
-                idempotency_path.as_str(),
+                tx_id,
+                idempotency_path,
                 commit.lock_path,
                 commit.fencing_token,
                 commit.repair_pending,
                 visible_at,
                 proposed_receipt,
-                claim_policy.visible_marker_policy(),
+                visible_marker_policy,
             )
             .await?;
         let receipt = winner.result.ok_or_else(|| {
@@ -1220,6 +1291,91 @@ impl<'a> ControlPlaneTransactionService<'a> {
             receipt,
             repair_pending: winner.repair_pending,
         })
+    }
+
+    /// Settles a catalog transaction whose first attempt lost its outcome.
+    ///
+    /// Returns the original commit when the recorded event was applied. Returns
+    /// `None` when the caller must claim the key again: the event can never be
+    /// applied, or another request already settled the transaction.
+    async fn settle_catalog_transaction(
+        &self,
+        meta: &ResolvedRequestMetadata,
+        command: &CatalogMutation,
+        idempotency_path: &str,
+        tx_id: &str,
+    ) -> Result<Option<TxExecutionOutcome<CatalogTxReceipt>>, ApiError> {
+        let path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, tx_id);
+        let VersionedValue {
+            value: mut record,
+            version,
+        } = self
+            .load_json_with_version_required::<CatalogTxRecord>(&path)
+            .await?
+            .ok_or_else(|| {
+                ApiError::internal(format!(
+                    "repair-pending catalog transaction record missing: {tx_id}"
+                ))
+            })?;
+        if record.status != ControlPlaneTxStatus::Prepared {
+            return Ok(None);
+        }
+        let append = record
+            .durable_append
+            .as_ref()
+            .and_then(recorded_catalog_append)
+            .ok_or_else(|| {
+                ApiError::conflict(format!(
+                    "repair-pending catalog transaction '{tx_id}' has no recorded event"
+                ))
+            })?;
+        let settlement = self
+            .catalog_writer()?
+            .settle_catalog_transaction_append(
+                &command.transaction_request(),
+                &append,
+                Some(meta.request_id.clone()),
+            )
+            .await
+            .map_err(ApiError::from)?;
+        match settlement {
+            CatalogTransactionSettlement::Committed {
+                commit,
+                published_at,
+            } => {
+                let finalized = self
+                    .finalize_catalog_commit(
+                        tx_id,
+                        idempotency_path,
+                        *commit,
+                        // The compactor's clock can run behind this host's.
+                        published_at.max(record.prepared_at),
+                        VisibleMarkerPolicy::Immediate,
+                    )
+                    .await;
+                match finalized {
+                    Ok(outcome) => Ok(Some(outcome)),
+                    // A concurrent retry can settle the same commit first.
+                    Err(error) => match self
+                        .load_record::<CatalogTxReceipt>(ControlPlaneTxDomain::Catalog, tx_id)
+                        .await?
+                    {
+                        Some(record) if record.status == ControlPlaneTxStatus::Visible => Ok(None),
+                        _ => Err(error),
+                    },
+                }
+            }
+            CatalogTransactionSettlement::NeverApplied => {
+                // Only this event was judged. A slow first attempt can still
+                // record another one, which changes the version, so the write
+                // fails and the caller's next claim sees the new event.
+                record.status = ControlPlaneTxStatus::Aborted;
+                record.repair_pending = false;
+                self.write_json(&path, &record, WritePrecondition::MatchesVersion(version))
+                    .await?;
+                Ok(None)
+            }
+        }
     }
 
     #[allow(clippy::cognitive_complexity)]
@@ -1929,6 +2085,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 &candidate,
                 WritePrecondition::MatchesVersion(stored.version),
                 visible_marker_policy,
+                false,
             )
             .await?;
         let receipt = winner.result.ok_or_else(|| {
@@ -2450,6 +2607,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
                             return Ok(IdempotencyClaim::ExistingRepairPending(existing.value));
                         }
                         ExistingClaimDisposition::Retryable => {
+                            if domain == ControlPlaneTxDomain::Catalog
+                                && !self.fence_catalog_attempt(&existing.value).await?
+                            {
+                                continue;
+                            }
                             let replacement = ControlPlaneIdempotencyRecord {
                                 tx_id: Ulid::new().to_string(),
                                 kind,
@@ -2578,6 +2740,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             &record,
             WritePrecondition::MatchesVersion(stored.version),
             visible_marker_policy,
+            true,
         )
         .await
     }
@@ -2614,6 +2777,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             &record,
             WritePrecondition::MatchesVersion(stored.version),
             visible_marker_policy,
+            false,
         )
         .await
         .map(|_| ())
@@ -2664,6 +2828,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         record: &ControlPlaneTxRecord<TResult>,
         record_precondition: WritePrecondition,
         visible_marker_policy: VisibleMarkerPolicy,
+        finalizing: bool,
     ) -> Result<ControlPlaneTxRecord<TResult>, ApiError>
     where
         TResult: Serialize + DeserializeOwned + Clone + PartialEq,
@@ -2679,6 +2844,28 @@ impl<'a> ControlPlaneTransactionService<'a> {
         }
         match visible_marker_policy {
             VisibleMarkerPolicy::Immediate => {
+                if finalizing && let Some(cached) = &marker.value.tx_record {
+                    // Another request finalized this transaction first. Its
+                    // receipt may already be returned, so adopt it.
+                    let cached =
+                        serde_json::from_value::<ControlPlaneTxRecord<TResult>>(cached.clone())
+                            .map_err(|error| {
+                                ApiError::internal(format!(
+                                    "invalid cached {domain} transaction record: {error}"
+                                ))
+                            })?;
+                    let winner = self
+                        .persist_exact_visible_record(domain, &cached, record_precondition)
+                        .await?;
+                    return self
+                        .reconcile_legacy_marker_after_exact_winner(
+                            domain,
+                            idempotency_path,
+                            &marker.value,
+                            &winner,
+                        )
+                        .await;
+                }
                 // Legacy endpoints historically publish their cached visible marker first. That
                 // marker is the durable recovery evidence when the following exact-record write
                 // fails, so changing this order would strand an otherwise visible legacy
@@ -3233,7 +3420,14 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 ControlPlaneTxStatus::Prepared if record.repair_pending => {
                     return Ok(ExistingClaimDisposition::RepairPending);
                 }
-                ControlPlaneTxStatus::Prepared => record.prepared_at + stale_timeout <= now,
+                ControlPlaneTxStatus::Prepared => {
+                    let stale = record.prepared_at + stale_timeout <= now;
+                    if stale && record.durable_append.is_some() {
+                        // The attempt stopped after recording its event.
+                        return Ok(ExistingClaimDisposition::RepairPending);
+                    }
+                    stale
+                }
             },
             None => existing.created_at + stale_timeout <= now,
         };
@@ -3243,6 +3437,62 @@ impl<'a> ControlPlaneTransactionService<'a> {
         } else {
             Ok(ExistingClaimDisposition::InProgress)
         }
+    }
+
+    /// Stops a stale catalog attempt from appending, before its key is reused.
+    ///
+    /// An attempt records its event on a prepared record before appending it, so
+    /// once the record is aborted that write fails and nothing is appended.
+    /// Returns `false` when the record changed and must be classified again.
+    async fn fence_catalog_attempt(
+        &self,
+        marker: &ControlPlaneIdempotencyRecord,
+    ) -> Result<bool, ApiError> {
+        let path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &marker.tx_id);
+        let Some(stored) = self
+            .load_json_with_version_required::<CatalogTxRecord>(&path)
+            .await?
+        else {
+            // The attempt claimed the key but has not stored its record. Take
+            // the record's place, so the attempt cannot store it later.
+            let tombstone = CatalogTxRecord {
+                tx_id: marker.tx_id.clone(),
+                kind: marker.kind,
+                status: ControlPlaneTxStatus::Aborted,
+                repair_pending: false,
+                request_id: marker.request_id.clone(),
+                idempotency_key: marker.idempotency_key.clone(),
+                request_hash: marker.request_hash.clone(),
+                lock_path: CatalogPaths::domain_lock(CatalogDomain::Catalog),
+                fencing_token: 0,
+                prepared_at: marker.created_at,
+                visible_at: None,
+                durable_append: None,
+                result: None,
+            };
+            return Ok(matches!(
+                self.write_json(&path, &tombstone, WritePrecondition::DoesNotExist)
+                    .await?,
+                WriteOutcome::Written
+            ));
+        };
+        let mut record = stored.value;
+        match record.status {
+            ControlPlaneTxStatus::Aborted => return Ok(true),
+            ControlPlaneTxStatus::Prepared
+                if !record.repair_pending && record.durable_append.is_none() => {}
+            _ => return Ok(false),
+        }
+        record.status = ControlPlaneTxStatus::Aborted;
+        Ok(matches!(
+            self.write_json(
+                &path,
+                &record,
+                WritePrecondition::MatchesVersion(stored.version),
+            )
+            .await?,
+            WriteOutcome::Written
+        ))
     }
 
     async fn abort_transaction(&self, domain: ControlPlaneTxDomain, tx_id: &str) {
@@ -3367,10 +3617,8 @@ impl<'a> ControlPlaneTransactionService<'a> {
             .map(Bytes::from)
             .map_err(|error| ApiError::internal(format!("failed to encode JSON: {error}")))?;
         match self.storage.put_raw(path, payload, precondition).await? {
-            arco_core::WriteResult::Success { .. } => Ok(WriteOutcome::Written),
-            arco_core::WriteResult::PreconditionFailed { .. } => {
-                Ok(WriteOutcome::PreconditionFailed)
-            }
+            WriteResult::Success { .. } => Ok(WriteOutcome::Written),
+            WriteResult::PreconditionFailed { .. } => Ok(WriteOutcome::PreconditionFailed),
         }
     }
 }
@@ -4070,6 +4318,100 @@ struct TxRecordLifecycle {
     #[serde(default)]
     repair_pending: bool,
     prepared_at: DateTime<Utc>,
+    #[serde(default)]
+    durable_append: Option<ControlPlaneDurableAppend>,
+}
+
+/// Reads back the event a catalog attempt recorded before appending it.
+fn recorded_catalog_append(append: &ControlPlaneDurableAppend) -> Option<CatalogTransactionAppend> {
+    let [event_path] = append.event_paths.as_slice() else {
+        return None;
+    };
+    let event_id = event_path.rsplit('/').next()?.strip_suffix(".json")?;
+    Some(CatalogTransactionAppend {
+        event_id: event_id.to_string(),
+        event_path: event_path.clone(),
+        event_json: append.event_json.clone()?,
+        lock_path: append.lock_path.clone(),
+        fencing_token: append.fencing_token,
+    })
+}
+
+/// Stores a catalog attempt's event on its transaction record before the event
+/// is appended, so the outcome can be settled after a lost reply or a crash.
+struct TransactionAppendRecorder {
+    storage: ScopedStorage,
+    tx_id: String,
+    append_attempted: AtomicBool,
+}
+
+impl TransactionAppendRecorder {
+    fn new(storage: ScopedStorage, tx_id: &str) -> Self {
+        Self {
+            storage,
+            tx_id: tx_id.to_string(),
+            append_attempted: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the event was recorded, so its append may have been attempted.
+    fn append_attempted(&self) -> bool {
+        self.append_attempted.load(Ordering::Acquire)
+    }
+}
+
+#[async_trait::async_trait]
+impl CatalogAppendRecorder for TransactionAppendRecorder {
+    async fn record(&self, append: &CatalogTransactionAppend) -> arco_catalog::Result<()> {
+        let lost_ownership = || arco_catalog::CatalogError::PreconditionFailed {
+            message: format!(
+                "catalog transaction '{}' is no longer prepared; nothing was appended",
+                self.tx_id
+            ),
+        };
+        let path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &self.tx_id);
+        let version = self
+            .storage
+            .head_raw(&path)
+            .await?
+            .ok_or_else(lost_ownership)?
+            .version;
+        let bytes = self.storage.get_raw(&path).await?;
+        let mut record: CatalogTxRecord = serde_json::from_slice(&bytes).map_err(|error| {
+            arco_catalog::CatalogError::Serialization {
+                message: format!("failed to decode catalog transaction record: {error}"),
+            }
+        })?;
+        if record.status != ControlPlaneTxStatus::Prepared {
+            return Err(lost_ownership());
+        }
+        record.durable_append = Some(ControlPlaneDurableAppend {
+            event_paths: vec![append.event_path.clone()],
+            lock_path: append.lock_path.clone(),
+            fencing_token: append.fencing_token,
+            event_json: Some(append.event_json.clone()),
+        });
+        let bytes = serde_json::to_vec(&record).map_err(|error| {
+            arco_catalog::CatalogError::Serialization {
+                message: format!("failed to encode catalog transaction record: {error}"),
+            }
+        })?;
+        match self
+            .storage
+            .put_raw(
+                &path,
+                Bytes::from(bytes),
+                WritePrecondition::MatchesVersion(version),
+            )
+            .await?
+        {
+            WriteResult::Success { .. } => {
+                self.append_attempted.store(true, Ordering::Release);
+                Ok(())
+            }
+            WriteResult::PreconditionFailed { .. } => Err(lost_ownership()),
+        }
+    }
 }
 
 fn parse_table_format(value: i32) -> Result<String, ApiError> {

@@ -25,6 +25,17 @@ writer continuation. One view shares the existing bounded read session; its
 work counters cover engine work, while the catalog owner accounts separately
 for record/coordinator I/O.
 
+`capture_at` selects an exact committed indexed token from the same coherent
+HEAD, including a revision already moved into a pack or checkpoint. Version-2
+capture records add that token to the frozen selection. Current-revision
+records retain version-1 encoding. A retry must name the same token, capture ID
+and deadline, and an older reader refuses an unsupported record. The existing
+`protect` and point reader use the explicit revision's membership and page
+paths. A new metastore can compose this with its checked allocation backend.
+The checked backend continues to verify live allocation evidence, so losing its
+live indexed HEAD still requires recovery. This saved source issues no
+production StateToken and does no work on the schema acknowledgment path.
+
 The durable epoch, not lease expiry alone, excludes other retention mutations.
 A successful exact readback reconciles a lost immutable PUT response.
 Cancellation or an unresolved publication leaves the epoch in flight; the
@@ -49,14 +60,15 @@ snapshot resolution, not a restore, safe cutover or GC qualification.
 ## Bounded dependency inventory
 
 The capture adapter can inventory the immutable object paths required by the
-captured current revision. It rereads the bounded capture record and traverses
+captured revision. It rereads the bounded capture record and traverses
 the state with a fresh engine cache. All external node and selected-directory
 reads contribute paths, including metadata searched during resolution. Inline
 pages are protected by retaining the capture record. No live HEAD is required.
 
 The inventory is conservative at object granularity: it may retain a pack or
-metadata directory containing unrelated records. It covers reads of the current
-captured revision only, not every historical token encoded in its HEAD.
+metadata directory containing unrelated records. It covers the captured revision
+and its membership evidence. Other revisions in the frozen HEAD are outside
+that inventory.
 The existing 32-range/512-KiB session budget and a 256-page traversal limit apply.
 Missing/corrupt dependencies, exhausted budgets or expiry return an error and
 no partial inventory. Engine work excludes capture-record I/O.
@@ -70,7 +82,7 @@ belongs to explicit retained-source preparation, never foreground schema commits
 
 ## Resumable preparation for larger sources
 
-`inventory` starts an in-process cursor for one frozen current revision. Each
+`inventory` starts an in-process cursor for one frozen revision. Each
 `advance` visits at most eight new pages with cold caches, within the existing
 32-range/512-KiB session limits. Completed page references and conservative
 object paths accumulate; complete paths are unavailable until the frontier is

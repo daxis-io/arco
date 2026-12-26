@@ -218,7 +218,12 @@ impl World {
     }
 
     fn view(&self, chains: &[&SecurableChain]) -> PermissionView {
-        PermissionView::new(Arc::new(self.legacy(chains)), Arc::new(self.index())).expect("one cut")
+        PermissionView::new(
+            scope(),
+            Arc::new(self.legacy(chains)),
+            Arc::new(self.index()),
+        )
+        .expect("one cut")
     }
 }
 
@@ -1560,8 +1565,12 @@ fn ownership_alone_grants_no_access_on_the_release_1_decision_path() {
         .typed_grant("alice", &schema_ref(), "USE_SCHEMA");
     // The legacy compile never sees the catalog-record owner.
     let view = || {
-        PermissionView::new(Arc::new(world.legacy(&[&unowned])), Arc::new(world.index()))
-            .expect("one cut")
+        PermissionView::new(
+            scope(),
+            Arc::new(world.legacy(&[&unowned])),
+            Arc::new(world.index()),
+        )
+        .expect("one cut")
     };
     let request = load_table_request(&owned).with_legacy_check(&today);
     for binding_step_passed in [false, true] {
@@ -1713,6 +1722,7 @@ fn the_legacy_arm_keeps_todays_allows_with_would_deny_and_common_checks_deny_on_
     );
     let stale = World::new();
     let stale_view = PermissionView::new(
+        scope(),
         Arc::new(CompiledPermissionSet::new(
             "event_001",
             "event_001",
@@ -2301,8 +2311,8 @@ fn the_default_provenance_and_binding_readers_fail_closed() {
         admit_principal(&index, "alice", AdmissionArm::New, Some(&binding())).err(),
         Some(PrincipalDenial::IdentityUnbound)
     );
-    let view =
-        PermissionView::new(Arc::new(world.legacy(&[&table])), Arc::new(index)).expect("one cut");
+    let view = PermissionView::new(scope(), Arc::new(world.legacy(&[&table])), Arc::new(index))
+        .expect("one cut");
     let never = |_: &CompiledPermissionSet| false;
     let request = load_table_request(&table).with_legacy_check(&never);
     for mode in [

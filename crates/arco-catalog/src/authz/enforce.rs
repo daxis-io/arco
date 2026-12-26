@@ -46,7 +46,7 @@ use super::decision::{
     RereadableDecision, admit_principal, decide_with_stale_deny_reread,
 };
 use super::privileges::Privilege;
-use super::securable::{SecurableChain, SecurableRef};
+use super::securable::{SecurableChain, SecurableRef, SecurableType};
 use super::visibility::{Refusal, RefusalStatus, ResolvedPath, VerbClass, Visibility};
 
 /// The caller of one request (ADR-045 section 1.1).
@@ -133,9 +133,13 @@ fn new_record_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-/// The two compiled forms of one permission cut.
+/// The two compiled forms of one permission cut, and the scope it is for.
+///
+/// Object and principal IDs repeat across tenants, so the compiled forms alone
+/// do not say whose they are.
 #[derive(Debug, Clone)]
 pub struct PermissionView {
+    scope: ControlPlaneScope,
     legacy: Arc<CompiledPermissionSet>,
     typed: Arc<TypedPermissionIndex>,
 }
@@ -155,13 +159,14 @@ pub enum ViewMismatch {
 }
 
 impl PermissionView {
-    /// Pairs the legacy and typed forms of one cut.
+    /// Pairs the legacy and typed forms of one cut of `scope`.
     ///
     /// # Errors
     ///
     /// Returns an error when the two forms do not describe the same cut, so a
     /// decision never mixes two cuts.
     pub fn new(
+        scope: ControlPlaneScope,
         legacy: Arc<CompiledPermissionSet>,
         typed: Arc<TypedPermissionIndex>,
     ) -> std::result::Result<Self, ViewMismatch> {
@@ -174,7 +179,17 @@ impl PermissionView {
         if legacy.fresh != typed.fresh() {
             return Err(ViewMismatch::Freshness);
         }
-        Ok(Self { legacy, typed })
+        Ok(Self {
+            scope,
+            legacy,
+            typed,
+        })
+    }
+
+    /// The tenant, workspace and metastore this view decides for.
+    #[must_use]
+    pub const fn scope(&self) -> &ControlPlaneScope {
+        &self.scope
     }
 
     /// The legacy compiled form.
@@ -784,7 +799,8 @@ impl CatalogAuthorizer {
         // new, so only the new evaluator requires it: a legacy allow without
         // it stays an allow and records `would_deny`, because today's
         // decision is authoritative in release 1.
-        self.view_admits(caller)
+        self.scope_admits(caller, request)
+            && self.view_admits(caller)
             && admit_principal(
                 self.view.typed(),
                 caller.principal_id(),
@@ -810,6 +826,17 @@ impl CatalogAuthorizer {
             && legacy(self.view.legacy())
     }
 
+    /// The caller and every metastore root in the request belong to the
+    /// view's scope.
+    fn scope_admits(&self, caller: &CatalogCaller, request: &AccessRequest<'_>) -> bool {
+        let scope = self.view.scope();
+        caller.scope() == scope
+            && std::iter::once(&request.path)
+                .chain(request.destination.as_ref())
+                .filter_map(|path| path.existing().element(SecurableType::Metastore))
+                .all(|root| root.securable().id() == scope.metastore_id())
+    }
+
     fn view_admits(&self, caller: &CatalogCaller) -> bool {
         self.view.typed().fresh()
             && self.view.legacy().fresh
@@ -826,6 +853,9 @@ impl CatalogAuthorizer {
         basis: Basis,
     ) -> std::result::Result<NewAllow, NewRefusal> {
         let verb = request.operation.verb().class();
+        if !self.scope_admits(caller, request) {
+            return Err(Refusal::uniform(verb, "permission_view_scope_mismatch", None).into());
+        }
         if !self.view_admits(caller) {
             return Err(Refusal::uniform(verb, "permission_view_not_admitted", None).into());
         }

@@ -6,6 +6,8 @@ pub(crate) mod catalog_authz;
 pub mod catalogs;
 pub mod control_store;
 pub mod delta;
+#[cfg(feature = "experimental-indexed-catalog")]
+pub(crate) mod indexed_catalog;
 pub mod lineage;
 pub mod manifests;
 pub mod namespaces;

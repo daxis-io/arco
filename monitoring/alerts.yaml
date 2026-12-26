@@ -257,43 +257,6 @@ groups:
             This indicates a caller is still using PI-2 compatibility behavior and writes are failing.
           runbook_url: "https://docs.arco.dev/runbooks/control-plane-repair-and-dark-launch"
 
-  # NOTE (2026-07-30 program audit, section 9.2 item 8): the arco_gc_* series
-  # below are recorded in code (crates/arco-catalog/src/metrics.rs, called from
-  # crates/arco-catalog/src/gc/collector.rs), but no deployed production job
-  # currently runs the GC collector with a metrics exporter, so these series
-  # have no production emitter yet. The rules are kept so wiring a production
-  # GC runner lights them up without renaming.
-  - name: arco.gc
-    rules:
-      # GC Not Running Alert
-      - alert: ArcoGCNotRunning
-        expr: |
-          sum(increase(arco_gc_run_duration_seconds_count[24h])) == 0
-        for: 1h
-        labels:
-          severity: warning
-          service: arco-gc
-        annotations:
-          summary: "GC has not run in 24 hours"
-          description: |
-            Garbage collection has not run in the last 24 hours.
-            Storage costs may be increasing.
-          runbook_url: "https://docs.arco.dev/runbooks/gc-failure"
-
-      # GC Errors Alert
-      - alert: ArcoGCErrors
-        expr: increase(arco_gc_errors_total[1h]) > 0
-        for: 5m
-        labels:
-          severity: warning
-          service: arco-gc
-        annotations:
-          summary: "GC encountered errors"
-          description: |
-            Garbage collection encountered {{ $value | printf "%.0f" }} errors in the last hour.
-            Phase: {{ $labels.phase }}
-          runbook_url: "https://docs.arco.dev/runbooks/gc-failure"
-
   # State-store control-plane alerts (object-store control store, projections).
   #
   # Metric names are owned by crates/arco-catalog/src/metrics.rs (STATE_STORE_*)

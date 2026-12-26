@@ -47,6 +47,7 @@ use arco_core::{
 };
 
 use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
+use crate::catalog_authority::TableExpectation;
 use crate::error::{CatalogError, Result};
 use crate::event_writer::EventWriter;
 use crate::idempotency::{
@@ -71,10 +72,12 @@ use crate::tier1_events::{
 };
 use crate::tier1_state;
 use crate::tier1_writer::{
-    CatalogTransactionEventInspection, CatalogTransactionEventRecovery,
+    CatalogAppendVisibility, CatalogTransactionEventInspection, CatalogTransactionEventRecovery,
     CatalogTransactionPublication, PublishedCatalogTransactionEvent, Tier1Writer,
 };
-use crate::write_options::{CatalogTransactionIdentity, IdempotencyKey, WriteOptions};
+use crate::write_options::{
+    CatalogTransactionAppend, CatalogTransactionIdentity, IdempotencyKey, WriteOptions,
+};
 
 /// Native metastore event accepted by future catalog product writer paths.
 pub type MetastoreWriteEvent = MetastoreEvent;
@@ -1451,6 +1454,20 @@ pub struct CatalogTransactionCommit {
     pub dropped_table: Option<DroppedTableIdentity>,
 }
 
+/// Final outcome of a catalog transaction whose reply was lost.
+#[derive(Debug, Clone)]
+pub enum CatalogTransactionSettlement {
+    /// A selected commit applied the transaction's event.
+    Committed {
+        /// The commit that applied it.
+        commit: Box<CatalogTransactionCommit>,
+        /// When that commit was published.
+        published_at: chrono::DateTime<Utc>,
+    },
+    /// The event was not applied and never can be.
+    NeverApplied,
+}
+
 /// Identity of a table removed by a catalog DDL transaction.
 #[derive(Debug, Clone)]
 pub struct DroppedTableIdentity {
@@ -1702,19 +1719,48 @@ impl CatalogWriter {
                 });
             }
         };
+        self.deliver_witnessed_table_securable(TableSecurableRecord {
+            table_id,
+            catalog_event_id: event_id,
+            catalog_snapshot_version: revision,
+            retired,
+        })
+        .await
+    }
+
+    /// Delivers a sticky tombstone for a selected drop even when registration
+    /// has not been delivered. The caller verifies the selected drop witness.
+    pub(crate) async fn recover_witnessed_table_drop(
+        &self,
+        table_id: String,
+        event_id: EventId,
+        revision: u64,
+    ) -> Result<()> {
+        self.deliver_witnessed_table_securable(TableSecurableRecord {
+            table_id,
+            catalog_event_id: event_id,
+            catalog_snapshot_version: revision,
+            retired: true,
+        })
+        .await
+    }
+
+    async fn deliver_witnessed_table_securable(&self, record: TableSecurableRecord) -> Result<()> {
         let ledger = MetastoreLedger::new(self.storage.clone())?;
         let (state, sequence) = ledger.governance_mutation_view().await?;
         if state
             .catalog_objects
-            .get(&table_id)
+            .get(&record.table_id)
             .is_some_and(|object| object.object_type.eq_ignore_ascii_case("TABLE"))
         {
             return Err(CatalogError::PreconditionFailed {
                 message: "existing table securable requires migration".into(),
             });
         }
-        if let Some(current) = state.table_securables.get(&table_id)
-            && (current.retired || !retired)
+        if state
+            .table_securables
+            .get(&record.table_id)
+            .is_some_and(|current| current.retired || !record.retired)
         {
             return Ok(());
         }
@@ -1722,14 +1768,9 @@ impl CatalogWriter {
         ledger
             .append_owned(&MetastoreEvent::new_scoped(
                 &self.scope,
-                format!("catalog-table-{event_id}"),
+                format!("catalog-table-{}", record.catalog_event_id),
                 sequence,
-                MetastoreMutation::TableSecurableChanged(TableSecurableRecord {
-                    table_id,
-                    catalog_event_id: event_id,
-                    catalog_snapshot_version: revision,
-                    retired,
-                }),
+                MetastoreMutation::TableSecurableChanged(record),
             ))
             .await
     }
@@ -3099,9 +3140,119 @@ impl CatalogWriter {
                 .await
         } else {
             self.tier1
-                .append_ledger_event(guard, CatalogDomain::Catalog, payload, source)
+                .append_ledger_event_recorded(
+                    guard,
+                    CatalogDomain::Catalog,
+                    payload,
+                    source,
+                    None,
+                    opts.append_recorder
+                        .as_ref()
+                        .map(|recorder| recorder.0.as_ref()),
+                )
                 .await
         }
+    }
+
+    /// Settles a recorded transaction event whose outcome was lost.
+    ///
+    /// Never runs the mutation again. If a selected commit applied the event,
+    /// that commit is returned. If the event can no longer be applied, the
+    /// transaction had no effect. If it is still pending, this publishes that
+    /// same event under the catalog lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error while the outcome is still open: the lock or compactor
+    /// is unavailable, the catalog changed under a pending event, or history
+    /// cannot prove what happened. The event may still become visible later.
+    pub async fn settle_catalog_transaction_append(
+        &self,
+        request: &CatalogTransactionRequest,
+        append: &CatalogTransactionAppend,
+        request_id: Option<String>,
+    ) -> Result<CatalogTransactionSettlement> {
+        let event_id =
+            append
+                .event_id
+                .parse::<EventId>()
+                .map_err(|_| CatalogError::InvariantViolation {
+                    message: "recorded catalog transaction event ID is invalid".to_string(),
+                })?;
+        if event_id.to_string() != append.event_id
+            || append.event_path
+                != CatalogPaths::ledger_event(CatalogDomain::Catalog, &append.event_id)
+            || append.lock_path != self.storage.lock(CatalogDomain::Catalog)
+        {
+            return Err(CatalogError::InvariantViolation {
+                message: "recorded catalog transaction event is out of scope".to_string(),
+            });
+        }
+        if let Some(settled) =
+            Self::final_settlement(self.tier1.catalog_append_visibility(append).await?)?
+        {
+            return Ok(settled);
+        }
+
+        let compactor = self.sync_compactor()?;
+        let guard = self
+            .tier1
+            .acquire_lock(self.lock_ttl, self.lock_max_retries)
+            .await?;
+        let outcome = async {
+            if let Some(settled) =
+                Self::final_settlement(self.tier1.catalog_append_visibility(append).await?)?
+            {
+                return Ok(settled);
+            }
+            self.tier1
+                .restore_catalog_append(&guard, request, append)
+                .await?;
+            let compaction = compactor
+                .sync_compact(self.single_event_sync_compact_request(
+                    CatalogDomain::Catalog,
+                    &event_id,
+                    guard.fencing_token().sequence(),
+                    request_id,
+                ))
+                .await;
+            // The reply names the current head, which need not be the commit
+            // that applied this event. History decides, even after an error.
+            if let Some(settled) =
+                Self::final_settlement(self.tier1.catalog_append_visibility(append).await?)?
+            {
+                return Ok(settled);
+            }
+            compaction?;
+            Err(CatalogError::PreconditionFailed {
+                message: format!("catalog compaction did not apply event {}", append.event_id),
+            })
+        }
+        .await;
+        if let Err(error) = guard.release().await {
+            tracing::warn!(
+                error = ?error,
+                event_id = append.event_id,
+                "failed to release the catalog lock after settling a transaction"
+            );
+        }
+        outcome
+    }
+
+    fn final_settlement(
+        visibility: CatalogAppendVisibility,
+    ) -> Result<Option<CatalogTransactionSettlement>> {
+        Ok(match visibility {
+            CatalogAppendVisibility::Published(published) => {
+                let published_at = published.manifest.updated_at;
+                Some(CatalogTransactionSettlement::Committed {
+                    commit: Box::new(Self::recovered_catalog_transaction_commit(*published)?),
+                    published_at,
+                })
+            }
+            CatalogAppendVisibility::Superseded => Some(CatalogTransactionSettlement::NeverApplied),
+            CatalogAppendVisibility::Pending => None,
+        })
     }
 
     /// Validates a frozen catalog commit against its event intent and immutable
@@ -6334,16 +6485,35 @@ impl CatalogWriter {
     /// - Table doesn't exist
     /// - `opts.if_match` doesn't match current version
     /// - Lock acquisition or storage operations fail
-    #[allow(
-        clippy::manual_let_else,
-        clippy::single_match_else,
-        clippy::too_many_lines
-    )]
     pub async fn update_table(
         &self,
         namespace: &str,
         name: &str,
         patch: TablePatch,
+        opts: WriteOptions,
+    ) -> Result<Table> {
+        self.update_table_expecting(namespace, name, patch, &TableExpectation::Unchecked, opts)
+            .await
+    }
+
+    /// Updates a table only if `name` still resolves as `expect` admits. The
+    /// check runs under the Tier-1 lock, before any default-catalog write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same errors as [`Self::update_table`].
+    #[allow(
+        clippy::manual_let_else,
+        clippy::single_match_else,
+        clippy::too_many_lines
+    )]
+    pub async fn update_table_expecting(
+        &self,
+        namespace: &str,
+        name: &str,
+        patch: TablePatch,
+        expect: &TableExpectation,
         opts: WriteOptions,
     ) -> Result<Table> {
         opts.reject_legacy_decision()?;
@@ -6396,11 +6566,16 @@ impl CatalogWriter {
         };
         let namespace_id = ns.id.clone();
 
-        if !state
+        let observed = state
             .tables
             .iter()
-            .any(|table| table.namespace_id == namespace_id && table.name == name)
-        {
+            .find(|table| table.namespace_id == namespace_id && table.name == name)
+            .map(|table| table.id.clone());
+        if let Err(error) = expect.admit(observed.as_deref()) {
+            guard.release().await?;
+            return Err(error);
+        }
+        if observed.is_none() {
             guard.release().await?;
             return Err(CatalogError::NotFound {
                 entity: "table".into(),
@@ -6821,7 +6996,8 @@ impl CatalogWriter {
         };
 
         let now = Utc::now().timestamp_millis();
-        table_rec.updated_at = now;
+        // Keep the timestamp monotonic when another host's clock is ahead.
+        table_rec.updated_at = now.max(table_rec.updated_at);
         if let Some(description) = patch.description {
             table_rec.description = description;
         }
@@ -6880,8 +7056,26 @@ impl CatalogWriter {
     /// Returns an error if:
     /// - Table doesn't exist
     /// - Lock acquisition or storage operations fail
-    #[allow(clippy::manual_let_else, clippy::single_match_else)]
     pub async fn drop_table(&self, namespace: &str, name: &str, opts: WriteOptions) -> Result<()> {
+        self.drop_table_expecting(namespace, name, &TableExpectation::Unchecked, opts)
+            .await
+    }
+
+    /// Drops a table only if `name` still resolves as `expect` admits. The
+    /// check runs under the Tier-1 lock, before any default-catalog write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same errors as [`Self::drop_table`].
+    #[allow(clippy::manual_let_else, clippy::single_match_else)]
+    pub async fn drop_table_expecting(
+        &self,
+        namespace: &str,
+        name: &str,
+        expect: &TableExpectation,
+        opts: WriteOptions,
+    ) -> Result<()> {
         opts.reject_legacy_decision()?;
         // Fast optimistic locking check. Revalidated under the Tier-1 lock before writing.
         if let Some(expected) = &opts.if_match {
@@ -6932,12 +7126,17 @@ impl CatalogWriter {
         };
         let namespace_id = ns.id.clone();
 
-        let table_id = match state
+        let observed = state
             .tables
             .iter()
             .find(|table| table.namespace_id == namespace_id && table.name == name)
-        {
-            Some(table) => table.id.clone(),
+            .map(|table| table.id.clone());
+        if let Err(error) = expect.admit(observed.as_deref()) {
+            guard.release().await?;
+            return Err(error);
+        }
+        let table_id = match observed {
+            Some(table_id) => table_id,
             None => {
                 guard.release().await?;
                 return Err(CatalogError::NotFound {
@@ -7121,16 +7320,43 @@ impl CatalogWriter {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::drop_table`].
-    #[allow(
-        clippy::manual_let_else,
-        clippy::single_match_else,
-        clippy::too_many_lines
-    )]
     pub async fn drop_table_in_schema_transaction(
         &self,
         catalog: &str,
         schema: &str,
         name: &str,
+        opts: WriteOptions,
+    ) -> Result<CatalogTransactionCommit> {
+        self.drop_table_in_schema_transaction_expecting(
+            catalog,
+            schema,
+            name,
+            &TableExpectation::Unchecked,
+            opts,
+        )
+        .await
+    }
+
+    /// Drops a table in a catalog and schema only if `name` still resolves as
+    /// `expect` admits. The check runs under the Tier-1 lock, before any
+    /// default-catalog write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same errors as
+    /// [`Self::drop_table_in_schema_transaction`].
+    #[allow(
+        clippy::manual_let_else,
+        clippy::single_match_else,
+        clippy::too_many_lines
+    )]
+    pub async fn drop_table_in_schema_transaction_expecting(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+        expect: &TableExpectation,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
         opts.reject_legacy_decision()?;
@@ -7190,6 +7416,15 @@ impl CatalogWriter {
                 }
             };
             let namespace_id = namespace.id.clone();
+            let observed = state
+                .tables
+                .iter()
+                .find(|table| table.namespace_id == namespace_id && table.name == name)
+                .map(|table| table.id.as_str());
+            if let Err(error) = expect.admit(observed) {
+                guard.release().await?;
+                return Err(error);
+            }
             let table = match state
                 .tables
                 .iter()
@@ -7246,6 +7481,15 @@ impl CatalogWriter {
             };
             let namespace_id = namespace.id.clone();
 
+            let observed = state
+                .tables
+                .iter()
+                .find(|table| table.namespace_id == namespace_id && table.name == name)
+                .map(|table| table.id.as_str());
+            if let Err(error) = expect.admit(observed) {
+                guard.release().await?;
+                return Err(error);
+            }
             let table = match state
                 .tables
                 .iter()
@@ -7666,6 +7910,7 @@ impl CatalogWriter {
             });
         };
         let table_id = table.id.clone();
+        let previous_updated_at = table.updated_at;
 
         if old_name != new_name
             && state.tables.iter().any(|candidate| {
@@ -7685,7 +7930,8 @@ impl CatalogWriter {
             namespace_id,
             old_name: old_name.to_string(),
             new_name: new_name.to_string(),
-            updated_at: now,
+            // Keep the timestamp monotonic when another host's clock is ahead.
+            updated_at: now.max(previous_updated_at),
         };
         let event_id = self
             .append_catalog_transaction_event(&guard, &event, &opts)

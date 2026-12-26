@@ -101,8 +101,8 @@
     },
     {
       "id": "catalog-provisioner",
-      "binary": "arco-api provision-catalog",
-      "role": "offline allocation and enrollment in an independently retained registry; runtime receives read-only registry credentials"
+      "binary": "arco-api provision-catalog / advance-catalog-authorization",
+      "role": "offline allocation, enrollment and restore authorization advance in an independently retained registry; runtime receives read-only registry credentials"
     },
     {
       "id": "control-store-worker",
@@ -257,7 +257,14 @@
         },
         {
           "file": "crates/arco-catalog/src/tier1_writer.rs",
-          "item": "fn append_ledger_event_after",
+          "item": "fn append_ledger_event_recorded",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn put_exact_catalog_event",
           "shows": [
             "create"
           ]
@@ -1850,7 +1857,7 @@
       "root": "allocation-registry",
       "prefix": "admin/catalog-storage-allocation.json",
       "key_template": "admin/catalog-storage-allocation.json",
-      "description": "the offline provisioner reserves one operation create-only and marks it ready by version match; enrolled runtime only reads the independent record",
+      "description": "the offline provisioner reserves an allocation create-only and uses version match to mark it ready or advance its authorization generation after a restore; enrolled runtime only reads the independent record",
       "conditions": {
         "create": [
           "if-absent"
@@ -1894,6 +1901,13 @@
           "item": "fn provision",
           "shows": [
             "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/storage_allocation.rs",
+          "item": "fn advance_authorization",
+          "shows": [
             "overwrite"
           ]
         }
@@ -5986,9 +6000,9 @@
     {
       "id": "bootstrap-receipts",
       "root": "workspace",
-      "prefix": "admin/metastore-bootstrap/",
-      "key_template": "admin/metastore-bootstrap/{initial.json|orphan-recovery.json|successors/{previous_id}.json}",
-      "description": "offline operation receipts are created once and advance by version match",
+      "prefix": "admin/metastore-bootstrap/initial.json",
+      "key_template": "admin/metastore-bootstrap/initial.json",
+      "description": "offline operation receipts are created once and advance by version match; the API reads them to refuse the grants of an unfinished bootstrap",
       "conditions": {
         "create": [
           "if-absent"
@@ -6006,6 +6020,13 @@
             "overwrite"
           ],
           "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
         }
       ],
       "unreached_writer": null,
@@ -6019,6 +6040,78 @@
           ]
         },
         {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn enforcing_state",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn bootstrap_unfinished",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/slots.rs",
+          "item": "fn put_exact",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn create_record",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn save_record",
+          "shows": [
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bootstrap-orphan-receipts",
+      "root": "workspace",
+      "prefix": "admin/metastore-bootstrap/orphan-recovery.json",
+      "key_template": "admin/metastore-bootstrap/orphan-recovery.json",
+      "description": "offline operation receipts are created once and advance by version match; the API reads them to refuse the grants of an unfinished bootstrap",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "metastore-bootstrap",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap/orphan.rs",
           "item": "const ORPHAN_RECOVERY_RECEIPT_PATH",
           "shows": [
@@ -6026,10 +6119,10 @@
           ]
         },
         {
-          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
-          "item": "fn successor_path",
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap/orphan.rs",
+          "item": "fn orphan_recovery_pending",
           "shows": [
-            "key"
+            "caller"
           ]
         },
         {
@@ -6317,9 +6410,9 @@
     {
       "id": "metastore-bootstrap-receipts",
       "root": "metastore",
-      "prefix": "admin/metastore-bootstrap/",
-      "key_template": "admin/metastore-bootstrap/{initial.json|orphan-recovery.json|successors/{previous_id}.json}",
-      "description": "offline operation receipts are created once and advance by version match",
+      "prefix": "admin/metastore-bootstrap/initial.json",
+      "key_template": "admin/metastore-bootstrap/initial.json",
+      "description": "offline operation receipts are created once and advance by version match; the API reads them to refuse the grants of an unfinished bootstrap",
       "conditions": {
         "create": [
           "if-absent"
@@ -6350,6 +6443,71 @@
           ]
         },
         {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn enforcing_state",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn bootstrap_unfinished",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/slots.rs",
+          "item": "fn put_exact",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn create_record",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn save_record",
+          "shows": [
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "metastore-bootstrap-orphan-receipts",
+      "root": "metastore",
+      "prefix": "admin/metastore-bootstrap/orphan-recovery.json",
+      "key_template": "admin/metastore-bootstrap/orphan-recovery.json",
+      "description": "offline operation receipts are created once and advance by version match; the API reads them to refuse the grants of an unfinished bootstrap",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "metastore-bootstrap",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap/orphan.rs",
           "item": "const ORPHAN_RECOVERY_RECEIPT_PATH",
           "shows": [
@@ -6357,10 +6515,10 @@
           ]
         },
         {
-          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
-          "item": "fn successor_path",
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap/orphan.rs",
+          "item": "fn orphan_recovery_pending",
           "shows": [
-            "key"
+            "caller"
           ]
         },
         {

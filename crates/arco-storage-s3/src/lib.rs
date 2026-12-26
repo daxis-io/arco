@@ -42,6 +42,7 @@ pub struct S3StorageBackend {
     inner: ObjectStoreBackend,
     r2_authority: Option<(String, String)>,
     exact_delete_client: Option<Arc<AmazonS3>>,
+    verifies_put_body: bool,
     #[cfg(feature = "qualification")]
     qualification_listing: Option<ObjectStoreBackend>,
 }
@@ -69,10 +70,12 @@ impl S3StorageBackend {
         let etag_version_tokens = uses_r2_version_tokens(&builder);
         let r2_authority = r2_account_endpoint(&builder).map(|endpoint| (endpoint, bucket.into()));
         let supports_exact_delete = supports_exact_delete(bucket, &builder);
+        let verifies_put_body = signs_put_body(&builder);
         let (s3, conditional_s3) = build_s3_clients(builder.clone(), builder, bucket)?;
         let mut backend =
             Self::from_clients(bucket, s3, conditional_s3.clone(), etag_version_tokens);
         backend.r2_authority = r2_authority;
+        backend.verifies_put_body = verifies_put_body;
         backend.exact_delete_client = supports_exact_delete.then_some(conditional_s3);
         Ok(backend)
     }
@@ -247,6 +250,7 @@ impl S3StorageBackend {
             inner,
             r2_authority: None,
             exact_delete_client: None,
+            verifies_put_body: false,
             #[cfg(feature = "qualification")]
             qualification_listing: None,
         }
@@ -288,6 +292,23 @@ fn supports_exact_delete(bucket: &str, builder: &AmazonS3Builder) -> bool {
         && !["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"]
             .iter()
             .any(|suffix| bucket.ends_with(suffix))
+}
+
+/// S3 rejects a body that differs from its signed hash. Other providers behind a
+/// configured endpoint may not check it, so they are not trusted here. The client
+/// takes an endpoint from two settings, and the S3-specific one wins.
+fn signs_put_body(builder: &AmazonS3Builder) -> bool {
+    [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint]
+        .into_iter()
+        .all(|key| builder.get_config_value(&key).is_none())
+        && [
+            AmazonS3ConfigKey::UnsignedPayload,
+            AmazonS3ConfigKey::SkipSignature,
+            AmazonS3ConfigKey::S3Express,
+            AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
+        ]
+        .into_iter()
+        .all(|key| builder.get_config_value(&key).as_deref() == Some("false"))
 }
 
 fn uses_r2_version_tokens(builder: &AmazonS3Builder) -> bool {
@@ -377,6 +398,10 @@ fn supports_ordered_listing(bucket: &str) -> bool {
 
 #[async_trait]
 impl StorageBackend for S3StorageBackend {
+    fn verifies_put_body(&self) -> bool {
+        self.verifies_put_body
+    }
+
     async fn get_bounded_with_meta(
         &self,
         path: &str,
@@ -485,9 +510,27 @@ mod tests {
 
     use super::{
         AmazonS3Builder, AmazonS3ConfigKey, S3StorageBackend, build_s3_clients,
-        configured_s3_builder, normalize_bucket, r2_account_endpoint, supports_ordered_listing,
-        uses_r2_version_tokens,
+        configured_s3_builder, normalize_bucket, r2_account_endpoint, signs_put_body,
+        supports_ordered_listing, uses_r2_version_tokens,
     };
+
+    #[test]
+    fn only_a_signed_body_sent_to_s3_itself_counts_as_verified() {
+        let base = || AmazonS3Builder::new().with_bucket_name("body-probe");
+        assert!(signs_put_body(&base()));
+        assert!(!signs_put_body(&base().with_unsigned_payload(true)));
+        assert!(!signs_put_body(&base().with_skip_signature(true)));
+        assert!(!signs_put_body(
+            &base().with_endpoint("https://storage.example")
+        ));
+        // The setting that `AWS_ENDPOINT_URL_S3` fills.
+        let key: AmazonS3ConfigKey = "aws_endpoint_url_s3".parse().unwrap();
+        let elsewhere = base().with_config(key, "https://storage.example");
+        assert!(!signs_put_body(&elsewhere));
+        assert!(!signs_put_body(&base().with_client_options(
+            object_store::ClientOptions::new().with_allow_invalid_certificates(true)
+        )));
+    }
 
     #[derive(Debug, Default)]
     struct RequestCounts {
@@ -1014,6 +1057,151 @@ mod tests {
         assert_eq!(counts.puts.load(Ordering::SeqCst), 1);
 
         server.abort();
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum IfMatchReply {
+        AppliedThenUnavailable,
+        UnappliedThenDisconnect,
+        PreconditionFailed,
+    }
+
+    async fn serve_if_match(
+        listener: TcpListener,
+        reply: IfMatchReply,
+        requests: Arc<Mutex<Vec<String>>>,
+    ) {
+        let (mut body, mut version) = ("before".to_owned(), "v1");
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let request = read_request(&mut socket).await.unwrap();
+            let (headers, payload) = request.split_once("\r\n\r\n").unwrap();
+            let line = headers.lines().next().unwrap();
+            requests.lock().unwrap().push(line.to_owned());
+            let response = match line {
+                "GET /cas-probe/head.json HTTP/1.1" | "HEAD /cas-probe/head.json HTTP/1.1" => {
+                    let payload = if line.starts_with("GET ") { &body } else { "" };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"{version}\"\r\n\
+                         x-amz-version-id: provider-{version}\r\n\
+                         Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
+                         Connection: close\r\n\r\n{payload}",
+                        body.len(),
+                    )
+                }
+                "PUT /cas-probe/head.json HTTP/1.1" => {
+                    assert!(
+                        headers
+                            .lines()
+                            .any(|h| h.eq_ignore_ascii_case("if-match: \"v1\""))
+                    );
+                    assert_eq!(payload, "after");
+                    let status = match reply {
+                        IfMatchReply::AppliedThenUnavailable if version == "v1" => {
+                            body = payload.to_owned();
+                            version = "v2";
+                            "503 Service Unavailable"
+                        }
+                        IfMatchReply::UnappliedThenDisconnect => continue,
+                        _ => "412 Precondition Failed",
+                    };
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                }
+                _ => panic!("unexpected request: {line}"),
+            };
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn if_match_ambiguous_responses_are_attempted_once() {
+        use arco_storage_object_store::exact_provider_version;
+        use object_store::{ClientOptions, aws::S3ConditionalPut};
+
+        for (region, etag_only) in [("us-east-1", false), ("auto", true)] {
+            for reply in [
+                IfMatchReply::AppliedThenUnavailable,
+                IfMatchReply::UnappliedThenDisconnect,
+                IfMatchReply::PreconditionFailed,
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let endpoint = format!("http://{}", listener.local_addr().unwrap());
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let server = tokio::spawn(serve_if_match(listener, reply, requests.clone()));
+                let builder = AmazonS3Builder::new()
+                    .with_bucket_name("cas-probe")
+                    .with_endpoint(&endpoint)
+                    .with_access_key_id("test-access-key")
+                    .with_secret_access_key("test-secret-key")
+                    .with_region(region)
+                    .with_conditional_put(S3ConditionalPut::ETagMatch)
+                    .with_client_options(
+                        ClientOptions::new()
+                            .with_allow_http(true)
+                            .with_proxy_url(&endpoint)
+                            .with_proxy_excludes("127.0.0.1"),
+                    );
+                let (normal, conditional) =
+                    build_s3_clients(builder.clone(), builder, "cas-probe").unwrap();
+                // Loopback uses the same version-token mode as each provider profile.
+                let backend =
+                    S3StorageBackend::from_clients("cas-probe", normal, conditional, etag_only);
+                let exercise = async {
+                    let (before, meta) = backend
+                        .get_bounded_with_meta("head.json", 16)
+                        .await
+                        .unwrap();
+                    assert_eq!(before, "before");
+                    assert_eq!(
+                        exact_provider_version(&meta.version).as_deref(),
+                        (!etag_only).then_some("provider-v1")
+                    );
+                    let write = backend
+                        .put(
+                            "head.json",
+                            Bytes::from_static(b"after"),
+                            WritePrecondition::MatchesVersion(meta.version.clone()),
+                        )
+                        .await;
+                    if reply == IfMatchReply::PreconditionFailed {
+                        let WriteResult::PreconditionFailed { current_version } = write.unwrap()
+                        else {
+                            panic!("{region} {reply:?}: expected a definite precondition failure");
+                        };
+                        assert_eq!(current_version, meta.version);
+                    } else {
+                        assert!(
+                            matches!(write, Err(arco_core::Error::Storage { .. })),
+                            "{region} {reply:?}: {write:?}"
+                        );
+                    }
+                    let (after, updated) = backend
+                        .get_bounded_with_meta("head.json", 16)
+                        .await
+                        .unwrap();
+                    if reply == IfMatchReply::AppliedThenUnavailable {
+                        assert_eq!(after, "after");
+                        assert_ne!(updated.version, meta.version);
+                    } else {
+                        assert_eq!(after, before);
+                        assert_eq!(updated.version, meta.version);
+                    }
+                };
+                timeout(Duration::from_secs(5), exercise)
+                    .await
+                    .expect("loopback If-Match scenario timed out");
+                server.abort();
+                let mut expected = vec![
+                    "GET /cas-probe/head.json HTTP/1.1",
+                    "PUT /cas-probe/head.json HTTP/1.1",
+                ];
+                if reply == IfMatchReply::PreconditionFailed {
+                    expected.push("HEAD /cas-probe/head.json HTTP/1.1");
+                }
+                expected.push("GET /cas-probe/head.json HTTP/1.1");
+                assert_eq!(*requests.lock().unwrap(), expected, "{region} {reply:?}");
+            }
+        }
     }
 
     #[tokio::test]

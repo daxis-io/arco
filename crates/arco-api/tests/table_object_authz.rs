@@ -561,3 +561,6 @@ async fn native_another_tenant_with_the_same_name_stays_isolated() {
         "grants in another tenant must not reveal this tenant's table"
     );
 }
+
+#[path = "support/native_table_read_io.rs"]
+mod native_table_read_io;

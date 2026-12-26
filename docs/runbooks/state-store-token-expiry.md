@@ -62,7 +62,7 @@ Steps:
    (`ControlMvpMaintenanceWorker::collect_gc_page_at`, run by the scheduled
    `arco-control-store-worker` job as of 2026-09-23) retains token and
    checkpoint pins for 30 days and deletes unreachable candidates only after
-   seven days; the generic catalog GC never deletes under `control/v1/`.
+   seven days.
    Removal of a younger artifact therefore implies manual cleanup or bucket
    lifecycle rules — audit both, plus the worker's GC summary logs.
 

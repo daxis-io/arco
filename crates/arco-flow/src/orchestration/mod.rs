@@ -48,6 +48,10 @@ pub mod fold_capabilities;
 pub mod ids;
 pub mod interim_manifest_planning;
 pub mod ledger;
+#[cfg(test)]
+#[allow(clippy::significant_drop_tightening)]
+#[path = "../../examples/operator_owned_dispatcher/persistent_flow_backend.rs"]
+mod persistent_flow_backend;
 pub mod proto;
 mod retry_policy;
 pub mod run_key;

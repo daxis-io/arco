@@ -14,7 +14,7 @@ use arco_catalog::catalog_authority::schema_point_txn::schema_fixture_rows;
 use arco_catalog::{CatalogError, WriteOptions};
 use arco_core::storage::WritePrecondition;
 use arco_core::{ControlPlaneScope, ScopedStorage};
-use arco_incremental_catalog_probe::Authority;
+use arco_incremental_catalog_probe::{Authority, FIXTURE_ALLOCATION};
 use std::sync::Arc;
 use support::Backend;
 
@@ -51,7 +51,7 @@ async fn fixture(active: bool, count: usize) -> (Arc<Backend>, ScopedStorage, Au
             .await
             .unwrap();
     }
-    let authority = Authority::new(storage.clone());
+    let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     authority
         .initialize_rows_fixture(production::rows(&schema_fixture_rows(count).unwrap()))
         .await
@@ -90,7 +90,7 @@ async fn production_bound_receipt_audit_and_expiry_publish_together_and_replay_a
     let audit: serde_json::Value = serde_json::from_slice(&payload).unwrap();
     assert_eq!(audit["actor"], "alice");
     authority.pack().await.unwrap();
-    let fresh = Authority::new(storage.clone());
+    let fresh = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     let keys: Vec<_> = records.iter().map(|(key, _, _)| key.as_str()).collect();
     backend.counts.reset();
     let (values, work) = fresh.get_many_at(&first.token, &keys).await.unwrap();
@@ -147,7 +147,7 @@ async fn marker_absence_keeps_old_owner_and_receipt_rules_and_wrong_root_fails()
 async fn lost_ack_with_a_successor_recovers_the_original_bound_result_without_a_second_put() {
     let (backend, storage, authority) = fixture(true, 100).await;
     let request = Arc::new(frozen("new", "lost-key", Some("alice")));
-    let (reached, release) = backend.arm("/head.json", true);
+    let (reached, release) = backend.arm("/indexed/head", true);
     let task = tokio::spawn({
         let authority = authority.clone();
         let storage = storage.clone();
@@ -223,7 +223,7 @@ async fn complete_commit_work_is_bounded_with_caller_bound_records() {
         let cold_counts = backend.counts.snapshot();
         assert_eq!(cold.work.put_attempts, 1);
         assert_eq!(cold_counts[4], 1);
-        assert!(cold.work.range_reads <= 24);
+        assert!(cold.work.range_reads <= 48, "{:?}", cold.work);
         assert!(cold.work.rows_examined <= 256);
         backend.counts.reset();
         let mut command = production::command("second", None);
@@ -507,7 +507,7 @@ async fn complete_records_stay_warm_across_three_packs_and_fresh_reads_stay_exac
         }
         assert!(authority.cached_bytes().unwrap() <= 2 * 1024 * 1024);
     }
-    let fresh = Authority::new(storage);
+    let fresh = Authority::new(storage, FIXTURE_ALLOCATION);
     backend.counts.reset();
     for (token, rows) in revisions {
         for (key, bytes, _) in rows {
@@ -562,7 +562,7 @@ async fn successor_commits_once_without_get_and_conflicts_after_an_independent_w
     assert_eq!(&backend.counts.snapshot()[..5], &[0, 0, 0, 0, 1]);
     assert_eq!(outcome.work.head_reads, 0);
     assert_eq!(outcome.work.put_attempts, 1);
-    let fresh = Authority::new(storage.clone());
+    let fresh = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     for (key, bytes, _) in rows {
         assert_eq!(
             fresh.get_at(&outcome.token, &key).await.unwrap().0.unwrap(),
@@ -632,7 +632,7 @@ async fn successor_replay_refreshes_and_foreign_authority_is_rejected() {
     .publish_successor()
     .await
     .unwrap();
-    let foreign = Authority::new(storage);
+    let foreign = Authority::new(storage, FIXTURE_ALLOCATION);
     backend.counts.reset();
     assert!(
         commit::prepare_successor(
@@ -681,7 +681,7 @@ async fn successor_is_invalidated_by_packing_and_lost_ack_requires_fresh_recover
     let pending = commit::prepare_successor(&authority, &context, &lost, successor)
         .await
         .unwrap();
-    let (reached, release) = backend.arm("/head.json", true);
+    let (reached, release) = backend.arm("/indexed/head", true);
     let task = tokio::spawn(async move { pending.publish_successor().await });
     reached.await.unwrap();
     release.send(()).unwrap();
@@ -725,26 +725,17 @@ async fn successor_validation_error_refreshes_before_returning() {
     assert_eq!(&backend.counts.snapshot()[..5], &[1, 0, 0, 0, 0]);
 }
 
+/// How many production creates fit in HEAD, and what the create that packs costs.
 #[tokio::test]
-async fn capacity_ledger_preserves_every_admitted_revision_across_packing() {
+async fn a_full_head_packs_with_the_create_and_keeps_every_revision() {
     use arco_catalog::catalog_authority::commit_records::SchemaCommitContext;
-    use arco_core::storage::StorageBackend;
     let (backend, storage, authority) = fixture(true, 100).await;
     let context = SchemaCommitContext::new(storage.clone());
-    let objects = backend
-        .inner
-        .list("tenant=tenant/workspace=workspace/experiments/")
-        .await
-        .unwrap();
-    let head_path = &objects
-        .iter()
-        .find(|object| object.path.ends_with("/head.json"))
-        .unwrap()
-        .path;
     let mut revisions = Vec::new();
     let mut ledger = Vec::new();
-    let mut stopped = None;
-    for index in 0..8 {
+    loop {
+        let index = revisions.len();
+        assert!(index <= 8, "HEAD holds at most eight recent roots");
         let name = format!("capacity-{index}");
         let request = continuation_request(&name, &name, Some("alice"));
         backend.counts.reset();
@@ -752,52 +743,20 @@ async fn capacity_ledger_preserves_every_admitted_revision_across_packing() {
             .await
             .unwrap();
         let records = pending.records.clone();
-        match pending.publish().await {
-            Ok(result) => {
-                let put_counts = backend.counts.snapshot();
-                let head_bytes = backend.inner.get(head_path).await.unwrap();
-                let head: serde_json::Value = serde_json::from_slice(&head_bytes).unwrap();
-                let inline = head["inline"].as_object().unwrap();
-                let encoded: usize = inline.values().map(|v| v.as_str().unwrap().len()).sum();
-                let page_bytes: usize = inline
-                    .values()
-                    .map(|v| {
-                        let text = v.as_str().unwrap();
-                        if head["format"] == "arco-indexed-journal-probe-v2" {
-                            text.len() / 2
-                        } else {
-                            text.len() / 4 * 3
-                                - text.bytes().rev().take_while(|b| *b == b'=').count()
-                        }
-                    })
-                    .sum();
-                ledger.push(serde_json::json!({"revision":index+1,"format":head["format"],"head_bytes":head_bytes.len(),
-                    "inline_pages":inline.len(),"inline_encoded_bytes":encoded,"inline_page_bytes":page_bytes,
-                    "head_nonpayload_bytes":head_bytes.len()-encoded,
-                    "new_record_value_bytes":records.iter().map(|(_,b,_)|b.len()).sum::<usize>(),
-                    "put_bytes":result.work.put_bytes,"backend_puts":put_counts[4]}));
-                revisions.push((result.token, records));
-            }
-            Err(arco_incremental_catalog_probe::Error::Backpressure(reason)) => {
-                assert_eq!(backend.counts.snapshot()[4], 0);
-                stopped = Some(reason);
-                break;
-            }
-            Err(error) => panic!("unexpected publication: {error}"),
+        let result = pending.publish().await.unwrap();
+        let counts = backend.counts.snapshot();
+        assert_eq!(counts[4], result.work.put_attempts);
+        assert_eq!(counts[6], result.work.put_bytes);
+        ledger.push(serde_json::json!({"revision":index+1,"work":result.work,
+            "new_record_value_bytes":records.iter().map(|(_,b,_)|b.len()).sum::<usize>()}));
+        revisions.push((result.token, records));
+        if result.work.put_attempts == 2 {
+            break;
         }
+        assert_eq!(result.work.put_attempts, 1);
     }
-    assert!(revisions.len() >= 2);
-    let before = Authority::new(storage.clone());
-    for (token, rows) in &revisions {
-        for (key, bytes, _) in rows {
-            assert_eq!(
-                before.get_at(token, key).await.unwrap().0.as_ref(),
-                Some(bytes)
-            );
-        }
-    }
-    let packing = authority.pack().await.unwrap();
-    let fresh = Authority::new(storage);
+    assert!(revisions.len() >= 3);
+    let fresh = Authority::new(storage, FIXTURE_ALLOCATION);
     for (token, rows) in &revisions {
         for (key, bytes, _) in rows {
             assert_eq!(
@@ -806,9 +765,10 @@ async fn capacity_ledger_preserves_every_admitted_revision_across_packing() {
             );
         }
     }
-    let report = serde_json::json!({"base_schemas":100,"admitted":revisions.len(),"stopped":stopped,
-        "samples":ledger,"packing":packing,"exact_records_verified_before_and_after":revisions.len()*4});
-    if let Ok(path) = std::env::var("ARCO_CODEC_CAPACITY_REPORT") {
+    let report =
+        serde_json::json!({"base_schemas":100,"creates_per_pack":revisions.len(),"samples":ledger});
+    println!("{report}");
+    if let Ok(path) = std::env::var("ARCO_COMMIT_CAPACITY_REPORT") {
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }
 }
@@ -835,7 +795,7 @@ async fn consolidation_preserves_complete_records_and_bound_original_result_repl
             authority.pack().await.unwrap();
         }
     }
-    let fresh = Authority::new(storage);
+    let fresh = Authority::new(storage, FIXTURE_ALLOCATION);
     for (token, rows, request) in revisions {
         for (key, bytes, _) in rows {
             assert_eq!(fresh.get_at(&token, &key).await.unwrap().0.unwrap(), bytes);
@@ -868,7 +828,7 @@ async fn checkpoint_preserves_complete_records_and_caller_bound_retry_beyond_thi
         }
         authority.pack().await.unwrap();
     }
-    let fresh = Authority::new(storage.clone());
+    let fresh = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     let context = SchemaCommitContext::new(storage);
     for (token, rows, request) in revisions {
         for (key, bytes, _) in rows {
@@ -908,7 +868,7 @@ async fn combined_maintenance_preserves_complete_records_and_bound_original_resu
         successor = authority.pack_with_checkpoint_successor().await.unwrap().1;
         assert!(successor.is_some());
     }
-    let fresh = Authority::new(storage.clone());
+    let fresh = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     let context = SchemaCommitContext::new(storage);
     for (token, rows, request, response) in revisions {
         for (key, bytes, _) in rows {

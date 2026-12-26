@@ -13,8 +13,8 @@ pub(crate) fn rows(rows: &BTreeMap<Vec<u8>, Bytes>) -> BTreeMap<String, Vec<u8>>
 }
 fn storage_error(error: Error) -> CatalogError {
     match error {
-        Error::Backpressure("point value bound") => CatalogError::UnsupportedAuthorityFormat {
-            message: "encoded record exceeds the indexed experiment eligibility limit".into(),
+        Error::Limit(_) => CatalogError::UnsupportedAuthorityFormat {
+            message: "encoded record exceeds the indexed format limit".into(),
         },
         error => CatalogError::Storage {
             message: error.to_string(),

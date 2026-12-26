@@ -71,6 +71,12 @@ impl ScopedAuthorityStore {
         Some(self.storage.as_legacy_scoped()?.workspace_id())
     }
 
+    /// Whether a successful write proves the exact stored bytes.
+    #[must_use]
+    pub fn verifies_put_body(&self) -> bool {
+        self.storage.verifies_put_body()
+    }
+
     /// Reads an authority object at a scope-relative path.
     ///
     /// # Errors

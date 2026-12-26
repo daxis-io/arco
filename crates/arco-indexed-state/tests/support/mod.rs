@@ -66,12 +66,28 @@ pub struct Backend {
     pub fail_head: AtomicBool,
     pub unsupported_native: AtomicBool,
     pub omit_head_version: AtomicBool,
+    /// Success replies then prove nothing about the stored bytes.
+    pub unverified: AtomicBool,
+    lost: Mutex<Vec<(&'static str, bool)>>,
+    /// Listings fail, or never get past their first page.
+    pub fail_list: AtomicBool,
+    pub stuck_list: AtomicBool,
     pub paths: Mutex<Vec<String>>,
     pub ranges: Mutex<Vec<(String, Range<u64>)>>,
 }
 impl Backend {
     pub fn storage(self: &Arc<Self>, workspace: &str) -> ScopedStorage {
         ScopedStorage::new(self.clone(), "tenant", workspace).unwrap()
+    }
+    /// Loses the reply of the next write to a path that contains `path`.
+    /// `lands` says whether the write itself takes effect.
+    pub fn lose(&self, path: &'static str, lands: bool) {
+        self.lost.lock().unwrap().push((path, lands));
+    }
+    fn take_loss(&self, path: &str) -> Option<bool> {
+        let mut lost = self.lost.lock().unwrap();
+        let at = lost.iter().position(|(needle, _)| path.contains(needle))?;
+        Some(lost.remove(at).1)
     }
     pub fn arm(
         &self,
@@ -98,6 +114,9 @@ impl Backend {
 
 #[async_trait]
 impl StorageBackend for Backend {
+    fn verifies_put_body(&self) -> bool {
+        !self.unverified.load(Ordering::SeqCst)
+    }
     async fn get_bounded_with_meta(
         &self,
         path: &str,
@@ -175,13 +194,20 @@ impl StorageBackend for Backend {
         self.counts
             .write_bytes
             .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        let loss = self.take_loss(path);
+        if loss == Some(false) {
+            return Err(arco_core::Error::storage("request lost"));
+        }
         let result = {
             let _gate = self.gate.lock().await;
-            if path.ends_with("/head.json") && self.fail_head.swap(false, Ordering::SeqCst) {
+            if path.ends_with("/indexed/head") && self.fail_head.swap(false, Ordering::SeqCst) {
                 return Err(arco_core::Error::storage("before submission"));
             }
             self.inner.put(path, bytes, precondition).await
         }?;
+        if loss == Some(true) {
+            return Err(arco_core::Error::storage("accepted response lost"));
+        }
         let pause = {
             let mut pause = self.pause.lock().unwrap();
             if pause.as_ref().is_some_and(|p| path.contains(p.path)) {
@@ -197,7 +223,7 @@ impl StorageBackend for Backend {
                 return Err(arco_core::Error::storage("accepted response lost"));
             }
         }
-        if path.ends_with("/head.json")
+        if path.ends_with("/indexed/head")
             && self.omit_head_version.load(Ordering::SeqCst)
             && let WriteResult::Success { .. } = result
         {
@@ -222,6 +248,15 @@ impl StorageBackend for Backend {
         limit: usize,
     ) -> arco_core::Result<ListPage> {
         let _gate = self.gate.lock().await;
+        if self.fail_list.load(Ordering::SeqCst) {
+            return Err(arco_core::Error::storage("listing failed"));
+        }
+        if self.stuck_list.load(Ordering::SeqCst) {
+            let mut page = self.inner.list_page(prefix, None, limit).await?;
+            let last = page.objects.last().unwrap();
+            page.next_start_after = Some(last.path.as_str().to_owned());
+            return Ok(page);
+        }
         self.inner.list_page(prefix, after, limit).await
     }
     async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {

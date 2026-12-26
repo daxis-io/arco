@@ -227,6 +227,95 @@ Worker dispatch path:
 3. API validates task token against dedicated `task_token` config, not user JWT config.
 4. API resolves opaque `taskId` back to `(run_id, task_key)` for orchestration state updates.
 
+### In-process claimed push recovery
+
+A caller that exclusively owns push effects for a workspace can use
+`MicroCompactor::compact_events_claimed_recovering_requiring` for a selected, eventful
+batch. Pass in the original push compaction lease. On ambiguity the call releases
+the original lease and resolves the captured PUT under a fresh acquisition. The
+caller receives and owns release of the lease that verified the acknowledgment.
+On error the wrapper awaits release of any lease it still owns and returns the
+compaction error. A release failure is logged.
+
+Recovery uses body-bound reads and atomic, non-reusable CAS versions. The in-memory
+backend supplies this contract. An exact selected proposal can be acknowledged under
+the fresh claim. A single replacement requires a confirmed claim CAS on the original
+predecessor version and proof that the batch is absent from the witnessed history.
+The history check reads at most 64 snapshots and 4,096 witness entries.
+
+The attempt lives in the request. A dropped request or lost process leaves no
+operation record or reservation. Later work follows the normal pointer and lease
+protocol. This entry point is in-process only. Keep restore, legacy effects, and
+reclamation excluded throughout the request.
+
+### Durable claimed push recovery for test workspaces
+
+Keep a caller-owned operation ULID before passing it to
+`MicroCompactor::start_durable_claimed_push`, which holds the workspace lease
+through the result. Handle outcomes with the same scoped storage:
+
+- A receipt acknowledges the selected publication. Start the next operation
+  with a strictly greater ULID.
+- `DurablePushNotStarted` confirms this request made no reservation. Correct the
+  cause and retry startup if this was the only request for that ULID. This
+  outcome leaves any earlier indeterminate request unresolved.
+- After interruption or `DurablePushIndeterminate`, call
+  `recover_durable_claimed_push` with the original ULID. If terminating a
+  pre-admission reservation is acceptable, call `abandon_durable_claimed_push`
+  with that ULID. The journal decides whether the operation can be abandoned.
+  Success confirms a tombstone and permits a strictly greater ULID, including
+  on a Pending workspace. Repeating abandonment succeeds while that tombstone
+  is retained. If original admission won, continue using recovery for that
+  operation. An absent, displaced, unreadable, corrupt, or incompatible record
+  leaves the outcome indeterminate. Retry with the same scope and ULID when
+  durable evidence becomes readable.
+
+Each recovery or abandonment call acquires a fresh lease. This opt-in API and
+its journal refusal checks require the concrete `MemoryBackend` dynamic type
+outside unit tests. Unit tests also use exact-CAS fault wrappers, including the
+single-owner disk backend used for the subprocess proof.
+
+The journal lives at `state/orchestration/push-attempt.json` within the workspace.
+Its conditional transitions reserve an operation, admit the original exact PUT,
+record recovery claim owners, admit at most one replacement, and store the
+verified receipt version. Abandonment competes with original admission on the
+same journal CAS and keeps the operation ULID in the terminal record. After a
+lost abandonment reply, the exact terminal bytes at a new journal version
+under the live acquisition confirm the transition. Keep the fixed key and its
+CAS version chain for the life of the scope. A new operation replaces the
+terminal record by CAS and ends retention of the previous receipt or tombstone. Receipt recovery proves the candidate is
+currently selected. Replacement admission and each new submission require a
+freshness proof back to witnessed genesis, bounded to 64 predecessor snapshots
+and 4,096 predecessor witness entries. Once a retained predecessor exceeds either
+budget, new submissions stop even when all history is intact. The latest selected
+receipt can still be recovered using its candidate witness. A journal is limited
+to 256 KiB, each snapshot to 1 MiB, and each ledger entry to 64 KiB.
+
+A lost takeover reply is recoverable when the pointer has a recorded takeover
+acquisition and the exact unchanged predecessor. The journal retains up to 64
+takeover identities so delayed claims remain attributable when a newer recovery
+races them. After replacement admission, recovery either verifies the selected
+replacement or seals its recorded condition and returns an indeterminate
+outcome. If the original PUT was never admitted, abandonment can terminate the
+reservation after a lost lease, a failed staging write, or an interrupted
+start. Abandonment leaves the pointer and staged artifacts in storage. Readers
+follow selected ancestry and ignore staged artifacts from the abandoned
+attempt. A later start uses the existing immutable-snapshot collision handling.
+If replacement staging succeeded before admission, an occupied immutable
+snapshot key can still stop recovery.
+
+Dedicate the workspace to this API. Keep all selected ancestry, journal evidence,
+ledger inputs, and staged artifacts for the life of the experiment. Exclude
+worker-pull and legacy effects already in flight when beginning durable push.
+Also exclude restore, destructive reconciliation and storage-level reclamation,
+direct object mutations, older binaries, and any handle that reaches the same
+objects through a different backend wrapper. The journal checks on the concrete
+memory backend refuse fresh worker-pull submission and publication, legacy
+effects, restore, and reconciliation repair. They are separate from pointer
+CAS and cannot revoke work that passed an earlier check. Read-only manifest and
+reconciliation inspection may continue. Replay follows the selected manifest
+and its canonical predecessors.
+
 ## Delta Tombstone Rollout (Two Phase)
 
 The orchestration fold removes rows (consumed dispatch outbox entries, expired

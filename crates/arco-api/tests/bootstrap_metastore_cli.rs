@@ -61,6 +61,20 @@ fn bootstrap_help_and_invalid_requests_exit_before_storage() -> std::io::Result<
         ),
         (
             vec!["tenant", "workspace", "op", "--principal", "admin"],
+            "--issuer and --principal-claim",
+        ),
+        (
+            vec![
+                "tenant",
+                "workspace",
+                "op",
+                "--principal",
+                "admin",
+                "--issuer",
+                "https://fixture.invalid",
+                "--principal-claim",
+                "sub",
+            ],
             "ARCO_STORAGE_BUCKET",
         ),
     ] {

@@ -153,7 +153,7 @@ where
 
 /// Whether every field of `stored` survives decoding into the typed form,
 /// recursively. The typed form may add defaulted fields; it must drop none.
-fn keeps_every_field(stored: &serde_json::Value, typed: &serde_json::Value) -> bool {
+pub(crate) fn keeps_every_field(stored: &serde_json::Value, typed: &serde_json::Value) -> bool {
     match (stored, typed) {
         (serde_json::Value::Object(stored), serde_json::Value::Object(typed)) => {
             // A stored `null` carries nothing, so the typed form may omit it.

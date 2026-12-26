@@ -28,14 +28,16 @@ from zipfile import ZipFile
 # Isolated Python omits the script directory. Load the verifier from this checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from catalog_shared_selector_s3 import load, require, verify
+import catalog_shared_selector_linux as linux
 
 BASE = "af312fff757db2853c73443558121afc3665aa8e"
 TEST = "s3::aws_staging_shared_selector"
 TRUST = Path("/etc/arco/catalog-shared-selector.json")
 CREDENTIALS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
 SCOPE = ("owner", "region", "bucket", "endpoint", "namespace", "actor_principal", "inventory_principal")
-IDENTITY = ("source_sha", "source_tree", "binary_sha256", "helper_sha256", "lockfile_sha256", "toolchain_sha256",
-            "sandbox_sha256", "sandbox_profile_sha256", "operator_config_sha256")
+COMMON_IDENTITY = (*linux.BUILD_KEYS, "helper_sha256", "operator_config_sha256")
+DARWIN_IDENTITY = ("sandbox_sha256", "sandbox_profile_sha256")
+IDENTITY = COMMON_IDENTITY + DARWIN_IDENTITY
 BUILD_FILES = {"lockfile_sha256": "Cargo.lock", "toolchain_sha256": "rust-toolchain.toml"}
 ATTESTATIONS = {"inventory_role_read_only": True, "actor_role_least_privilege": True,
                 "no_out_of_scope_role_session_grants": True}
@@ -63,7 +65,8 @@ SANDBOX_PROFILE = """(version 1)
 
 
 def sha256(path):
-    with path.open("rb") as stream:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "digest input is not a regular file")
         return file_digest(stream, "sha256").hexdigest()
 
 
@@ -84,8 +87,8 @@ def trusted_policy(path, owner=0, anchor=Path("/")):
         if item == anchor:
             break
     require(path.is_file(), "missing independent trust policy")
-    policy = load(path)
-    for key in IDENTITY:
+    policy = linux.object_from_bytes(path.read_bytes())
+    for key in COMMON_IDENTITY if "linux" in policy else IDENTITY:
         length = 40 if key in ("source_sha", "source_tree") else 64
         require(re.fullmatch(rf"[0-9a-f]{{{length}}}", policy[key]), "malformed independent identity")
     require(re.fullmatch(r"[0-9]{12}", policy["owner"])
@@ -113,7 +116,7 @@ def checkout(policy):
 
 
 def verified_copy(source, dest, expected, mode):
-    with source.open("rb") as src, dest.open("xb") as out:
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NONBLOCK), "rb") as src, dest.open("xb") as out:
         require(stat.S_ISREG(os.fstat(src.fileno()).st_mode), "qualification input must be a regular file")
         os.fchmod(out.fileno(), 0o600)
         shutil.copyfileobj(src, out)
@@ -242,6 +245,15 @@ def private_file(path):
             "operator input is not a private, unaliased file")
 
 
+def operator_config(policy):
+    config_path = operator_home() / ".config/arco/catalog-shared-selector-operator.json"
+    require(config_path.resolve(strict=True) == config_path, "operator configuration uses an alias")
+    private_file(config_path)
+    require(sha256(config_path) == policy.get("operator_config_sha256"),
+            "operator configuration differs from approval")
+    return config_path
+
+
 def sandbox_command(policy, evidence, actor, scratch, launch_file):
     require(sys.platform == "darwin", "AWS actor isolation requires Darwin Seatbelt")
     require(SANDBOX.resolve(strict=True) == SANDBOX and SANDBOX.is_file()
@@ -252,11 +264,7 @@ def sandbox_command(policy, evidence, actor, scratch, launch_file):
             "Seatbelt executable or profile differs from approval")
 
     home = operator_home()
-    config_path = home / ".config/arco/catalog-shared-selector-operator.json"
-    require(config_path.resolve(strict=True) == config_path, "operator configuration uses an alias")
-    private_file(config_path)
-    require(sha256(config_path) == policy.get("operator_config_sha256"),
-            "operator configuration differs from approval")
+    config_path = operator_config(policy)
     config = load(config_path)
     vault = Path(config["auth_home"])
     require(vault.is_absolute() and vault.resolve(strict=True) == vault
@@ -424,25 +432,39 @@ def run(args, evidence, policy, approval=None):
 
     check_approval()
     checkout(policy)
-    require(all(isinstance(policy.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", policy[key])
-                for key in ("sandbox_sha256", "sandbox_profile_sha256", "operator_config_sha256")),
-            "missing actor isolation approval")
+    use_linux = "linux" in policy
+    if use_linux:
+        require(approval is None or approval[0] == TRUST, "Linux approval must use the canonical trust path")
+    identity = COMMON_IDENTITY if use_linux else IDENTITY
     scope = admitted_scope(policy)
-    scratch = evidence / "actors"
-    scratch.mkdir(mode=0o700)
     helper, actor = evidence / "operator.pyz", evidence / "selector-actor"
     verified_copy(args.private_helper, helper, policy["helper_sha256"], 0o400)
     with ZipFile(helper) as bundle:
         require(bundle.namelist().count("__main__.py") == 1, "reviewed helper must be a single Python zipapp")
-    verified_copy(args.actor, actor, policy["binary_sha256"], 0o500)
-    save(evidence / "build.json", {"base": BASE, **{key: policy[key] for key in IDENTITY}})
     launch_file = evidence / "launch.json"
-    command = sandbox_command(policy, evidence, actor, scratch, launch_file)
-    sandbox_preflight(command, actor, evidence, scratch)
+    if use_linux:
+        # The supervisor verifies its own provisioned executable and runtime.
+        actor = args.actor
+        config = policy["linux"]
+        linux.approved_launch(config, evidence)
+        operator_config(policy)
+        build = {key: policy[key] for key in linux.BUILD_KEYS}
+    else:
+        require(all(isinstance(policy.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", policy[key])
+                    for key in (*DARWIN_IDENTITY, "operator_config_sha256")), "missing actor isolation approval")
+        scratch = evidence / "actors"
+        scratch.mkdir(mode=0o700)
+        verified_copy(args.actor, actor, policy["binary_sha256"], 0o500)
+    save(evidence / "build.json", {"base": BASE, **{key: policy[key] for key in identity},
+                                   **({"profile_sha256": config["profile_sha256"]} if use_linux else {})})
+    if not use_linux:
+        command = sandbox_command(policy, evidence, actor, scratch, launch_file)
+        sandbox_preflight(command, actor, evidence, scratch)
     checkout(policy)
     check_approval()
-    require(command == sandbox_command(policy, evidence, actor, scratch, launch_file),
-            "sandbox binding changed before admission")
+    if not use_linux:
+        require(command == sandbox_command(policy, evidence, actor, scratch, launch_file),
+                "sandbox binding changed before admission")
     require(sha256(helper) == policy["helper_sha256"] and sha256(actor) == policy["binary_sha256"],
             "qualification inputs changed before admission")
     response = operator(helper, "admit", scope, policy)
@@ -453,18 +475,37 @@ def run(args, evidence, policy, approval=None):
                                       ("scope", "tls", "inventory_principal", "actor_principal", "attestations",
                                        "attestation_evidence", "bucket_versioning", "actor_probes", "session_policy_sha256", "packed_policy_size")})
     save(evidence / "before.json", response["inventory"])
-    env = session | {"AWS_ENDPOINT": scope["endpoint"], "AWS_REGION": scope["region"],
-                     "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false", "AWS_EC2_METADATA_DISABLED": "true",
-                     "ARCO_SELECTOR_ACTOR_DIRECTORY": str(scratch),
-                     "ARCO_SELECTOR_AWS_ADMISSION": str(launch_file)}
     scoped_prefix = prefix + "/"
     before = inventory_receipt(helper, policy, scope, scoped_prefix, evidence / "before-launch.json")
     require(before["Versions"] == [], "prefix became occupied before launch")
     checkout(policy)
     check_approval()
+    require(expiry - datetime.now(UTC).timestamp() > 270, "session lifetime too short after inventory")
+    if use_linux:
+        linux.approved_launch(config, evidence)
+        operator_config(policy)
+        require(sha256(actor) == policy["binary_sha256"], "approved Linux actor input changed")
+        status, directory = linux.launch(config, build, launch, session, ACTOR_TIMEOUT)
+        try:
+            save(evidence / "actor-status.json", status)
+            raw_log = linux.actor_log(config, status, directory)
+            with (evidence / "actor.log").open("xb") as log:
+                os.fchmod(log.fileno(), 0o600)
+                log.write(raw_log)
+        finally:
+            # Only a matched, authenticated quiescence receipt reaches this point.
+            after = inventory_receipt(helper, policy, scope, scoped_prefix, evidence / "after.json", expires=expiry)
+        require(status["outcome"] == "exited" and status["returncode"] == 0 and not status["resource_limited"],
+                "Linux actor failed or exceeded resource limits")
+        result = verify(raw_log.decode("utf-8").splitlines(), after, scoped_prefix, status["actor"]["namespace_pid"])
+        save(evidence / "qualification.json", {"transport": "AWS regional S3 over HTTPS", **result})
+        return
+    env = session | {"AWS_ENDPOINT": scope["endpoint"], "AWS_REGION": scope["region"],
+                     "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false", "AWS_EC2_METADATA_DISABLED": "true",
+                     "ARCO_SELECTOR_ACTOR_DIRECTORY": str(scratch),
+                     "ARCO_SELECTOR_AWS_ADMISSION": str(launch_file)}
     require(command == sandbox_command(policy, evidence, actor, scratch, launch_file),
             "sandbox binding changed before spawn")
-    require(expiry - datetime.now(UTC).timestamp() > 270, "session lifetime too short after inventory")
     finished = evidence / "actor-status.json"
     try:
         with (evidence / "actor.log").open("xb") as log:
@@ -499,6 +540,8 @@ def main():
         require(not any(args.evidence.is_relative_to(root) for root in
                         (git_dir.parent, Path(git("rev-parse", "--show-toplevel")))),
                 "evidence directory must be outside the repository")
+        if sys.platform == "linux":
+            linux.rooted_path(args.evidence.parent, stat.S_ISDIR, owner=os.getuid())
         args.evidence.mkdir(mode=0o700)
     except (OSError, subprocess.SubprocessError, SystemExit):
         raise SystemExit("Could not create a fresh private evidence directory outside the repository") from None
@@ -507,7 +550,10 @@ def main():
         expected = sha256(path)
         run(args, args.evidence, trusted_policy(path), (path, expected))
     except (Exception, SystemExit, KeyboardInterrupt) as error:
-        save(args.evidence / "launcher-status.json", {"error_type": type(error).__name__})
+        try:
+            save(args.evidence / "launcher-status.json", {"error_type": type(error).__name__})
+        except OSError:
+            raise SystemExit("Staging stopped. Could not write the private launcher status.") from None
         raise SystemExit("Staging stopped. First-run evidence retained privately.") from None
     print("Shared selector staging proof verified. Evidence retained privately.")
 

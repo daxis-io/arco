@@ -34,6 +34,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -62,6 +63,9 @@ const BACKOFF_BASE: Duration = Duration::from_millis(100);
 
 /// Maximum backoff duration.
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// Attempts to resolve unconfirmed renewals before reporting the outcome as unknown.
+const SETTLE_ATTEMPTS: usize = 3;
 
 /// Operation recorded when an operator force-breaks a lock.
 const FORCE_BREAK_OPERATION: &str = "force-break";
@@ -145,6 +149,37 @@ impl LockRecord {
         self.info.expires_at = crate::wall_clock() - chrono::Duration::seconds(1);
         self.info.operation = operation;
     }
+}
+
+/// A renewal that storage confirmed while its period was still running.
+#[derive(Debug, Clone)]
+pub struct ConfirmedRenewal {
+    /// The exact stored record.
+    pub info: LockInfo,
+    /// Monotonic end of the period, measured from when this renewal was sent.
+    ///
+    /// The recorded expiry is stamped at the same moment on the wall clock. Use the
+    /// earlier of the two, because either clock can be wrong on its own.
+    pub deadline: Instant,
+}
+
+impl ConfirmedRenewal {
+    // Refuse at once when either clock has passed the end. A later step back of the wall
+    // clock must not turn a late confirmation into a live period.
+    fn timely(info: LockInfo, deadline: Instant) -> Result<Self> {
+        if Instant::now() >= deadline || info.is_expired() {
+            return Err(Error::PreconditionFailed {
+                message: "lock renewal was confirmed after its period ended".into(),
+            });
+        }
+        Ok(Self { info, deadline })
+    }
+}
+
+/// A renewal PUT that can still take effect.
+struct UnconfirmedRenewal {
+    body: Bytes,
+    deadline: Instant,
 }
 
 /// A distributed lock backed by object storage.
@@ -349,6 +384,8 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                     version,
                     fencing_token: FencingToken::new(1),
                     acquisition_id: record.acquisition_id,
+                    unconfirmed_renewals: Vec::new(),
+                    confirms_renewals: false,
                     released: false,
                     bounded_records: self.bounded_records,
                 });
@@ -458,6 +495,8 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                         version,
                         fencing_token: FencingToken::new(new_sequence),
                         acquisition_id: record.acquisition_id,
+                        unconfirmed_renewals: Vec::new(),
+                        confirms_renewals: false,
                         released: false,
                         bounded_records: self.bounded_records,
                     }),
@@ -569,10 +608,32 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         sequence: u64,
         acquisition_id: Uuid,
     ) -> Result<bool> {
+        Ok(self
+            .observe_acquisition(sequence, acquisition_id)
+            .await?
+            .is_some_and(|info| !info.is_expired()))
+    }
+
+    /// Reads the record of the expected acquisition, whether it is live or expired.
+    ///
+    /// Returns `None` when the record is missing or belongs to another acquisition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock state could not be read or decoded.
+    pub async fn observe_acquisition(
+        &self,
+        sequence: u64,
+        acquisition_id: Uuid,
+    ) -> Result<Option<LockInfo>> {
         Ok(
             read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records)
                 .await?
-                .is_some_and(|record| record.is_live_acquisition(sequence, Some(acquisition_id))),
+                .filter(|record| {
+                    record.acquisition_id == Some(acquisition_id)
+                        && record.info.sequence_number == sequence
+                })
+                .map(|record| record.info),
         )
     }
 }
@@ -601,6 +662,11 @@ pub struct LockGuard<S: StorageBackend + ?Sized> {
     /// Fencing token from lock acquisition (for distributed fencing).
     fencing_token: FencingToken,
     acquisition_id: Option<Uuid>,
+    /// Renewals whose outcome is unknown. All of them are conditional on `version`,
+    /// so at most one can land, and none can once the stored version changes.
+    unconfirmed_renewals: Vec<UnconfirmedRenewal>,
+    /// Set once this guard has sent a confirmed renewal. Release then settles them.
+    confirms_renewals: bool,
     released: bool,
     bounded_records: bool,
 }
@@ -646,6 +712,9 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
     /// This is called automatically on drop, but calling explicitly
     /// allows handling release errors.
     ///
+    /// After [`Self::renew_confirmed`], release also adopts an unresolved renewal or
+    /// makes it unable to land, so it cannot revive the released lease.
+    ///
     /// # Errors
     ///
     /// Returns an error if the lock could not be released.
@@ -677,6 +746,12 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
     /// our ownership check and the release operation.
     async fn do_release(&mut self, observer: Option<&mut MetadataObserver<'_>>) -> Result<()> {
         if self.released {
+            return Ok(());
+        }
+        if self.confirms_renewals {
+            // Only unbounded guards renew this way, so there is no observer to charge.
+            self.release_renewed().await?;
+            self.released = true;
             return Ok(());
         }
 
@@ -806,6 +881,240 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
             }),
         }
     }
+
+    /// Renews this acquisition and returns the record storage confirmed.
+    ///
+    /// Unlike [`Self::extend`], a lost or misreported reply is resolved by one
+    /// body-bound read. The renewal counts only if the current record is the exact
+    /// body this guard sent, at a new version, and is still live. A renewal never
+    /// acquires: the sequence and acquisition ID stay fixed.
+    ///
+    /// If an earlier unconfirmed renewal turns out to have landed, that renewal is the
+    /// result and no new one is sent. Its deadline can then be closer than `ttl`.
+    ///
+    /// A PUT with an unknown outcome can take effect after this call returns, even if a
+    /// later read shows the old record. The guard keeps tracking it until
+    /// [`Self::settle_renewals`], a later renewal, or release resolves it. Dropping the
+    /// call does not retract a PUT that was already sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PreconditionFailed`] or [`Error::NotFound`] when the lease is
+    /// expired, replaced, or missing, or when the confirmation arrives after the
+    /// renewed period. Returns [`Error::InvalidInput`] for a guard without an
+    /// acquisition identity or with bounded records, and
+    /// [`Error::UnsupportedOperation`] when storage can reuse version tokens. After any
+    /// other error the outcome is unconfirmed and the last confirmed period still holds.
+    pub async fn renew_confirmed(&mut self, ttl: Duration) -> Result<ConfirmedRenewal> {
+        let (mut record, landed) = self.confirm_record().await?;
+        if let Some(deadline) = landed {
+            // Report this evidence now. Another renewal could fail and lose it.
+            return ConfirmedRenewal::timely(record.info, deadline);
+        }
+        let ttl = chrono::Duration::from_std(ttl).map_or(DEFAULT_LOCK_TTL, |_| ttl);
+        // Both clocks start before the PUT. Delivery time must not lengthen the period.
+        let deadline = Instant::now() + ttl;
+        record.info.expires_at = crate::wall_clock()
+            + chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::seconds(30));
+        let body = Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
+            message: format!("serialize lock: {e}"),
+        })?);
+        check_lock_record_size(true, body.len())?;
+
+        // Record the attempt first, so a dropped call leaves it resolvable.
+        self.confirms_renewals = true;
+        self.unconfirmed_renewals.push(UnconfirmedRenewal {
+            body: body.clone(),
+            deadline,
+        });
+        let failure = match self
+            .storage
+            .put(
+                &self.lock_path,
+                body,
+                WritePrecondition::MatchesVersion(self.version.clone()),
+            )
+            .await
+        {
+            Ok(WriteResult::Success { version }) => {
+                self.version = version;
+                self.unconfirmed_renewals.clear();
+                return ConfirmedRenewal::timely(record.info, deadline);
+            }
+            // A store can report a conflict with its own applied write, or refuse a
+            // write whose precondition still holds. The read below tells them apart.
+            Ok(WriteResult::PreconditionFailed { .. }) => {
+                Error::storage("lock renewal was refused while the lease is unchanged")
+            }
+            Err(error) => error,
+        };
+        match self.confirm_record().await? {
+            (record, Some(deadline)) => ConfirmedRenewal::timely(record.info, deadline),
+            (_, None) => Err(failure),
+        }
+    }
+
+    /// Confirms this acquisition is live, adopting an unconfirmed renewal that landed.
+    ///
+    /// This does not stop an unresolved renewal from landing later.
+    /// Use [`Self::settle_renewals`] for that.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::renew_confirmed`].
+    pub async fn confirm(&mut self) -> Result<LockInfo> {
+        Ok(self.confirm_record().await?.0.info)
+    }
+
+    /// Confirms this acquisition is live with no renewal left that can still land.
+    ///
+    /// Returns the renewal this call confirmed, or `None` if none was unresolved.
+    ///
+    /// An unresolved renewal is adopted if it landed. Otherwise a new renewal replaces
+    /// the version it is conditional on, which storage never reuses. The number of
+    /// attempts is bounded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::renew_confirmed`]. After an unconfirmed
+    /// outcome, an earlier renewal can still land and the guard still tracks it.
+    pub async fn settle_renewals(&mut self, ttl: Duration) -> Result<Option<ConfirmedRenewal>> {
+        let mut failure = Error::storage("lock renewal is unresolved");
+        for _ in 0..SETTLE_ATTEMPTS {
+            let error = match self.confirm_record().await {
+                Ok((record, Some(deadline))) => {
+                    return ConfirmedRenewal::timely(record.info, deadline).map(Some);
+                }
+                Ok(_) if self.unconfirmed_renewals.is_empty() => return Ok(None),
+                Ok(_) => match self.renew_confirmed(ttl).await {
+                    Ok(renewal) => return Ok(Some(renewal)),
+                    Err(error) => error,
+                },
+                Err(error) => error,
+            };
+            if !matches!(error, Error::Storage { .. }) {
+                return Err(error);
+            }
+            failure = error;
+        }
+        Err(failure)
+    }
+
+    /// Reads the record with its version, and the adopted attempt's deadline if one landed.
+    async fn confirm_record(&mut self) -> Result<(LockRecord, Option<Instant>)> {
+        if self.acquisition_id.is_none() || self.bounded_records {
+            return Err(Error::InvalidInput(
+                "confirmed renewal requires an unbounded guard with an acquisition identity".into(),
+            ));
+        }
+        if !self.storage.has_non_reusable_version_cas() {
+            return Err(Error::UnsupportedOperation {
+                operation: "confirmed lock renewal",
+            });
+        }
+        let (bytes, version, record) = self.read_versioned().await?;
+        if !self.owns(&record) {
+            return Err(Error::PreconditionFailed {
+                message: "lock lease is held by a different owner".into(),
+            });
+        }
+        let mut landed = None;
+        if version != self.version {
+            landed = self.sent_renewal(&bytes);
+            if landed.is_none() {
+                return Err(Error::PreconditionFailed {
+                    message: "lock record is not a renewal this guard sent".into(),
+                });
+            }
+            // Adopt the version even if the period is over. Cleanup depends on it.
+            self.version = version;
+            self.unconfirmed_renewals.clear();
+        }
+        if record.info.is_expired() || landed.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Error::PreconditionFailed {
+                message: "lock lease is expired".into(),
+            });
+        }
+        Ok((record, landed))
+    }
+
+    fn owns(&self, record: &LockRecord) -> bool {
+        record.info.holder_id == self.holder_id
+            && record.acquisition_id == self.acquisition_id
+            && record.info.sequence_number == self.fencing_token.sequence()
+    }
+
+    fn sent_renewal(&self, body: &Bytes) -> Option<Instant> {
+        self.unconfirmed_renewals
+            .iter()
+            .find(|attempt| attempt.body == *body)
+            .map(|attempt| attempt.deadline)
+    }
+
+    async fn read_versioned(&self) -> Result<(Bytes, String, LockRecord)> {
+        let (bytes, meta) = self
+            .storage
+            .get_bounded_with_meta(&self.lock_path, BOUNDED_LOCK_RECORD_BYTES)
+            .await?;
+        if matches!(meta.version.trim(), "" | "*") || meta.size != bytes.len() as u64 {
+            return Err(Error::storage("lock read returned unusable metadata"));
+        }
+        let record = serde_json::from_slice(&bytes).map_err(|error| Error::Internal {
+            message: format!("parse lock: {error}"),
+        })?;
+        Ok((bytes, meta.version, record))
+    }
+
+    /// Expires this acquisition so that neither a renewal nor a clock step can revive it.
+    ///
+    /// Every unconfirmed renewal is conditional on `self.version`. Seeing any other
+    /// version, or replacing that one, proves they cannot land anymore. An expired
+    /// record is still replaced, because the wall clock can step back. Other
+    /// acquisitions are only read.
+    async fn release_renewed(&self) -> Result<()> {
+        let mut failure = Error::storage("lock release is unresolved");
+        for _ in 0..SETTLE_ATTEMPTS {
+            let (bytes, version, mut record) = match self.read_versioned().await {
+                Ok(read) => read,
+                Err(Error::NotFound(_) | Error::ResourceNotFound { .. }) => return Ok(()),
+                Err(error) => {
+                    failure = error;
+                    continue;
+                }
+            };
+            if !self.owns(&record) {
+                return Ok(());
+            }
+            if version != self.version && self.sent_renewal(&bytes).is_none() {
+                if record.info.is_expired() {
+                    return Ok(());
+                }
+                return Err(Error::PreconditionFailed {
+                    message: "lock record is not a renewal this guard sent".into(),
+                });
+            }
+            record.expire(None);
+            record.info.expires_at = DateTime::UNIX_EPOCH;
+            let body = Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
+                message: format!("serialize expired lock: {e}"),
+            })?);
+            match self
+                .storage
+                .put(
+                    &self.lock_path,
+                    body,
+                    WritePrecondition::MatchesVersion(version),
+                )
+                .await
+            {
+                Ok(WriteResult::Success { .. }) => return Ok(()),
+                // A renewal, a successor, or this release landed. Read again to see which.
+                Ok(WriteResult::PreconditionFailed { .. }) => {}
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
+    }
 }
 
 impl LockGuard<crate::ScopedStorage> {
@@ -846,6 +1155,27 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
                 // No runtime available - rely on TTL for cleanup
                 return;
             };
+
+            if self.confirms_renewals {
+                // A dropped renewal may already be on its way to storage.
+                let unsettled = Self {
+                    storage: self.storage.clone(),
+                    lock_path: self.lock_path.clone(),
+                    holder_id: self.holder_id.clone(),
+                    version: self.version.clone(),
+                    fencing_token: self.fencing_token,
+                    acquisition_id: self.acquisition_id,
+                    unconfirmed_renewals: std::mem::take(&mut self.unconfirmed_renewals),
+                    confirms_renewals: true,
+                    // This is the last attempt. Its own drop must not start another.
+                    released: true,
+                    bounded_records: false,
+                };
+                handle.spawn(async move {
+                    let _ = unsettled.release_renewed().await;
+                });
+                return;
+            }
 
             let storage = self.storage.clone();
             let path = self.lock_path.clone();
@@ -1947,6 +2277,421 @@ mod tests {
 
         drop(guard_a);
         guard_b.release().await.expect("release holder B");
+    }
+
+    /// Fails one PUT, either after applying it or while keeping it for later delivery.
+    #[derive(Debug, Default)]
+    struct LossyBackend {
+        inner: MemoryBackend,
+        lose_next_put: Mutex<Option<LostPut>>,
+        put_latency: Mutex<Duration>,
+        /// Real time that passes before a reply, while a paused runtime clock stands still.
+        reply_wall_latency: Mutex<Duration>,
+        delayed: Mutex<Option<(Bytes, WritePrecondition)>>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LostPut {
+        Applied,
+        AppliedAsConflict,
+        Delayed,
+    }
+
+    impl LossyBackend {
+        fn lose_next(&self, lost: LostPut) {
+            *self.lose_next_put.lock().expect("lost put") = Some(lost);
+        }
+
+        async fn deliver_delayed(&self) -> WriteResult {
+            let (body, condition) = self
+                .delayed
+                .lock()
+                .expect("delayed put")
+                .take()
+                .expect("captured put");
+            self.inner
+                .put("test.lock", body, condition)
+                .await
+                .expect("deliver")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for LossyBackend {
+        fn has_non_reusable_version_cas(&self) -> bool {
+            true
+        }
+
+        async fn get_bounded_with_meta(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> Result<(Bytes, ObjectMeta)> {
+            self.inner.get_bounded_with_meta(path, max_bytes).await
+        }
+
+        async fn get(&self, path: &str) -> Result<Bytes> {
+            self.inner.get(path).await
+        }
+
+        async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
+            self.inner.get_range(path, range).await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            precondition: WritePrecondition,
+        ) -> Result<WriteResult> {
+            let latency = *self.put_latency.lock().expect("latency");
+            tokio::time::sleep(latency).await;
+            let lost = self.lose_next_put.lock().expect("lost put").take();
+            if lost == Some(LostPut::Delayed) {
+                *self.delayed.lock().expect("delayed put") = Some((data, precondition));
+                return Err(Error::storage("request timed out"));
+            }
+            let result = self.inner.put(path, data, precondition).await?;
+            std::thread::sleep(*self.reply_wall_latency.lock().expect("latency"));
+            match lost {
+                None | Some(LostPut::Delayed) => Ok(result),
+                Some(LostPut::Applied) => Err(Error::storage("reply lost")),
+                Some(LostPut::AppliedAsConflict) => Ok(WriteResult::PreconditionFailed {
+                    current_version: "own write".into(),
+                }),
+            }
+        }
+
+        async fn delete(&self, path: &str) -> Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
+            self.inner.head(path).await
+        }
+
+        async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
+            self.inner.signed_url(path, expiry).await
+        }
+    }
+
+    async fn stored_version(backend: &LossyBackend) -> String {
+        backend
+            .head("test.lock")
+            .await
+            .expect("head")
+            .expect("lock record")
+            .version
+    }
+
+    #[tokio::test]
+    async fn confirmed_renewal_adopts_its_own_applied_write_after_a_lost_reply() {
+        for lost in [LostPut::Applied, LostPut::AppliedAsConflict] {
+            let backend = Arc::new(LossyBackend::default());
+            let lock =
+                DistributedLock::new(backend.clone(), "test.lock").with_acquisition_identity();
+            let ttl = Duration::from_secs(30);
+            let mut guard = lock.acquire(ttl, 1).await.expect("acquire");
+            let (sequence, id) = (guard.fencing_token().sequence(), guard.acquisition_id());
+            let original = guard.version().to_string();
+
+            backend.lose_next(lost);
+            let longer = Duration::from_mins(5);
+            let renewed = guard.renew_confirmed(longer).await.expect("recover");
+            assert!(renewed.info.remaining_ttl() > ttl, "{lost:?}");
+            assert_ne!(guard.version(), original);
+            assert_eq!(guard.version(), stored_version(&backend).await);
+
+            guard.renew_confirmed(ttl).await.expect("renew again");
+            assert_eq!(guard.version(), stored_version(&backend).await);
+            assert_eq!(guard.fencing_token().sequence(), sequence);
+            assert_eq!(guard.acquisition_id(), id);
+            guard.release().await.expect("release");
+            assert!(!lock.is_locked().await.expect("released"), "{lost:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_renewal_resolves_a_delayed_write_or_makes_it_unable_to_land() {
+        for lands_before_retry in [true, false] {
+            let backend = Arc::new(LossyBackend::default());
+            let lock =
+                DistributedLock::new(backend.clone(), "test.lock").with_acquisition_identity();
+            let ttl = Duration::from_secs(30);
+            let mut guard = lock.acquire(ttl, 1).await.expect("acquire");
+            let original = guard.version().to_string();
+
+            backend.lose_next(LostPut::Delayed);
+            assert!(matches!(
+                guard.renew_confirmed(ttl).await,
+                Err(Error::Storage { .. })
+            ));
+            assert_eq!(guard.version(), original);
+            guard.confirm().await.expect("original lease is still live");
+
+            if lands_before_retry {
+                assert!(matches!(
+                    backend.deliver_delayed().await,
+                    WriteResult::Success { .. }
+                ));
+                guard.renew_confirmed(ttl).await.expect("adopt and renew");
+            } else {
+                guard.renew_confirmed(ttl).await.expect("retry");
+                assert!(matches!(
+                    backend.deliver_delayed().await,
+                    WriteResult::PreconditionFailed { .. }
+                ));
+            }
+            assert_eq!(guard.version(), stored_version(&backend).await);
+            guard.release().await.expect("release");
+            assert!(!lock.is_locked().await.expect("released"));
+        }
+    }
+
+    #[tokio::test]
+    async fn settling_or_releasing_leaves_no_renewal_that_can_still_land() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Finish {
+            Settle,
+            Release,
+            Drop,
+        }
+        for finish in [Finish::Settle, Finish::Release, Finish::Drop] {
+            for lands_first in [true, false] {
+                let backend = Arc::new(LossyBackend::default());
+                let lock =
+                    DistributedLock::new(backend.clone(), "test.lock").with_acquisition_identity();
+                let ttl = Duration::from_secs(30);
+                let mut guard = lock.acquire(ttl, 1).await.expect("acquire");
+                backend.lose_next(LostPut::Delayed);
+                guard.renew_confirmed(ttl).await.expect_err("unknown");
+                // Reading the unchanged record does not resolve the pending PUT.
+                guard.confirm().await.expect("live");
+                assert_eq!(guard.unconfirmed_renewals.len(), 1);
+                if lands_first {
+                    assert!(matches!(
+                        backend.deliver_delayed().await,
+                        WriteResult::Success { .. }
+                    ));
+                }
+                match finish {
+                    Finish::Settle => {
+                        guard.settle_renewals(ttl).await.expect("settle");
+                        assert_eq!(guard.version(), stored_version(&backend).await);
+                    }
+                    Finish::Release => {
+                        guard.release().await.expect("release");
+                        guard = lock.acquire(ttl, 1).await.expect("reacquire at once");
+                    }
+                    Finish::Drop => {
+                        drop(guard);
+                        while lock.is_locked().await.expect("check") {
+                            tokio::task::yield_now().await;
+                        }
+                        guard = lock.acquire(ttl, 1).await.expect("reacquire at once");
+                    }
+                }
+                if !lands_first {
+                    assert!(
+                        matches!(
+                            backend.deliver_delayed().await,
+                            WriteResult::PreconditionFailed { .. }
+                        ),
+                        "{finish:?}"
+                    );
+                }
+                assert_eq!(guard.version(), stored_version(&backend).await);
+                guard.release().await.expect("release");
+                assert!(!lock.is_locked().await.expect("released"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn release_invalidates_a_pending_renewal_of_an_expired_lease() {
+        let backend = Arc::new(LossyBackend::default());
+        let lock = DistributedLock::new(backend.clone(), "test.lock").with_acquisition_identity();
+        let mut guard = lock
+            .acquire(Duration::from_millis(50), 1)
+            .await
+            .expect("acquire");
+        backend.lose_next(LostPut::Delayed);
+        guard
+            .renew_confirmed(Duration::from_secs(30))
+            .await
+            .expect_err("unknown");
+        while lock.is_locked().await.expect("check") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        guard.release().await.expect("release");
+        assert!(matches!(
+            backend.deliver_delayed().await,
+            WriteResult::PreconditionFailed { .. }
+        ));
+        assert!(!lock.is_locked().await.expect("still released"));
+    }
+
+    // The runtime clock is paused and the wall clock is not, so they move independently.
+    #[tokio::test(start_paused = true)]
+    async fn renewal_confirmed_after_its_monotonic_period_is_refused() {
+        for lost in [None, Some(LostPut::Applied)] {
+            let backend = Arc::new(LossyBackend::default());
+            let lock =
+                DistributedLock::new(backend.clone(), "test.lock").with_acquisition_identity();
+            let ttl = Duration::from_secs(30);
+            let mut guard = lock.acquire(ttl, 1).await.expect("acquire");
+            *backend.lose_next_put.lock().expect("lost put") = lost;
+            *backend.put_latency.lock().expect("latency") = Duration::from_secs(31);
+            assert!(matches!(
+                guard.renew_confirmed(ttl).await,
+                Err(Error::PreconditionFailed { .. })
+            ));
+            assert!(lock.is_locked().await.expect("live by the wall clock"));
+            assert_eq!(guard.version(), stored_version(&backend).await);
+            guard.release().await.expect("release");
+            assert!(!lock.is_locked().await.expect("released"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_confirmed_after_its_wall_clock_period_is_refused() {
+        for lost in [None, Some(LostPut::Applied)] {
+            let backend = Arc::new(LossyBackend::default());
+            let lock =
+                DistributedLock::new(backend.clone(), "test.lock").with_acquisition_identity();
+            let mut guard = lock
+                .acquire(Duration::from_secs(30), 1)
+                .await
+                .expect("acquire");
+            let original = guard.version().to_string();
+            let start = Instant::now();
+            *backend.lose_next_put.lock().expect("lost put") = lost;
+            *backend.reply_wall_latency.lock().expect("latency") = Duration::from_millis(60);
+            assert!(matches!(
+                guard.renew_confirmed(Duration::from_millis(20)).await,
+                Err(Error::PreconditionFailed { .. })
+            ));
+            assert_eq!(Instant::now(), start, "only the wall clock moved");
+            assert_ne!(guard.version(), original);
+            assert_eq!(guard.version(), stored_version(&backend).await);
+
+            // The record is already expired, yet release replaces it for good.
+            guard.release().await.expect("release");
+            let bytes = backend.get("test.lock").await.expect("record");
+            let released: LockInfo = serde_json::from_slice(&bytes).expect("parse");
+            assert_eq!(released.expires_at, DateTime::<Utc>::UNIX_EPOCH);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovered_renewal_is_returned_before_another_is_sent() {
+        let backend = Arc::new(LossyBackend::default());
+        let lock = DistributedLock::new(backend.clone(), "test.lock").with_acquisition_identity();
+        let ttl = Duration::from_secs(30);
+        let mut guard = lock.acquire(ttl, 1).await.expect("acquire");
+        backend.lose_next(LostPut::Delayed);
+        guard.renew_confirmed(ttl).await.expect_err("unknown");
+        let sent = guard.unconfirmed_renewals[0].deadline;
+        assert!(matches!(
+            backend.deliver_delayed().await,
+            WriteResult::Success { .. }
+        ));
+        let landed = stored_version(&backend).await;
+
+        backend.lose_next(LostPut::Delayed);
+        let recovered = guard.renew_confirmed(ttl).await.expect("recover");
+        assert_eq!(recovered.deadline, sent);
+        assert_eq!(guard.version(), landed);
+        assert!(backend.delayed.lock().expect("delayed put").is_none());
+
+        // The next renewal fails on its own and stays tracked until settled.
+        guard.renew_confirmed(ttl).await.expect_err("unknown");
+        assert_eq!(guard.unconfirmed_renewals.len(), 1);
+        assert!(guard.settle_renewals(ttl).await.expect("settle").is_some());
+        assert!(guard.settle_renewals(ttl).await.expect("settled").is_none());
+        assert!(matches!(
+            backend.deliver_delayed().await,
+            WriteResult::PreconditionFailed { .. }
+        ));
+        guard.release().await.expect("release");
+    }
+
+    #[tokio::test]
+    async fn confirmed_renewal_requires_versions_that_are_never_reused() {
+        let backend = Arc::new(PauseAfterGetBackend::default());
+        let mut guard = DistributedLock::new(backend.clone(), "test.lock")
+            .with_acquisition_identity()
+            .acquire(Duration::from_secs(30), 1)
+            .await
+            .expect("acquire");
+        let version = guard.version().to_string();
+        assert!(matches!(
+            guard.renew_confirmed(Duration::from_secs(30)).await,
+            Err(Error::UnsupportedOperation { .. })
+        ));
+        assert_eq!(guard.version(), version);
+        guard.release().await.expect("release");
+    }
+
+    #[tokio::test]
+    async fn confirmed_renewal_refuses_records_it_did_not_send() {
+        let backend = Arc::new(LossyBackend::default());
+        let lock = DistributedLock::new(backend.clone(), "test.lock").with_acquisition_identity();
+        let ttl = Duration::from_secs(30);
+        let mut guard = lock.acquire(ttl, 1).await.expect("acquire");
+
+        // A live record with the same identity but another body is not proof.
+        let bytes = backend.get("test.lock").await.expect("record");
+        let mut record: LockRecord = serde_json::from_slice(&bytes).expect("parse");
+        record.info.expires_at += chrono::Duration::seconds(60);
+        let rewritten = Bytes::from(serde_json::to_vec(&record).expect("serialize"));
+        backend
+            .put(
+                "test.lock",
+                rewritten.clone(),
+                WritePrecondition::MatchesVersion(guard.version().into()),
+            )
+            .await
+            .expect("rewrite");
+        assert!(matches!(
+            guard.confirm().await,
+            Err(Error::PreconditionFailed { .. })
+        ));
+        assert!(matches!(
+            guard.renew_confirmed(ttl).await,
+            Err(Error::PreconditionFailed { .. })
+        ));
+        assert_eq!(backend.get("test.lock").await.expect("record"), rewritten);
+
+        // A successor survives a late renewal and release by the old guard.
+        lock.force_break().await.expect("expire");
+        let successor = DistributedLock::new(backend.clone(), "test.lock")
+            .with_acquisition_identity()
+            .acquire(ttl, 1)
+            .await
+            .expect("take over");
+        let current = backend.get("test.lock").await.expect("record");
+        assert!(matches!(
+            guard.renew_confirmed(ttl).await,
+            Err(Error::PreconditionFailed { .. })
+        ));
+        guard.release().await.expect("late release is a no-op");
+        assert_eq!(backend.get("test.lock").await.expect("record"), current);
+        successor.release().await.expect("release");
+
+        let mut anonymous = DistributedLock::new(backend, "test.lock")
+            .acquire(ttl, 1)
+            .await
+            .expect("acquire without identity");
+        assert!(matches!(
+            anonymous.renew_confirmed(ttl).await,
+            Err(Error::InvalidInput(_))
+        ));
+        anonymous.release().await.expect("release");
     }
 
     #[test]

@@ -543,9 +543,8 @@ Remedy, in order:
   catalog intent and restore notice also publishes a full catalog snapshot
   directory,
   `control/v1/projections/catalog-parquet/{sequence:020}-{manifest_id}/`.
-  Nothing deletes these: the kernel GC covers `control/v1/domains/<domain>/`,
-  the legacy GC covers `snapshots/`, and the audit sweep covers only the
-  audit prefix. Storage grows by one full catalog snapshot per mutation or
+  The kernel GC covers `control/v1/domains/<domain>/`, and the audit sweep
+  covers only the audit prefix. Storage grows by one full catalog snapshot per mutation or
   restore. The retention design assumed a projection GC that ages superseded
   snapshots; none exists. Collecting superseded snapshot directories is a follow-up.
 - **A keyed retry after its receipt was purged can fail with a

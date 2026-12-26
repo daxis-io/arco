@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Arco API",
-    "description": "Arco catalog REST API (M4/M5)",
+    "description": "Arco catalog REST API (M4/M5). This describes the default server. A server with ARCO_INDEXED_CATALOG set serves only catalog create and get, with a different contract that this document does not describe. See the configuration guide.",
     "contact": {
       "name": "Daxis",
       "email": "engineering@daxis.io"

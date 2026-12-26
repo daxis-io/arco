@@ -20,7 +20,7 @@ fn fixture() -> (Arc<FaultBackend>, WorkerPull, WorkerPull) {
     (backend, first, second)
 }
 
-fn lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
+pub(super) fn lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
     DistributedLock::new(
         storage.backend().clone(),
         orchestration_compaction_lock_path(),
@@ -28,7 +28,7 @@ fn lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
     .with_acquisition_identity()
 }
 
-async fn current(storage: &ScopedStorage) -> (DecodedPointer, String) {
+pub(super) async fn current(storage: &ScopedStorage) -> (DecodedPointer, String) {
     let observed = read(storage, ReadPointer::Claim).await.unwrap();
     (observed.decoded, observed.physical_version.unwrap())
 }
@@ -117,6 +117,60 @@ async fn pointer_takeover_floor_seed_cannot_replace_a_concurrent_live_lease() {
     assert_eq!(recovered.logical_bytes, previous.logical_bytes);
     assert_eq!(recovered.claim().unwrap().0.get(), 41_002);
     assert_ne!(changed_version, version);
+}
+
+#[tokio::test]
+async fn durable_wake_draft_takes_pointer_claims_across_lock_record_loss() {
+    let backend =
+        Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())).with_bound_pointer_reads());
+    // A direct Flow caller enables durable wakes without asking for the takeover fence.
+    let host = WorkerPull::new(backend.scope(), config())
+        .unwrap()
+        .with_durable_wake_draft();
+    assert!(host.pointer_claims_enabled());
+
+    let path = orchestration_compaction_lock_path();
+    let high = LockInfo::new("prior-holder", Duration::ZERO, 41_000);
+    backend
+        .put(
+            path,
+            serde_json::to_vec(&high).unwrap().into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    host.accept_plan(&plan("first", 1)).await.unwrap();
+    let (first, _) = current(&host.storage).await;
+    let first_fence = first.claim().unwrap().0.get();
+    assert_eq!(first_fence, 41_001);
+    let first_id = first.selected().unwrap().manifest_id.clone();
+
+    // A lost lock record would restart the fence, and with it the manifest ID. The claim
+    // floor keeps the next proposal above every claimed one, so no ID is reissued.
+    backend.delete(path).await.unwrap();
+    host.accept_plan(&plan("second", 1)).await.unwrap();
+    let (second, _) = current(&host.storage).await;
+    assert!(second.claim().unwrap().0.get() > first_fence);
+    let second_id = second.selected().unwrap().manifest_id.clone();
+    assert!(second_id > first_id, "{second_id} must follow {first_id}");
+
+    // Both acceptances carry their wake and a selection proof under the claimed fences.
+    // The pointer is claimed, so read the selected manifest through the claim-aware path.
+    let selected = host
+        .compactor
+        .manifest_for_pointer(&second.logical)
+        .await
+        .unwrap();
+    assert_eq!(selected.manifest_id, second_id);
+    let authority = selected.worker_pull.unwrap();
+    assert_eq!(authority.accepted_runs.len(), 2);
+    assert!(
+        authority
+            .accepted_runs
+            .values()
+            .all(|identity| identity.wake_marked && identity.wake.is_some())
+    );
+    assert_eq!(authority.wake_selections.len(), 2);
 }
 
 async fn assert_delayed_put_loses(delete_lock: bool) {
@@ -732,4 +786,35 @@ async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
             .values()
             .any(|row| row["run_id"] == "winner" && row["task_key"] == "task-000")
     );
+}
+
+#[tokio::test]
+async fn claimed_worker_pull_selection_refuses_push_before_claim() {
+    let (_, host, _) = fixture();
+    host.accept_plan(&plan("pull-only", 1)).await.unwrap();
+    let storage = &host.storage;
+    let compactor =
+        MicroCompactor::new(storage.clone()).with_delta_tombstones(DeltaTombstoneMode::Emit);
+    let path = orchestration_manifest_pointer_path();
+    let (before, meta) = storage
+        .get_bounded_with_meta(path, usize::MAX)
+        .await
+        .unwrap();
+    assert!(matches!(
+        compactor.acquire_push_compaction_lease().await,
+        Err(Error::Configuration { message }) if message == "worker pull owns compaction for this workspace"
+    ));
+
+    let guard = lock(storage).acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+    assert!(matches!(
+        compactor.compact_events_claimed_requiring(Vec::new(), &BTreeSet::new(), &guard).await,
+        Err(Error::Configuration { message }) if message == "worker pull owns compaction for this workspace"
+    ));
+    let (after, after_meta) = storage
+        .get_bounded_with_meta(path, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+    assert_eq!(after_meta.version, meta.version);
+    guard.release().await.unwrap();
 }

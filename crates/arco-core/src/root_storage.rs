@@ -209,6 +209,10 @@ impl From<IdentityStorage> for RootStorage {
 
 #[async_trait]
 impl StorageBackend for RootStorage {
+    fn verifies_put_body(&self) -> bool {
+        self.storage().verifies_put_body()
+    }
+
     async fn get_bounded_with_meta(
         &self,
         path: &str,

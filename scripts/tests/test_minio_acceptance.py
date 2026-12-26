@@ -23,6 +23,7 @@ class MinioAcceptanceTest(unittest.TestCase):
 
     def test_discovery_selects_the_fixture_backed_and_generic_cases(self):
         skipped = (
+            "datafusion_delta_read::external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http",
             "local_governed_delta_preview::local_governed_delta_preview_benchmark_orders_minio",
             "local_governed_delta_preview::local_governed_delta_preview_minio",
             "event_streams::performance::event_stream_append_cost",
@@ -37,7 +38,7 @@ class MinioAcceptanceTest(unittest.TestCase):
         names = acceptance.discover("\n".join([
             *(f"{name}: test" for name in (*skipped, *runnable)),
             "",
-            "8 tests, 0 benchmarks",
+            "9 tests, 0 benchmarks",
         ]))
         excluded = acceptance.select(names, acceptance.EXCLUSIONS)
         self.assertEqual(set(names) - excluded.keys(), set(runnable))

@@ -1,21 +1,31 @@
-# Experimental indexed catalog state
+# Indexed catalog state
 
-Shared protocol implementation extracted unchanged from the incremental catalog
-probe. This crate is unpublished and is not a production ArcoStateStore adapter.
-It does not issue production StateTokens, publish retained-root protection,
-implement production GC/restore, or select live catalog traffic.
+This crate stores the state of one catalog as ordered pages below a single
+conditionally written object, `indexed/head`. The stored format is specified in
+[`docs/spec/indexed-catalog-format-v1.md`](../../docs/spec/indexed-catalog-format-v1.md).
+A different version or publication mode is refused by every reader, writer,
+maintenance step and report.
 
-The standalone `experiments/incremental-catalog-probe` package re-exports this
-library so existing actors, examples and qualification tests retain their API.
-Catalog integration can depend on the engine without depending on its harness
-or introducing a second implementation. No catalog adapter dependency is added
-until that integration is implemented.
+| Module | Content |
+|---|---|
+| `format`, `tree` | Encodings, checks and page size rules. No I/O |
+| `points` | Transactions with one or more commands |
+| `publish` | Uploads, the HEAD write, and settling a lost reply |
+| `maintain` | Packing, checkpoints and consolidation |
+| `read_token` | Signed tokens for clients |
+| `capture` | Frozen revisions and the objects that they need |
+| `retention` | A report of objects that nothing selects. It deletes nothing |
+| `fixture` | Bulk loading and a small schema command for tests |
 
-Wire domains and paths intentionally retain their experimental names. Source
-relocation must not change existing object identities. Fixed format vectors are
-owned here in `vectors/`; the independent Python checkers remain in the harness
-and resolve these canonical files.
+The crate does not authorize requests, does not write catalog records of its own,
+and does not trim history or delete objects.
 
-Run protocol unit tests with `cargo shared test --locked -p arco-indexed-state --lib`.
-Run complete-record, history, lifecycle and transport checks through the harness
-as documented in its README. Those fixtures do not qualify production admission.
+`vectors/format-v1.json` is made and checked by an independent Python program:
+
+```sh
+python3 experiments/incremental-catalog-probe/vectors/check_format_v1.py
+cargo test --locked -p arco-indexed-state --lib
+```
+
+`ARCO_WARM_CREATE_REPORT=/absolute/path.json` keeps the measured requests and bytes
+of 160 creates with their maintenance.

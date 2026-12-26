@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use arco_core::storage::{ListPage, ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use arco_core::{Error, Result};
-use arco_storage_object_store::{ObjectStoreBackend, no_automatic_request_retries};
+use arco_storage_object_store::{
+    ObjectStoreBackend, exact_provider_version, no_automatic_request_retries,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
@@ -154,6 +156,14 @@ impl GcsStorageBackend {
         self.inner
             .get_bounded_with_generation(path, max_bytes)
             .await
+    }
+
+    /// Extracts the provider generation from a token issued by a bounded generation read.
+    ///
+    /// Only use tokens from this adapter's coherent read. The generation is opaque.
+    #[must_use]
+    pub fn observed_generation(read_token: &str) -> Option<String> {
+        exact_provider_version(read_token)
     }
 
     fn from_env<F, I>(bucket: &str, opt_in: Option<&OsStr>, vars: F) -> Result<Self>

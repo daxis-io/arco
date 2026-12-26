@@ -237,6 +237,190 @@ async fn metastore_ledger_persists_storage_governance_events_and_replays_state()
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn metastore_ledger_replay_request_cost() -> Result<()> {
+    use std::io::Write as _;
+    use tokio::time::Instant;
+
+    const DELAY: Duration = Duration::from_millis(22);
+    for count in [10_u32, 100, 1000] {
+        let backend =
+            Arc::new(SpyBackend::new(Arc::new(MemoryBackend::new())).with_read_latency(DELAY));
+        let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+        let scope = test_scope();
+        let expected: Vec<_> = (1..=count)
+            .map(|index| {
+                let id = format!("event_{index:04}");
+                scoped_storage_credential_event(&scope, &id, u64::from(index), &id)
+            })
+            .collect();
+        let mut expected_bytes = 0;
+        for event in expected.iter().rev() {
+            let bytes = serde_json::to_vec_pretty(event).expect("serialize event");
+            expected_bytes += bytes.len();
+            storage
+                .put_raw(
+                    &format!("ledger/metastore/{}.json", event.event_id),
+                    Bytes::from(bytes),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+        }
+        backend.clear_ops();
+
+        let ledger = MetastoreLedger::new(storage)?;
+        // Align the paused clock with a timer tick before timing the replay.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let started = Instant::now();
+        let events = ledger.load_events().await?;
+        let elapsed = started.elapsed();
+        let ops = backend.ops();
+        let lists = ops
+            .iter()
+            .filter(|op| matches!(op, SpyOp::List { .. }))
+            .count();
+        let gets: BTreeMap<_, _> = ops
+            .iter()
+            .filter_map(|op| match op {
+                SpyOp::Get { path, byte_len } => Some((path, byte_len)),
+                _ => None,
+            })
+            .collect();
+        let bytes: usize = gets.values().copied().sum();
+        let peak = backend.peak_reads_in_flight();
+
+        // Write directly to stdout so the regular CI test step retains the measurement.
+        writeln!(
+            std::io::stdout().lock(),
+            "ledger replay E={count}: LIST={lists}, GET={}, GET bytes={bytes}, peak={peak}, elapsed={elapsed:?} (paused)",
+            gets.len()
+        )
+        .expect("write cost measurement");
+        assert_eq!(lists, 1);
+        assert_eq!(gets.len(), count as usize);
+        assert_eq!(ops.len(), 1 + gets.len());
+        assert_eq!(bytes, expected_bytes);
+        assert_eq!(events, expected);
+        assert_eq!(peak, (count as usize).min(16));
+        assert_eq!(elapsed, DELAY * (1 + count.div_ceil(16)));
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn metastore_ledger_load_preserves_order_with_a_slow_first_get() -> Result<()> {
+    let backend = Arc::new(SpyBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    let scope = test_scope();
+    let expected = [
+        scoped_storage_credential_event(&scope, "event_001", 1, "cred_01"),
+        scoped_storage_credential_event(&scope, "event_002", 2, "cred_02"),
+    ];
+    for event in &expected {
+        storage
+            .put_raw(
+                &format!("ledger/metastore/{}.json", event.event_id),
+                Bytes::from(serde_json::to_vec_pretty(event).expect("serialize event")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+    }
+    backend.clear_ops();
+
+    let held = backend.hold_get(format!(
+        "{}/ledger/metastore/event_001.json",
+        storage.scope().prefix()
+    ));
+    let ledger = MetastoreLedger::new(storage)?;
+    let mut load = Box::pin(ledger.load_events());
+    assert!(futures::poll!(&mut load).is_pending());
+    let gets: Vec<_> = backend
+        .ops()
+        .into_iter()
+        .filter_map(|op| match op {
+            SpyOp::Get { path, .. } => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gets.len(), 1);
+    assert!(
+        gets.first()
+            .is_some_and(|path| path.ends_with("/event_002.json"))
+    );
+    held.send(()).expect("release first GET");
+    assert_eq!(load.await?, expected);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn metastore_ledger_load_reports_the_first_path_error() -> Result<()> {
+    const FIRST: &str = "ledger/metastore/event_001.json";
+    const LATER: &str = "ledger/metastore/event_002.json";
+    let backend = Arc::new(
+        SpyBackend::new(Arc::new(MemoryBackend::new()))
+            .with_read_latency(Duration::from_millis(22)),
+    );
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    for path in [LATER, FIRST] {
+        storage
+            .put_raw(
+                path,
+                Bytes::from_static(b"invalid JSON"),
+                WritePrecondition::None,
+            )
+            .await?;
+    }
+    let prefix = storage.scope().prefix();
+    backend.add_fail_get_prefix(format!("{prefix}/{LATER}"));
+    let ledger = MetastoreLedger::new(storage.clone())?;
+
+    // The later GET fails immediately while the earlier GET is still delayed.
+    let error = ledger
+        .load_events()
+        .await
+        .expect_err("malformed earlier event");
+    assert!(matches!(
+        error,
+        CatalogError::Serialization { message } if message.contains(FIRST)
+    ));
+    let gets: Vec<_> = backend
+        .ops()
+        .into_iter()
+        .filter_map(|op| match op {
+            SpyOp::Get { path, .. } => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        gets,
+        [format!("{prefix}/{LATER}"), format!("{prefix}/{FIRST}")]
+    );
+
+    let listed = backend.hold_next_list();
+    let load = ledger.load_events();
+    let remove_listed_event = async {
+        tokio::time::sleep(Duration::from_millis(44)).await;
+        storage.delete(FIRST).await.expect("delete listed event");
+        listed.send(Ok(())).expect("unblock LIST");
+    };
+    let (result, ()) = tokio::join!(load, remove_listed_event);
+    assert!(matches!(result, Err(CatalogError::NotFound { name, .. }) if name.contains(FIRST)));
+
+    storage
+        .put_raw(
+            FIRST,
+            Bytes::from_static(b"invalid JSON"),
+            WritePrecondition::None,
+        )
+        .await?;
+    backend.add_fail_get_prefix(format!("{prefix}/{FIRST}"));
+    assert!(matches!(
+        ledger.load_events().await,
+        Err(CatalogError::Storage { message }) if message.contains(FIRST)
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn metastore_ledger_shares_authority_across_workspace_contexts() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());

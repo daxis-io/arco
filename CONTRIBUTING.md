@@ -61,6 +61,7 @@ build-directory lock when sharing a target. This is expected.
    ```bash
    cargo fmt --check
    cargo clippy --workspace --all-targets --all-features -- -D warnings
+   cargo clippy --locked -p arco-api --features experimental-indexed-catalog --test indexed_catalog_http -- -D warnings
    cargo xtask adr-check
    cargo xtask parity-matrix-check
    cargo check --workspace --all-features

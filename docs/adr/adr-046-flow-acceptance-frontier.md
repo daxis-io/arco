@@ -149,6 +149,15 @@ merge ordered deltas by event ID. A reader from #548 onward that lacks one of
 the manifest's capabilities fails closed instead, and a compactor rollback
 halts compaction for the workspace.
 
+The worker-pull wake draft uses the same barrier. `worker_pull.immediate_wake.v1` is
+published with the first draft acceptance. `worker_pull.wake_acknowledgement.v1` guards
+the acknowledgement that a wake delivery records, which builds with only the first
+capability cannot decode. A host enables it only when its pilot file sets
+`durableWakeDeliveryReady` and an operator sends the activation request, which publishes
+the capability alone. No host records an acknowledgement on a manifest without it. The
+operator must first upgrade every reader and writer of the workspace, because Flow does
+not detect older processes.
+
 A new capability adds its name to the registry, defines its readiness rule,
 binds new work only through a server-authored field, and establishes the
 barrier before its first dependent fact.

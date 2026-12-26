@@ -5,16 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Experimental indexed catalog protocol, without production retention admission"
+description = "Indexed catalog state with one conditionally written HEAD"
 
 [dependencies]
 arco-core = { path = "../arco-core" }
 base64 = "0.22"
 bytes = { version = "1.12", features = ["serde"] }
 hex = "0.4"
+hmac = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
+uuid = { workspace = true }
 
 [dev-dependencies]
 async-trait = "0.1"

@@ -349,6 +349,23 @@ fn run_ci() -> Result<()> {
             "warnings",
         ],
     )?;
+    // `test = false` keeps this target out of --all-targets.
+    run_cmd(
+        "cargo",
+        &[
+            "clippy",
+            "--locked",
+            "-p",
+            "arco-api",
+            "--features",
+            "experimental-indexed-catalog",
+            "--test",
+            "indexed_catalog_http",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
     run_cmd(
         "cargo",
         &[

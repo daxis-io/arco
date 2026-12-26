@@ -14,9 +14,11 @@ use crate::orchestration::events::{
 use arco_core::storage::MemoryBackend;
 use std::sync::Arc;
 
+pub(super) mod pending_admission;
 mod retry_recovery;
 mod selected_terminal;
 mod settled_history;
+mod wake_delivery;
 
 #[test]
 fn worker_pull_credentials_are_redacted_in_diagnostics() {
@@ -439,9 +441,7 @@ async fn competing_workers_recover_only_the_visible_winner_at_capacity() {
     assert_eq!(fold.dispatch_outbox.len(), 1);
 }
 
-#[allow(clippy::significant_drop_tightening)]
-#[path = "../../../examples/operator_owned_dispatcher/persistent_flow_backend.rs"]
-mod persistent_flow_backend;
+use crate::orchestration::persistent_flow_backend;
 
 use std::{
     ops::Range,
@@ -508,6 +508,7 @@ enum Fault {
     PausePreparedSnapshot,
     ArmPausePublication,
     PausePublication,
+    ArmPublicationReadBack,
     ArmPausePublicationAck,
     PausePublicationAck,
     PauseLostClaimReply,
@@ -607,6 +608,11 @@ impl StorageBackend for FaultBackend {
                 operation: "get_bounded_with_meta",
             });
         }
+        if Self::pointer(path) && self.move_fault(Fault::Read, Fault::None) {
+            return Err(arco_core::Error::storage(
+                "fixture: selected pointer read failed",
+            ));
+        }
         let (body, mut meta) = self.inner.get_bounded_with_meta(path, max_bytes).await?;
         if self.blank_pointer_token {
             meta.version.clear();
@@ -679,6 +685,7 @@ impl StorageBackend for FaultBackend {
     ) -> arco_core::Result<WriteResult> {
         if path.contains("/state/orchestration/manifests/") {
             self.move_fault(Fault::ArmPausePublication, Fault::PausePublication);
+            self.move_fault(Fault::ArmPublicationReadBack, Fault::ReadBack);
             self.move_fault(Fault::ArmPausePublicationAck, Fault::PausePublicationAck);
             if self.move_fault(Fault::PausePreparedSnapshot, Fault::None) {
                 self.arrived.notify_one();
@@ -708,6 +715,7 @@ impl StorageBackend for FaultBackend {
         let armed = self.armed.load(Ordering::SeqCst);
         let fault = if Self::pointer(path)
             && armed != Fault::ArmPausePublication as u8
+            && armed != Fault::ArmPublicationReadBack as u8
             && armed != Fault::ArmPausePublicationAck as u8
             && armed != Fault::PausePreparedSnapshot as u8
         {
@@ -3096,7 +3104,7 @@ async fn snapshot_initial_pickup_after_reader_ttl_cancels_and_releases() {
         host.claim("left", "initial").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&host, "initial", 1).await;
+    Box::pin(assert_snapshot_cancelled(&host, "initial", 1)).await;
 }
 
 #[tokio::test]
@@ -3134,7 +3142,7 @@ async fn snapshot_retry_after_reader_ttl_cancels_the_replacement_attempt() {
         host.claim("left", "retry-attempt").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&host, "retry-attempt", 2).await;
+    Box::pin(assert_snapshot_cancelled(&host, "retry-attempt", 2)).await;
 }
 
 #[tokio::test]
@@ -3162,7 +3170,7 @@ async fn snapshot_lost_claim_reply_after_reader_ttl_is_durably_expired() {
         reopened.claim("left", "lost").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&reopened, "lost", 1).await;
+    Box::pin(assert_snapshot_cancelled(&reopened, "lost", 1)).await;
     let callback = TaskStartedRequest {
         attempt: receipt.dispatch.attempt,
         attempt_id: receipt.dispatch.attempt_id,
@@ -3220,7 +3228,7 @@ async fn snapshot_running_claim_replay_after_reader_ttl_fences_callbacks() {
         host.claim("left", "running").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&host, "running", 1).await;
+    Box::pin(assert_snapshot_cancelled(&host, "running", 1)).await;
     assert!(matches!(
         host.heartbeat(
             &first.envelope.task_id,

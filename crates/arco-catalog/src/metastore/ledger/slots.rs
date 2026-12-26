@@ -527,6 +527,21 @@ impl MetastoreLedger {
         &self,
         event: &MetastoreEvent,
     ) -> std::result::Result<(), OwnedFailure> {
+        // A workspace root matches events of any metastore. Enforcing replay
+        // refuses a ledger that holds another metastore's event, so do not
+        // let one in here.
+        if event
+            .scope
+            .as_ref()
+            .is_none_or(|scope| scope.metastore_id != self.metastore_id())
+        {
+            return Err(OwnedFailure::Error(CatalogError::Validation {
+                message: format!(
+                    "metastore event '{}' belongs to another metastore than this ledger",
+                    event.event_id
+                ),
+            }));
+        }
         if matches!(
             event.mutation,
             MetastoreMutation::AppendAborted

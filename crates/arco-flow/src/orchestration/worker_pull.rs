@@ -17,12 +17,15 @@ mod snapshot_read;
 mod terminal_replay;
 #[cfg(test)]
 mod tests;
+mod wake_delivery;
 
 pub use native_delta::{
     DeltaLogIdentity, NativeDeltaClaim, NativeDeltaIntent, NativeDeltaReceipt, NativeDeltaStage,
 };
 
 pub use snapshot_read::{ManagedSnapshotRead, SnapshotReadRequest};
+
+pub use wake_delivery::{AcceptedWake, WakeActivation, WakeDelivery};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,6 +43,7 @@ use sha2::Sha256;
 use tokio::time::Instant as TokioInstant;
 use ulid::Ulid;
 
+use super::fold_capabilities::WORKER_PULL_IMMEDIATE_WAKE_V1;
 use super::{
     accepted_plan::{
         ACCEPTED_PLAN_SHA256_LABEL, AcceptedRunPlan, NativeDeltaTarget, RETRY_POLICY_LABEL,
@@ -301,6 +305,173 @@ struct AcceptedIdentity {
     native_delta: Option<NativeDeltaTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal: Option<SelectedTerminal>,
+    // Marks an acceptance made under the draft immediate-wake mode. A marked entry
+    // without its binding is incomplete evidence and fails closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wake_marked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wake: Option<ImmediateWake>,
+}
+
+/// Immediate-wake obligation kept on the accepted-run entry. The entry keeps these
+/// values across successor revisions. Only a wake delivery changes them, once, when it
+/// clears `pending` and records its acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImmediateWake {
+    generation: u64,
+    delivery_id: String,
+    // The trigger event ID that accepted the run. The shared validator checks it
+    // against the persisted accepted plan bytes, not only against this entry.
+    acceptance_event_id: String,
+    // The fenced revision that first selected this acceptance. The publication
+    // that selects it stamps this field after assigning its revision, inside the
+    // same candidate, so no successor revision rewrites it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acceptance_revision: Option<String>,
+    // Hex HMAC over the entry and the stamped revision, keyed by the host's claim key.
+    // Only the publication that mints the stamp can produce it, so a revision that is
+    // not this acceptance's own fails verification in O(1), with no history walk.
+    // It is minted before the pointer CAS, so it does not prove that the revision was
+    // selected; `PullState::wake_selections` carries that proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding_mac: Option<String>,
+    pending: bool,
+    // Absent until a delivery is selected, so a pending entry keeps its earlier bytes. A
+    // build without this field refuses an acknowledged entry instead of dropping the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acknowledgement: Option<WakeAcknowledgement>,
+}
+
+/// Durable result of the one delivery that consumed a wake. It repeats the generation and
+/// acceptance revision it fenced on, and the validator requires both to match the entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WakeAcknowledgement {
+    generation: u64,
+    acceptance_revision: String,
+    dispatched: Vec<String>,
+    acknowledged_at: DateTime<Utc>,
+}
+
+/// The only wake generation a draft acceptance can carry.
+const DRAFT_WAKE_GENERATION: u64 = 1;
+
+/// Domain separator for the acceptance-revision binding. It is distinct from the receipt
+/// and capability labels that share the claim key.
+const WAKE_BINDING_LABEL: &str = "arco/flow/worker-pull/immediate-wake-binding/v1";
+
+/// Domain separator for the proof a publication mints before its pointer CAS. It binds the
+/// stamped revision to the manifest ID of the candidate that stamped it, so it holds only
+/// while the pointer selects that exact candidate.
+const WAKE_CANDIDATE_LABEL: &str = "arco/flow/worker-pull/immediate-wake-candidate/v1";
+
+/// Domain separator for the proof a successor mints after it reads, through the pointer,
+/// the candidate that stamped the revision. A pointer read that names the candidate is the
+/// evidence that its revision crossed the CAS.
+const WAKE_SELECTED_LABEL: &str = "arco/flow/worker-pull/immediate-wake-selected/v1";
+
+fn wake_delivery_id(run_id: &str, generation: u64) -> String {
+    format!("wake:{run_id}:{generation}")
+}
+
+/// Keys the acceptance revision to the entry it stamps. Each field is length-prefixed,
+/// so no two distinct entries and revisions share an input.
+fn wake_binding_mac(
+    key: &[u8; 32],
+    run_id: &str,
+    identity: &AcceptedIdentity,
+    wake: &ImmediateWake,
+    revision: &str,
+) -> Hmac<Sha256> {
+    wake_mac(
+        key,
+        WAKE_BINDING_LABEL,
+        run_id,
+        identity,
+        wake,
+        revision,
+        None,
+    )
+}
+
+/// Keys the proof that the stamped revision crossed the pointer CAS. A candidate proof names
+/// the manifest ID of the candidate that stamped the revision; a selected proof names none.
+fn wake_selection_mac(
+    key: &[u8; 32],
+    run_id: &str,
+    identity: &AcceptedIdentity,
+    wake: &ImmediateWake,
+    revision: &str,
+    candidate: Option<&str>,
+) -> Hmac<Sha256> {
+    let label = if candidate.is_some() {
+        WAKE_CANDIDATE_LABEL
+    } else {
+        WAKE_SELECTED_LABEL
+    };
+    wake_mac(key, label, run_id, identity, wake, revision, candidate)
+}
+
+fn wake_mac(
+    key: &[u8; 32],
+    label: &str,
+    run_id: &str,
+    identity: &AcceptedIdentity,
+    wake: &ImmediateWake,
+    revision: &str,
+    candidate: Option<&str>,
+) -> Hmac<Sha256> {
+    let fields = [
+        label,
+        run_id,
+        identity.plan_id.as_str(),
+        identity.sha256.as_str(),
+        wake.acceptance_event_id.as_str(),
+        wake.delivery_id.as_str(),
+        revision,
+    ];
+    let mut mac = hmac(key);
+    for field in fields.into_iter().chain(candidate) {
+        mac.update(&u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        mac.update(field.as_bytes());
+    }
+    mac.update(&wake.generation.to_be_bytes());
+    mac
+}
+
+fn verifies(mac: Hmac<Sha256>, hex_mac: Option<&str>) -> bool {
+    hex::decode(hex_mac.unwrap_or_default()).is_ok_and(|bytes| mac.verify_slice(&bytes).is_ok())
+}
+
+/// Binds the draft wake capability to the run and plan events, as the
+/// dependency-release binding does, so the publication enables it atomically.
+fn bind_immediate_wake(events: &mut [OrchestrationEvent]) {
+    for event in events {
+        if matches!(
+            event.data,
+            OrchestrationEventData::RunTriggered { .. }
+                | OrchestrationEventData::PlanCreated { .. }
+        ) {
+            event
+                .fold_capabilities
+                .insert(WORKER_PULL_IMMEDIATE_WAKE_V1.into());
+        }
+    }
+}
+
+/// Returns the capabilities that the published copy of a frozen plan event carries.
+/// A wake-marked acceptance adds the wake to the publication, so folded rows differ
+/// from the frozen plan by exactly that capability.
+fn publication_fold_capabilities(
+    identity: &AcceptedIdentity,
+    frozen: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut capabilities = frozen.clone();
+    if identity.wake_marked {
+        capabilities.insert(WORKER_PULL_IMMEDIATE_WAKE_V1.into());
+    }
+    capabilities
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,10 +479,18 @@ pub(crate) struct PullState {
     config_id: String,
     permits: Vec<Option<u64>>,
     last_generation: u64,
+    #[cfg(test)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fixture_pending_admissions: BTreeMap<String, tests::pending_admission::PendingAdmission>,
     accepted_runs: BTreeMap<String, AcceptedIdentity>,
     receipts: BTreeMap<String, Receipt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_delta_admission_closed: bool,
+    // Per stamped wake acceptance, the hex proof that its acceptance revision crossed the
+    // pointer CAS. It lives outside the entry, so the entry stays byte-identical across
+    // successors while a successor upgrades a candidate proof to a selected proof.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    wake_selections: BTreeMap<String, String>,
     #[cfg(test)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixture_terminal_wave: Option<terminal_replay::TerminalRef>,
@@ -342,6 +521,164 @@ impl PullState {
             .ok_or(PullError::Retryable(
                 "selected worker-pull accepted identity is missing or changed",
             ))
+    }
+
+    /// Stamps every unstamped draft acceptance with the revision this publication
+    /// assigns. Only the publication that first selects an acceptance calls this, so
+    /// successor revisions keep the original stamp.
+    ///
+    /// `candidate` is the manifest ID this publication proposes, and `selected` is the
+    /// manifest ID the pointer selected as its base. A new stamp gets a candidate proof,
+    /// which holds only while the pointer selects this candidate. A carried stamp whose
+    /// candidate proof names `selected` is upgraded to a selected proof: the pointer read
+    /// that named its candidate shows that the revision crossed the CAS. Any other carried
+    /// proof is kept unchanged, so a stamp from an abandoned candidate never gains one.
+    pub(crate) fn stamp_acceptance_revision(
+        &mut self,
+        revision: &str,
+        candidate: &str,
+        selected: Option<&str>,
+        key: &[u8; 32],
+    ) {
+        let carried = std::mem::take(&mut self.wake_selections);
+        for (run_id, identity) in &mut self.accepted_runs {
+            let Some(wake) = identity.wake.as_ref() else {
+                continue;
+            };
+            let Some(stamped) = wake.acceptance_revision.as_deref() else {
+                let mac = wake_binding_mac(key, run_id, identity, wake, revision);
+                let binding = hex::encode(mac.finalize().into_bytes());
+                let mac =
+                    wake_selection_mac(key, run_id, identity, wake, revision, Some(candidate));
+                let proof = hex::encode(mac.finalize().into_bytes());
+                if let Some(wake) = identity.wake.as_mut() {
+                    wake.acceptance_revision = Some(revision.to_owned());
+                    wake.binding_mac = Some(binding);
+                }
+                self.wake_selections.insert(run_id.clone(), proof);
+                continue;
+            };
+            let Some(proof) = carried.get(run_id) else {
+                continue;
+            };
+            let upgrade = selected.is_some_and(|selected| {
+                let mac = wake_selection_mac(key, run_id, identity, wake, stamped, Some(selected));
+                verifies(mac, Some(proof))
+            });
+            let proof = if upgrade {
+                let mac = wake_selection_mac(key, run_id, identity, wake, stamped, None);
+                hex::encode(mac.finalize().into_bytes())
+            } else {
+                proof.clone()
+            };
+            self.wake_selections.insert(run_id.clone(), proof);
+        }
+    }
+
+    /// Validates the draft wake bindings in the selected authority.
+    ///
+    /// The selected revision sets the requirement: once it carries the wake
+    /// capability, every accepted entry must be a marked wake acceptance with a
+    /// complete binding. The trigger ID is checked against the persisted accepted
+    /// plan. Any gap fails closed as a conflict; nothing here re-accepts a run.
+    ///
+    /// The stamped revision must also carry proof that it crossed the pointer CAS: a
+    /// candidate proof for the manifest ID the pointer selects now, or a selected proof a
+    /// successor minted after reading that candidate through the pointer. Both checks are
+    /// two HMACs per accepted run, with no storage read and no history walk.
+    async fn validate_wakes(
+        &self,
+        storage: &ScopedStorage,
+        manifest: &OrchestrationManifest,
+        key: &[u8; 32],
+    ) -> PullResult<()> {
+        let capable = crate::orchestration::compactor::manifest_supports(
+            manifest,
+            WORKER_PULL_IMMEDIATE_WAKE_V1,
+        );
+        if !capable && !self.wake_selections.is_empty() {
+            return Err(PullError::Conflict(
+                "selected worker-pull wake capability is absent",
+            ));
+        }
+        for (run_id, identity) in &self.accepted_runs {
+            if !capable {
+                if identity.wake_marked || identity.wake.is_some() {
+                    return Err(PullError::Conflict(
+                        "selected worker-pull wake capability is absent",
+                    ));
+                }
+                continue;
+            }
+            if !identity.wake_marked {
+                return Err(PullError::Conflict(
+                    "selected worker-pull acceptance lacks its wake marker",
+                ));
+            }
+            let Some(wake) = identity.wake.as_ref() else {
+                return Err(PullError::Conflict(
+                    "marked worker-pull acceptance lacks its wake binding",
+                ));
+            };
+            if wake.generation != DRAFT_WAKE_GENERATION
+                || !wake.acknowledgement_matches()
+                || wake.delivery_id != wake_delivery_id(run_id, wake.generation)
+            {
+                return Err(PullError::Conflict(
+                    "selected worker-pull wake binding does not match its acceptance",
+                ));
+            }
+            if wake.acceptance_event_id.is_empty()
+                || wake
+                    .acceptance_revision
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+            {
+                return Err(PullError::Conflict(
+                    "selected worker-pull wake binding is unstamped",
+                ));
+            }
+            let plan = load_accepted_run_plan(storage, run_id, &identity.plan_id, &identity.sha256)
+                .await?;
+            if plan.events.first().map(|event| event.event_id.as_str())
+                != Some(wake.acceptance_event_id.as_str())
+            {
+                return Err(PullError::Conflict(
+                    "selected worker-pull wake binding does not match the accepted plan",
+                ));
+            }
+            // Checked after the plan, so a wrong trigger keeps its own message. This is the
+            // constant-cost check that rejects a stamp the publication did not mint.
+            let revision = wake.acceptance_revision.as_deref().unwrap_or_default();
+            let mac = wake_binding_mac(key, run_id, identity, wake, revision);
+            let bound = hex::decode(wake.binding_mac.as_deref().unwrap_or_default())
+                .is_ok_and(|bytes| mac.verify_slice(&bytes).is_ok());
+            if !bound {
+                return Err(PullError::Conflict(
+                    "selected worker-pull wake revision is not bound to its acceptance",
+                ));
+            }
+            // Checked after the binding, so a stamp the publication did not mint keeps its own
+            // message. The binding is minted before the pointer CAS, so an abandoned candidate
+            // carries a valid one; only this proof shows that the stamped revision was selected.
+            // The pointer read that loaded `manifest` checked its manifest ID.
+            let proof = self.wake_selections.get(run_id).map(String::as_str);
+            let candidate = wake_selection_mac(
+                key,
+                run_id,
+                identity,
+                wake,
+                revision,
+                Some(manifest.manifest_id.as_str()),
+            );
+            let selected = wake_selection_mac(key, run_id, identity, wake, revision, None);
+            if !verifies(candidate, proof) && !verifies(selected, proof) {
+                return Err(PullError::Conflict(
+                    "selected worker-pull wake revision was never selected",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self, fold: &FoldState) -> PullResult<()> {
@@ -423,7 +760,11 @@ pub(crate) struct PullUpdate<'a> {
     pub(crate) valid_before: Option<DateTime<Utc>>,
     pub(crate) clock: Clock,
     pub(super) pointer_claim: Option<&'a ClaimedPointer<'a>>,
+    // Keys the acceptance-revision binding that the publication stamps.
+    pub(crate) binding_key: Redacted<[u8; 32]>,
     pub(crate) selected_terminal_replay: bool,
+    // Fold capability that this publication enables with its facts.
+    pub(crate) capability: Option<&'static str>,
 }
 
 impl PullUpdate<'_> {
@@ -464,6 +805,7 @@ struct Decision<T> {
     changed: bool,
     valid_before: Option<DateTime<Utc>>,
     readback: Readback,
+    capability: Option<&'static str>,
     #[cfg(test)]
     fixture_terminal_cut: Option<terminal_replay::TerminalRef>,
 }
@@ -476,6 +818,7 @@ impl<T> Decision<T> {
             changed: false,
             valid_before: None,
             readback: Readback::Projection,
+            capability: None,
             #[cfg(test)]
             fixture_terminal_cut: None,
         }
@@ -492,6 +835,7 @@ impl<T> Decision<T> {
             changed: true,
             valid_before,
             readback: Readback::Projection,
+            capability: None,
             #[cfg(test)]
             fixture_terminal_cut: None,
         }
@@ -504,6 +848,7 @@ impl<T> Decision<T> {
             changed: self.changed,
             valid_before: self.valid_before,
             readback: self.readback,
+            capability: self.capability,
             #[cfg(test)]
             fixture_terminal_cut: self.fixture_terminal_cut,
         }
@@ -511,6 +856,11 @@ impl<T> Decision<T> {
 
     fn with_callback_receipt(mut self, request: String) -> Self {
         self.readback = Readback::CallbackReceipt(request);
+        self
+    }
+
+    fn with_capability(mut self, capability: &'static str) -> Self {
+        self.capability = Some(capability);
         self
     }
 
@@ -547,6 +897,7 @@ pub struct WorkerPull {
     pointer_claim_enabled: bool,
     native_delta_table: Option<String>,
     snapshot_hold: Option<(SnapshotWorkspaceScope, CheckSnapshotHold)>,
+    durable_wake_draft: bool,
     #[cfg(test)]
     fixture_split_history: bool,
     #[cfg(test)]
@@ -602,12 +953,31 @@ impl WorkerPull {
             pointer_claim_enabled: false,
             native_delta_table: None,
             snapshot_hold: None,
+            durable_wake_draft: false,
             #[cfg(test)]
             fixture_split_history: false,
             #[cfg(test)]
             fixture_terminal_replay: false,
             selected_terminal_replay: false,
         })
+    }
+
+    /// Opts this workspace into the draft immediate-wake binding on keyed acceptance.
+    /// The mode is part of the configuration identity, so a restart without it fails closed.
+    ///
+    /// The draft also enables [`Self::with_pointer_takeover_fence`], with the same backend
+    /// and writer requirements, and no builder turns it off. A wake's candidate proof names
+    /// the candidate's manifest ID, which comes from the lock fence. Without the pointer
+    /// claim floor, a lost or rolled-back lock record can reissue the fence of an abandoned
+    /// candidate, and its proof would then verify under the reused ID.
+    #[must_use]
+    pub fn with_durable_wake_draft(mut self) -> Self {
+        let mut mac = hmac(self.config.claim_key.expose());
+        mac.update(b"arco/flow/worker-pull/durable-wake-draft/v1");
+        mac.update(self.config_id.as_bytes());
+        self.config_id = hex::encode(mac.finalize().into_bytes());
+        self.durable_wake_draft = true;
+        self.with_pointer_takeover_fence()
     }
 
     /// Enables native publication to one operator-configured table in a fresh workspace.
@@ -649,9 +1019,12 @@ impl WorkerPull {
             config_id: self.config_id.clone(),
             permits: vec![None; self.config.permits],
             last_generation: 0,
+            #[cfg(test)]
+            fixture_pending_admissions: BTreeMap::new(),
             accepted_runs: BTreeMap::new(),
             receipts: BTreeMap::new(),
             native_delta_admission_closed: false,
+            wake_selections: BTreeMap::new(),
             #[cfg(test)]
             fixture_terminal_wave: None,
             #[cfg(test)]
@@ -674,6 +1047,7 @@ impl WorkerPull {
     ///
     /// Rejects conflicting identities and plans outside the local workspace budget.
     /// Returns retryable errors for uncertain selection or storage failure.
+    #[allow(clippy::too_many_lines)]
     pub async fn accept_plan(&self, plan: &AcceptedRunPlan) -> PullResult<String> {
         let deadline = Self::invocation_deadline();
         let PullPlan {
@@ -711,7 +1085,18 @@ impl WorkerPull {
             load_accepted_run_plan(&self.storage, run_id, plan_id, &hash),
         )
         .await??;
-        let events = plan.publication_events(&hash);
+        let durable_wake = self.durable_wake_draft;
+        let mut events = plan.publication_events(&hash);
+        let acceptance_event_id = events
+            .first()
+            .map(|event| event.event_id.clone())
+            .unwrap_or_default();
+        if durable_wake {
+            if acceptance_event_id.is_empty() {
+                return Err(PullError::Invalid("accepted plan lacks a trigger event"));
+            }
+            bind_immediate_wake(&mut events);
+        }
         let selected = self
             .transact(deadline, false, None, |fold, state, _, _| {
                 #[cfg(test)]
@@ -721,6 +1106,16 @@ impl WorkerPull {
                 if let Some(existing) = state.accepted_runs.get(run_id) {
                     if existing.plan_id == plan_id && existing.sha256 == hash && existing.key == key
                     {
+                        // A same-key retry must name the same accepting event as its wake.
+                        if existing
+                            .wake
+                            .as_ref()
+                            .is_some_and(|wake| wake.acceptance_event_id != acceptance_event_id)
+                        {
+                            return Err(PullError::Conflict(
+                                "run has a different accepted wake binding",
+                            ));
+                        }
                         return Ok(Decision::unchanged(()));
                     }
                     return Err(PullError::Conflict("run has a different accepted plan"));
@@ -736,6 +1131,8 @@ impl WorkerPull {
                     return Err(PullError::Conflict("run key has a different accepted plan"));
                 }
                 let admitted: usize = state.accepted_runs.values().map(|run| run.tasks).sum();
+                #[cfg(test)]
+                let admitted = admitted + state.promote_pending_admission(key, plan)?;
                 #[cfg(test)]
                 let enforce_existing_budget = !self.fixture_split_history;
                 #[cfg(not(test))]
@@ -754,6 +1151,16 @@ impl WorkerPull {
                         snapshot_bound: Some(snapshot_bound),
                         native_delta: plan.native_delta.clone(),
                         terminal: None,
+                        wake_marked: durable_wake,
+                        wake: durable_wake.then(|| ImmediateWake {
+                            generation: DRAFT_WAKE_GENERATION,
+                            delivery_id: wake_delivery_id(run_id, DRAFT_WAKE_GENERATION),
+                            acceptance_event_id: acceptance_event_id.clone(),
+                            acceptance_revision: None,
+                            binding_mac: None,
+                            pending: true,
+                            acknowledgement: None,
+                        }),
                     },
                 );
                 Ok(Decision::changed((), events.clone(), None))
@@ -1206,6 +1613,13 @@ impl WorkerPull {
         self
     }
 
+    /// Reports whether this host takes the workspace pointer claim in each transaction.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pointer_claims_enabled(&self) -> bool {
+        self.pointer_claim_enabled
+    }
+
     fn invocation_deadline() -> TokioInstant {
         TokioInstant::now() + OPERATION_TIMEOUT
     }
@@ -1374,11 +1788,16 @@ impl WorkerPull {
             .clone()
             .unwrap_or_else(|| self.initial_state());
         self.validate_authority(&fold, &authority)?;
+        // Fail closed on a marked acceptance whose selected wake binding is incomplete.
+        authority
+            .validate_wakes(&self.storage, &manifest, self.config.claim_key.expose())
+            .await?;
         #[cfg(test)]
         self.load_fixture_terminal_runs(&fold, &mut authority)
             .await?;
         let now = (self.clock)();
         let mut decision = decide(&fold, &mut authority, now, fence)?;
+        authority.require_acknowledgement_capability(&manifest)?;
         #[cfg(test)]
         self.check_fixture_update(&manifest, &fold, &mut authority, &mut decision)
             .await?;
@@ -1408,7 +1827,9 @@ impl WorkerPull {
             valid_before: decision.valid_before,
             clock: self.clock.clone(),
             pointer_claim: claim,
+            binding_key: self.config.claim_key.clone(),
             selected_terminal_replay: self.selected_terminal_replay,
+            capability: decision.capability,
         };
         let (published, compacted_projection) = self
             .compactor

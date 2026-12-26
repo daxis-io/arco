@@ -1460,7 +1460,7 @@ mod tests {
     async fn lost_publish_race_is_a_conflict_with_its_own_code() {
         let response = ApiError::from(Error::ConcurrentPublish).into_response();
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        let bytes = to_bytes(response.into_body(), 4096)
             .await
             .expect("read body");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("parse body");

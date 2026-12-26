@@ -253,7 +253,7 @@ def test_handle_dispatch_succeeds_when_heartbeats_fail(monkeypatch: Any) -> None
     assert client.completed_calls[0]["outcome"] == "SUCCEEDED"
 
 
-def test_heartbeat_sender_marks_should_cancel_as_lease_lost() -> None:
+def test_heartbeat_sender_marks_should_cancel_without_losing_the_lease() -> None:
     sender = HeartbeatSender(
         post=lambda: ApiResponse(payload={"acknowledged": True, "shouldCancel": True}),
         interval_seconds=0.01,
@@ -261,10 +261,11 @@ def test_heartbeat_sender_marks_should_cancel_as_lease_lost() -> None:
     )
     sender.start()
     deadline = time.monotonic() + 5
-    while not sender.lost and time.monotonic() < deadline:
+    while not sender.cancelled and time.monotonic() < deadline:
         time.sleep(0.01)
     sender.stop()
-    assert sender.lost
+    assert sender.cancelled
+    assert not sender.lost
 
 
 def test_heartbeat_sender_uses_bounded_monotonic_deadline() -> None:
@@ -373,30 +374,34 @@ def test_completion_does_not_retry_definitive_refusals(body: dict[str, str]) -> 
     assert worker._client.calls == 1
 
 
-def test_should_cancel_fences_worker_runtime_before_completion(monkeypatch: Any) -> None:
+@pytest.mark.parametrize("lease_lost", [False, True], ids=["cancelled", "lease lost"])
+def test_should_cancel_fences_worker_runtime_before_completion(
+    monkeypatch: Any, lease_lost: bool
+) -> None:
+    """Neither signal lets output through; only a held lease reports the cancel."""
     import arco_flow.worker.server as server_module
 
     monkeypatch.setattr(server_module, "heartbeat_interval_seconds", lambda _timeout: 0.01)
-
-    fenced = threading.Event()
-    original_fence = HeartbeatSender.fence
-
-    def fence(sender: HeartbeatSender) -> None:
-        original_fence(sender)
-        fenced.set()
-
-    monkeypatch.setattr(HeartbeatSender, "fence", fence)
 
     class CancellingClient(_HeartbeatRecordingClient):
         def task_heartbeat(self, **kwargs: Any) -> ApiResponse:
             with self.lock:
                 self.heartbeat_calls.append(kwargs)
+            if lease_lost:
+                raise ApiError(410, "gone", {"error": "task_expired", "reason": "not_running"})
             return ApiResponse(payload={"acknowledged": True, "shouldCancel": True})
 
     client = CancellingClient()
 
+    senders: list[HeartbeatSender] = []
+
     def asset(_ctx: AssetContext) -> AssetOut:
-        assert fenced.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        # A second heartbeat proves the first shouldCancel reply was handled.
+        while (
+            not senders[0].lost and len(client.heartbeat_calls) < 2 and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
         return AssetOut([], row_count=1)
 
     worker = object.__new__(DispatchWorker)
@@ -412,10 +417,22 @@ def test_should_cancel_fences_worker_runtime_before_completion(monkeypatch: Any)
     worker._partitioned_assets = set()
     worker._init_dispatch_state()
 
+    start_heartbeat = worker._start_heartbeat
+
+    def recording_start(*args: Any) -> HeartbeatSender:
+        senders.append(start_heartbeat(*args))
+        return senders[0]
+
+    monkeypatch.setattr(worker, "_start_heartbeat", recording_start)
     processed_output = threading.Event()
     monkeypatch.setattr(worker, "_task_output", lambda *_args: processed_output.set())
     outcome = worker.handle_dispatch(WorkerDispatchEnvelope.from_dict(_sample_envelope_dict()))
 
-    assert outcome.value == "lease_lost"
     assert not processed_output.is_set()
-    assert not client.completed_calls
+    if lease_lost:
+        assert outcome.value == "lease_lost"
+        assert not client.completed_calls
+    else:
+        assert outcome.value == "cancelled"
+        assert [call["outcome"] for call in client.completed_calls] == ["CANCELLED"]
+        assert client.completed_calls[0]["output"] is None

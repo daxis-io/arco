@@ -325,9 +325,17 @@ how to respond.
 1. Stop accepting new work
 2. Complete in-flight operations if safe (or abort)
 3. Clean up resources
-4. The Python push worker acknowledges the dispatch locally and omits output and
-   completion callbacks after observing cancellation. A worker reporting its own
-   cancellation while it still has authority can send the following payload.
+4. After the task code has stopped, report the attempt as `CANCELLED` if it still
+   holds its lease. An attempt that lost its lease reports nothing, even if it was
+   also cancelled.
+
+The Python push worker keeps sending heartbeats until the task code returns or
+raises, then sends one `CANCELLED` report without output or error. It never
+reports `CANCELLED` while task code is running, so code that ignores the cancel
+and never returns keeps its lease. If the cancel arrives after the worker has
+begun sending another outcome, it keeps resending that outcome. If the
+`CANCELLED` report cannot be delivered, the worker logs it and acknowledges the
+dispatch. The task then stays `RUNNING` until its lease expires.
 
 **Grace period:**
 - `cancel_grace_period_ms`: Time allowed for graceful shutdown (default: 30000)

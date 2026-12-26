@@ -203,6 +203,10 @@ class LeaseLostError(Exception):
     """Stops execution at a cooperative SDK boundary after lease loss."""
 
 
+class AttemptCancelledError(Exception):
+    """Stops execution at a cooperative SDK boundary after a cancel request."""
+
+
 class DispatchOutcome(Enum):
     """What the HTTP transport must do after a dispatch delivery."""
 
@@ -217,6 +221,9 @@ class DispatchOutcome(Enum):
 
     LEASE_LOST = "lease_lost"
     """The control plane fenced this attempt; acknowledge without another callback."""
+
+    CANCELLED = "cancelled"
+    """The run was cancelled and the asset has stopped; acknowledge the delivery."""
 
 
 def heartbeat_interval_seconds(heartbeat_timeout_sec: int | None) -> float:
@@ -252,7 +259,12 @@ def heartbeat_interval_seconds(heartbeat_timeout_sec: int | None) -> float:
 
 
 class HeartbeatSender:
-    """Posts periodic heartbeats and fences work when the lease is lost."""
+    """Posts periodic heartbeats and tracks cancellation and lease loss.
+
+    A cancelled attempt still holds its lease until its code stops, so
+    heartbeats continue after ``shouldCancel``. That keeps the attempt entitled
+    to report CANCELLED, and still detects a lease lost in the meantime.
+    """
 
     def __init__(
         self,
@@ -269,6 +281,7 @@ class HeartbeatSender:
         self._deadline_seconds = timeout * 2 / 3
         self._deadline = clock() + self._deadline_seconds
         self._lost = threading.Event()
+        self._cancelled = threading.Event()
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run,
@@ -278,12 +291,34 @@ class HeartbeatSender:
 
     @property
     def lost(self) -> bool:
-        """Whether cancellation, lease loss, or a local deadline fenced the attempt."""
+        """Whether lease loss or a local deadline fenced the attempt."""
         if self._lost.is_set():
             return True
         if self._clock() >= self._deadline:
             self._lost.set()
         return self._lost.is_set()
+
+    @property
+    def cancelled(self) -> bool:
+        """Whether the control plane asked this attempt to stop."""
+        return self._cancelled.is_set()
+
+    @property
+    def should_stop(self) -> bool:
+        """Whether the attempt must not begin more work."""
+        return self.lost or self.cancelled
+
+    def checkpoint(self) -> None:
+        """Stop the attempt here if it must not continue; a lost lease wins.
+
+        Raises:
+            LeaseLostError: The attempt no longer holds its lease.
+            AttemptCancelledError: The run was cancelled.
+        """
+        if self.lost:
+            raise LeaseLostError
+        if self.cancelled:
+            raise AttemptCancelledError
 
     def start(self) -> None:
         """Start sending periodic heartbeats."""
@@ -308,8 +343,7 @@ class HeartbeatSender:
                 response = self._post()
                 payload = getattr(response, "payload", response)
                 if isinstance(payload, dict) and payload.get("shouldCancel"):
-                    self.fence()
-                    return
+                    self._cancelled.set()
                 if not isinstance(payload, dict) or payload.get("acknowledged") is not True:
                     continue
                 now = self._clock()
@@ -668,7 +702,7 @@ class DispatchWorker:
             self._inflight_dispatch_ids.discard(dispatch_id)
 
     def _record_dispatch_completed(self, dispatch_id: str) -> None:
-        """Remember dispatches closed by an acknowledged completion or a lease fence."""
+        """Remember dispatches that must be acknowledged without executing again."""
         with self._dedup_lock:
             self._recent_dispatch_ids[dispatch_id] = None
             self._recent_dispatch_ids.move_to_end(dispatch_id)
@@ -717,10 +751,13 @@ class DispatchWorker:
             try:
                 with _capture_task_output(stdout_buffer, stderr_buffer):
                     result = self._execute_asset(payload, heartbeat)
-                if not heartbeat.lost:
+                if not heartbeat.should_stop:
                     output_payload = self._task_output(payload, result, task_token, heartbeat)
             except LeaseLostError:
                 heartbeat.fence()
+            except AttemptCancelledError:
+                # Reported below, once the heartbeat has stopped.
+                console.print(f"[blue]i[/blue] {payload.task_key} stopped after a run cancel")
             except TaskOutputError as exc:
                 # Deterministic contract violation: a new attempt cannot fix it.
                 outcome = "FAILED"
@@ -741,7 +778,7 @@ class DispatchWorker:
                     "message": str(exc),
                     "stackTrace": traceback.format_exc(),
                 }
-            if not heartbeat.lost:
+            if not heartbeat.should_stop:
                 try:
                     self._client.upload_task_logs(
                         task_id=payload.callback_task_id,
@@ -766,6 +803,11 @@ class DispatchWorker:
         finally:
             heartbeat.stop()
 
+        # The asset has stopped. Choose the report once: a later cancel must not
+        # replace a report that the control plane may already have accepted.
+        if heartbeat.cancelled:
+            return self._report_cancelled(payload, task_token, heartbeat)
+
         completed_at = _now_iso()
         if not self._complete_task(
             payload=payload,
@@ -779,6 +821,45 @@ class DispatchWorker:
             return self._lease_lost(payload)
         self._record_dispatch_completed(payload.dispatch_id)
         return DispatchOutcome.EXECUTED
+
+    def _report_cancelled(
+        self,
+        payload: WorkerDispatchEnvelope,
+        task_token: str,
+        heartbeat: HeartbeatSender,
+    ) -> DispatchOutcome:
+        """Report a stopped attempt as CANCELLED, without output or error.
+
+        A report that cannot be delivered is logged and the delivery is still
+        acknowledged. The control plane refuses to start a cancelled attempt,
+        so a redelivery could neither run the asset nor report it.
+        """
+        try:
+            reported = self._complete_task(
+                payload=payload,
+                task_token=task_token,
+                outcome="CANCELLED",
+                completed_at=_now_iso(),
+                output=None,
+                error=None,
+                heartbeat=heartbeat,
+            )
+        except Exception as err:
+            logger.warning(
+                "worker_cancelled_report_failed",
+                tenant_id=payload.tenant_id,
+                workspace_id=payload.workspace_id,
+                run_id=payload.run_id,
+                task_key=payload.task_key,
+                attempt=payload.attempt,
+                error=str(err),
+            )
+            err_console.print(f"[yellow]![/yellow] Cancellation report failed: {err}")
+        else:
+            if not reported:
+                return self._lease_lost(payload)
+        self._record_dispatch_completed(payload.dispatch_id)
+        return DispatchOutcome.CANCELLED
 
     def _lease_lost(self, payload: WorkerDispatchEnvelope) -> DispatchOutcome:
         self._record_dispatch_completed(payload.dispatch_id)
@@ -878,8 +959,7 @@ class DispatchWorker:
 
         try:
             serialized = serialize_parquet(data, asset_key=payload.task_key)
-            if heartbeat.lost:
-                raise LeaseLostError
+            heartbeat.checkpoint()
             publication = self._upload_output(payload, serialized.data, task_token, heartbeat)
         except (TaskOutputError, TaskOutputUploadError) as err:
             if required:
@@ -959,8 +1039,7 @@ class DispatchWorker:
         heartbeat: HeartbeatSender,
     ) -> ApiResponse:
         for upload_attempt in range(1, UPLOAD_BUSY_ATTEMPTS + 1):
-            if heartbeat.lost:
-                raise LeaseLostError
+            heartbeat.checkpoint()
             try:
                 return self._client.upload_task_output(
                     task_id=payload.callback_task_id,
@@ -1089,9 +1168,7 @@ class DispatchWorker:
             inputs=payload.inputs,
         )
         def checked_input(upstream: str) -> object:
-            if heartbeat.lost:
-                heartbeat.fence()
-                raise LeaseLostError
+            heartbeat.checkpoint()
             return read_input(self._client, scope, upstream)
 
         inputs = {

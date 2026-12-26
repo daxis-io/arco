@@ -53,7 +53,9 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p arco-catalog --features test-utils \
-            --test state_store_reclamation_schedules model_32_seeds -- --ignored \
+            --test state_store_reclamation_schedules -- --ignored --exact \
+            durable_maintenance_model_32_seeds_of_128_operations \
+            independent_reclamation_model_32_seeds_of_64_operations \
             | tee "$RUNNER_TEMP/reclamation-model.log"
           if ! grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/reclamation-model.log"; then
             echo "::error::Expected exactly two passing exhaustive reclamation tests"
@@ -62,6 +64,7 @@ jobs:
 
   deterministic-orchestration:
     name: Deterministic orchestration coverage
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:

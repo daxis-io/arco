@@ -1067,6 +1067,7 @@ mod deploy_replay {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    use arco_core::lock::DistributedLock;
     use arco_core::storage::{ListPage, ObjectMeta, WritePrecondition, WriteResult};
     use arco_core::{ApiPaths, Error as CoreError};
     use bytes::Bytes;
@@ -1076,30 +1077,50 @@ mod deploy_replay {
     const MANIFESTS: &str = "/api/v1/workspaces/test-workspace/manifests";
     const INDEX: &str = "manifests/_index.json";
     const RECORDS: &str = "manifests/idempotency/";
+    const LOCK: &str = "locks/orchestration.compaction.lock.json";
+    const LEDGER: &str = "ledger/orchestration/";
+    const POINTER: &str = "state/orchestration/manifest.pointer.json";
     const CRON_A: &str = "0 0 * * *";
     const CRON_B: &str = "0 6 * * *";
     const CRON_C: &str = "0 12 * * *";
+    const NO_SCHEDULE: &str = "";
 
-    /// Memory storage that can fail, or hold back, the next write whose path
+    /// A path fragment, and how many matching writes to let through first.
+    type Fault = Mutex<Option<(&'static str, usize)>>;
+
+    /// Memory storage that can fail, or hold back, one write whose path
     /// contains an armed fragment.
     #[derive(Default)]
     struct FaultBackend {
         inner: MemoryBackend,
-        fail_next: Mutex<Option<&'static str>>,
-        hold_next: Mutex<Option<&'static str>>,
+        fail_next: Fault,
+        hold_next: Fault,
         held: Notify,
         resume: Notify,
     }
 
     impl FaultBackend {
-        fn take(slot: &Mutex<Option<&'static str>>, path: &str) -> bool {
-            slot.lock()
-                .is_ok_and(|mut armed| armed.take_if(|part| path.contains(*part)).is_some())
+        fn take(slot: &Fault, path: &str) -> bool {
+            slot.lock().is_ok_and(|mut armed| {
+                armed
+                    .take_if(|(part, skip)| {
+                        let due = path.contains(*part) && *skip == 0;
+                        if path.contains(*part) {
+                            *skip = skip.saturating_sub(1);
+                        }
+                        due
+                    })
+                    .is_some()
+            })
         }
 
-        fn arm(slot: &Mutex<Option<&'static str>>, part: &'static str) {
+        fn arm(slot: &Fault, part: &'static str) {
+            Self::arm_after(slot, part, 0);
+        }
+
+        fn arm_after(slot: &Fault, part: &'static str, skip: usize) {
             if let Ok(mut armed) = slot.lock() {
-                *armed = Some(part);
+                *armed = Some((part, skip));
             }
         }
 
@@ -1196,6 +1217,13 @@ mod deploy_replay {
             manifest_id(&body)
         }
 
+        /// Ends the held deploy's lease, as its expiry would.
+        async fn expire_lease(&self) -> Result<()> {
+            let backend: Arc<dyn StorageBackend> = self.backend.clone();
+            DistributedLock::new(backend, LOCK).force_break().await?;
+            Ok(())
+        }
+
         async fn live_manifest(&self) -> Result<String> {
             let index: Value = serde_json::from_slice(&self.storage.get_raw(INDEX).await?)?;
             Ok(index
@@ -1253,6 +1281,16 @@ mod deploy_replay {
         cron: &str,
         key: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
+        let schedules = if cron == NO_SCHEDULE {
+            json!([])
+        } else {
+            json!([{
+                "id": "daily-users",
+                "cron": cron,
+                "assets": ["analytics/users"],
+                "timezone": "UTC"
+            }])
+        };
         let manifest = json!({
             "manifestVersion": "1.0",
             "codeVersionId": code,
@@ -1260,12 +1298,7 @@ mod deploy_replay {
                 "key": {"namespace": "analytics", "name": "users"},
                 "id": "01HQXYZ123"
             }],
-            "schedules": [{
-                "id": "daily-users",
-                "cron": cron,
-                "assets": ["analytics/users"],
-                "timezone": "UTC"
-            }]
+            "schedules": schedules
         });
         let headers: Vec<_> = key
             .map(|key| ("Idempotency-Key", key))
@@ -1381,6 +1414,7 @@ mod deploy_replay {
         FaultBackend::arm(&ws.backend.hold_next, INDEX);
         let replay = tokio::spawn(deploy(ws.router.clone(), "v2", CRON_C, Some("k2")));
         ws.backend.wait_until_held().await?;
+        ws.expire_lease().await?;
         let m3 = ws.deployed("v3", CRON_B, None).await?;
         ws.backend.resume.notify_one();
 
@@ -1398,6 +1432,7 @@ mod deploy_replay {
         FaultBackend::arm(&ws.backend.hold_next, INDEX);
         let stalled = tokio::spawn(deploy(ws.router.clone(), "v2", CRON_C, Some("k2")));
         ws.backend.wait_until_held().await?;
+        ws.expire_lease().await?;
         let (status, body) = ws.deploy("v2", CRON_C, Some("k2")).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         let m3 = ws.deployed("v3", CRON_B, Some("k3")).await?;
@@ -1454,6 +1489,91 @@ mod deploy_replay {
         assert_superseded(status, &body);
         assert_eq!(ws.live_manifest().await?, m3);
         assert_eq!(ws.live_cron().await?, CRON_B);
+        Ok(())
+    }
+
+    /// Pauses deploy A at `hold`, lets deploy B finish without a schedule
+    /// change, then resumes A.
+    async fn overtake_paused_deploy(
+        replay: bool,
+        hold: (&'static str, usize),
+        lease_expires: bool,
+        overtaking_cron: &'static str,
+    ) -> Result<()> {
+        let case = format!("replay={replay} hold={hold:?} overtaking={overtaking_cron:?}");
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        if replay {
+            FaultBackend::arm(&ws.backend.fail_next, INDEX);
+            let (status, _) = ws.deploy("a", CRON_B, Some("ka")).await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{case}");
+        }
+
+        FaultBackend::arm_after(&ws.backend.hold_next, hold.0, hold.1);
+        let paused = tokio::spawn(deploy(ws.router.clone(), "a", CRON_B, Some("ka")));
+        ws.backend
+            .wait_until_held()
+            .await
+            .with_context(|| case.clone())?;
+        if lease_expires {
+            ws.expire_lease().await?;
+        }
+        let b = ws.deployed("b", overtaking_cron, None).await?;
+        ws.backend.resume.notify_one();
+
+        let (status, body) = paused.await??;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        assert_eq!(ws.live_manifest().await?, b, "{case}");
+        assert_eq!(ws.live_cron().await?, CRON_A, "{case}");
+
+        let (status, body) = ws.deploy("a", CRON_B, Some("ka")).await?;
+        assert_superseded(status, &body);
+        assert_eq!(ws.live_manifest().await?, b, "{case}");
+        assert_eq!(ws.live_cron().await?, CRON_A, "{case}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deploy_paused_before_the_lease_cannot_publish_schedules_later() -> Result<()> {
+        for replay in [true, false] {
+            for cron in [CRON_A, NO_SCHEDULE] {
+                overtake_paused_deploy(replay, (LOCK, 0), false, cron).await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deploy_paused_at_schedule_publication_cannot_finish_after_its_lease() -> Result<()> {
+        // The pointer write after the fence is the last step of publishing the
+        // schedule, past every check of the lease.
+        for replay in [true, false] {
+            for hold in [(LEDGER, 0), (POINTER, 1)] {
+                for cron in [CRON_A, NO_SCHEDULE] {
+                    overtake_paused_deploy(replay, hold, true, cron).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unkeyed_deploy_that_loses_its_lease_starts_over() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        FaultBackend::arm(&ws.backend.hold_next, INDEX);
+        let paused = tokio::spawn(deploy(ws.router.clone(), "v2", CRON_C, None));
+        ws.backend.wait_until_held().await?;
+        ws.expire_lease().await?;
+        ws.deployed("v3", CRON_B, None).await?;
+        ws.backend.resume.notify_one();
+
+        // Without a key the last deploy to publish wins, index and schedule
+        // together.
+        let (status, body) = paused.await??;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(ws.live_manifest().await?, manifest_id(&body)?);
+        assert_eq!(ws.live_cron().await?, CRON_C);
         Ok(())
     }
 }

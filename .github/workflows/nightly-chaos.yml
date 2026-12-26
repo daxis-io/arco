@@ -49,16 +49,18 @@ jobs:
         run: |
           sudo mkdir -p /mnt/target
           sudo chown -R "$(id -u):$(id -g)" /mnt/target
-      - name: Run both exhaustive reclamation models
+      - name: Run all three exhaustive reclamation models
         shell: bash
         run: |
           cargo test --locked -p arco-catalog --features test-utils \
             --test state_store_reclamation_schedules -- --ignored --exact \
             durable_maintenance_model_32_seeds_of_128_operations \
             independent_reclamation_model_32_seeds_of_64_operations \
+            gate7_model::older_cut_outbox_model_32_seeds_128_operations_three_caches_two_layouts \
             | tee "$RUNNER_TEMP/reclamation-model.log"
-          if ! grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/reclamation-model.log"; then
-            echo "::error::Expected exactly two passing exhaustive reclamation tests"
+          # Update the expected count whenever the test name list changes.
+          if ! grep -q '^test result: ok\. 3 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/reclamation-model.log"; then
+            echo "::error::Expected exactly three passing exhaustive reclamation tests"
             exit 1
           fi
 

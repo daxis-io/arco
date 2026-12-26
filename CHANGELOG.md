@@ -443,7 +443,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - UC S3 table READ treats a registered location with an `--xa-s3` bucket name, an
   access point for a directory bucket, as ambiguous and denies the session. It
   also refuses such a bucket in the binding. The S3 qualification tool refuses it
-  in its manifest.
+  in its manifest. A trailing dot no longer hides this or another
+  reserved suffix from the overlap check.
 
 ### Fixed
 

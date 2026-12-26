@@ -1061,7 +1061,12 @@ async fn rejects_ambiguous_registered_s3_keys_before_minting() {
         "https://s3.us-east-2.amazonaws.com//example-bucket/warehouse/orders/",
         "s3://orders--use2-az1--xa-s3/warehouse/orders/",
         "S3A://orders--use2-az1--XA-S3/warehouse/orders/",
+        "s3://orders--use2-az1--xa-s3./warehouse/orders/",
+        "s3://orders-s3alias./warehouse/orders/",
         "https://s3.us-east-2.amazonaws.com/orders--use2-az1--xa-s3/warehouse/orders/",
+        "https://s3.us-east-2.amazonaws.com/orders--use2-az1--xa-s3./warehouse/orders/",
+        "https://orders--use2-az1--xa-s3.s3.us-east-2.amazonaws.com/warehouse/orders/",
+        "https://orders--use2-az1--xa-s3..s3.us-east-2.amazonaws.com/warehouse/orders/",
     ] {
         register_parquet(&fixture, "ambiguous", location, None).await;
         let (status, _, body) = request(

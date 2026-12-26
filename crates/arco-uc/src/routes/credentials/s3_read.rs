@@ -404,7 +404,8 @@ fn overlaps_s3(path: &str, scope: &GovernedPath, url: &str) -> bool {
 }
 
 fn s3_alias(bucket: &str) -> bool {
-    let bucket = bucket.to_ascii_lowercase();
+    // A trailing dot must not hide a reserved suffix.
+    let bucket = bucket.trim_end_matches('.').to_ascii_lowercase();
     S3_RESERVED_SUFFIXES
         .iter()
         .any(|suffix| bucket.ends_with(suffix))

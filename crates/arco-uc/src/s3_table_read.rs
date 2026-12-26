@@ -93,8 +93,13 @@ pub(crate) fn valid_region(region: &str) -> bool {
         && parts.next().is_none()
 }
 
-/// Name suffixes that AWS reserves for access point aliases, directory buckets
-/// and their access points, and table buckets. None names a general-purpose bucket.
+/// Name suffixes that AWS uses for access point aliases, directory buckets and
+/// their access points, and table buckets.
+///
+/// The AWS bucket naming rules forbid every suffix here except `--xa-s3` for a
+/// general-purpose bucket. AWS documents `--xa-s3` only as the access point suffix,
+/// so a general-purpose bucket with that ending may exist. It is refused too: the
+/// name alone cannot tell the two apart, and this check must fail closed.
 pub(crate) const S3_RESERVED_SUFFIXES: [&str; 6] = [
     "-s3alias",
     "--ol-s3",

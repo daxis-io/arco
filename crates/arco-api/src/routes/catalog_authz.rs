@@ -5,6 +5,9 @@
 //! `AppState::catalog_permissions` and [`arco_uc::catalog_access`]. The native
 //! API addresses schemas as namespaces of the implicit [`NATIVE_CATALOG`]
 //! catalog, so a native namespace `ns` is the schema securable `default.ns`.
+//!
+//! The control-plane transaction service authorizes its catalog operations with
+//! the same [`require`], over HTTP, gRPC and root transactions.
 
 use std::sync::Arc;
 

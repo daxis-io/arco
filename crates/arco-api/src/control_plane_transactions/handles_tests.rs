@@ -19,6 +19,8 @@ use chrono::{TimeZone as _, Utc};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 
+use arco_catalog::authz::compiler::{CompiledPermissionRow, CompiledPermissionSet};
+use arco_catalog::authz::privileges::Privilege;
 use arco_core::FlowPaths;
 use arco_core::catalog_paths::{CatalogDomain, CatalogPaths};
 use arco_core::control_plane_transactions::{
@@ -32,8 +34,8 @@ use arco_core::storage::{
 };
 use arco_proto::arco::catalog::v1::{
     CatalogDdlOperation, CatalogObjectLifecycleState, ColumnDefinition as ProtoColumnDefinition,
-    CreateCatalogOp, CreateSchemaOp, MetastoreMutation, RegisterTableOp, StorageCredential,
-    TableFormat, catalog_ddl_operation, metastore_mutation,
+    MetastoreMutation, RegisterTableOp, StorageCredential, TableFormat, catalog_ddl_operation,
+    metastore_mutation,
 };
 use arco_proto::arco::common::v1::{PartitionDimension, PartitionKey};
 use arco_proto::arco::controlplane::v1::ApplyCatalogDdlRequest;
@@ -51,6 +53,7 @@ use crate::server::AppState;
 
 const TENANT: &str = "tenant-handle-tests";
 const WORKSPACE: &str = "workspace-handle-tests";
+const USER: &str = "user-handle-tests";
 
 #[derive(Debug)]
 struct PutFailure {
@@ -115,7 +118,55 @@ fn workspace_backend() -> Arc<MemoryBackend> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = arco_core::ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
     crate::orchestration_compaction::provision_test_workspace(&storage).unwrap();
+    // The schema every fixture table is registered in.
+    let compactor = Arc::new(arco_catalog::Tier1Compactor::new(storage.clone()));
+    let writer = arco_catalog::CatalogWriter::new(storage).with_sync_compactor(compactor);
+    futures::executor::block_on(async {
+        writer.initialize().await.unwrap();
+        writer
+            .create_schema(
+                "default",
+                "default",
+                None,
+                arco_catalog::WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+    });
     backend
+}
+
+/// Grants the fixture user `MANAGE` on the metastore. Unlike the ledger-backed
+/// source it reads no storage, so these tests can still count LIST calls.
+#[derive(Debug)]
+struct FixtureAdmin;
+
+#[async_trait]
+impl arco_uc::permissions::CompiledPermissionSource for FixtureAdmin {
+    async fn compiled_permissions(
+        &self,
+        _tenant: &str,
+        workspace: &str,
+    ) -> arco_catalog::Result<Arc<CompiledPermissionSet>> {
+        Ok(Arc::new(CompiledPermissionSet::new(
+            "fixture",
+            "fixture",
+            true,
+            vec![CompiledPermissionRow {
+                principal_id: USER.to_string(),
+                object_id: workspace.to_string(),
+                object_type: "METASTORE".to_string(),
+                privilege: Privilege::Manage,
+                source: "grant".to_string(),
+                source_grant_id: Some("grant_fixture_admin".to_string()),
+                source_principal_id: USER.to_string(),
+                source_object_id: workspace.to_string(),
+                inheritance_path: workspace.to_string(),
+                grant_option: false,
+                group_snapshot_version: "fixture".to_string(),
+            }],
+        )))
+    }
 }
 
 impl NoListFaultBackend {
@@ -374,7 +425,7 @@ fn request_context() -> RequestContext {
     RequestContext {
         tenant: TENANT.to_string(),
         workspace: WORKSPACE.to_string(),
-        user_id: Some("user-handle-tests".to_string()),
+        user_id: Some(USER.to_string()),
         groups: vec!["group:reviewers".to_string()],
         request_id: "request-handle-tests".to_string(),
         idempotency_key: None,
@@ -382,24 +433,22 @@ fn request_context() -> RequestContext {
 }
 
 fn service(backend: Arc<dyn StorageBackend>) -> (AppState, RequestContext) {
-    (AppState::new(Config::default(), backend), request_context())
+    let mut state = AppState::new(Config::default(), backend);
+    state.catalog_permissions = Arc::new(FixtureAdmin);
+    (state, request_context())
 }
 
-fn create_catalog(name: &str) -> CatalogDdlOperation {
+/// Registers table `name` in the fixture schema.
+fn catalog_operation(name: &str) -> CatalogDdlOperation {
     CatalogDdlOperation {
-        op: Some(catalog_ddl_operation::Op::CreateCatalog(CreateCatalogOp {
-            catalog: name.to_string(),
+        op: Some(catalog_ddl_operation::Op::RegisterTable(RegisterTableOp {
+            catalog: "default".to_string(),
+            schema: "default".to_string(),
+            table: name.to_string(),
             description: Some("staged through a typed handle".to_string()),
-        })),
-    }
-}
-
-fn create_schema(catalog: &str, schema: &str) -> CatalogDdlOperation {
-    CatalogDdlOperation {
-        op: Some(catalog_ddl_operation::Op::CreateSchema(CreateSchemaOp {
-            catalog: catalog.to_string(),
-            schema: schema.to_string(),
-            description: Some("staged through a typed handle".to_string()),
+            location: None,
+            format: None,
+            columns: Vec::new(),
         })),
     }
 }
@@ -437,7 +486,7 @@ fn credential_mutation() -> DomainMutation {
 
 fn catalog_domain_mutation(name: &str) -> DomainMutation {
     DomainMutation {
-        kind: Some(domain_mutation::Kind::Catalog(create_catalog(name))),
+        kind: Some(domain_mutation::Kind::Catalog(catalog_operation(name))),
     }
 }
 
@@ -1010,7 +1059,7 @@ async fn create_adopts_a_byte_identical_handle_after_an_ambiguous_write_without_
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("ambiguous_create"),
+            catalog_operation("ambiguous_create"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -1036,7 +1085,7 @@ async fn typed_staging_is_immutable_retryable_and_prepare_freezes_participants()
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("analytics"),
+            catalog_operation("analytics"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -1049,7 +1098,7 @@ async fn typed_staging_is_immutable_retryable_and_prepare_freezes_participants()
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("analytics"),
+            catalog_operation("analytics"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -1061,7 +1110,7 @@ async fn typed_staging_is_immutable_retryable_and_prepare_freezes_participants()
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("different"),
+            catalog_operation("different"),
             now + chrono::Duration::seconds(2),
         )
         .await
@@ -1174,16 +1223,16 @@ async fn staging_rejects_credentials_opaque_root_mutations_and_secret_bearing_lo
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog(""),
+            catalog_operation(""),
             now + chrono::Duration::seconds(1),
         )
         .await
         .expect_err("invalid catalog DDL must fail before immutable staging");
     assert!(invalid_contract.message().contains("catalog"));
 
-    let mut reflected = create_catalog("review_token_reflection");
-    let Some(catalog_ddl_operation::Op::CreateCatalog(operation)) = reflected.op.as_mut() else {
-        panic!("create catalog fixture");
+    let mut reflected = catalog_operation("review_token_reflection");
+    let Some(catalog_ddl_operation::Op::RegisterTable(operation)) = reflected.op.as_mut() else {
+        panic!("register table fixture");
     };
     operation.description = Some(created.review_token.expose().to_string());
     let reflection_error = handles
@@ -1225,7 +1274,7 @@ async fn any_existing_low_level_claim_blocks_abort_and_expiry_terminalization() 
             .create_handle(Duration::from_secs(5), now)
             .await
             .expect("create claimed handle");
-        let operation = create_catalog(name);
+        let operation = catalog_operation(name);
         handles
             .stage_catalog(
                 &created.handle.handle_id,
@@ -1297,7 +1346,7 @@ async fn durable_handle_ownership_fences_claim_creation_racing_abort() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create fenced handle");
-    let operation = create_catalog("abort_claim_fence");
+    let operation = catalog_operation("abort_claim_fence");
     handles
         .stage_catalog(
             &created.handle.handle_id,
@@ -1388,7 +1437,7 @@ async fn ttl_abort_and_terminal_transitions_fail_closed() {
             &record.handle_id,
             expired.review_token.expose(),
             1,
-            create_catalog("too_late"),
+            catalog_operation("too_late"),
             now + chrono::Duration::seconds(6),
         )
         .await
@@ -1442,7 +1491,7 @@ async fn ttl_abort_and_terminal_transitions_fail_closed() {
             &late_abort.handle.handle_id,
             late_abort.review_token.expose(),
             1,
-            create_catalog("expires_instead_of_aborts"),
+            catalog_operation("expires_instead_of_aborts"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -1474,7 +1523,7 @@ async fn ttl_abort_and_terminal_transitions_fail_closed() {
             &prepared_retry.handle.handle_id,
             prepared_retry.review_token.expose(),
             1,
-            create_catalog("prepared_retry_expires"),
+            catalog_operation("prepared_retry_expires"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -1516,7 +1565,7 @@ async fn legacy_different_request_cannot_preclaim_real_handle_identity() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
-    let reviewed = create_catalog("reviewed_catalog");
+    let reviewed = catalog_operation("reviewed_catalog");
     handles
         .stage_catalog(
             &created.handle.handle_id,
@@ -1543,7 +1592,7 @@ async fn legacy_different_request_cannot_preclaim_real_handle_identity() {
     ControlPlaneTransactionService::new(&state, direct_ctx)
         .expect("construct direct transaction service")
         .apply_catalog_ddl(ApplyCatalogDdlRequest {
-            ddl: Some(create_catalog("different_preclaim")),
+            ddl: Some(catalog_operation("different_preclaim")),
         })
         .await
         .expect_err("real handle namespace rejects a different legacy request");
@@ -1576,7 +1625,7 @@ async fn mismatched_marker_record_and_receipt_identity_fail_closed() {
             .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create identity-corruption handle");
-        let operation = create_catalog(&format!("identity_{case}"));
+        let operation = catalog_operation(&format!("identity_{case}"));
         handles
             .stage_catalog(
                 &created.handle.handle_id,
@@ -1652,7 +1701,7 @@ async fn cached_visible_and_exact_record_results_must_match_before_adoption() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create cached-record mismatch handle");
-    let operation = create_catalog("cached_record_mismatch");
+    let operation = catalog_operation("cached_record_mismatch");
     handles
         .stage_catalog(
             &created.handle.handle_id,
@@ -1766,7 +1815,7 @@ async fn cached_visible_marker_is_materialized_at_the_exact_record_before_adopti
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create cached-only handle");
-    let operation = create_catalog("cached_only_visible");
+    let operation = catalog_operation("cached_only_visible");
     handles
         .stage_catalog(
             &created.handle.handle_id,
@@ -1865,7 +1914,7 @@ async fn corrupt_catalog_audit_artifact_never_becomes_handle_evidence() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create corrupt-audit handle");
-    let operation = create_catalog("corrupt_audit");
+    let operation = catalog_operation("corrupt_audit");
     handles
         .stage_catalog(
             &created.handle.handle_id,
@@ -1931,7 +1980,7 @@ async fn marker_without_a_transaction_record_requires_repair_without_ambiguous_i
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-record handle");
-    let operation = create_catalog("marker_without_record");
+    let operation = catalog_operation("marker_without_record");
     handles
         .stage_catalog(
             &created.handle.handle_id,
@@ -2010,7 +2059,7 @@ async fn forged_cached_visible_evidence_is_reinspected_before_final_visibility()
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("forged_cached_visible"),
+            catalog_operation("forged_cached_visible"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -2101,7 +2150,7 @@ async fn revision_capacity_is_reserved_before_low_level_execution_and_repair_ret
             &exhausted.handle.handle_id,
             exhausted.review_token.expose(),
             1,
-            create_catalog("must_not_execute"),
+            catalog_operation("must_not_execute"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -2151,7 +2200,7 @@ async fn revision_capacity_is_reserved_before_low_level_execution_and_repair_ret
             &boundary.handle.handle_id,
             &boundary_token,
             1,
-            create_catalog("boundary_recovery"),
+            catalog_operation("boundary_recovery"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -2235,7 +2284,7 @@ async fn commit_reuses_existing_transaction_executor_and_is_idempotent() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("visible_catalog"),
+            catalog_operation("visible_catalog"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -2289,7 +2338,7 @@ async fn committing_before_low_level_claim_recovers_after_service_reconstruction
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("recover_before_claim"),
+            catalog_operation("recover_before_claim"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -2343,7 +2392,7 @@ async fn partial_multi_mutation_visibility_requires_recovery_and_never_replays_v
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("partial_first"),
+            catalog_operation("partial_first"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -2353,7 +2402,7 @@ async fn partial_multi_mutation_visibility_requires_recovery_and_never_replays_v
             &created.handle.handle_id,
             created.review_token.expose(),
             2,
-            create_catalog("partial_second"),
+            catalog_operation("partial_second"),
             now + chrono::Duration::seconds(2),
         )
         .await
@@ -2431,7 +2480,7 @@ async fn visible_low_level_before_handle_receipt_cas_is_adopted_by_recovery() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("visible_before_handle_cas"),
+            catalog_operation("visible_before_handle_cas"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -2627,7 +2676,7 @@ async fn legacy_callers_cannot_claim_real_handle_owned_root_child_identities() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create root-child ownership handle");
-    let operation = create_catalog("root_child_reserved_identity");
+    let operation = catalog_operation("root_child_reserved_identity");
     handles
         .stage_root(
             &created.handle.handle_id,
@@ -3283,7 +3332,7 @@ async fn existing_low_level_prepared_status_maps_to_repair_required() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("prepared_mapping"),
+            catalog_operation("prepared_mapping"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -3396,7 +3445,7 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
                         &created.handle.handle_id,
                         created.review_token.expose(),
                         1,
-                        create_catalog("clean_prepared_resume"),
+                        catalog_operation("clean_prepared_resume"),
                         now + chrono::Duration::seconds(1),
                     )
                     .await
@@ -3560,7 +3609,7 @@ async fn catalog_publication_before_low_level_finalize_recovers_without_reapplyi
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("catalog_published_before_finalize"),
+            catalog_operation("catalog_published_before_finalize"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -3652,7 +3701,7 @@ async fn frozen_catalog_identity_rejects_a_different_prepublished_payload() {
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct catalog payload-binding service");
     let now = instant(1_784_000_935);
-    let reviewed_operation = create_catalog("reviewed_catalog_payload");
+    let reviewed_operation = catalog_operation("reviewed_catalog_payload");
     let created = handles
         .create_handle(Duration::from_mins(10), now)
         .await
@@ -3796,7 +3845,7 @@ async fn frozen_catalog_authorizer_rejects_a_record_corrupted_at_its_first_exact
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("catalog_authority_race"),
+            catalog_operation("catalog_authority_race"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -3891,7 +3940,7 @@ async fn frozen_catalog_authorizer_rejects_claims_not_owned_by_the_exact_staged_
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("catalog_claim_set"),
+            catalog_operation("catalog_claim_set"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4026,7 +4075,7 @@ async fn exact_visible_catalog_authority_issues_only_a_read_only_capability() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("exact_visible_capability"),
+            catalog_operation("exact_visible_capability"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4067,9 +4116,18 @@ async fn exact_visible_catalog_authority_issues_only_a_read_only_capability() {
         .expect("validate exact-visible catalog authority");
 
     writer
-        .create_catalog_transaction(
-            "exact_visible_capability",
-            Some("staged through a typed handle"),
+        .register_table_in_schema_transaction(
+            "default",
+            "default",
+            arco_catalog::RegisterTableInSchemaRequest {
+                name: "exact_visible_capability".to_string(),
+                description: Some("staged through a typed handle".to_string()),
+                location: None,
+                format: None,
+                table_type: None,
+                properties: None,
+                columns: Vec::new(),
+            },
             arco_catalog::WriteOptions::default()
                 .with_actor("ordinary-catalog-writer")
                 .with_request_id(&participant.request_id)
@@ -4099,7 +4157,7 @@ async fn catalog_orphan_event_reissues_after_a_later_watermark_without_listing()
             &initializer.handle.handle_id,
             initializer.review_token.expose(),
             1,
-            create_catalog("catalog_orphan_initializer"),
+            catalog_operation("catalog_orphan_initializer"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4130,7 +4188,7 @@ async fn catalog_orphan_event_reissues_after_a_later_watermark_without_listing()
             &target.handle.handle_id,
             target.review_token.expose(),
             1,
-            create_catalog("catalog_orphan_reissued"),
+            catalog_operation("catalog_orphan_reissued"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4190,7 +4248,7 @@ async fn catalog_orphan_event_reissues_after_a_later_watermark_without_listing()
             &later.handle.handle_id,
             later.review_token.expose(),
             1,
-            create_catalog("catalog_after_orphan"),
+            catalog_operation("catalog_after_orphan"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4260,7 +4318,7 @@ async fn aborted_catalog_claim_never_replaces_the_frozen_transaction_id() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("aborted_claim"),
+            catalog_operation("aborted_claim"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4370,7 +4428,7 @@ async fn staged_object_orphan_and_both_preparing_crash_points_resume_exactly() {
             &orphaned.handle.handle_id,
             orphaned.review_token.expose(),
             1,
-            create_catalog("orphan_retry"),
+            catalog_operation("orphan_retry"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4398,7 +4456,7 @@ async fn staged_object_orphan_and_both_preparing_crash_points_resume_exactly() {
             &orphaned.handle.handle_id,
             orphaned.review_token.expose(),
             1,
-            create_catalog("orphan_retry"),
+            catalog_operation("orphan_retry"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4414,7 +4472,7 @@ async fn staged_object_orphan_and_both_preparing_crash_points_resume_exactly() {
             &missing.handle.handle_id,
             missing.review_token.expose(),
             1,
-            create_catalog("preparing_missing"),
+            catalog_operation("preparing_missing"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4475,7 +4533,7 @@ async fn staged_object_orphan_and_both_preparing_crash_points_resume_exactly() {
             &cas.handle.handle_id,
             cas.review_token.expose(),
             1,
-            create_catalog("preparing_cas"),
+            catalog_operation("preparing_cas"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4532,7 +4590,7 @@ async fn final_visible_handle_cas_loss_recovers_without_reexecuting_participant(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("final_cas_loss"),
+            catalog_operation("final_cas_loss"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -5630,7 +5688,7 @@ async fn wrong_review_token_gates_every_mutating_lifecycle_operation_without_ech
                 &created.handle.handle_id,
                 wrong,
                 1,
-                create_catalog("wrong_token"),
+                catalog_operation("wrong_token"),
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -5743,7 +5801,7 @@ async fn malformed_review_token_cannot_match_a_forged_empty_candidate_verifier()
             &created.handle.handle_id,
             "",
             1,
-            create_catalog("malformed_review_token"),
+            catalog_operation("malformed_review_token"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -6022,7 +6080,7 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
             &additive.handle.handle_id,
             additive.review_token.expose(),
             1,
-            create_catalog("additive_wire"),
+            catalog_operation("additive_wire"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -6087,7 +6145,7 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
             &version.handle.handle_id,
             version.review_token.expose(),
             1,
-            create_catalog("version_wire"),
+            catalog_operation("version_wire"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -6123,7 +6181,7 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
             &invalid_contract.handle.handle_id,
             invalid_contract.review_token.expose(),
             1,
-            create_catalog("persisted_contract"),
+            catalog_operation("persisted_contract"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -6155,7 +6213,7 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
             &opaque.handle.handle_id,
             opaque.review_token.expose(),
             1,
-            create_catalog("opaque_wire"),
+            catalog_operation("opaque_wire"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -6189,16 +6247,6 @@ async fn staged_v1_nested_additive_column_fields_remain_executable_and_recoverab
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create additive-column handle");
-    handles
-        .stage_catalog(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            1,
-            create_schema("default", "default"),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage required default schema");
     let mut operation = register_table("warehouse/additive-column");
     let Some(catalog_ddl_operation::Op::RegisterTable(register)) = operation.op.as_mut() else {
         panic!("register-table fixture");
@@ -6215,13 +6263,13 @@ async fn staged_v1_nested_additive_column_fields_remain_executable_and_recoverab
         .stage_catalog(
             &created.handle.handle_id,
             created.review_token.expose(),
-            2,
+            1,
             operation,
             now + chrono::Duration::seconds(1),
         )
         .await
         .expect("stage additive-column mutation");
-    rewrite_staged_and_rebind(erased, &created.handle.handle_id, 2, |wire| {
+    rewrite_staged_and_rebind(erased, &created.handle.handle_id, 1, |wire| {
         wire["mutation"]["operation"]["columns"][0]
             .as_object_mut()
             .expect("staged column object")
@@ -6425,7 +6473,7 @@ async fn frozen_participant_with_missing_marker_never_allocates_a_replacement_id
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-marker handle");
-    let operation = create_catalog("missing_frozen_marker");
+    let operation = catalog_operation("missing_frozen_marker");
     handles
         .stage_catalog(
             &created.handle.handle_id,
@@ -6624,7 +6672,7 @@ async fn handle_shaped_public_key_keeps_legacy_aborted_retry_behavior() {
     let (state, _) = service(erased.clone());
     let now = instant(1_784_001_530);
     let identity = format!("handle:hdl_{}:mutation:{:020}", ulid::Ulid::new(), 1);
-    let operation = create_catalog("legacy_handle_shaped_key");
+    let operation = catalog_operation("legacy_handle_shaped_key");
     let request_hash = catalog_request_hash(&operation);
     let old_tx_id = ulid::Ulid::new().to_string();
     let marker_path = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &identity);
@@ -6918,14 +6966,14 @@ async fn real_handle_does_not_reserve_an_unstaged_legacy_ordinal() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("owned_ordinal_one"),
+            catalog_operation("owned_ordinal_one"),
             now + chrono::Duration::seconds(1),
         )
         .await
         .expect("stage only ordinal one");
 
     let identity = format!("handle:{}:mutation:{:020}", created.handle.handle_id, 2);
-    let operation = create_catalog("legacy_unstaged_ordinal");
+    let operation = catalog_operation("legacy_unstaged_ordinal");
     let old_tx_id = seed_aborted_catalog_claim(backend, &identity, &operation, now).await;
     let mut context = request_context();
     context.request_id.clone_from(&identity);
@@ -6976,7 +7024,7 @@ async fn legacy_callers_cannot_use_root_child_keys_for_unstaged_handle_domains()
         "root:handle:{}:mutation:{:020}:catalog",
         created.handle.handle_id, 1
     );
-    let operation = create_catalog("legacy_absent_root_child");
+    let operation = catalog_operation("legacy_absent_root_child");
     let old_tx_id = seed_aborted_catalog_claim(backend.clone(), &identity, &operation, now).await;
     let marker_path = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &identity);
     let seeded_marker = raw_object_snapshot(backend.clone(), &marker_path)
@@ -7016,7 +7064,7 @@ async fn staging_refuses_an_ordinal_already_claimed_by_legacy_execution() {
         .await
         .expect("create stage-claim handle");
     let identity = format!("handle:{}:mutation:{:020}", created.handle.handle_id, 1);
-    let operation = create_catalog("legacy_claim_before_stage");
+    let operation = catalog_operation("legacy_claim_before_stage");
     seed_aborted_catalog_claim(backend, &identity, &operation, now).await;
 
     handles
@@ -7054,7 +7102,7 @@ async fn persisted_handle_intent_survives_stage_crash_and_service_reconstruction
     let handle_id = created.handle.handle_id.clone();
     let review_token = created.review_token.expose().to_string();
     let handle_path = ControlPlaneTxPaths::handle_record(&handle_id).expect("handle path");
-    let operation = create_catalog("durable_intent_after_crash");
+    let operation = catalog_operation("durable_intent_after_crash");
     backend.fail_next_matching_put(&handle_path, 0);
 
     handles
@@ -7156,7 +7204,7 @@ async fn persisted_handle_intent_never_recreates_missing_staged_bytes() {
     let handle_path = ControlPlaneTxPaths::handle_record(&handle_id).expect("handle path");
     let staged_path =
         ControlPlaneTxPaths::handle_mutation(&handle_id, 1).expect("canonical staged path");
-    let operation = create_catalog("missing_stage_after_intent");
+    let operation = catalog_operation("missing_stage_after_intent");
     backend.fail_next_matching_put(&handle_path, 0);
     handles
         .stage_catalog(
@@ -7270,7 +7318,7 @@ async fn canonical_legacy_reservation_can_predate_the_handle_and_blocks_later_st
             &handle_id,
             review_token,
             1,
-            create_catalog("prehandle_legacy_wins"),
+            catalog_operation("prehandle_legacy_wins"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -7310,7 +7358,7 @@ async fn staging_and_legacy_claim_serialize_one_unused_handle_ordinal() {
         .expect("create stage-claim race handle");
     let handle_id = created.handle.handle_id.clone();
     let review_token = created.review_token.expose().to_string();
-    let operation = create_catalog("stage_wins_identity_race");
+    let operation = catalog_operation("stage_wins_identity_race");
     let identity = format!("handle:{handle_id}:mutation:{:020}", 1);
     let handle_path = ControlPlaneTxPaths::handle_record(&handle_id).expect("handle path");
     let (entered, release) = backend.gate_next_matching_put(handle_path);
@@ -7398,7 +7446,7 @@ async fn referenced_handle_identity_with_missing_authority_fails_closed() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-authority handle");
-    let operation = create_catalog("missing_identity_authority");
+    let operation = catalog_operation("missing_identity_authority");
     handles
         .stage_catalog(
             &created.handle.handle_id,
@@ -7475,7 +7523,7 @@ async fn referenced_handle_identity_with_overlapping_authority_fails_before_prep
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("overlapping_identity_authority"),
+            catalog_operation("overlapping_identity_authority"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -7549,7 +7597,7 @@ async fn referenced_missing_staged_identity_fails_closed_before_legacy_claim() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-stage handle");
-    let operation = create_catalog("missing_owned_stage");
+    let operation = catalog_operation("missing_owned_stage");
     handles
         .stage_catalog(
             &created.handle.handle_id,
@@ -7607,7 +7655,7 @@ async fn referenced_corrupt_staged_identity_fails_closed_before_legacy_claim() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create corrupt-stage handle");
-    let operation = create_catalog("corrupt_owned_stage");
+    let operation = catalog_operation("corrupt_owned_stage");
     handles
         .stage_catalog(
             &created.handle.handle_id,
@@ -7761,7 +7809,7 @@ async fn typed_invalid_cached_catalog_visibility_never_mutates_exact_or_marker()
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
-                create_catalog("typed_invalid_cached_catalog"),
+                catalog_operation("typed_invalid_cached_catalog"),
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -8157,7 +8205,7 @@ async fn direct_catalog_visible_authority_rejects_overflow_and_wrong_read_tokens
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
-                create_catalog(&format!("direct_catalog_{case}")),
+                catalog_operation(&format!("direct_catalog_{case}")),
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -8257,7 +8305,7 @@ async fn direct_catalog_visible_authority_requires_its_immutable_manifest() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("direct_catalog_manifest"),
+            catalog_operation("direct_catalog_manifest"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -8340,7 +8388,7 @@ async fn direct_catalog_visible_authority_binds_manifest_to_its_transaction_inte
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
-                create_catalog(name),
+                catalog_operation(name),
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -8561,7 +8609,7 @@ async fn child_claim_without_root_marker_is_durably_retained_for_every_entry_poi
             .create_handle(Duration::from_secs(5), now)
             .await
             .expect("create orphan-child handle");
-        let operation = create_catalog(&format!("orphan_child_{mode}"));
+        let operation = catalog_operation(&format!("orphan_child_{mode}"));
         handles
             .stage_root(
                 &created.handle.handle_id,
@@ -8685,7 +8733,7 @@ async fn stage_wrappers_authenticate_before_parsing_malformed_payloads() {
                 &created.handle.handle_id,
                 &wrong,
                 1,
-                create_catalog(""),
+                catalog_operation(""),
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -8822,7 +8870,7 @@ async fn only_recovery_may_drive_a_repair_required_handle() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("repair_mode"),
+            catalog_operation("repair_mode"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -8891,7 +8939,7 @@ async fn staged_mutation_and_identity_authority_reads_require_canonical_bytes() 
             &additive.handle.handle_id,
             additive.review_token.expose(),
             1,
-            create_catalog("canonical_additive"),
+            catalog_operation("canonical_additive"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -8955,7 +9003,7 @@ async fn staged_mutation_and_identity_authority_reads_require_canonical_bytes() 
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
-                create_catalog(&format!("noncanonical_{target}")),
+                catalog_operation(&format!("noncanonical_{target}")),
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -9033,7 +9081,7 @@ async fn fresh_finalize_typed_invalid_exact_winner_never_repairs_a_handle_marker
                         &created.handle.handle_id,
                         created.review_token.expose(),
                         1,
-                        create_catalog("fresh_finalize_catalog_race"),
+                        catalog_operation("fresh_finalize_catalog_race"),
                         now + chrono::Duration::seconds(1),
                     )
                     .await
@@ -9411,7 +9459,7 @@ async fn concurrent_typed_invalid_exact_winner_never_repairs_a_handle_marker() {
                         &created.handle.handle_id,
                         created.review_token.expose(),
                         1,
-                        create_catalog("exact_winner_race"),
+                        catalog_operation("exact_winner_race"),
                         now + chrono::Duration::seconds(1),
                     )
                     .await
@@ -9888,7 +9936,7 @@ async fn participant_evidence_cas_adopts_terminal_winners_without_redriving_them
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
-                create_catalog("participant_evidence_race"),
+                catalog_operation("participant_evidence_race"),
                 now + chrono::Duration::seconds(1),
             )
             .await

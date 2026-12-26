@@ -19,13 +19,12 @@ use tonic::transport::{Channel, Endpoint, Server};
 use super::service;
 use crate::server::AppState;
 use crate::{config::Posture, rate_limit::RateLimitConfig};
-use arco_catalog::CatalogReader;
 use arco_core::control_plane_transactions::ControlPlaneTxPaths;
 use arco_core::storage::{MemoryBackend, StorageBackend};
 use arco_core::{ControlPlaneTxDomain, ScopedStorage};
 use arco_proto::arco::catalog::v1::{
-    CatalogDdlOperation, ColumnDefinition, CreateCatalogOp, CreateSchemaOp, RegisterTableOp,
-    RenameTableOp, catalog_ddl_operation,
+    CatalogDdlOperation, ColumnDefinition, CreateCatalogOp, CreateSchemaOp, DropTableOp,
+    RegisterTableOp, RenameTableOp, UpdateTableOp, catalog_ddl_operation,
 };
 use arco_proto::arco::controlplane::v1::{
     ApplyCatalogDdlRequest, CommitOrchestrationBatchRequest, CommitRootTransactionRequest,
@@ -39,6 +38,8 @@ use arco_proto::arco::orchestration::v1::{
     TaskOutcome, orchestration_event_envelope,
 };
 
+#[path = "../tests/support/catalog_grants.rs"]
+mod catalog_grants;
 #[path = "../tests/support/transaction_runs.rs"]
 mod transaction_runs;
 
@@ -48,9 +49,18 @@ const TEST_JWT_SECRET: &str = "grpc-transaction-secret";
 const TEST_JWT_ISSUER: &str = "https://issuer.example";
 const TEST_JWT_AUDIENCE: &str = "arco-api";
 const TEST_USER_ID: &str = "grpc-tester";
+const SCHEMA: &str = "fixture";
 
+/// Registers table `name` in the seeded [`SCHEMA`].
 fn catalog_request(idempotency_key: &str, request_id: &str, name: &str) -> ApplyCatalogDdlRequest {
-    catalog_create_schema_request(idempotency_key, request_id, "default", name)
+    catalog_register_table_request(idempotency_key, request_id, "default", SCHEMA, name)
+}
+
+/// Makes the test user a metastore administrator and creates [`SCHEMA`].
+async fn seed_catalog(backend: &Arc<dyn StorageBackend>) -> Result<()> {
+    let storage = scoped_storage(Arc::clone(backend));
+    catalog_grants::seed_metastore_admin(&storage, TEST_USER_ID).await?;
+    catalog_grants::seed_schema(&storage, SCHEMA).await
 }
 
 fn catalog_create_catalog_request(
@@ -228,19 +238,15 @@ fn orchestration_failure_request(
 fn root_request(
     idempotency_key: &str,
     request_id: &str,
-    schema_name: &str,
+    table_name: &str,
     run_id: &str,
 ) -> CommitRootTransactionRequest {
     CommitRootTransactionRequest {
         mutations: vec![
             DomainMutation {
-                kind: Some(domain_mutation::Kind::Catalog(CatalogDdlOperation {
-                    op: Some(catalog_ddl_operation::Op::CreateSchema(CreateSchemaOp {
-                        catalog: "default".to_string(),
-                        schema: schema_name.to_string(),
-                        description: Some("grpc root transaction schema".to_string()),
-                    })),
-                })),
+                kind: catalog_request(idempotency_key, request_id, table_name)
+                    .ddl
+                    .map(domain_mutation::Kind::Catalog),
             },
             DomainMutation {
                 kind: Some(domain_mutation::Kind::Orchestration(
@@ -326,6 +332,9 @@ fn attach_transport_metadata<T>(
         "x-workspace-id",
         MetadataValue::try_from(workspace).expect("workspace metadata"),
     );
+    request
+        .metadata_mut()
+        .insert("x-user-id", MetadataValue::from_static(TEST_USER_ID));
     request.metadata_mut().insert(
         "idempotency-key",
         MetadataValue::try_from(idempotency_key).expect("idem metadata"),
@@ -422,6 +431,7 @@ fn metadata_str<'a>(metadata: &'a tonic::metadata::MetadataMap, key: &str) -> Op
 #[tokio::test]
 async fn grpc_apply_catalog_ddl_and_lookup_round_trip() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let (mut client, handle) = spawn_grpc_client(backend.clone()).await?;
     let request = catalog_request("idem-grpc-cat-01", "req-grpc-cat-01", "grpc-analytics");
 
@@ -459,82 +469,166 @@ async fn grpc_apply_catalog_ddl_and_lookup_round_trip() -> Result<()> {
 }
 
 #[tokio::test]
-async fn grpc_apply_catalog_ddl_supports_create_catalog_and_rename_table() -> Result<()> {
+async fn grpc_apply_catalog_ddl_refuses_operations_without_a_privilege_model() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let (mut client, handle) = spawn_grpc_client(backend.clone()).await?;
-
     client
         .apply_catalog_ddl(attach_transport_metadata(
-            catalog_create_catalog_request("idem-grpc-uc-cat-01", "req-grpc-uc-cat-01", "governed"),
+            catalog_request("idem-grpc-reg", "req-grpc-reg", "events"),
             TENANT,
             WORKSPACE,
-            "idem-grpc-uc-cat-01",
-            "req-grpc-uc-cat-01",
-        ))
-        .await?;
-    client
-        .apply_catalog_ddl(attach_transport_metadata(
-            catalog_create_schema_request(
-                "idem-grpc-uc-schema-01",
-                "req-grpc-uc-schema-01",
-                "governed",
-                "bronze",
-            ),
-            TENANT,
-            WORKSPACE,
-            "idem-grpc-uc-schema-01",
-            "req-grpc-uc-schema-01",
-        ))
-        .await?;
-    client
-        .apply_catalog_ddl(attach_transport_metadata(
-            catalog_register_table_request(
-                "idem-grpc-uc-reg-01",
-                "req-grpc-uc-reg-01",
-                "governed",
-                "bronze",
-                "events",
-            ),
-            TENANT,
-            WORKSPACE,
-            "idem-grpc-uc-reg-01",
-            "req-grpc-uc-reg-01",
-        ))
-        .await?;
-    client
-        .apply_catalog_ddl(attach_transport_metadata(
-            catalog_rename_table_request(
-                "idem-grpc-uc-rename-01",
-                "req-grpc-uc-rename-01",
-                "governed",
-                "bronze",
-                "events",
-                "events_curated",
-            ),
-            TENANT,
-            WORKSPACE,
-            "idem-grpc-uc-rename-01",
-            "req-grpc-uc-rename-01",
+            "idem-grpc-reg",
+            "req-grpc-reg",
         ))
         .await?;
 
-    let reader = CatalogReader::new(scoped_storage(backend));
-    assert!(reader.get_catalog("governed").await?.is_some());
-    assert!(
-        reader
-            .get_table_in_schema("governed", "bronze", "events")
-            .await?
-            .is_none()
-    );
-    assert!(
-        reader
-            .get_table_in_schema("governed", "bronze", "events_curated")
-            .await?
-            .is_some()
-    );
+    let before = catalog_grants::store_cut(&backend).await?;
+    for (key, request, message) in [
+        (
+            "idem-grpc-create-catalog",
+            catalog_create_catalog_request("", "", "governed"),
+            "create_catalog_denied:no_privilege_model",
+        ),
+        (
+            "idem-grpc-create-schema",
+            catalog_create_schema_request("", "", "default", "bronze"),
+            "create_schema_denied:no_privilege_model",
+        ),
+        (
+            "idem-grpc-rename",
+            catalog_rename_table_request("", "", "default", SCHEMA, "events", "renamed"),
+            "rename_table_denied:no_privilege_model",
+        ),
+    ] {
+        let error = client
+            .apply_catalog_ddl(attach_transport_metadata(
+                request, TENANT, WORKSPACE, key, key,
+            ))
+            .await
+            .expect_err("an operation without a privilege model is refused");
+        assert_eq!(error.code(), Code::PermissionDenied, "{key}");
+        assert_eq!(error.message(), message);
+    }
+    assert_eq!(catalog_grants::store_cut(&backend).await?, before);
 
     handle.abort();
     Ok(())
+}
+
+/// Every table operation over gRPC, alone and as a root participant: refused
+/// without a principal or grant, with only `SELECT` and (for drop) after a
+/// revocation, with nothing written, then applied with the grant.
+#[tokio::test]
+async fn grpc_table_operations_need_their_grant() -> Result<()> {
+    for root in [false, true] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let storage = scoped_storage(backend.clone());
+        catalog_grants::seed_table_fixture(&storage, SCHEMA, TEST_USER_ID).await?;
+        let (mut client, handle) = spawn_grpc_client(backend.clone()).await?;
+        let existing =
+            catalog_grants::register_table(&storage, SCHEMA, "existing", TEST_USER_ID).await?;
+        let schema = format!("default.{SCHEMA}");
+        for (name, op, privilege, object) in [
+            (
+                "register",
+                catalog_request("", "", "created").ddl,
+                "CREATE_TABLE",
+                ("SCHEMA", schema.as_str()),
+            ),
+            (
+                "update",
+                Some(CatalogDdlOperation {
+                    op: Some(catalog_ddl_operation::Op::UpdateTable(UpdateTableOp {
+                        catalog: "default".to_string(),
+                        schema: SCHEMA.to_string(),
+                        table: "existing".to_string(),
+                        description: Some("changed".to_string()),
+                        location: None,
+                        format: None,
+                    })),
+                }),
+                "MANAGE",
+                ("TABLE", existing.as_str()),
+            ),
+            (
+                "drop",
+                Some(CatalogDdlOperation {
+                    op: Some(catalog_ddl_operation::Op::DropTable(DropTableOp {
+                        catalog: "default".to_string(),
+                        schema: SCHEMA.to_string(),
+                        table: "existing".to_string(),
+                    })),
+                }),
+                "MANAGE",
+                ("TABLE", existing.as_str()),
+            ),
+        ] {
+            let what = format!("{name} root={root}");
+            if name == "drop" {
+                catalog_grants::revoke(&storage, TEST_USER_ID, privilege, object).await?;
+            }
+            let before = catalog_grants::store_cut(&backend).await?;
+            for user in [None, Some("stranger"), Some(TEST_USER_ID)] {
+                let refused = send_catalog(&mut client, root, op.clone(), name, user)
+                    .await
+                    .expect_err("refused without the grant");
+                assert_eq!(refused.code(), Code::PermissionDenied, "{what} {user:?}");
+            }
+            assert_eq!(
+                catalog_grants::store_cut(&backend).await?,
+                before,
+                "{what} wrote"
+            );
+            catalog_grants::grant_again(&storage, TEST_USER_ID, privilege, object, name).await?;
+            send_catalog(&mut client, root, op.clone(), name, Some(TEST_USER_ID)).await?;
+
+            // The applied outcome is not replayed to an unauthorized caller.
+            let applied = catalog_grants::store_cut(&backend).await?;
+            for user in [None, Some("stranger")] {
+                let refused = send_catalog(&mut client, root, op.clone(), name, user)
+                    .await
+                    .expect_err("unauthorized replay");
+                assert_eq!(refused.code(), Code::PermissionDenied, "{what} {user:?}");
+            }
+            assert_eq!(catalog_grants::store_cut(&backend).await?, applied);
+        }
+        handle.abort();
+    }
+    Ok(())
+}
+
+fn as_user<T>(message: T, key: &str, user: Option<&'static str>) -> tonic::Request<T> {
+    let mut request = attach_transport_metadata(message, TENANT, WORKSPACE, key, key);
+    request.metadata_mut().remove("x-user-id");
+    if let Some(user) = user {
+        request
+            .metadata_mut()
+            .insert("x-user-id", MetadataValue::from_static(user));
+    }
+    request
+}
+
+async fn send_catalog(
+    client: &mut ControlPlaneTransactionServiceClient<Channel>,
+    root: bool,
+    ddl: Option<CatalogDdlOperation>,
+    key: &str,
+    user: Option<&'static str>,
+) -> Result<(), tonic::Status> {
+    if root {
+        let request = CommitRootTransactionRequest {
+            mutations: vec![DomainMutation {
+                kind: ddl.map(domain_mutation::Kind::Catalog),
+            }],
+        };
+        let request = as_user(request, key, user);
+        client.commit_root_transaction(request).await.map(|_| ())
+    } else {
+        let request = ApplyCatalogDdlRequest { ddl };
+        let request = as_user(request, key, user);
+        client.apply_catalog_ddl(request).await.map(|_| ())
+    }
 }
 
 #[tokio::test]
@@ -610,6 +704,7 @@ async fn grpc_commit_orchestration_batch_rejects_task_finished_failure_events() 
 #[tokio::test]
 async fn grpc_commit_root_transaction_and_lookup_round_trip() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)?;
     transaction_runs::seed_runs(&storage, &["run-grpc-root-01"]).await?;
     let (mut client, handle) = spawn_grpc_client(backend).await?;
@@ -728,6 +823,7 @@ async fn grpc_commit_rpcs_reject_reserved_root_child_idempotency_keys() -> Resul
 #[tokio::test]
 async fn grpc_applies_rate_limits_and_returns_request_metadata() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let config = crate::config::Config {
         debug: true,
         rate_limit: RateLimitConfig {
@@ -798,6 +894,7 @@ async fn grpc_applies_rate_limits_and_returns_request_metadata() -> Result<()> {
 #[tokio::test]
 async fn grpc_accepts_bearer_jwt_in_production_mode() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let config = crate::config::Config {
         debug: false,
         posture: Posture::Private,

@@ -30,8 +30,8 @@ use arco_catalog::writer::{
     CatalogTransactionCommit, CatalogTransactionRequest, CatalogTransactionSettlement,
 };
 use arco_catalog::{
-    CatalogAuthorityKind, CatalogWriter, ColumnDefinition, RegisterTableInSchemaRequest,
-    TablePatch, Tier1Compactor,
+    CatalogWriter, ColumnDefinition, RegisterTableInSchemaRequest, TableExpectation, TablePatch,
+    Tier1Compactor,
 };
 use arco_core::ScopedStorage;
 use arco_core::canonical_json::to_canonical_bytes;
@@ -79,9 +79,12 @@ use crate::orchestration_compaction::{
 };
 use crate::server::AppState;
 
+mod authorization;
 mod handles;
 #[cfg(test)]
 mod handles_tests;
+
+use authorization::AuthorizedCatalogMutation;
 
 #[cfg(test)]
 mod admission_tests {
@@ -224,7 +227,8 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 .as_ref()
                 .ok_or_else(|| ApiError::bad_request("catalog DDL payload is required"))?,
         )?;
-        let outcome = self.execute_catalog_mutation(&meta, command).await?;
+        let mutation = Box::pin(self.authorize_catalog_mutation(&meta, command)).await?;
+        let outcome = self.execute_catalog_mutation(&meta, &mutation).await?;
         Ok(ApplyCatalogDdlResponse {
             receipt: Some(catalog_receipt_to_proto(&outcome.receipt)),
             repair_pending: outcome.repair_pending,
@@ -362,6 +366,10 @@ impl<'a> ControlPlaneTransactionService<'a> {
             }
         }
 
+        // Every catalog operation is authorized before the root claims its key,
+        // reads an earlier outcome, or runs any participant.
+        let authorized = Box::pin(self.authorize_root_catalog_mutations(&meta, &mutations)).await?;
+
         let request_hash = root_request_hash(&mutations, &meta)?;
         let admission = if claim_policy.is_frozen() {
             None
@@ -387,6 +395,8 @@ impl<'a> ControlPlaneTransactionService<'a> {
             .await?;
 
         if let IdempotencyClaim::ExistingVisible(existing) = &claim {
+            self.require_covered_root_outcome(&meta, &authorized)
+                .await?;
             let record = self
                 .resolve_existing_visible_record_with_policy::<RootTxReceipt>(
                     ControlPlaneTxDomain::Root,
@@ -448,6 +458,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         let result = Box::pin(self.execute_claimed_root(
             &meta,
             mutations,
+            authorized,
             &tx_id,
             &idempotency_path,
             &prepared.request_hash,
@@ -491,6 +502,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 "root recovery request does not match the reviewed staged mutation",
             ));
         }
+        let authorized = Box::pin(self.authorize_root_catalog_mutations(&meta, &mutations)).await?;
         let idempotency_path = ControlPlaneTxPaths::idempotency(
             ControlPlaneTxDomain::Root,
             meta.idempotency_key.as_str(),
@@ -515,6 +527,8 @@ impl<'a> ControlPlaneTransactionService<'a> {
             ));
         }
         if marker.value.tx_record.is_some() {
+            self.require_covered_root_outcome(&meta, &authorized)
+                .await?;
             let record = self
                 .resolve_existing_visible_record_with_policy::<RootTxReceipt>(
                     ControlPlaneTxDomain::Root,
@@ -548,6 +562,8 @@ impl<'a> ControlPlaneTransactionService<'a> {
             ));
         }
         if stored.value.status == ControlPlaneTxStatus::Visible {
+            self.require_covered_root_outcome(&meta, &authorized)
+                .await?;
             let record = self
                 .resolve_existing_visible_record_with_policy::<RootTxReceipt>(
                     ControlPlaneTxDomain::Root,
@@ -659,6 +675,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         Box::pin(self.execute_claimed_root(
             &meta,
             mutations,
+            authorized,
             expected_tx_id,
             &idempotency_path,
             expected_request_hash,
@@ -672,6 +689,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         &self,
         meta: &ResolvedRequestMetadata,
         mutations: Vec<RootMutation>,
+        authorized: Vec<AuthorizedCatalogMutation>,
         tx_id: &str,
         idempotency_path: &str,
         expected_request_hash: &str,
@@ -709,25 +727,32 @@ impl<'a> ControlPlaneTransactionService<'a> {
                     )
                     .await?
             {
+                self.require_covered_root_outcome(meta, &authorized).await?;
                 return Ok(outcome);
             }
 
+            let mut authorized = authorized.iter();
             let mut repair_pending = false;
             let mut domain_commits = Vec::with_capacity(mutations.len());
             let mut manifest_domains = BTreeMap::new();
             for mutation in &mutations {
                 let participant_meta = self.root_participant_metadata(meta, mutation.domain());
                 match mutation {
-                    RootMutation::Catalog(command) => {
+                    RootMutation::Catalog(_) => {
+                        let mutation = authorized.next().ok_or_else(|| {
+                            ApiError::internal("root catalog operation was not authorized")
+                        })?;
                         let outcome = if handle_owned {
-                            self.execute_catalog_mutation_for_handle(
+                            self.execute_catalog_mutation_with_policy(
                                 &participant_meta,
-                                command.clone(),
-                                None,
+                                mutation,
+                                IdempotencyClaimPolicy::FrozenHandle {
+                                    expected_tx_id: None,
+                                },
                             )
                             .await?
                         } else {
-                            self.execute_catalog_mutation(&participant_meta, command.clone())
+                            self.execute_catalog_mutation(&participant_meta, mutation)
                                 .await?
                         };
                         repair_pending |= outcome.repair_pending;
@@ -1026,25 +1051,28 @@ impl<'a> ControlPlaneTransactionService<'a> {
     async fn execute_catalog_mutation(
         &self,
         meta: &ResolvedRequestMetadata,
-        command: CatalogMutation,
+        mutation: &AuthorizedCatalogMutation,
     ) -> Result<TxExecutionOutcome<CatalogTxReceipt>, ApiError> {
         self.execute_catalog_mutation_with_policy(
             meta,
-            command,
+            mutation,
             IdempotencyClaimPolicy::LegacyReplaceRetryable,
         )
         .await
     }
 
+    /// Authorizes and executes a durable handle's catalog operation. The handle
+    /// has no authority of its own: the request principal needs the privilege.
     async fn execute_catalog_mutation_for_handle(
         &self,
         meta: &ResolvedRequestMetadata,
         command: CatalogMutation,
         expected_tx_id: Option<&str>,
     ) -> Result<TxExecutionOutcome<CatalogTxReceipt>, ApiError> {
+        let mutation = Box::pin(self.authorize_catalog_mutation(meta, command)).await?;
         self.execute_catalog_mutation_with_policy(
             meta,
-            command,
+            &mutation,
             IdempotencyClaimPolicy::FrozenHandle { expected_tx_id },
         )
         .await
@@ -1053,23 +1081,10 @@ impl<'a> ControlPlaneTransactionService<'a> {
     async fn execute_catalog_mutation_with_policy(
         &self,
         meta: &ResolvedRequestMetadata,
-        command: CatalogMutation,
+        mutation: &AuthorizedCatalogMutation,
         claim_policy: IdempotencyClaimPolicy<'_>,
     ) -> Result<TxExecutionOutcome<CatalogTxReceipt>, ApiError> {
-        // This transaction stack is part of the legacy synchronous-compactor
-        // authority. A control/v1 root must never reach it, including through
-        // root transactions or durable handles. The catalog-facing HTTP, UC,
-        // and Iceberg routes use CatalogAuthority directly; until this legacy
-        // receipt protocol is redesigned around StateToken it fails closed.
-        if self
-            .state
-            .catalog_authority_bindings()
-            .resolve(&self.ctx.tenant, &self.ctx.workspace)
-            == CatalogAuthorityKind::ControlV1
-        {
-            return Err(ApiError::legacy_catalog_transaction_disabled()
-                .with_request_id(meta.request_id.clone()));
-        }
+        let command = mutation.command();
         let request_hash = command.request_hash()?;
         let idempotency_path = ControlPlaneTxPaths::idempotency(
             ControlPlaneTxDomain::Catalog,
@@ -1091,8 +1106,9 @@ impl<'a> ControlPlaneTransactionService<'a> {
         {
             // The first attempt recorded an event and lost its outcome. Settle
             // that event; never run the mutation again while it may be live.
+            self.require_covered_outcome(mutation, existing).await?;
             let settled = self
-                .settle_catalog_transaction(meta, &command, &idempotency_path, &existing.tx_id)
+                .settle_catalog_transaction(meta, command, &idempotency_path, &existing.tx_id)
                 .await?;
             if let Some(outcome) = settled {
                 return Ok(outcome);
@@ -1111,6 +1127,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         }
 
         if let IdempotencyClaim::ExistingVisible(existing) = &claim {
+            self.require_covered_outcome(mutation, existing).await?;
             let record = self
                 .resolve_existing_visible_record_with_policy::<CatalogTxReceipt>(
                     ControlPlaneTxDomain::Catalog,
@@ -1205,7 +1222,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             Ok(commit)
         } else {
             command
-                .apply(&writer, options)
+                .apply(&writer, mutation.target(), options)
                 .await
                 .map_err(ApiError::from)
         } {
@@ -4169,9 +4186,12 @@ impl CatalogMutation {
         }
     }
 
+    /// Runs the operation. An update or drop applies only while the name still
+    /// resolves as `target` admits.
     async fn apply(
         &self,
         writer: &CatalogWriter,
+        target: &TableExpectation,
         options: WriteOptions,
     ) -> arco_catalog::Result<CatalogTransactionCommit> {
         match self {
@@ -4233,7 +4253,7 @@ impl CatalogMutation {
                 format,
             } => {
                 writer
-                    .update_table_in_schema_transaction(
+                    .update_table_in_schema_transaction_expecting(
                         catalog,
                         schema,
                         table,
@@ -4242,6 +4262,7 @@ impl CatalogMutation {
                             location: location.clone(),
                             format: format.clone(),
                         },
+                        target,
                         options,
                     )
                     .await
@@ -4252,7 +4273,9 @@ impl CatalogMutation {
                 table,
             } => {
                 writer
-                    .drop_table_in_schema_transaction(catalog, schema, table, options)
+                    .drop_table_in_schema_transaction_expecting(
+                        catalog, schema, table, target, options,
+                    )
                     .await
             }
             Self::RenameTable {

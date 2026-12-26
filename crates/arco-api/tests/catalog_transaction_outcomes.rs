@@ -40,10 +40,9 @@ mod support;
 mod transaction_runs;
 
 use support::{
-    catalog_create_catalog_request, catalog_create_default_schema_request,
-    catalog_drop_table_request, catalog_register_table_request, catalog_rename_table_request,
-    catalog_update_table_request, load_catalog_tx_record, load_idempotency_record, post_error_json,
-    post_protobuf, root_request, scoped_storage, test_router_with_config_backend,
+    catalog_drop_table_request, catalog_register_table_request, catalog_update_table_request,
+    load_catalog_tx_record, load_idempotency_record, post_error_json, post_protobuf, root_request,
+    scoped_storage, test_router_with_config_backend,
 };
 
 const APPLY: &str = "/api/v1/transactions/applyCatalogDdl";
@@ -222,11 +221,9 @@ impl Harness {
     }
 
     async fn seed(&self) -> Result<()> {
-        self.apply(
-            "seed-schema",
-            &catalog_create_default_schema_request("", "", "sales"),
-        )
-        .await?;
+        support::seed_catalog(&self.backend).await?;
+        support::catalog_grants::seed_schema(&scoped_storage(self.backend.clone()), "sales")
+            .await?;
         for table in ["orders", "returns", "refunds"] {
             self.apply(
                 &format!("seed-{table}"),
@@ -348,26 +345,15 @@ fn update(table: &str, description: &str) -> ApplyCatalogDdlRequest {
     catalog_update_table_request("", "", "sales", table, Some(description))
 }
 
-/// One request of every catalog operation, valid on the seeded catalog.
+/// One request of every catalog operation the service authorizes, valid on the
+/// seeded catalog. It refuses creating catalogs and schemas and renaming tables.
 fn every_operation() -> Vec<(&'static str, ApplyCatalogDdlRequest)> {
     vec![
-        (
-            "op-create-catalog",
-            catalog_create_catalog_request("", "", "lake"),
-        ),
-        (
-            "op-create-schema",
-            catalog_create_default_schema_request("", "", "ops"),
-        ),
         (
             "op-register",
             catalog_register_table_request("", "", "sales", "invoices"),
         ),
         ("op-update", update("orders", "first")),
-        (
-            "op-rename",
-            catalog_rename_table_request("", "", "default", "sales", "returns", "returned"),
-        ),
         (
             "op-drop",
             catalog_drop_table_request("", "", "sales", "refunds"),
@@ -481,11 +467,6 @@ async fn retry_keeps_a_newer_change_by_another_writer() -> Result<()> {
             update("orders", "newer"),
         ),
         (
-            "late-rename",
-            catalog_rename_table_request("", "", "default", "sales", "returns", "returned"),
-            register("returns"),
-        ),
-        (
             "late-drop",
             catalog_drop_table_request("", "", "sales", "refunds"),
             register("refunds"),
@@ -512,7 +493,6 @@ async fn retry_keeps_a_newer_change_by_another_writer() -> Result<()> {
         [
             ("orders".to_string(), Some("newer".to_string())),
             ("refunds".to_string(), registered.clone()),
-            ("returned".to_string(), registered.clone()),
             ("returns".to_string(), registered),
         ]
     );
@@ -664,6 +644,7 @@ async fn retry_publishes_a_pending_owned_create() -> Result<()> {
     let harness = Harness::new().await?;
     harness.seed().await?;
     let storage = scoped_storage(harness.backend.clone());
+    support::catalog_grants::seed_metastore_admin(&storage, "alice").await?;
     let marker = FormatCapabilityMarkerV1::new(
         storage.scope(),
         MarkerAttestation {
@@ -862,19 +843,20 @@ async fn retry_publishes_over_a_table_written_by_a_faster_clock() -> Result<()> 
     harness.put(path, serde_json::to_vec(&event)?).await?;
     harness.repair_pass().await?;
 
-    for (key, request) in [
-        ("slow-update", update("orders", "slow")),
-        (
-            "slow-rename",
-            catalog_rename_table_request("", "", "default", "sales", "orders", "renamed"),
-        ),
-    ] {
-        harness.set(DOWN);
-        assert!(harness.apply_error(key, &request).await?.is_server_error());
-        let open = harness.record(key).await?;
-        harness.set(HEALTHY);
-        assert_eq!(harness.apply(key, &request).await?.tx_id, open.tx_id);
-    }
+    harness.set(DOWN);
+    let request = update("orders", "slow");
+    assert!(
+        harness
+            .apply_error("slow-update", &request)
+            .await?
+            .is_server_error()
+    );
+    let open = harness.record("slow-update").await?;
+    harness.set(HEALTHY);
+    assert_eq!(
+        harness.apply("slow-update", &request).await?.tx_id,
+        open.tx_id
+    );
     Ok(())
 }
 

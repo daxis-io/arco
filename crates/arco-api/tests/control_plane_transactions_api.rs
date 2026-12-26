@@ -22,7 +22,7 @@ use bytes::Bytes;
 use prost::Message;
 use tower::ServiceExt;
 
-use arco_catalog::CatalogReader;
+use arco_catalog::{CatalogReader, WriteOptions};
 use arco_core::catalog_event::CatalogEvent;
 use arco_core::catalog_paths::{CatalogDomain, CatalogPaths};
 use arco_core::control_plane_transactions::{
@@ -57,14 +57,14 @@ mod transaction_runs;
 use transaction_runs::seed_runs as seed_transaction_runs;
 
 use support::{
-    TENANT, WORKSPACE, catalog_create_catalog_request, catalog_create_default_schema_request,
-    catalog_create_schema_request, catalog_drop_table_request,
+    SCHEMA, TENANT, USER, WORKSPACE, catalog_create_catalog_request,
+    catalog_create_default_schema_request, catalog_drop_table_request, catalog_grants,
     catalog_register_table_in_schema_request,
     catalog_register_table_in_schema_request_with_columns, catalog_register_table_request,
-    catalog_rename_table_request, catalog_update_table_request, load_catalog_tx_record,
-    load_idempotency_record, load_orchestration_tx_record, load_root_tx_record,
-    orchestration_request, orchestration_request_with_event_id, post_error_json, post_protobuf,
-    post_protobuf_without_idempotency, root_request, scoped_storage, test_router,
+    catalog_request, catalog_update_table_request, load_catalog_tx_record, load_idempotency_record,
+    load_orchestration_tx_record, load_root_tx_record, orchestration_request,
+    orchestration_request_with_event_id, post_error_json, post_protobuf,
+    post_protobuf_without_idempotency, root_request, scoped_storage, seed_catalog, test_router,
     test_router_with_backend, test_router_with_config_backend,
 };
 
@@ -797,8 +797,9 @@ impl StorageBackend for ReplaceIdempotencyBeforeFinalizeBackend {
 #[tokio::test]
 async fn apply_catalog_ddl_returns_visible_receipt_and_persists_lookup_record() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
-    let request = catalog_create_default_schema_request("idem-cat-01", "req-cat-01", "analytics");
+    let request = catalog_request("idem-cat-01", "req-cat-01", "analytics");
 
     let (_status, response): (_, ApplyCatalogDdlResponse) = post_protobuf(
         router.clone(),
@@ -898,13 +899,12 @@ async fn apply_catalog_ddl_is_refused_in_a_scope_whose_marker_needs_a_newer_writ
 
 #[tokio::test]
 async fn apply_catalog_ddl_replays_same_idempotency_key_and_rejects_hash_conflicts() -> Result<()> {
-    let router = test_router();
-    let first =
-        catalog_create_default_schema_request("idem-cat-replay-01", "req-cat-replay-01", "bronze");
-    let second =
-        catalog_create_default_schema_request("idem-cat-replay-01", "req-cat-replay-02", "bronze");
-    let conflicting =
-        catalog_create_default_schema_request("idem-cat-replay-01", "req-cat-replay-03", "silver");
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
+    let router = test_router_with_backend(backend);
+    let first = catalog_request("idem-cat-replay-01", "req-cat-replay-01", "bronze");
+    let second = catalog_request("idem-cat-replay-01", "req-cat-replay-02", "bronze");
+    let conflicting = catalog_request("idem-cat-replay-01", "req-cat-replay-03", "silver");
 
     let (_status, first_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
         router.clone(),
@@ -955,12 +955,9 @@ async fn apply_catalog_ddl_does_not_overwrite_replaced_idempotency_marker_on_fin
         ControlPlaneTxDomain::Catalog,
         idempotency_key,
     ));
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
-    let request = catalog_create_default_schema_request(
-        idempotency_key,
-        "req-cat-finalize-race-01",
-        "finalize_race",
-    );
+    let request = catalog_request(idempotency_key, "req-cat-finalize-race-01", "finalize_race");
 
     let (status, error) = post_error_json(
         router,
@@ -992,9 +989,10 @@ async fn apply_catalog_ddl_does_not_overwrite_replaced_idempotency_marker_on_fin
 async fn catalog_finalize_adopts_stale_exact_winner_before_repairing_marker() -> Result<()> {
     let backend = Arc::new(VisibleCatalogRecordFaultBackend::new());
     let erased: Arc<dyn StorageBackend> = backend.clone();
+    seed_catalog(&erased).await?;
     let router = test_router_with_backend(erased.clone());
     let idempotency_key = "idem-cat-record-first-stale-winner-01";
-    let request = catalog_create_default_schema_request(
+    let request = catalog_request(
         idempotency_key,
         "req-cat-record-first-stale-winner-01",
         "record_first_stale_winner",
@@ -1050,9 +1048,10 @@ async fn catalog_finalize_adopts_stale_exact_winner_before_repairing_marker() ->
 async fn catalog_finalize_rejects_a_result_divergent_visible_marker_cache() -> Result<()> {
     let backend = Arc::new(VisibleCatalogRecordFaultBackend::new());
     let erased: Arc<dyn StorageBackend> = backend.clone();
+    seed_catalog(&erased).await?;
     let router = test_router_with_backend(erased.clone());
     let idempotency_key = "idem-cat-record-first-divergent-marker-01";
-    let request = catalog_create_default_schema_request(
+    let request = catalog_request(
         idempotency_key,
         "req-cat-record-first-divergent-marker-01",
         "record_first_divergent_marker",
@@ -1109,9 +1108,10 @@ async fn catalog_finalize_rejects_a_result_divergent_visible_marker_cache() -> R
 async fn visible_reconciliation_recovers_lost_exact_record_write_response() -> Result<()> {
     let backend = Arc::new(VisibleCatalogRecordFaultBackend::new());
     let erased: Arc<dyn StorageBackend> = backend.clone();
+    seed_catalog(&erased).await?;
     let router = test_router_with_backend(erased.clone());
     let idempotency_key = "idem-cat-record-first-lost-response-01";
-    let request = catalog_create_default_schema_request(
+    let request = catalog_request(
         idempotency_key,
         "req-cat-record-first-lost-response-01",
         "record_first_lost_response",
@@ -1178,22 +1178,9 @@ async fn visible_reconciliation_recovers_lost_exact_record_write_response() -> R
 async fn apply_catalog_ddl_registers_updates_and_drops_tables_via_transaction_layer() -> Result<()>
 {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
+    catalog_grants::seed_schema(&scoped_storage(backend.clone()), "ops").await?;
     let router = test_router_with_backend(backend.clone());
-
-    let create_schema =
-        catalog_create_default_schema_request("idem-cat-table-ns-01", "req-cat-table-ns-01", "ops");
-    let (_status, create_schema_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
-        router.clone(),
-        "/api/v1/transactions/applyCatalogDdl",
-        &create_schema,
-        "idem-cat-table-ns-01",
-        "req-cat-table-ns-01",
-    )
-    .await?;
-    assert!(
-        create_schema_response.receipt.is_some(),
-        "schema receipt missing"
-    );
 
     let register = catalog_register_table_request(
         "idem-cat-table-reg-01",
@@ -1262,21 +1249,9 @@ async fn apply_catalog_ddl_registers_updates_and_drops_tables_via_transaction_la
 #[tokio::test]
 async fn apply_catalog_ddl_update_table_unspecified_format_clears_stored_format() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
+    catalog_grants::seed_schema(&scoped_storage(backend.clone()), "format_clear").await?;
     let router = test_router_with_backend(backend.clone());
-
-    let create_schema = catalog_create_default_schema_request(
-        "idem-cat-format-clear-ns-01",
-        "req-cat-format-clear-ns-01",
-        "format_clear",
-    );
-    post_protobuf::<_, ApplyCatalogDdlResponse>(
-        router.clone(),
-        "/api/v1/transactions/applyCatalogDdl",
-        &create_schema,
-        "idem-cat-format-clear-ns-01",
-        "req-cat-format-clear-ns-01",
-    )
-    .await?;
 
     let register = catalog_register_table_request(
         "idem-cat-format-clear-reg-01",
@@ -1330,44 +1305,18 @@ async fn apply_catalog_ddl_update_table_unspecified_format_clears_stored_format(
 }
 
 #[tokio::test]
-async fn apply_catalog_ddl_creates_catalogs_and_renames_tables_via_transaction_layer() -> Result<()>
-{
+async fn apply_catalog_ddl_changes_tables_in_a_named_catalog() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
+    let storage = scoped_storage(backend.clone());
+    let writer = catalog_grants::catalog_writer(&storage).await?;
+    writer
+        .create_catalog("governed", None, WriteOptions::default())
+        .await?;
+    writer
+        .create_schema("governed", "bronze", None, WriteOptions::default())
+        .await?;
     let router = test_router_with_backend(backend.clone());
-
-    let create_catalog =
-        catalog_create_catalog_request("idem-cat-uc-cat-01", "req-cat-uc-cat-01", "governed");
-    let (_status, create_catalog_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
-        router.clone(),
-        "/api/v1/transactions/applyCatalogDdl",
-        &create_catalog,
-        "idem-cat-uc-cat-01",
-        "req-cat-uc-cat-01",
-    )
-    .await?;
-    assert!(
-        create_catalog_response.receipt.is_some(),
-        "catalog receipt missing"
-    );
-
-    let create_schema = catalog_create_schema_request(
-        "idem-cat-uc-schema-01",
-        "req-cat-uc-schema-01",
-        "governed",
-        "bronze",
-    );
-    let (_status, create_schema_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
-        router.clone(),
-        "/api/v1/transactions/applyCatalogDdl",
-        &create_schema,
-        "idem-cat-uc-schema-01",
-        "req-cat-uc-schema-01",
-    )
-    .await?;
-    assert!(
-        create_schema_response.receipt.is_some(),
-        "schema receipt missing"
-    );
 
     let register = catalog_register_table_in_schema_request(
         "idem-cat-uc-reg-01",
@@ -1376,90 +1325,46 @@ async fn apply_catalog_ddl_creates_catalogs_and_renames_tables_via_transaction_l
         "bronze",
         "events",
     );
-    let (_status, register_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
-        router.clone(),
-        "/api/v1/transactions/applyCatalogDdl",
-        &register,
-        "idem-cat-uc-reg-01",
-        "req-cat-uc-reg-01",
-    )
-    .await?;
-    let register_receipt = register_response
-        .receipt
-        .context("register table receipt missing")?;
-
-    let rename = catalog_rename_table_request(
-        "idem-cat-uc-rename-01",
-        "req-cat-uc-rename-01",
-        "governed",
-        "bronze",
-        "events",
-        "events_curated",
-    );
-    let (_status, rename_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
-        router,
-        "/api/v1/transactions/applyCatalogDdl",
-        &rename,
-        "idem-cat-uc-rename-01",
-        "req-cat-uc-rename-01",
-    )
-    .await?;
-    let rename_receipt = rename_response
-        .receipt
-        .context("rename table receipt missing")?;
-
-    let reader = CatalogReader::new(scoped_storage(backend.clone()));
-    let catalog = reader
-        .get_catalog("governed")
-        .await?
-        .context("created catalog missing from reader")?;
-    assert_eq!(catalog.name, "governed");
-
-    let old_table = reader
-        .get_table_in_schema("governed", "bronze", "events")
+    let update = ApplyCatalogDdlRequest {
+        ddl: Some(CatalogDdlOperation {
+            op: Some(catalog_ddl_operation::Op::UpdateTable(UpdateTableOp {
+                catalog: "governed".to_string(),
+                schema: "bronze".to_string(),
+                table: "events".to_string(),
+                description: Some("curated".to_string()),
+                location: None,
+                format: None,
+            })),
+        }),
+    };
+    for (key, request) in [("idem-uc-reg", register), ("idem-uc-update", update)] {
+        let (_status, response): (_, ApplyCatalogDdlResponse) = post_protobuf(
+            router.clone(),
+            "/api/v1/transactions/applyCatalogDdl",
+            &request,
+            key,
+            key,
+        )
         .await?;
-    assert!(
-        old_table.is_none(),
-        "old table name should no longer resolve"
-    );
+        let receipt = response.receipt.context("table receipt missing")?;
+        let record = load_catalog_tx_record(backend.clone(), &receipt.tx_id).await?;
+        assert_eq!(record.status, ControlPlaneTxStatus::Visible);
+    }
 
-    let renamed_table = reader
-        .get_table_in_schema("governed", "bronze", "events_curated")
+    let table = CatalogReader::new(storage)
+        .get_table_in_schema("governed", "bronze", "events")
         .await?
-        .context("renamed table missing from reader")?;
-    assert_eq!(renamed_table.name, "events_curated");
-
-    let register_record = load_catalog_tx_record(backend.clone(), &register_receipt.tx_id).await?;
-    assert_eq!(register_record.status, ControlPlaneTxStatus::Visible);
-
-    let rename_record = load_catalog_tx_record(backend, &rename_receipt.tx_id).await?;
-    assert_eq!(rename_record.status, ControlPlaneTxStatus::Visible);
-
+        .context("registered table missing from reader")?;
+    assert_eq!(table.description.as_deref(), Some("curated"));
     Ok(())
 }
 
 #[tokio::test]
 async fn apply_catalog_ddl_preserves_proto_column_ordinals_via_transaction_layer() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
+    catalog_grants::seed_schema(&scoped_storage(backend.clone()), "ordinals").await?;
     let router = test_router_with_backend(backend.clone());
-
-    let create_schema = catalog_create_default_schema_request(
-        "idem-cat-ordinal-ns-01",
-        "req-cat-ordinal-ns-01",
-        "ordinals",
-    );
-    let (_status, create_schema_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
-        router.clone(),
-        "/api/v1/transactions/applyCatalogDdl",
-        &create_schema,
-        "idem-cat-ordinal-ns-01",
-        "req-cat-ordinal-ns-01",
-    )
-    .await?;
-    assert!(
-        create_schema_response.receipt.is_some(),
-        "schema receipt missing"
-    );
 
     let register = catalog_register_table_in_schema_request_with_columns(
         "idem-cat-ordinal-reg-01",
@@ -2068,6 +1973,7 @@ async fn commit_root_transaction_takes_its_lock_inside_the_request_scope() -> Re
         .await
         .context("hold the bucket-root root lock")?;
 
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
     let request = root_request(
         "idem-root-lock-scope-01",
@@ -2115,6 +2021,7 @@ async fn commit_root_transaction_takes_its_lock_inside_the_request_scope() -> Re
 async fn caller_supplied_keys_cannot_squat_root_child_idempotency_identities() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-squat-01"]).await?;
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
     // Root transactions derive their participants' idempotency keys as
     // `root:{key}:{domain}` and share each domain's namespace with caller keys.
@@ -2125,11 +2032,7 @@ async fn caller_supplied_keys_cannot_squat_root_child_idempotency_identities() -
     let (status, error) = post_error_json(
         router.clone(),
         "/api/v1/transactions/applyCatalogDdl",
-        &catalog_create_default_schema_request(
-            catalog_child_key,
-            "req-root-squat-01",
-            "squatted-schema",
-        ),
+        &catalog_request(catalog_child_key, "req-root-squat-01", "squatted-schema"),
         catalog_child_key,
         "req-root-squat-01",
     )
@@ -2437,6 +2340,7 @@ async fn transaction_cancellations_reject_a_run_awaiting_publication_without_wri
         seed_run_awaiting_publication(&storage, "held-run").await?;
         let (_, state) = MicroCompactor::new(storage.clone()).load_state().await?;
         assert!(state.run_awaits_publication("held-run"));
+        seed_catalog(&backend).await?;
         let router = test_router_with_backend(backend.clone());
 
         let before = backend
@@ -2489,6 +2393,7 @@ async fn transaction_cancellations_reject_unknown_and_terminal_runs_without_writ
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         let storage = scoped_storage(backend.clone());
         seed_transaction_runs(&storage, &["terminal-run"]).await?;
+        seed_catalog(&backend).await?;
         let router = test_router_with_backend(backend.clone());
 
         let cancel = orchestration_request("cancel-first", "cancel-first", "terminal-run");
@@ -2621,6 +2526,7 @@ async fn commit_root_transaction_returns_visible_receipt_and_persists_lookup_rec
 {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-01"]).await?;
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
     let request = root_request(
         "idem-root-01",
@@ -2761,6 +2667,7 @@ async fn commit_root_transaction_replays_same_idempotency_key_and_keeps_audit_re
 -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-replay-01"]).await?;
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
     let first = root_request(
         "idem-root-replay-01",
@@ -2842,6 +2749,7 @@ async fn commit_root_transaction_replays_semantically_equivalent_typed_orchestra
 -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-typed-01"]).await?;
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend);
     let first = root_request(
         "idem-root-typed-01",
@@ -2898,6 +2806,7 @@ async fn commit_root_transaction_replays_semantically_equivalent_typed_orchestra
 #[tokio::test]
 async fn commit_root_transaction_exposes_pinned_catalog_and_orchestration_reads() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
     seed_transaction_runs(
         &scoped_storage(backend.clone()),
@@ -2907,7 +2816,7 @@ async fn commit_root_transaction_exposes_pinned_catalog_and_orchestration_reads(
     let request = root_request(
         "idem-root-read-01",
         "req-root-read-01",
-        "root-pinned-catalog",
+        "root-pinned-table",
         "run-root-read-01",
     );
 
@@ -2935,7 +2844,7 @@ async fn commit_root_transaction_exposes_pinned_catalog_and_orchestration_reads(
             .iter()
             .map(|namespace| namespace.name.as_str())
             .collect::<Vec<_>>(),
-        vec!["root-pinned-catalog"]
+        vec![SCHEMA]
     );
 
     let (_pinned_manifest, pinned_state) = compactor
@@ -2943,10 +2852,15 @@ async fn commit_root_transaction_exposes_pinned_catalog_and_orchestration_reads(
         .await?;
     assert!(pinned_state.runs["run-root-read-01"].cancel_requested);
 
-    let current_catalog = catalog_create_default_schema_request(
+    let pinned_table = reader
+        .get_table_in_schema("default", SCHEMA, "root-pinned-table")
+        .await?
+        .context("root catalog participant is not visible")?;
+    catalog_grants::seed_schema(&scoped_storage(backend.clone()), "current-only-schema").await?;
+    let current_catalog = catalog_request(
         "idem-root-read-cat-current-01",
         "req-root-read-cat-current-01",
-        "current-only-catalog",
+        "current-only-table",
     );
     let (_status, current_catalog_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
         router.clone(),
@@ -2985,7 +2899,26 @@ async fn commit_root_transaction_exposes_pinned_catalog_and_orchestration_reads(
             .iter()
             .map(|namespace| namespace.name.as_str())
             .collect::<Vec<_>>(),
-        vec!["current-only-catalog", "root-pinned-catalog"]
+        vec!["current-only-schema", SCHEMA]
+    );
+    let current_table = reader
+        .get_table_in_schema("default", SCHEMA, "current-only-table")
+        .await?
+        .context("current table missing from reader")?;
+    assert_eq!(
+        reader
+            .get_table_by_id_for_root_token(&receipt.read_token, &pinned_table.id)
+            .await?
+            .map(|table| table.name)
+            .as_deref(),
+        Some("root-pinned-table")
+    );
+    assert!(
+        reader
+            .get_table_by_id_for_root_token(&receipt.read_token, &current_table.id)
+            .await?
+            .is_none(),
+        "a table registered after the root is not in its pinned snapshot"
     );
 
     let (_current_manifest, current_state) = compactor.load_state().await?;
@@ -3000,7 +2933,7 @@ async fn commit_root_transaction_exposes_pinned_catalog_and_orchestration_reads(
             .iter()
             .map(|namespace| namespace.name.as_str())
             .collect::<Vec<_>>(),
-        vec!["root-pinned-catalog"]
+        vec![SCHEMA]
     );
 
     let (_pinned_manifest_after_current, pinned_state_after_current) = compactor
@@ -3018,6 +2951,7 @@ async fn commit_root_transaction_propagates_repair_pending_when_root_commit_rece
     let fail_prefix = format!("tenant={TENANT}/workspace={WORKSPACE}/commits/root/");
     let backend: Arc<dyn StorageBackend> = Arc::new(FailPrefixBackend::new(fail_prefix, 1));
     seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-repair-01"]).await?;
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
     let request = root_request(
         "idem-root-repair-01",
@@ -3055,6 +2989,7 @@ async fn commit_root_transaction_retries_with_fresh_tx_id_after_super_manifest_f
 -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(FailRootSuperManifestBackend::new(1));
     seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-retry-01"]).await?;
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
     let first = root_request(
         "idem-root-retry-01",
@@ -3398,6 +3333,7 @@ async fn commit_root_transaction_captures_mixed_metastore_hash_before_not_implem
         &["run-root-metastore-mixed-01"],
     )
     .await?;
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
     let mut request = root_request(
         "idem-root-metastore-mixed-01",
@@ -3446,9 +3382,10 @@ async fn apply_catalog_ddl_retries_same_key_after_missing_tx_record_is_stale() -
         idempotency_stale_timeout_secs: 0,
         ..Default::default()
     };
+    seed_catalog(&backend).await?;
     let router = test_router_with_config_backend(config, backend.clone());
 
-    let first = catalog_create_default_schema_request(
+    let first = catalog_request(
         "idem-cat-stale-missing-01",
         "req-cat-stale-missing-01",
         "stale-missing",
@@ -3463,7 +3400,7 @@ async fn apply_catalog_ddl_retries_same_key_after_missing_tx_record_is_stale() -
     .await?;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 
-    let second = catalog_create_default_schema_request(
+    let second = catalog_request(
         "idem-cat-stale-missing-01",
         "req-cat-stale-missing-02",
         "stale-missing",
@@ -3915,9 +3852,9 @@ async fn commit_orchestration_batch_rejects_missing_event_payload() -> Result<()
 #[tokio::test]
 async fn apply_catalog_ddl_propagates_actor_to_catalog_ledger_events() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
-    let request =
-        catalog_create_default_schema_request("idem-cat-actor-01", "req-cat-actor-01", "actor");
+    let request = catalog_request("idem-cat-actor-01", "req-cat-actor-01", "actor");
 
     let (_status, response): (_, ApplyCatalogDdlResponse) = post_protobuf(
         router,
@@ -3930,7 +3867,7 @@ async fn apply_catalog_ddl_propagates_actor_to_catalog_ledger_events() -> Result
 
     let receipt = response.receipt.context("catalog actor receipt missing")?;
     let source = load_catalog_ledger_event_source(backend, &receipt.event_id).await?;
-    assert_eq!(source, format!("api:{TENANT}"));
+    assert_eq!(source, USER);
 
     Ok(())
 }
@@ -3938,12 +3875,9 @@ async fn apply_catalog_ddl_propagates_actor_to_catalog_ledger_events() -> Result
 #[tokio::test]
 async fn apply_catalog_ddl_does_not_create_legacy_catalog_manifest_mirror() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
-    let request = catalog_create_default_schema_request(
-        "idem-cat-repair-01",
-        "req-cat-repair-01",
-        "repairing",
-    );
+    let request = catalog_request("idem-cat-repair-01", "req-cat-repair-01", "repairing");
 
     let (_status, response): (_, ApplyCatalogDdlResponse) = post_protobuf(
         router,
@@ -4021,8 +3955,8 @@ async fn commit_orchestration_batch_does_not_create_legacy_orchestration_manifes
 
 /// ADR-045 P2, legacy transaction service: after the scope's format-capability
 /// marker an `ApplyCatalogDdl` claim is bound to its principal, and a replay by
-/// another principal (or without one) gets the same conflict as a reused key
-/// with another body. Before the marker claims stay unbound and replay as
+/// another authorized principal gets the same conflict as a reused key with
+/// another body. Before the marker claims stay unbound and replay as
 /// before.
 #[tokio::test]
 async fn apply_catalog_ddl_claims_are_bound_to_their_principal_after_the_marker() -> Result<()> {
@@ -4032,17 +3966,22 @@ async fn apply_catalog_ddl_claims_are_bound_to_their_principal_after_the_marker(
 
     const PATH: &str = "/api/v1/transactions/applyCatalogDdl";
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(Arc::clone(&backend));
     let storage = arco_core::ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
+    for principal in ["alice", "bob"] {
+        catalog_grants::seed_metastore_admin(&storage, principal).await?;
+    }
     let send = |key: &'static str, name: &'static str, principal: Option<&'static str>| {
         let router = router.clone();
         async move {
             let mut request = support::protobuf_request(
                 PATH,
-                &catalog_create_catalog_request(key, "req", name),
+                &catalog_request(key, "req", name),
                 key,
                 &format!("req-{}", ulid::Ulid::new()),
             )?;
+            request.headers_mut().remove("X-User-Id");
             if let Some(principal) = principal {
                 request
                     .headers_mut()
@@ -4097,35 +4036,38 @@ async fn apply_catalog_ddl_claims_are_bound_to_their_principal_after_the_marker(
         send("idem-bound-01", "bound", Some("alice")).await?,
         StatusCode::OK
     );
-    for principal in [Some("bob"), None] {
-        let (status, error) = (
-            send("idem-bound-01", "bound", principal).await?,
-            post_error_json(
-                router.clone(),
-                PATH,
-                &catalog_create_catalog_request("idem-bound-01", "req", "bound"),
-                "idem-bound-01",
-                "req-mismatch",
-            )
-            .await?
-            .1,
-        );
-        assert_eq!(status, StatusCode::CONFLICT, "{principal:?}");
-        assert_eq!(error["code"], "CONFLICT");
-        assert_eq!(
-            error["message"],
-            "Idempotency-Key already used with different request body"
-        );
-    }
+    assert_eq!(
+        send("idem-bound-01", "bound", Some("bob")).await?,
+        StatusCode::CONFLICT
+    );
+    // The fixture user is a third principal.
+    let (status, error) = post_error_json(
+        router.clone(),
+        PATH,
+        &catalog_request("idem-bound-01", "req", "bound"),
+        "idem-bound-01",
+        "req-mismatch",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["code"], "CONFLICT");
+    assert_eq!(
+        error["message"],
+        "Idempotency-Key already used with different request body"
+    );
+    // A request without a principal is refused before its key is looked up.
+    assert_eq!(
+        send("idem-bound-01", "bound", None).await?,
+        StatusCode::FORBIDDEN
+    );
     Ok(())
 }
 
 /// ADR-045 P2 (writer commit review, blocker 1): legacy transaction creates
-/// carry the request's caller. After the marker the catalog, schema and table
-/// a principal creates through `ApplyCatalogDdl` are owned by it, the owner
-/// rides inside each transaction's create event, and the event source is the
-/// principal. An anonymous transaction create stays unowned under the service
-/// actor, and before the marker nothing is owned.
+/// carry the request's caller. After the marker the table a principal registers
+/// through `ApplyCatalogDdl` is owned by it, the owner rides inside the
+/// transaction's create event, and the event source is the principal. Before
+/// the marker nothing is owned, and a create without a principal is refused.
 #[tokio::test]
 async fn apply_catalog_ddl_creates_record_their_principal_after_the_marker() -> Result<()> {
     use arco_catalog::authz::formats::{
@@ -4134,14 +4076,21 @@ async fn apply_catalog_ddl_creates_record_their_principal_after_the_marker() -> 
 
     const PATH: &str = "/api/v1/transactions/applyCatalogDdl";
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(Arc::clone(&backend));
     let storage = arco_core::ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
-    let apply = |request: ApplyCatalogDdlRequest,
-                 key: &'static str,
-                 principal: Option<&'static str>| {
+    catalog_grants::seed_metastore_admin(&storage, "alice").await?;
+    let register = |table: &'static str, principal: Option<&'static str>| {
         let router = router.clone();
         async move {
-            let mut http = support::protobuf_request(PATH, &request, key, &format!("req-{key}"))?;
+            let key = format!("idem-{table}");
+            let mut http = support::protobuf_request(
+                PATH,
+                &catalog_request(&key, &key, table),
+                &key,
+                &format!("req-{key}"),
+            )?;
+            http.headers_mut().remove("X-User-Id");
             if let Some(principal) = principal {
                 http.headers_mut()
                     .insert("X-User-Id", principal.parse().context("principal header")?);
@@ -4150,42 +4099,9 @@ async fn apply_catalog_ddl_creates_record_their_principal_after_the_marker() -> 
             anyhow::Ok(response.status())
         }
     };
-    // Every catalog ledger event's record name, owner and source.
-    let events = || {
-        let storage = storage.clone();
-        async move {
-            let mut out = Vec::new();
-            for path in storage.list("ledger/catalog/").await? {
-                let event: serde_json::Value =
-                    serde_json::from_slice(&storage.get_raw(path.as_str()).await?)?;
-                let payload = &event["payload"];
-                let Some(record) = payload
-                    .get("catalog")
-                    .or_else(|| payload.get("namespace"))
-                    .or_else(|| payload.get("table"))
-                else {
-                    continue;
-                };
-                out.push((
-                    record["name"].as_str().unwrap_or_default().to_string(),
-                    record["owner_principal_id"].as_str().map(str::to_string),
-                    event["source"].as_str().unwrap_or_default().to_string(),
-                ));
-            }
-            anyhow::Ok(out)
-        }
-    };
 
     // Before the marker: unowned, but the principal is the actor.
-    assert_eq!(
-        apply(
-            catalog_create_catalog_request("idem-pre-cat", "req", "pre_cat"),
-            "idem-pre-cat",
-            Some("alice"),
-        )
-        .await?,
-        StatusCode::OK
-    );
+    assert_eq!(register("pre_tbl", Some("alice")).await?, StatusCode::OK);
     let marker = FormatCapabilityMarkerV1::new(
         storage.scope(),
         MarkerAttestation {
@@ -4195,87 +4111,49 @@ async fn apply_catalog_ddl_creates_record_their_principal_after_the_marker() -> 
         },
     )?;
     publish_format_marker(&storage, &marker).await?;
-
-    for (request, key) in [
-        (
-            catalog_create_catalog_request("idem-own-cat", "req", "owned_cat"),
-            "idem-own-cat",
-        ),
-        (
-            catalog_create_schema_request("idem-own-sch", "req", "owned_cat", "owned_schema"),
-            "idem-own-sch",
-        ),
-        (
-            catalog_register_table_in_schema_request(
-                "idem-own-tbl",
-                "req",
-                "owned_cat",
-                "owned_schema",
-                "owned_table",
-            ),
-            "idem-own-tbl",
-        ),
-    ] {
-        assert_eq!(
-            apply(request, key, Some("alice")).await?,
-            StatusCode::OK,
-            "{key}"
-        );
-    }
-    assert_eq!(
-        apply(
-            catalog_create_catalog_request("idem-anon-cat", "req", "anon_cat"),
-            "idem-anon-cat",
-            None,
-        )
-        .await?,
-        StatusCode::OK
-    );
+    assert_eq!(register("owned_tbl", Some("alice")).await?, StatusCode::OK);
+    assert_eq!(register("anon_tbl", None).await?, StatusCode::FORBIDDEN);
 
     let reader = CatalogReader::new(storage.clone());
-    let owner_of = |catalog: &'static str| {
-        let reader = &reader;
-        async move {
-            anyhow::Ok(
-                reader
-                    .get_catalog(catalog)
-                    .await?
-                    .context("catalog")?
-                    .owner_principal_id,
-            )
-        }
-    };
-    assert_eq!(owner_of("owned_cat").await?.as_deref(), Some("alice"));
-    assert_eq!(owner_of("anon_cat").await?, None);
-    assert_eq!(owner_of("pre_cat").await?, None);
-    assert_eq!(
-        reader
-            .get_table_in_schema("owned_cat", "owned_schema", "owned_table")
+    for (table, owner) in [("pre_tbl", None), ("owned_tbl", Some("alice"))] {
+        let stored = reader
+            .get_table_in_schema("default", SCHEMA, table)
             .await?
-            .context("table")?
-            .owner_principal_id
-            .as_deref(),
-        Some("alice")
+            .with_context(|| format!("{table} missing from reader"))?;
+        assert_eq!(stored.owner_principal_id.as_deref(), owner, "{table}");
+    }
+    assert!(
+        reader
+            .get_table_in_schema("default", SCHEMA, "anon_tbl")
+            .await?
+            .is_none()
     );
 
-    let events = events().await?;
-    let event = |name: &str| {
-        events
-            .iter()
-            .find(|(record, ..)| record == name)
-            .cloned()
-            .with_context(|| format!("event for {name}"))
-    };
-    for name in ["owned_cat", "owned_schema", "owned_table"] {
-        let (_, owner, source) = event(name)?;
-        assert_eq!(owner.as_deref(), Some("alice"), "{name}");
-        assert_eq!(source, "alice", "{name}");
+    // Each table's create event: its owner and source.
+    let mut events = std::collections::BTreeMap::new();
+    for path in storage.list("ledger/catalog/").await? {
+        let event: serde_json::Value =
+            serde_json::from_slice(&storage.get_raw(path.as_str()).await?)?;
+        let table = &event["payload"]["table"];
+        if let Some(name) = table["name"].as_str() {
+            events.insert(
+                name.to_string(),
+                (
+                    table["owner_principal_id"].as_str().map(str::to_string),
+                    event["source"].as_str().unwrap_or_default().to_string(),
+                ),
+            );
+        }
     }
-    let (_, owner, source) = event("anon_cat")?;
-    assert_eq!(owner, None);
-    assert_eq!(source, format!("api:{TENANT}"));
-    let (_, owner, source) = event("pre_cat")?;
-    assert_eq!(owner, None);
-    assert_eq!(source, "alice");
+    assert_eq!(
+        events,
+        std::collections::BTreeMap::from([
+            ("pre_tbl".to_string(), (None, "alice".to_string())),
+            (
+                "owned_tbl".to_string(),
+                (Some("alice".to_string()), "alice".to_string())
+            ),
+        ])
+    );
     Ok(())
 }

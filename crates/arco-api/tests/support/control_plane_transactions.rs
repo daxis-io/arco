@@ -40,6 +40,9 @@ use arco_proto::arco::orchestration::v1::{
     OrchestrationEventEnvelope, RunCancelRequested, orchestration_event_envelope,
 };
 
+#[path = "catalog_grants.rs"]
+pub mod catalog_grants;
+
 pub const CONTENT_TYPE_PROTOBUF: &str = "application/x-protobuf";
 const APPLY_CATALOG_DDL_REQUEST_PROTO: &str = "arco.controlplane.v1.ApplyCatalogDdlRequest";
 const GET_CATALOG_TRANSACTION_REQUEST_PROTO: &str =
@@ -53,6 +56,10 @@ const COMMIT_ROOT_TRANSACTION_REQUEST_PROTO: &str =
 const GET_ROOT_TRANSACTION_REQUEST_PROTO: &str = "arco.controlplane.v1.GetRootTransactionRequest";
 pub const TENANT: &str = "test-tenant";
 pub const WORKSPACE: &str = "test-workspace";
+/// The principal every fixture request is sent as.
+pub const USER: &str = "transaction-tester";
+/// The schema [`seed_catalog`] creates in the `default` catalog.
+pub const SCHEMA: &str = "fixture";
 
 fn fixture_event_id(seed: &str) -> String {
     use std::collections::HashMap;
@@ -64,6 +71,16 @@ fn fixture_event_id(seed: &str) -> String {
         .entry(seed.to_string())
         .or_insert_with(|| ulid::Ulid::new().to_string())
         .clone()
+}
+
+/// Makes [`USER`] a metastore administrator and creates [`SCHEMA`].
+///
+/// Every test that commits a catalog operation needs this: the service
+/// authorizes each one, and schemas cannot be created through it.
+pub async fn seed_catalog(backend: &Arc<dyn StorageBackend>) -> Result<()> {
+    let storage = scoped_storage(Arc::clone(backend));
+    catalog_grants::seed_metastore_admin(&storage, USER).await?;
+    catalog_grants::seed_schema(&storage, SCHEMA).await
 }
 
 pub fn test_router() -> axum::Router {
@@ -129,6 +146,7 @@ fn protobuf_request_with_transport_idempotency<T: Message>(
         .uri(path)
         .header("X-Tenant-Id", TENANT)
         .header("X-Workspace-Id", WORKSPACE)
+        .header("X-User-Id", USER)
         .header("X-Request-Id", request_id)
         .header(header::CONTENT_TYPE, protobuf_content_type_for_path(path));
     if let Some(idempotency_key) = idempotency_key {
@@ -212,6 +230,15 @@ pub async fn post_error_json<TReq: Message>(
         )
     })?;
     Ok((status, json))
+}
+
+/// Registers `table_name` in the seeded [`SCHEMA`].
+pub fn catalog_request(
+    idempotency_key: &str,
+    request_id: &str,
+    table_name: &str,
+) -> ApplyCatalogDdlRequest {
+    catalog_register_table_request(idempotency_key, request_id, SCHEMA, table_name)
 }
 
 pub fn catalog_create_default_schema_request(
@@ -428,23 +455,19 @@ pub fn orchestration_request_with_event_id(
     }
 }
 
+/// Registers `table_name` in the seeded [`SCHEMA`] and cancels `run_id`.
 pub fn root_request(
     idempotency_key: &str,
     request_id: &str,
-    schema_name: &str,
+    table_name: &str,
     run_id: &str,
 ) -> CommitRootTransactionRequest {
-    let _ = idempotency_key;
     CommitRootTransactionRequest {
         mutations: vec![
             DomainMutation {
-                kind: Some(domain_mutation::Kind::Catalog(CatalogDdlOperation {
-                    op: Some(catalog_ddl_operation::Op::CreateSchema(CreateSchemaOp {
-                        catalog: "default".to_string(),
-                        schema: schema_name.to_string(),
-                        description: Some("root transaction schema".to_string()),
-                    })),
-                })),
+                kind: catalog_request(idempotency_key, request_id, table_name)
+                    .ddl
+                    .map(domain_mutation::Kind::Catalog),
             },
             DomainMutation {
                 kind: Some(domain_mutation::Kind::Orchestration(

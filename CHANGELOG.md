@@ -141,6 +141,20 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   Clients that relied on authentication alone must receive grants, or metastore
   `MANAGE`, before they can read or change tables. Catalog, schema, lineage and
   browser routes are not changed by this entry.
+- **Table authorization on the transaction routes:** `ApplyCatalogDdl` and the
+  catalog participants of `CommitRootTransaction`, over HTTP and gRPC, now apply
+  the same rule as the native table routes. Registering a table needs
+  `CREATE_TABLE` on its schema, and updating or dropping one needs `MANAGE` on
+  the table, each with `USE_CATALOG` and `USE_SCHEMA`; metastore `MANAGE`
+  satisfies them. The check runs before an idempotency key is claimed or an
+  earlier outcome is looked up, and a root checks every catalog operation before
+  any participant runs. A refusal is `403` (`PERMISSION_DENIED` on gRPC), and a
+  request without a principal is refused. An update or drop binds the table ID
+  it was authorized on, and gets `412` (`FAILED_PRECONDITION`) if the name
+  refers to another table at commit. Creating catalogs and schemas and renaming
+  tables have no privilege on these routes yet, so they are refused for every
+  caller. A `control/v1` scope keeps its existing `503`, which a root with a
+  catalog operation now returns before it claims its key.
 - **Breaking Rust API:** `BackfillController::reconcile` now takes
   `LedgerFreshness`, and `BackfillController::with_defaults` no longer accepts
   a compaction-lag argument. Update callers to supply the ledger-cut witness.

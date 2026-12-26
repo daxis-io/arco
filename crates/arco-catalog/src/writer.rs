@@ -6843,17 +6843,46 @@ impl CatalogWriter {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::update_table`].
-    #[allow(
-        clippy::manual_let_else,
-        clippy::single_match_else,
-        clippy::too_many_lines
-    )]
     pub async fn update_table_in_schema_transaction(
         &self,
         catalog: &str,
         schema: &str,
         name: &str,
         patch: TablePatch,
+        opts: WriteOptions,
+    ) -> Result<CatalogTransactionCommit> {
+        self.update_table_in_schema_transaction_expecting(
+            catalog,
+            schema,
+            name,
+            patch,
+            &TableExpectation::Unchecked,
+            opts,
+        )
+        .await
+    }
+
+    /// Updates a table in a catalog and schema only if `name` still resolves
+    /// as `expect` admits. The check runs under the Tier-1 lock, before any
+    /// default-catalog write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same errors as
+    /// [`Self::update_table_in_schema_transaction`].
+    #[allow(
+        clippy::manual_let_else,
+        clippy::single_match_else,
+        clippy::too_many_lines
+    )]
+    pub async fn update_table_in_schema_transaction_expecting(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+        patch: TablePatch,
+        expect: &TableExpectation,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
         opts.reject_legacy_decision()?;
@@ -6916,11 +6945,16 @@ impl CatalogWriter {
             };
             let namespace_id = namespace.id.clone();
 
-            if !state
+            let observed = state
                 .tables
                 .iter()
-                .any(|table| table.namespace_id == namespace_id && table.name == name)
-            {
+                .find(|table| table.namespace_id == namespace_id && table.name == name)
+                .map(|table| table.id.as_str());
+            if let Err(error) = expect.admit(observed) {
+                guard.release().await?;
+                return Err(error);
+            }
+            if observed.is_none() {
                 guard.release().await?;
                 return Err(CatalogError::NotFound {
                     entity: "table".into(),
@@ -6965,11 +6999,16 @@ impl CatalogWriter {
             };
             let namespace_id = namespace.id.clone();
 
-            if !state
+            let observed = state
                 .tables
                 .iter()
-                .any(|table| table.namespace_id == namespace_id && table.name == name)
-            {
+                .find(|table| table.namespace_id == namespace_id && table.name == name)
+                .map(|table| table.id.as_str());
+            if let Err(error) = expect.admit(observed) {
+                guard.release().await?;
+                return Err(error);
+            }
+            if observed.is_none() {
                 guard.release().await?;
                 return Err(CatalogError::NotFound {
                     entity: "table".into(),
@@ -10348,6 +10387,91 @@ mod tests {
         let dropped = commit.dropped_table.expect("dropped table identity");
         assert_eq!(dropped.table_id, table.id);
         assert_eq!(dropped.format.as_deref(), Some("iceberg"));
+    }
+
+    #[tokio::test]
+    async fn update_table_transaction_applies_only_to_the_expected_identity() {
+        let writer = setup();
+        writer.initialize().await.expect("initialize");
+        writer
+            .create_catalog("lake", None, WriteOptions::default())
+            .await
+            .expect("create catalog");
+
+        // The default catalog and named catalogs take separate paths.
+        for catalog in ["default", "lake"] {
+            writer
+                .create_schema(catalog, "sales", None, WriteOptions::default())
+                .await
+                .expect("create schema");
+            let table = writer
+                .register_table_in_schema(
+                    catalog,
+                    "sales",
+                    RegisterTableInSchemaRequest {
+                        name: "events".to_string(),
+                        description: None,
+                        location: None,
+                        format: None,
+                        table_type: None,
+                        properties: None,
+                        columns: vec![],
+                    },
+                    WriteOptions::default(),
+                )
+                .await
+                .expect("register table");
+            let patch = || TablePatch {
+                description: Some(Some("changed".to_string())),
+                ..Default::default()
+            };
+
+            for expect in [
+                TableExpectation::Existing("another-table".to_string()),
+                TableExpectation::Absent,
+            ] {
+                let refused = writer
+                    .update_table_in_schema_transaction_expecting(
+                        catalog,
+                        "sales",
+                        "events",
+                        patch(),
+                        &expect,
+                        WriteOptions::default(),
+                    )
+                    .await;
+                assert!(
+                    matches!(refused, Err(CatalogError::PreconditionFailed { .. })),
+                    "{catalog} {expect:?}"
+                );
+            }
+
+            writer
+                .update_table_in_schema_transaction_expecting(
+                    catalog,
+                    "sales",
+                    "events",
+                    patch(),
+                    &TableExpectation::Existing(table.id),
+                    WriteOptions::default(),
+                )
+                .await
+                .expect("update the expected table");
+            let absent = writer
+                .update_table_in_schema_transaction_expecting(
+                    catalog,
+                    "sales",
+                    "missing",
+                    patch(),
+                    &TableExpectation::Absent,
+                    WriteOptions::default(),
+                )
+                .await;
+            assert!(
+                matches!(absent, Err(CatalogError::NotFound { .. })),
+                "{catalog}"
+            );
+        }
     }
 
     #[tokio::test]

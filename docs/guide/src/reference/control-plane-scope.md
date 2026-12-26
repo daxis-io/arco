@@ -66,6 +66,29 @@ production and the cron cadence does not meet the 10 s p99 lag objective.
 | Planner/runtime migration | Design direction, deferred | Partial seam | Partial | N/A | Partial | Existing orchestration path remains |
 | Workspace snapshot/export/roll-forward restore | Yes | Partial deterministic machinery | Yes | No | No operator route | No production caller |
 
+## Transaction route authorization
+
+`ApplyCatalogDdl` and the catalog participants of `CommitRootTransaction`
+authorize the request principal with the same rule as the native table routes,
+over HTTP and gRPC:
+
+| Operation | Required grants |
+|---|---|
+| Register table | `USE_CATALOG`, `USE_SCHEMA` and `CREATE_TABLE` on the schema |
+| Update or drop table | `USE_CATALOG`, `USE_SCHEMA` and `MANAGE` on the table; if the name does not resolve, `USE_CATALOG` and `MANAGE` on the schema |
+| Create catalog, create schema, rename table | Refused for every caller: no privilege is defined on these routes yet |
+
+Metastore `MANAGE` satisfies every row except the last. A refusal is `403`
+(`PERMISSION_DENIED` on gRPC) and stores nothing, including no idempotency
+claim. A root checks all of its catalog operations before any participant runs.
+An update or drop applies only to the table ID it was authorized on; if the name
+refers to another table at commit, the request gets `412`
+(`FAILED_PRECONDITION`).
+
+A retry is authorized again. A caller who may manage the table an earlier
+attempt changed gets its recorded outcome, even after the name was dropped or
+reused. Transactions on a `control/v1` scope are still refused with `503`.
+
 ## Current thesis
 
 The candidate proves a legacy file-native catalog and locally verified,

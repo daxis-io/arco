@@ -24,10 +24,10 @@ use arco_proto::arco::controlplane::v1::{
 };
 use spy_backend::{SpyBackend, SpyOp};
 use support::{
-    FailPrefixOnNoneBackend, FailReadsAfterTriggerPutBackend, TENANT, WORKSPACE,
-    catalog_create_default_schema_request, load_catalog_tx_record, load_idempotency_record,
-    load_orchestration_tx_record, orchestration_request, post_error_json, post_protobuf,
-    root_request, scoped_storage, test_router_with_backend,
+    FailPrefixOnNoneBackend, FailReadsAfterTriggerPutBackend, TENANT, WORKSPACE, catalog_request,
+    load_catalog_tx_record, load_idempotency_record, load_orchestration_tx_record,
+    orchestration_request, post_error_json, post_protobuf, root_request, scoped_storage,
+    seed_catalog, test_router_with_backend,
 };
 
 fn scoped_path(path: &str) -> String {
@@ -39,9 +39,10 @@ async fn apply_catalog_ddl_replays_from_cached_visible_record_after_finalize_wri
 -> Result<()> {
     let backend: Arc<dyn StorageBackend> =
         Arc::new(FailPrefixOnNoneBackend::failing_catalog_record_finalize());
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
 
-    let first = catalog_create_default_schema_request(
+    let first = catalog_request(
         "idem-cat-finalize-cache-01",
         "req-cat-finalize-cache-01",
         "cached-visible",
@@ -65,7 +66,7 @@ async fn apply_catalog_ddl_replays_from_cached_visible_record_after_finalize_wri
     assert!(idem.visible_at.is_some());
     assert!(idem.tx_record.is_some());
 
-    let replay = catalog_create_default_schema_request(
+    let replay = catalog_request(
         "idem-cat-finalize-cache-01",
         "req-cat-finalize-cache-02",
         "cached-visible",
@@ -100,17 +101,20 @@ async fn apply_catalog_ddl_keeps_visible_success_when_pointer_readback_fails() -
         "tenant={TENANT}/workspace={WORKSPACE}/{}",
         CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog)
     );
+    let inner = Arc::new(MemoryBackend::new());
+    let seeded: Arc<dyn StorageBackend> = inner.clone();
+    seed_catalog(&seeded).await?;
     let backend: Arc<dyn StorageBackend> = Arc::new(FailReadsAfterTriggerPutBackend::new(
-        Arc::new(MemoryBackend::new()),
+        inner,
         pointer_path.clone(),
-        3,
+        1,
         vec![pointer_path],
         Vec::new(),
         2,
     ));
     let router = test_router_with_backend(backend.clone());
 
-    let first = catalog_create_default_schema_request(
+    let first = catalog_request(
         "idem-cat-visible-boundary-01",
         "req-cat-visible-boundary-01",
         "visible-boundary",
@@ -134,7 +138,7 @@ async fn apply_catalog_ddl_keeps_visible_success_when_pointer_readback_fails() -
         Some(first_receipt.tx_id.as_str())
     );
 
-    let replay = catalog_create_default_schema_request(
+    let replay = catalog_request(
         "idem-cat-visible-boundary-01",
         "req-cat-visible-boundary-02",
         "visible-boundary",
@@ -162,11 +166,12 @@ async fn apply_catalog_ddl_repairs_missing_catalog_tx_record_from_visible_idempo
 -> Result<()> {
     let inner: Arc<dyn StorageBackend> =
         Arc::new(FailPrefixOnNoneBackend::failing_catalog_record_finalize());
+    seed_catalog(&inner).await?;
     let spy = Arc::new(SpyBackend::new(inner));
     let backend: Arc<dyn StorageBackend> = spy.clone();
     let router = test_router_with_backend(backend.clone());
 
-    let first = catalog_create_default_schema_request(
+    let first = catalog_request(
         "idem-cat-repair-tx-01",
         "req-cat-repair-tx-01",
         "repair-catalog-tx",
@@ -190,7 +195,7 @@ async fn apply_catalog_ddl_repairs_missing_catalog_tx_record_from_visible_idempo
     assert!(cached.visible_at.is_some());
     assert!(cached.tx_record.is_some());
 
-    let replay = catalog_create_default_schema_request(
+    let replay = catalog_request(
         "idem-cat-repair-tx-01",
         "req-cat-repair-tx-02",
         "repair-catalog-tx",
@@ -228,11 +233,12 @@ async fn apply_catalog_ddl_repairs_missing_visible_idempotency_from_catalog_tx_r
         scoped_path("transactions/idempotency/catalog/"),
         1,
     ));
+    seed_catalog(&inner).await?;
     let spy = Arc::new(SpyBackend::new(inner));
     let backend: Arc<dyn StorageBackend> = spy.clone();
     let router = test_router_with_backend(backend.clone());
 
-    let first = catalog_create_default_schema_request(
+    let first = catalog_request(
         "idem-cat-repair-idem-01",
         "req-cat-repair-idem-01",
         "repair-catalog-idem",
@@ -260,7 +266,7 @@ async fn apply_catalog_ddl_repairs_missing_visible_idempotency_from_catalog_tx_r
     assert_eq!(visible_record.tx_id, initial_idem.tx_id);
     assert!(visible_record.visible_at.is_some());
 
-    let replay = catalog_create_default_schema_request(
+    let replay = catalog_request(
         "idem-cat-repair-idem-01",
         "req-cat-repair-idem-02",
         "repair-catalog-idem",
@@ -297,7 +303,8 @@ async fn apply_catalog_ddl_repairs_missing_visible_idempotency_from_catalog_tx_r
 
 #[tokio::test]
 async fn orchestration_and_root_commit_return_canonical_missing_pointer_conflict() -> Result<()> {
-    let backend = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
     let router = test_router_with_backend(backend.clone());
     scoped_storage(backend)
         .delete(orchestration_manifest_pointer_path())

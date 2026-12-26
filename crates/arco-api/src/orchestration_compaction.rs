@@ -1054,6 +1054,52 @@ mod tests {
         assert!(result.is_ok(), "expected bearer-auth compaction to succeed");
     }
 
+    // Workers retry a 500 from a task callback but treat a 409 as final.
+    #[tokio::test]
+    async fn callback_writer_does_not_report_a_lost_publish_race_as_a_conflict() {
+        let url = spawn_error_server(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "code": arco_flow::error::CONCURRENT_PUBLISH_CODE,
+                "message": "lost",
+            }),
+        )
+        .await;
+        let config = Config {
+            debug: false,
+            orchestration_compactor_url: Some(url.into()),
+            ..Config::default()
+        };
+        let event = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::RunTriggered {
+                run_id: "run_callback_race".to_string(),
+                plan_id: "plan_callback_race".to_string(),
+                trigger: TriggerInfo::Manual {
+                    user_id: "tester".to_string(),
+                },
+                root_assets: vec![],
+                run_key: None,
+                labels: std::collections::HashMap::new(),
+                code_version: None,
+            },
+        );
+
+        let error = append_event_and_compact(&config, sample_storage(), event.clone(), None)
+            .await
+            .expect_err("a lost race must fail");
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+
+        let result = CompactingLedgerWriter::new(sample_storage(), config)
+            .write_callback_event(&event)
+            .await;
+        assert!(
+            matches!(result, Err(CallbackStorageError::Other(_))),
+            "{result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn append_events_and_compact_maps_remote_conflict_to_conflict() {
         let url = spawn_error_server(

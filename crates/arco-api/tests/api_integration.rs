@@ -2043,7 +2043,7 @@ mod manifests {
         assert_eq!(body["code"], "CONFLICT");
         assert_eq!(
             body["message"],
-            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [\"state/orchestration/manifests/00000000000000000001.json\"])"
         );
         assert_eq!(scoped_versions(&storage).await?, before);
 
@@ -2234,24 +2234,34 @@ mod orchestration {
         use axum::Json;
         use axum::routing::post;
         use serde_json::{Value, json};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let backend = Arc::new(MemoryBackend::new());
         flow_workspace::provision(backend.clone());
         let storage = ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
         let remote_storage = storage.clone();
+        let deploying = Arc::new(AtomicBool::new(true));
+        let remote_deploying = Arc::clone(&deploying);
         let app = axum::Router::new().route(
             "/compact",
             post(move |Json(request): Json<OrchestrationCompactRequest>| {
                 let storage = remote_storage.clone();
+                let deploying = Arc::clone(&remote_deploying);
                 async move {
                     assert!(
                         request.event_paths.is_empty(),
-                        "expected the capability barrier"
+                        "expected a fence or the capability barrier"
                     );
-                    assert_eq!(
-                        request.required_fold_capabilities,
-                        [DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1],
-                    );
+                    // The deploy's fence comes first and asks for no capability.
+                    let deploy_fence = deploying.swap(false, Ordering::SeqCst);
+                    if deploy_fence {
+                        assert!(request.required_fold_capabilities.is_empty());
+                    } else {
+                        assert_eq!(
+                            request.required_fold_capabilities,
+                            [DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1],
+                        );
+                    }
                     let result = MicroCompactor::new(storage.clone())
                         .require_fold_capabilities_fenced(
                             &request.required_fold_capabilities.into_iter().collect(),
@@ -2259,12 +2269,14 @@ mod orchestration {
                             &request.lock_path,
                         )
                         .await
-                        .expect("establish capability under the API fence");
+                        .expect("publish under the API fence");
                     assert_eq!(result.visibility_status, CompactionVisibility::Visible);
-                    storage
-                        .delete(orchestration_manifest_pointer_path())
-                        .await
-                        .expect("lose pointer before the API capability readback");
+                    if !deploy_fence {
+                        storage
+                            .delete(orchestration_manifest_pointer_path())
+                            .await
+                            .expect("lose pointer before the API capability readback");
+                    }
                     Json(OrchestrationCompactionResponse {
                         events_processed: result.events_processed,
                         delta_id: result.delta_id,
@@ -2295,6 +2307,10 @@ mod orchestration {
         )
         .await?;
         assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(
+            !deploying.load(Ordering::SeqCst),
+            "a deploy without schedules must fence through the remote compactor"
+        );
 
         let reply = helpers::post_json::<Value>(
             router,

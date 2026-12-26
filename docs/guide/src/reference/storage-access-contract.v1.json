@@ -1075,7 +1075,7 @@
       "root": "bucket",
       "prefix": "locks/orchestration.compaction.lock.json",
       "key_template": "locks/orchestration.compaction.lock.json",
-      "description": "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work and takes a fresh lease for a fenced empty repair after an unpublished acquisition",
+      "description": "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits",
       "conditions": {
         "create": [
           "if-absent"
@@ -1185,7 +1185,7 @@
         },
         {
           "file": "crates/arco-flow/src/orchestration/flow_service.rs",
-          "item": "fn load_backfill_cut",
+          "item": "fn load_repaired_cut",
           "shows": [
             "caller"
           ]

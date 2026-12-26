@@ -24,16 +24,17 @@ use crate::orchestration::compactor::fold::DispatchOutboxRow;
 use crate::orchestration::compactor::{
     FoldState, MicroCompactor, OrchestrationManifest, RunRow, TaskRow, TaskState,
 };
-use crate::orchestration::controllers::{AntiEntropySweeper, Repair};
+use crate::orchestration::controllers::{AntiEntropySweeper, LedgerFreshness, Repair};
 use crate::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, TaskOutcome,
 };
 use crate::orchestration::flow_service::{
-    append_checked_events_and_compact, append_events_and_compact, orchestration_ledger_freshness,
-    refresh_lease_expiry_support,
+    append_checked_events_and_compact, append_events_and_compact, load_repaired_cut,
+    orchestration_ledger_freshness, refresh_lease_expiry_support,
 };
 use crate::orchestration::ids::{cloud_task_id, deterministic_attempt_id};
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
+use crate::orchestration_compaction_lock_path;
 use arco_core::{Redacted, ScopedStorage, TaskTokenConfig, mint_task_token_for_attempt};
 use arco_worker_contract::{PublicationDescriptor, callback_task_id};
 
@@ -257,6 +258,25 @@ async fn run_handler(
         (manifest, fold_state) = updated;
     }
     let sweeper = AntiEntropySweeper::with_defaults().with_max_reaps(state.max_reaps);
+    let mut errors = Vec::new();
+
+    let now = state.clock.now();
+    // Freshness lets an idle workspace, with no event flow to keep the
+    // wall-clock watermark fresh, still run non-destructive repairs such as a
+    // due retry (issues #337 and #338). The witness reads the orchestration
+    // compaction lock after `load_state`, so an acquisition that starts
+    // between the two reads shows as a newer sequence and reports Stale.
+    let mut ledger_freshness = orchestration_ledger_freshness(&state.storage, &manifest).await;
+    let mut settlement_blocked = false;
+    if ledger_freshness == LedgerFreshness::Stale && has_unsettled_cancellation(&fold_state) {
+        match close_unpublished_epoch(&state).await {
+            Ok(current) => (manifest, fold_state, ledger_freshness) = current,
+            Err(error) => {
+                settlement_blocked = true;
+                errors.push(error);
+            }
+        }
+    }
 
     let mut tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
     tasks.sort_by(|left, right| {
@@ -273,13 +293,6 @@ async fn run_handler(
         .map(|row| (row.dispatch_id.clone(), row))
         .collect();
 
-    let now = state.clock.now();
-    // Freshness lets an idle workspace, with no event flow to keep the
-    // wall-clock watermark fresh, still run non-destructive repairs such as a
-    // due retry (issues #337 and #338). The witness reads the orchestration
-    // compaction lock after `load_state`, so an acquisition that starts
-    // between the two reads shows as a newer sequence and reports Stale.
-    let ledger_freshness = orchestration_ledger_freshness(&state.storage, &manifest).await;
     let lease_expiry_supported = crate::orchestration::compactor::manifest_supports(
         &manifest,
         crate::orchestration::compactor::LEASE_EXPIRY_V1,
@@ -294,7 +307,6 @@ async fn run_handler(
     );
 
     let mut events = Vec::new();
-    let mut errors = Vec::new();
     let mut repairs_created = 0;
     let mut redispatch_attempted = 0;
     let mut redispatch_enqueued = 0;
@@ -302,11 +314,9 @@ async fn run_handler(
     let mut redispatch_failed = 0;
     let mut skipped_due_to_lag = 0;
     let mut settlements: BTreeMap<String, CancelSettlement> = BTreeMap::new();
-    let withholds_settlement =
-        sweeper.withholds_for_lag(&manifest.watermarks, ledger_freshness, now);
-    if withholds_settlement {
+    if sweeper.withholds_for_lag(&manifest.watermarks, ledger_freshness, now) {
         skipped_due_to_lag += unsettled.len();
-    } else {
+    } else if !settlement_blocked {
         for task in unsettled {
             settlements
                 .entry(task.run_id)
@@ -502,8 +512,11 @@ async fn run_handler(
                 reason,
             } => {
                 // The expiry can leave the task waiting for a retry that a
-                // cancelled run must not start.
-                if !withholds_settlement && cancel_requested(&fold_state, &run_id) {
+                // cancelled run must not start. While an append may be
+                // unpublished, leave that to the next sweep.
+                if ledger_freshness == LedgerFreshness::Current
+                    && cancel_requested(&fold_state, &run_id)
+                {
                     settlements
                         .entry(run_id.clone())
                         .or_default()
@@ -603,6 +616,42 @@ fn awaits_cancellation(fold: &FoldState, task: &TaskRow) -> bool {
     task.state != TaskState::Running
         && !task.state.is_terminal()
         && cancel_requested(fold, &task.run_id)
+}
+
+fn has_unsettled_cancellation(fold: &FoldState) -> bool {
+    fold.tasks
+        .values()
+        .any(|task| awaits_cancellation(fold, task))
+}
+
+/// Closes an append epoch that never published, so a waiting cancellation can
+/// be settled on a current projection.
+///
+/// A lost settlement leaves its own append unpublished. In an idle workspace
+/// nothing else publishes, so the run would wait forever. This appends nothing:
+/// while compaction keeps failing, sweeps add no further requests to the
+/// ledger.
+async fn close_unpublished_epoch(
+    state: &SweeperServiceState,
+) -> Result<(OrchestrationManifest, FoldState, LedgerFreshness), RunError> {
+    match load_repaired_cut(
+        &state.ledger,
+        &state.compactor,
+        state.orch_compactor_url.as_ref().map(Redacted::expose_str),
+        has_unsettled_cancellation,
+    )
+    .await
+    {
+        Ok((manifest, fold, freshness, _)) => Ok((manifest, fold, freshness)),
+        Err(error) => {
+            tracing::warn!(%error, "could not close the unpublished append epoch");
+            Err(RunError {
+                kind: "cancel_settlement_blocked".to_string(),
+                id: orchestration_compaction_lock_path().to_string(),
+                message: error.to_string(),
+            })
+        }
+    }
 }
 
 /// The tasks of a cancelled run that this pass found unfinished, each at the
@@ -787,7 +836,6 @@ mod tests {
     use super::*;
     use crate::dispatch::EnqueueOptions;
     use crate::error::Result as FlowResult;
-    use crate::orchestration::controllers::LedgerFreshness;
 
     use crate::orchestration::OrchestrationLedgerWriter;
     use crate::orchestration::accepted_plan::{AcceptedRunPlan, plan_path};
@@ -803,7 +851,6 @@ mod tests {
     use crate::orchestration::controllers::{ReadyDispatchAction, ReadyDispatchController};
     use crate::orchestration::events::{OutputVisibilityUpdate, TaskDef, TriggerInfo};
     use crate::orchestration::flow_service::test_support::ListDeniedBackend;
-    use crate::orchestration_compaction_lock_path;
     use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
     use arco_core::{FlowPaths, MemoryBackend, StorageBackend, WritePrecondition};
     use arco_worker_contract::WorkerDispatchEnvelope;
@@ -2658,8 +2705,9 @@ mod tests {
         )
     }
 
-    /// A heartbeat or a success accepted after the sweep loaded its state, but
-    /// before it appended, beats both the expiry and the settlement.
+    /// With checked lease expiry, a heartbeat or a success accepted after the
+    /// sweep's freshness check, but before its append, beats both the expiry
+    /// and the settlement. The unconditional expiry gives no such guarantee.
     #[tokio::test]
     async fn worker_facts_accepted_after_sweeper_load_win_over_cancel_settlement() {
         for finishes in [false, true] {
@@ -2674,9 +2722,16 @@ mod tests {
 
             let (reached, release) = backend.pause_next_lock_read();
             let running = tokio::spawn(post_run_summary(state.clone()));
-            tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
+            let limit = std::time::Duration::from_secs(10);
+            tokio::time::timeout(limit, reached.notified())
                 .await
-                .expect("sweeper reached the lock read");
+                .expect("sweeper reached the freshness check");
+            // Let that check pass and stop at the lock read of the append.
+            let (appending, append) = backend.pause_next_lock_read();
+            release.notify_one();
+            tokio::time::timeout(limit, appending.notified())
+                .await
+                .expect("sweeper reached the append");
             let fact = if finishes {
                 completed(TASK_KEY, task.attempt, attempt_id)
             } else {
@@ -2698,9 +2753,10 @@ mod tests {
             append_events_and_compact(&LedgerWriter::new(inspection.clone()), None, vec![fact])
                 .await
                 .expect("accept the worker's fact");
-            release.notify_one();
+            append.notify_one();
             let (status, summary) = running.await.expect("sweeper task");
             assert_eq!(status, StatusCode::OK, "{summary}");
+            assert_eq!(summary["repairs_created"], 2, "{summary}");
 
             let (_, folded) = state.compactor.load_state().await.expect("load state");
             let (task_state, run_state) = if finishes {
@@ -2861,8 +2917,11 @@ mod tests {
         let (status, body) = post_run_summary(failing.clone()).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert_eq!(settlement_count(&state).await, 1);
-        for _ in 0..3 {
-            post_run_summary(failing.clone()).await;
+        // Both before and after the workspace looks lagging by wall clock.
+        for now in [Utc::now(), Utc::now(), clock, clock] {
+            let (status, body) = post_run_summary(at(&failing, now)).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(body["errors"][0]["kind"], "cancel_settlement_blocked");
         }
         server.abort();
         assert_eq!(settlement_count(&state).await, 1);

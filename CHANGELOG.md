@@ -405,14 +405,17 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   when a running task then fails retryably (#900). The sweeper dispatched a retry
   whose start was always refused. It now records `RunCancelRequested` again, with
   `requested_by` set to `anti-entropy`, which cancels the run's tasks that are
-  neither running nor finished. It repeats that only after one of those tasks
-  changes. Runs already stuck this way settle on their next sweep. A task that
-  still holds its lease is left alone. **Not covered at default settings:** when
-  the worker goes silent after the cancel, as the bundled Python worker does, and
-  nothing else happens in the workspace, the sweeper cannot expire its lease
-  (#338) and the run stays `CANCELLING`. It settles in the sweep that expires the
-  lease, which needs `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` or other Flow events
-  being compacted there.
+  neither running nor finished. Once that request is folded, it is repeated only
+  after one of those tasks changes. Runs already stuck this way settle on the
+  next sweep that can show its state is current. If an earlier append in an idle
+  workspace was never published, that sweep first closes it with an empty
+  compaction. If that fails, `/run` returns 500 and lists
+  `cancel_settlement_blocked`. A task that still holds its lease is left alone.
+  **Not covered at default settings:** when the worker goes silent after the
+  cancel, as the bundled Python worker does, and nothing else happens in the
+  workspace, the sweeper cannot expire its lease (#338) and the run stays
+  `CANCELLING`. Expiring it needs `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` or other
+  Flow events being compacted there.
 - The Flow sweeper no longer discards a whole pass when one stuck dispatch cannot
   be prepared, for example because its run's accepted plan is missing or fails its
   checksum (#930). That dispatch is not sent. It is logged, counted in

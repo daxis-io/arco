@@ -4252,7 +4252,7 @@
             }
           },
           "409": {
-            "description": "Idempotency key used for a different manifest, another manifest deployed since this keyed deploy began, or conflicting orchestration state",
+            "description": "Idempotency key used for a different manifest, another manifest deployed since this keyed deploy began, or orchestration state that is missing, locked or changed during the deploy",
             "content": {
               "application/json": {
                 "schema": {

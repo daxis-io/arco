@@ -406,7 +406,11 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   latest-manifest update that failed. If another manifest was deployed since the
   keyed deploy began, it returns 409 and no longer applies the older schedules.
   A keyed deploy that loses this race on its first attempt also returns 409
-  instead of overwriting the other one. Deploys without a key are unchanged.
+  instead of overwriting the other one. Every deploy, with or without a key,
+  now updates the latest manifest and its schedules under the orchestration
+  compaction lock, so a paused deploy cannot change schedules after a newer one
+  finishes. Deploys without schedules therefore also need the orchestration
+  compactor, and any deploy can return 409 while the lock stays held.
 - A catalog transaction whose reply was lost is no longer reported as
   `ABORTED`, and a retry with the same idempotency key no longer runs it again
   (#889). The transaction record now stores the exact event before it is

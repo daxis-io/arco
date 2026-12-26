@@ -1856,7 +1856,7 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     API_ORCHESTRATION_COMPACTION,
-                    Item::Fn("append_events_and_compact_with_result"),
+                    Item::Fn("acquire_compaction_lease"),
                     "let lock = DistributedLock::new(storage.backend().clone(), lock_path);",
                 ),
                 caller(
@@ -1871,7 +1871,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work and takes a fresh lease for a fenced empty repair after an unpublished acquisition",
+            note: "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work and takes a fresh lease for a fenced empty repair after an unpublished acquisition",
         },
         Family {
             id: "control-plane-root-lock",
@@ -2735,8 +2735,8 @@ fn manifest_families() -> Vec<Family> {
                 always(Api, &[Read, Create, Overwrite]),
                 always(FlowAutomationReconciler, &[Read]),
             ],
-            create: &[Cond::IfAbsent, Cond::Unconditional],
-            overwrite: &[Cond::IfMatch, Cond::Unconditional],
+            create: CREATE_ONLY,
+            overwrite: COMPARE_AND_SWAP,
             unreached: None,
             shared_prefix_group: None,
             anchors: vec![
@@ -2748,31 +2748,19 @@ fn manifest_families() -> Vec<Family> {
                 does(
                     Create,
                     MANIFEST_ROUTES,
-                    Item::Fn("deploy_manifest"),
-                    "WritePrecondition::None,",
+                    Item::Fn("decide_manifest_index"),
+                    "WritePrecondition::DoesNotExist",
                 ),
                 does(
                     Overwrite,
                     MANIFEST_ROUTES,
-                    Item::Fn("deploy_manifest"),
-                    "WritePrecondition::None,",
-                ),
-                does(
-                    Create,
-                    MANIFEST_ROUTES,
-                    Item::Fn("publish_keyed_manifest_index"),
-                    "None => WritePrecondition::DoesNotExist,",
-                ),
-                does(
-                    Overwrite,
-                    MANIFEST_ROUTES,
-                    Item::Fn("publish_keyed_manifest_index"),
-                    "WritePrecondition::MatchesVersion(version)",
+                    Item::Fn("decide_manifest_index"),
+                    "WritePrecondition::MatchesVersion(",
                 ),
                 does(
                     Read,
                     MANIFEST_ROUTES,
-                    Item::Fn("publish_keyed_manifest_index"),
+                    Item::Fn("decide_manifest_index"),
                     ".get_raw(MANIFEST_LATEST_INDEX_PATH)",
                 ),
                 does(
@@ -2788,7 +2776,7 @@ fn manifest_families() -> Vec<Family> {
                     "ApiPaths::manifest_latest_index_path()",
                 ),
             ],
-            note: "a deploy with an Idempotency-Key creates the latest-manifest index if absent and replaces it only by matching the version it started from; a deploy without a key overwrites it without a precondition",
+            note: "every deploy creates the latest-manifest index if absent or replaces it by version match; a deploy with an Idempotency-Key matches the version it started from, and a deploy without one matches the version it read under the orchestration compaction lock",
         },
     ]
 }

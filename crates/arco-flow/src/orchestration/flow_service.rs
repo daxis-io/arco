@@ -192,6 +192,45 @@ pub async fn publish_lease_expiry_marker(
     Ok(())
 }
 
+/// Publishes an empty compaction under a held acquisition of the orchestration
+/// compaction lock.
+///
+/// The publication replaces the manifest pointer, so an earlier holder whose
+/// lease ended can no longer publish: its pointer write matches a version that
+/// is gone, and its fencing token is stale when it tries again. A caller can
+/// then read state and act on it for as long as it holds the lock.
+///
+/// # Errors
+///
+/// Returns an error if the fencing token is stale, or if the compaction fails
+/// or does not become visible.
+pub async fn fence_earlier_publishers(
+    storage: &ScopedStorage,
+    orch_compactor_url: Option<&str>,
+    fencing_token: u64,
+) -> Result<()> {
+    let lock_path = orchestration_compaction_lock_path();
+    let visible = if let Some(url) = orch_compactor_url {
+        publish_fenced_compaction(url, &[], fencing_token, lock_path, None, &BTreeSet::new())
+            .await?
+            .visibility_status
+            == arco_core::VisibilityStatus::Visible
+    } else {
+        MicroCompactor::new(storage.clone())
+            .compact_events_fenced(Vec::new(), fencing_token, lock_path)
+            .await?
+            .visibility_status
+            == CompactionVisibility::Visible
+    };
+    if visible {
+        Ok(())
+    } else {
+        Err(crate::error::Error::dispatch(
+            "orchestration fence did not become visible",
+        ))
+    }
+}
+
 /// Appends orchestration events and triggers compaction (when configured).
 ///
 /// In production, flow services should always compact the exact event paths they append

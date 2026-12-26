@@ -618,14 +618,14 @@ impl MicroCompactor {
     ///
     /// Returns an error if storage reads/writes or Parquet encoding fail.
     pub async fn compact_events(&self, event_paths: Vec<String>) -> Result<CompactionResult> {
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             event_paths,
             None,
             None,
             None,
             None,
             PublicationMode::Live(&BTreeSet::new()),
-        )
+        ))
         .await
     }
 
@@ -646,14 +646,14 @@ impl MicroCompactor {
         &self,
         capabilities: &BTreeSet<String>,
     ) -> Result<CompactionResult> {
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             Vec::new(),
             None,
             None,
             None,
             None,
             PublicationMode::Live(capabilities),
-        )
+        ))
         .await
     }
 
@@ -669,14 +669,14 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             Vec::new(),
             Some(fencing_token),
             Some(lock_path),
             None,
             None,
             PublicationMode::Live(capabilities),
-        )
+        ))
         .await
     }
 
@@ -698,14 +698,14 @@ impl MicroCompactor {
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             event_paths,
             None,
             None,
             None,
             None,
             PublicationMode::Salvage,
-        )
+        ))
         .await
     }
 
@@ -769,14 +769,14 @@ impl MicroCompactor {
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             event_paths,
             Some(fencing_token),
             Some(lock_path),
             None,
             None,
             PublicationMode::Salvage,
-        )
+        ))
         .await
     }
 

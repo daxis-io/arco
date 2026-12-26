@@ -2185,7 +2185,7 @@ mod tests {
     async fn seed_catalog_reconcile_state_with_old_snapshot(storage: &ScopedStorage) -> String {
         // Full-scope repair deletions build the fail-closed GC protection set,
         // which requires every domain head to be readable.
-        arco_catalog::Tier1Writer::new(storage.clone())
+        Tier1Writer::new(storage.clone())
             .initialize()
             .await
             .expect("initialize tier1");

@@ -15,6 +15,7 @@ from arco_flow.client import ApiError, ApiResponse
 from arco_flow.context import AssetContext
 from arco_flow.types import AssetIn, AssetOut
 from arco_flow.worker.server import (
+    CANCEL_GRACE_SECONDS,
     COMPLETION_ATTEMPTS,
     DispatchOutcome,
     DispatchWorker,
@@ -274,28 +275,108 @@ def test_lost_lease_reports_nothing(
     assert client.uploads == 0
 
 
-def test_cancelled_sender_keeps_its_lease_until_the_deadline_passes() -> None:
-    clock = [0.0]
-    client = _Client([CANCEL])
-    sender = HeartbeatSender(
-        post=client.task_heartbeat,
-        interval_seconds=0.01,
-        heartbeat_timeout_seconds=30,
-        clock=lambda: clock[0],
-    )
-    sender.start()
+class _Timeline(_Client):
+    """Cancels at once; each heartbeat moves a fake clock to its next tick.
+
+    Only the heartbeat thread moves the clock while it runs, so the number of
+    heartbeats and the lease deadline they leave behind are exact.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, ticks: list[float]) -> None:
+        super().__init__([CANCEL])
+        self.now = 0.0
+        self.ticks = ticks
+        self.sender_thread: threading.Thread | None = None
+        monkeypatch.setattr(
+            HeartbeatSender,
+            "__init__",
+            functools.partialmethod(HeartbeatSender.__init__, clock=lambda: self.now),
+        )
+
+    def task_heartbeat(self, **kwargs: Any) -> ApiResponse:
+        self.sender_thread = threading.current_thread()
+        self.now = self.ticks[min(self._beats, len(self.ticks) - 1)]
+        return super().task_heartbeat(**kwargs)
+
+    def heartbeats_ended(self) -> bool:
+        """Wait for the sender to give up on its own."""
+        assert self.wait_until_processed(0)
+        assert self.sender_thread is not None
+        self.sender_thread.join(timeout=2)
+        return not self.sender_thread.is_alive()
+
+
+def test_code_that_stops_within_the_grace_period_reports_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _Timeline(monkeypatch, [0.0, CANCEL_GRACE_SECONDS - 1])
+
+    def asset(_ctx: AssetContext) -> AssetOut:
+        # Heartbeats continue for as long as the clock stays inside the grace.
+        assert client.wait_until_processed(4)
+        return AssetOut([], row_count=1)
+
+    assert _worker(asset, client).handle_dispatch(_envelope()).value == "cancelled"
+    assert client._beats > 4
+    _assert_one_cancelled_report(client)
+
+
+# The heartbeat timeout is 300s, so an acknowledged heartbeat holds the lease
+# for 200s. The last heartbeat inside the grace is acknowledged at 40s.
+PAST_GRACE = [0.0, 20.0, 40.0]
+LEASE_DEADLINE = 240.0
+
+
+@pytest.mark.parametrize(
+    ("stops_at", "outcome", "reports"),
+    [
+        (LEASE_DEADLINE - 1, "cancelled", ["CANCELLED"]),
+        (LEASE_DEADLINE, "lease_lost", []),
+    ],
+    ids=["before the lease deadline", "at the lease deadline"],
+)
+def test_code_that_stops_after_the_grace_period_reports_only_with_a_lease(
+    monkeypatch: pytest.MonkeyPatch, stops_at: float, outcome: str, reports: list[str]
+) -> None:
+    client = _Timeline(monkeypatch, PAST_GRACE)
+    ended: list[bool] = []
+
+    def asset(_ctx: AssetContext) -> AssetOut:
+        ended.append(client.heartbeats_ended())
+        client.now = stops_at
+        return AssetOut([], row_count=1)
+
+    assert _worker(asset, client).handle_dispatch(_envelope()).value == outcome
+    assert ended == [True]
+    assert client._beats == len(PAST_GRACE)
+    assert [call["outcome"] for call in client.completed] == reports
+
+
+def test_code_that_never_stops_loses_its_lease_and_reports_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _Timeline(monkeypatch, PAST_GRACE)
+    release = threading.Event()
+
+    def asset(_ctx: AssetContext) -> AssetOut:
+        release.wait(timeout=30)
+        return AssetOut([], row_count=1)
+
+    worker = _worker(asset, client)
+    dispatch = threading.Thread(target=worker.handle_dispatch, args=(_envelope(),), daemon=True)
+    dispatch.start()
     try:
-        assert client.wait_until_processed(1)
-        clock[0] = 15.0
-        assert client.wait_until_processed(client._beats + 1)
+        assert client.heartbeats_ended()
+        client.now = LEASE_DEADLINE * 100
+        assert dispatch.is_alive(), "the code is still running"
+        assert client._beats == len(PAST_GRACE)
+        assert client.completed == []
     finally:
-        sender.stop()
-    # The original deadline was 20s; a heartbeat acknowledged at 15s moved it.
-    clock[0] = 21.0
-    assert sender.cancelled
-    assert not sender.lost
-    clock[0] = 36.0
-    assert sender.lost
+        release.set()
+        dispatch.join(timeout=5)
+    # Ending the test's thread must not produce a late report either.
+    assert not dispatch.is_alive()
+    assert client.completed == []
 
 
 def _cancelled_worker(client: _Client) -> tuple[DispatchWorker, list[str]]:

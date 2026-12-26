@@ -329,17 +329,25 @@ how to respond.
    holds its lease. An attempt that lost its lease reports nothing, even if it was
    also cancelled.
 
-The Python push worker keeps sending heartbeats until the task code returns or
-raises, then sends one `CANCELLED` report without output or error. It never
-reports `CANCELLED` while task code is running, so code that ignores the cancel
-and never returns keeps its lease. If the cancel arrives after the worker has
-begun sending another outcome, it keeps resending that outcome. If the
-`CANCELLED` report cannot be delivered, the worker logs it and acknowledges the
-dispatch. The task then stays `RUNNING` until its lease expires.
+The Python push worker sends one `CANCELLED` report, without output or error,
+after the task code returns or raises. It never reports `CANCELLED` while task
+code is running. If the cancel arrives after the worker has begun sending another
+outcome, it keeps resending that outcome. If the `CANCELLED` report cannot be
+delivered, the worker logs it and acknowledges the dispatch. The task then stays
+`RUNNING` until its lease expires.
 
 **Grace period:**
-- `cancel_grace_period_ms`: Time allowed for graceful shutdown (default: 30000)
-- After grace period, control plane marks task as FAILED with reason `CANCEL_TIMEOUT`
+- The Python push worker keeps sending heartbeats for 30 seconds after it first
+  sees `shouldCancel`, then stops sending them. The value is fixed in the worker
+  (`CANCEL_GRACE_SECONDS`); the dispatch envelope does not carry one.
+- Code that stops later can still be reported as `CANCELLED` until the worker's
+  local lease deadline, two thirds of the heartbeat timeout after the last
+  acknowledged heartbeat. After that deadline the worker reports nothing.
+- With the default 300-second timeout, heartbeats are 60 seconds apart. The one
+  that delivers the cancel is therefore the last, and code has 200 seconds from
+  then to stop.
+- The control plane does not enforce a grace period. A task whose worker went
+  silent stays `RUNNING` until its lease expires.
 
 **Worker response (cancelled):**
 ```json
@@ -432,7 +440,6 @@ pub struct TaskEnvelope {
     pub token_expires_at: DateTime<Utc>,
     pub heartbeat_interval_ms: u32,
     pub heartbeat_timeout_ms: u32,
-    pub cancel_grace_period_ms: u32,
 }
 ```
 
@@ -458,7 +465,7 @@ pub struct TaskEnvelope {
 
 - Provide SDK/library for worker callback handling (Python, Rust)
 - Heartbeat timeout should be generous (3x interval)
-- Force-cancel after extended grace period
+- After the cancel grace period the worker stops renewing its lease, so lease expiry can end the task
 
 ## Related ADRs
 

@@ -144,6 +144,11 @@ HEARTBEAT_INTERVAL_DIVISOR = 5
 HEARTBEAT_MIN_INTERVAL_SECONDS = 5.0
 HEARTBEAT_MAX_INTERVAL_SECONDS = 60.0
 
+# How long a cancelled attempt keeps renewing its lease while its code stops
+# (ADR-023). After that it sends no more heartbeats, so code that ignores the
+# cancel cannot hold the lease forever.
+CANCEL_GRACE_SECONDS = 30.0
+
 # Smallest heartbeat timeout the control plane will plan, mirroring
 # `MIN_HEARTBEAT_TIMEOUT_SEC` in
 # crates/arco-flow/src/orchestration/controllers/run_request_processor.rs.
@@ -261,9 +266,9 @@ def heartbeat_interval_seconds(heartbeat_timeout_sec: int | None) -> float:
 class HeartbeatSender:
     """Posts periodic heartbeats and tracks cancellation and lease loss.
 
-    A cancelled attempt still holds its lease until its code stops, so
-    heartbeats continue after ``shouldCancel``. That keeps the attempt entitled
-    to report CANCELLED, and still detects a lease lost in the meantime.
+    A cancelled attempt keeps its lease while its code stops, so heartbeats
+    continue for ``CANCEL_GRACE_SECONDS`` after the first ``shouldCancel``.
+    Then they end, and the attempt is lost once its last deadline passes.
     """
 
     def __init__(
@@ -282,6 +287,7 @@ class HeartbeatSender:
         self._deadline = clock() + self._deadline_seconds
         self._lost = threading.Event()
         self._cancelled = threading.Event()
+        self._grace_deadline: float | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run,
@@ -339,10 +345,17 @@ class HeartbeatSender:
             if self.lost:
                 self.fence()
                 return
+            if self._grace_deadline is not None and self._clock() >= self._grace_deadline:
+                return
             try:
                 response = self._post()
                 payload = getattr(response, "payload", response)
-                if isinstance(payload, dict) and payload.get("shouldCancel"):
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("shouldCancel")
+                    and self._grace_deadline is None
+                ):
+                    self._grace_deadline = self._clock() + CANCEL_GRACE_SECONDS
                     self._cancelled.set()
                 if not isinstance(payload, dict) or payload.get("acknowledged") is not True:
                     continue

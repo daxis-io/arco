@@ -421,10 +421,11 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   before accepting a run under the new partitioning.
 - The Python worker reports `CANCELLED` once its task code has stopped after a run
   cancel, so the run can finish (#900). Previously it sent nothing and the task
-  stayed `RUNNING` until its lease expired, which is off by default. The worker
-  now heartbeats until the code stops, so code that never returns keeps its
-  lease. After a lost lease it still reports nothing. A crashed worker or an
-  undelivered report still needs lease expiry (#338).
+  stayed `RUNNING` until its lease expired, which is off by default. After a
+  cancel the worker heartbeats for at most 30 more seconds, so code that never
+  stops still loses its lease. After a lost lease it still reports nothing. That
+  case, a crashed worker and an undelivered report still need lease expiry
+  (#338).
 - The Flow sweeper retries verification of a successful attempt’s uploaded output
   after storage recovers, so waiting dependents can run without a worker replay.
 - The Python worker no longer sends its task token to the user-authenticated log endpoint, which returned 401. It uploads before completion, keeps the tail of oversized logs, and makes at most three attempts on busy log uploads with at most 15 seconds of retry waiting. Log upload failures remain non-fatal. Deploy the API before upgrading workers to enable log delivery.

@@ -182,10 +182,21 @@ Repair automation configuration:
 These env vars are read once during service startup. Apply changes through the deployment mechanism
 for the affected service and restart or redeploy before running the probes below.
 
-Catalog repair defaults to `dry_run`; `enforce` with `full` scope enables cleanup. Catalog
-deletions hold the workspace retention lock and durable mutation epoch, consult the GC protection
-set (retention pins), and skip objects younger than the minimum-age window (the maximum signed-URL
-TTL). Flow repair defaults to `disabled`; opt in to `dry_run` for periodic diagnostics or `enforce`
+Catalog repair defaults to `dry_run`. Both `enforce` automation and explicit reconciliation
+with `repairScope=full` retain every versioned snapshot. The file's modification time does
+not establish when the head stopped referencing it. Abandoned writes in versioned directories
+are retained too because the check cannot distinguish them from previously published files.
+These findings remain visible in reports with `repairable: false` and are excluded from the
+repair backlog. Root read tokens reference historical snapshots without creating a retention
+pin. Keeping versioned files during repair also preserves the snapshots those tokens reference.
+
+Full repair can still delete unversioned orphans after the minimum object age elapses. The
+default age uses the legacy browser and catalog reader URL cap of 60 minutes. The control-store
+catalog read descriptor issues 15-minute URLs. The age threshold applies only to orphan cleanup.
+Deletes hold the workspace retention lock and durable mutation epoch and consult the current
+heads and validated retention pins.
+
+Flow repair defaults to `disabled`; opt in to `dry_run` for periodic diagnostics or `enforce`
 for existing repair attempts. Flow orphan deletion is not effective through either the loop or
 the endpoint: each call checks a fresh report and defers deletion until that report has aged an
 hour. Use report-only reconcile to observe accumulated orphans until durable quarantine and
@@ -529,16 +540,16 @@ curl -fsS "${ARCO_FLOW_COMPACTOR_ORIGIN:?set the private Flow compactor origin}/
 - `arco_flow_sweeper`
 - `arco_flow_timer_ingest`
 
-5. Run the dry-run reconcile commands. Catalog cleanup findings should drain under the intended
-repair scope. Record flow orphan findings separately; they will not drain through current flow
-enforcement.
+5. Run the dry-run reconcile commands. Check that eligible unversioned catalog orphan cleanup
+drains under full repair. Versioned snapshot findings are informational for cleanup purposes.
+Record flow orphans separately because they require operator review.
 
 6. Confirm green production state:
 
 - `ArcoFlowCompactorCompatibilityRegression` stays quiet
 - `ArcoFlowStaleFenceRejects` stays quiet unless a drill intentionally injects stale fencing
 - `ArcoControlPlaneRepairAutomationFailures` stays quiet
-- catalog repair backlog count returns to zero and age stays below 900 seconds
+- catalog repair backlog count for repairable findings returns to zero and age stays below 900 seconds
 - flow orphan findings are tracked separately; flow backlog metrics are absent with the loop disabled
 - repair completion p95 stays below 120 seconds
 - pointer-target heads advance and readers observe the new head without relying on mutable mirrors
@@ -581,6 +592,6 @@ If the removed compatibility request path itself is the problem:
 - any increment of `arco_flow_orch_compactor_request_contract_rejections_total` is a regression,
   not informational telemetry
 - stale fencing rejects should remain zero outside of intentional drills
-- catalog repair automation focuses on pointer-resolved orphan cleanup; flow orphan cleanup remains
-  deferred until durable quarantine and fenced deletion are available
+- catalog full repair cleans up eligible unversioned orphans and retains versioned snapshots
+- flow orphan cleanup remains deferred until durable quarantine and fenced deletion are available
 - legacy catalog/orchestration mirror writes and catalog commit-chain writes should remain absent

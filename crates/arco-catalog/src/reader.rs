@@ -55,6 +55,9 @@ use crate::writer::{Catalog, Column, LineageEdge, Schema, Table};
 /// Replayed metastore state returned by future catalog product readers.
 pub type MetastoreProjectionState = crate::metastore::replay::MetastoreState;
 
+/// Maximum TTL in seconds for signed URLs minted by the legacy catalog reader.
+pub const MAX_SNAPSHOT_URL_TTL_SECONDS: u32 = 3600;
+
 const SHADOW_COMPARE_READS_ENV: &str = "ARCO_CATALOG_SHADOW_COMPARE_READS";
 
 // ============================================================================
@@ -1078,9 +1081,6 @@ impl CatalogReader {
         paths: Vec<String>,
         ttl: Duration,
     ) -> Result<Vec<SignedUrl>> {
-        // Cap TTL at 1 hour for security
-        let capped_ttl = ttl.min(Duration::from_hours(1));
-
         // Get all mintable paths across all domains
         let mut allowed: HashSet<String> = HashSet::new();
         for domain in [
@@ -1094,7 +1094,7 @@ impl CatalogReader {
             }
         }
 
-        self.mint_signed_urls_with_allowlist(paths, &allowed, capped_ttl)
+        self.mint_signed_urls_with_allowlist(paths, &allowed, ttl)
             .await
     }
 
@@ -1114,7 +1114,7 @@ impl CatalogReader {
         allowlist: &HashSet<String>,
         ttl: Duration,
     ) -> Result<Vec<SignedUrl>> {
-        let capped_ttl = ttl.min(Duration::from_hours(1));
+        let capped_ttl = ttl.min(Duration::from_secs(u64::from(MAX_SNAPSHOT_URL_TTL_SECONDS)));
 
         // Validate all requested paths are in allowlist
         for path in &paths {
@@ -1982,6 +1982,14 @@ mod tests {
             )
             .await
             .expect("write root tx record");
+
+        let reconciler =
+            crate::Reconciler::new(storage).with_min_age_before_delete(chrono::Duration::zero());
+        let report = reconciler
+            .check(CatalogDomain::Catalog)
+            .await
+            .expect("check superseded snapshot");
+        reconciler.repair(&report).await.expect("full repair");
 
         let pinned = reader
             .list_namespaces_for_root_token(&format!("root:{tx_id}"))

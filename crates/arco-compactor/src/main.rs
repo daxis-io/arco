@@ -2280,6 +2280,8 @@ mod tests {
         old_snapshot
     }
 
+    // Both callers use a current-thread test runtime for the thread-bound clock.
+    #[allow(clippy::future_not_send)]
     async fn seed_recently_replaced_day_old_snapshot(storage: &ScopedStorage) -> String {
         initialize_catalog_reconcile_state(storage).await;
         {
@@ -2601,8 +2603,7 @@ mod tests {
                 .await
                 .expect("head old snapshot")
                 .is_some(),
-            "repair must not delete candidates younger than the minimum age \
-             (recent objects may back unexpired signed URLs, #343)"
+            "default repair scope must retain the old snapshot"
         );
     }
 
@@ -2633,9 +2634,7 @@ mod tests {
                 .await
                 .expect("head old snapshot")
                 .is_some(),
-            "full-scope repair must not delete candidates younger than the \
-             minimum age window (#343): aged cleanup is exercised in the \
-             arco-catalog reconciler suite"
+            "full-scope repair must retain the old snapshot"
         );
     }
 

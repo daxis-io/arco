@@ -16,9 +16,10 @@
 //! they hold the workspace retention lock, claim the durable
 //! [`RetentionMutationEpoch`], consult the same fail-closed GC protection set
 //! (current manifest heads plus validated retention pins), and honor a
-//! minimum object age covering the longest outstanding signed-URL TTL.
+//! minimum age for unversioned orphans. Versioned snapshots are retained
+//! because the object age does not establish when a snapshot was replaced.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arco_core::lock::DistributedLock;
@@ -32,19 +33,11 @@ use crate::gc;
 use crate::manifest::{
     CatalogDomainManifest, DomainManifestPointer, ExecutionsManifest, LineageManifest, RootManifest,
 };
+use crate::reader::MAX_SNAPSHOT_URL_TTL_SECONDS;
 use crate::retention_coordination::{RetentionMutationEpoch, RetentionMutationKind};
 use crate::workspace_snapshot::{
     RETENTION_GC_LOCK_MAX_RETRIES, RETENTION_GC_LOCK_PATH, RETENTION_GC_LOCK_TTL,
 };
-
-/// Minimum object age before a repair delete may proceed.
-///
-/// This must cover the maximum signed-URL TTL (3600 seconds): a correctly
-/// authorized signed URL minted against the previous snapshot version must
-/// not start returning 404 because an unrelated commit advanced the head.
-const DEFAULT_MIN_AGE_BEFORE_DELETE_SECS: i64 = 3600;
-const DEFAULT_RETAINED_SNAPSHOT_VERSIONS: usize = 10;
-const RETENTION_SCAN_PAGE_SIZE: usize = 256;
 
 // ============================================================================
 // Reconciliation Report
@@ -153,7 +146,7 @@ impl IssueType {
 pub enum RepairScope {
     /// Only repair current-head side effects for the visible pointer target.
     CurrentHeadOnly,
-    /// Apply all repairable items, including generic cleanup work such as snapshot deletion.
+    /// Apply all repairable items, including cleanup of eligible unversioned orphans.
     Full,
 }
 
@@ -201,7 +194,6 @@ pub enum Severity {
 pub struct Reconciler {
     storage: ScopedStorage,
     min_age_before_delete: Duration,
-    retained_snapshot_versions: usize,
 }
 
 impl std::fmt::Debug for Reconciler {
@@ -209,10 +201,6 @@ impl std::fmt::Debug for Reconciler {
         f.debug_struct("Reconciler")
             .field("storage", &"ScopedStorage")
             .field("min_age_before_delete", &self.min_age_before_delete)
-            .field(
-                "retained_snapshot_versions",
-                &self.retained_snapshot_versions,
-            )
             .finish()
     }
 }
@@ -223,65 +211,24 @@ impl Reconciler {
     pub fn new(storage: ScopedStorage) -> Self {
         Self {
             storage,
-            min_age_before_delete: Duration::seconds(DEFAULT_MIN_AGE_BEFORE_DELETE_SECS),
-            retained_snapshot_versions: DEFAULT_RETAINED_SNAPSHOT_VERSIONS,
+            min_age_before_delete: Duration::seconds(i64::from(MAX_SNAPSHOT_URL_TTL_SECONDS)),
         }
     }
 
-    /// Overrides the minimum object age required before a repair delete.
-    ///
-    /// The default covers the maximum signed-URL TTL. Lowering it below that
-    /// TTL re-opens the reader race this guard exists to prevent; primarily
-    /// intended for tests.
+    /// Overrides the minimum object age required before deleting an unversioned orphan.
     #[must_use]
     pub fn with_min_age_before_delete(mut self, min_age: Duration) -> Self {
         self.min_age_before_delete = min_age;
         self
     }
 
-    /// Uses the supplied retention policy for Full repair cleanup.
+    /// Uses the supplied retention policy's `delay_hours` for unversioned orphans.
     ///
-    /// Repair keeps the newest `keep_snapshots` numeric versions and applies
-    /// `delay_hours` as the minimum age before deletion.
+    /// Repair keeps all versioned snapshots, regardless of `keep_snapshots`.
     #[must_use]
     pub fn with_retention_policy(mut self, retention_policy: &gc::RetentionPolicy) -> Self {
-        self.retained_snapshot_versions = retention_policy.keep_snapshots as usize;
         self.min_age_before_delete = Duration::hours(i64::from(retention_policy.delay_hours));
         self
-    }
-
-    async fn retained_versions(
-        &self,
-        snapshot_prefix: &str,
-        visible_snapshot_version: u64,
-    ) -> Result<HashSet<u64>> {
-        let mut retained = BTreeSet::new();
-        let mut cursor = None;
-
-        loop {
-            let page = self
-                .storage
-                .list_page_meta(snapshot_prefix, cursor.as_deref(), RETENTION_SCAN_PAGE_SIZE)
-                .await?;
-            for object in page.objects {
-                let Some(version) = Self::extract_snapshot_version(object.path.as_str()) else {
-                    continue;
-                };
-                if version > visible_snapshot_version {
-                    continue;
-                }
-                retained.insert(version);
-                while retained.len() > self.retained_snapshot_versions {
-                    retained.pop_first();
-                }
-            }
-            let Some(next) = page.next_start_after else {
-                break;
-            };
-            cursor = Some(next);
-        }
-
-        Ok(retained.into_iter().collect())
     }
 
     /// Checks a domain for inconsistencies.
@@ -345,7 +292,8 @@ impl Reconciler {
                 continue;
             }
 
-            let (issue_type, severity) = match Self::extract_snapshot_version(actual) {
+            let snapshot_version = Self::extract_snapshot_version(actual);
+            let (issue_type, severity) = match snapshot_version {
                 Some(v) if v < manifest_version => (IssueType::OldSnapshotVersion, Severity::Info),
                 _ => (IssueType::OrphanedSnapshot, Severity::Warning),
             };
@@ -363,10 +311,7 @@ impl Reconciler {
                     _ => "unexpected issue type".to_string(),
                 },
                 severity,
-                repairable: matches!(
-                    issue_type,
-                    IssueType::OrphanedSnapshot | IssueType::OldSnapshotVersion
-                ),
+                repairable: snapshot_version.is_none(),
             });
         }
 
@@ -422,9 +367,8 @@ impl Reconciler {
     ///
     /// Only issues marked as `repairable: true` and allowed by `scope` will be addressed.
     ///
-    /// Deletions are coordinated with the retention machinery: candidates that
-    /// survive the current-head and in-flight-publish guards are only deleted
-    /// while holding the workspace retention lock and the durable retention
+    /// Versioned snapshots are retained. Unversioned orphans can be deleted
+    /// only while holding the workspace retention lock and the durable retention
     /// mutation epoch, after the fail-closed GC protection set (current heads
     /// plus validated retention pins) has been built, and only when the object
     /// is older than the configured minimum age.
@@ -484,28 +428,13 @@ impl Reconciler {
             failed_count: 0,
         };
 
-        let (visible_snapshot_version, protected_paths, snapshot_prefix) =
-            self.load_expected_paths(domain).await?.map_or_else(
-                || (report.manifest_snapshot_version, HashSet::new(), None),
-                |(version, expected, prefix)| {
-                    (version, expected.into_iter().collect(), Some(prefix))
-                },
-            );
-        let retained_versions = if let Some(prefix) = snapshot_prefix.as_deref() {
-            self.retained_versions(prefix, visible_snapshot_version)
-                .await?
-        } else {
-            HashSet::new()
-        };
-
-        let deletions = self.eligible_deletions(
-            report,
-            scope,
-            visible_snapshot_version,
-            &protected_paths,
-            &retained_versions,
-            &mut result,
-        );
+        let protected_paths = self
+            .load_expected_paths(domain)
+            .await?
+            .map_or_else(HashSet::new, |(_, expected, _)| {
+                expected.into_iter().collect()
+            });
+        let deletions = Self::eligible_deletions(report, scope, &protected_paths, &mut result);
 
         if deletions.is_empty() {
             return Ok(result);
@@ -551,12 +480,9 @@ impl Reconciler {
     }
 
     fn eligible_deletions<'a>(
-        &self,
         report: &'a ReconciliationReport,
         scope: RepairScope,
-        visible_snapshot_version: u64,
         protected_paths: &HashSet<String>,
-        retained_versions: &HashSet<u64>,
         result: &mut RepairResult,
     ) -> Vec<&'a ReconciliationIssue> {
         let mut deletions = Vec::new();
@@ -564,67 +490,19 @@ impl Reconciler {
             if !Self::is_deletion_candidate(report, scope, issue, result) {
                 continue;
             }
-            if self.is_retention_protected(
-                report,
-                issue,
-                visible_snapshot_version,
-                protected_paths,
-                retained_versions,
-                result,
-            ) {
+            if protected_paths.contains(&issue.path) {
+                tracing::warn!(
+                    path = %issue.path,
+                    domain = %report.domain,
+                    "skipping repair delete for currently referenced snapshot path"
+                );
+                result.skipped_count += 1;
+                Self::record_repair_metric(&report.domain, issue.issue_type, "skipped");
                 continue;
             }
             deletions.push(issue);
         }
         deletions
-    }
-
-    fn is_retention_protected(
-        &self,
-        report: &ReconciliationReport,
-        issue: &ReconciliationIssue,
-        visible_snapshot_version: u64,
-        protected_paths: &HashSet<String>,
-        retained_versions: &HashSet<u64>,
-        result: &mut RepairResult,
-    ) -> bool {
-        if protected_paths.contains(&issue.path) {
-            tracing::warn!(
-                path = %issue.path,
-                domain = %report.domain,
-                "skipping repair delete for currently referenced snapshot path"
-            );
-            result.skipped_count += 1;
-            Self::record_repair_metric(&report.domain, issue.issue_type, "skipped");
-            return true;
-        }
-        if Self::extract_snapshot_version(&issue.path)
-            .is_some_and(|version| version > visible_snapshot_version)
-        {
-            tracing::warn!(
-                path = %issue.path,
-                domain = %report.domain,
-                visible_snapshot_version,
-                "skipping repair delete for snapshot version newer than visible manifest"
-            );
-            result.skipped_count += 1;
-            Self::record_repair_metric(&report.domain, issue.issue_type, "skipped");
-            return true;
-        }
-        if Self::extract_snapshot_version(&issue.path)
-            .is_some_and(|version| retained_versions.contains(&version))
-        {
-            tracing::debug!(
-                path = %issue.path,
-                domain = %report.domain,
-                retained_snapshot_versions = self.retained_snapshot_versions,
-                "skipping repair delete inside the retained snapshot-version window"
-            );
-            result.skipped_count += 1;
-            Self::record_repair_metric(&report.domain, issue.issue_type, "skipped");
-            return true;
-        }
-        false
     }
 
     fn is_deletion_candidate(
@@ -637,11 +515,11 @@ impl Reconciler {
             result.skipped_count += 1;
             return false;
         }
+        // Supplied reports can label a published snapshot as an orphan. Protect
+        // all versioned paths because repair cannot establish their publication history.
         if scope.allows_issue(issue.issue_type)
-            && matches!(
-                issue.issue_type,
-                IssueType::OrphanedSnapshot | IssueType::OldSnapshotVersion
-            )
+            && issue.issue_type == IssueType::OrphanedSnapshot
+            && Self::extract_snapshot_version(&issue.path).is_none()
         {
             return true;
         }
@@ -724,7 +602,7 @@ impl Reconciler {
                         domain = %report_domain,
                         error = %error,
                         metric = "arco_reconciler_repair_delete_failed_total",
-                        "failed to delete orphaned/old snapshot; continuing with the remaining candidates"
+                        "failed to delete unversioned orphan; continuing with the remaining candidates"
                     );
                     result.failed_count += 1;
                     Self::record_repair_metric(report_domain, issue.issue_type, "failed");
@@ -1033,11 +911,8 @@ mod tests {
     const TEST_SNAPSHOT_ID: &str = "snap_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     const TEST_PIN_ID: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAY";
 
-    fn reconciler_without_retention_window(storage: ScopedStorage) -> Reconciler {
-        Reconciler::new(storage).with_retention_policy(&gc::RetentionPolicy {
-            keep_snapshots: 0,
-            delay_hours: 0,
-        })
+    fn reconciler_without_minimum_age(storage: ScopedStorage) -> Reconciler {
+        Reconciler::new(storage).with_min_age_before_delete(Duration::zero())
     }
 
     async fn write_json<T: Serialize>(
@@ -1070,34 +945,6 @@ mod tests {
             Reconciler::extract_snapshot_version("snapshots/catalog/invalid/file.parquet"),
             None
         );
-    }
-
-    #[tokio::test]
-    async fn retained_versions_are_numeric_bounded_and_paged() {
-        let backend = Arc::new(MemoryBackend::new());
-        let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
-        for version in 1..=300 {
-            storage
-                .put_raw(
-                    &CatalogPaths::snapshot_file(CatalogDomain::Catalog, version, "tables.parquet"),
-                    Bytes::from_static(b"snapshot"),
-                    WritePrecondition::None,
-                )
-                .await
-                .expect("write snapshot");
-        }
-
-        let retained = Reconciler::new(storage)
-            .with_retention_policy(&gc::RetentionPolicy {
-                keep_snapshots: 10,
-                delay_hours: 0,
-            })
-            .retained_versions("snapshots/catalog/", 300)
-            .await
-            .expect("scan retained versions");
-
-        assert_eq!(retained.len(), 10);
-        assert_eq!(retained, (291..=300).collect());
     }
 
     #[tokio::test]
@@ -1621,24 +1468,14 @@ mod tests {
             .await
             .expect("write current snapshot");
 
-        let old_snapshot =
-            CatalogPaths::snapshot_file(CatalogDomain::Catalog, 0, "stale-current-head.parquet");
-        storage
-            .put_raw(
-                &old_snapshot,
-                Bytes::from_static(b"stale"),
-                WritePrecondition::None,
-            )
-            .await
-            .expect("write old snapshot");
-
-        let reconciler = Reconciler::new(storage.clone());
+        let orphan = seed_unversioned_orphan(&storage, "stale-current-head.parquet").await;
+        let reconciler = reconciler_without_minimum_age(storage.clone());
         let report = reconciler
             .check(CatalogDomain::Catalog)
             .await
             .expect("check report");
         assert_eq!(
-            report.issues_of_type(IssueType::OldSnapshotVersion).len(),
+            report.issues_of_type(IssueType::OrphanedSnapshot).len(),
             1,
             "expected a generic cleanup issue in the report"
         );
@@ -1651,7 +1488,7 @@ mod tests {
         assert!(repair.skipped_count >= 1);
 
         storage
-            .get_raw(&old_snapshot)
+            .get_raw(&orphan)
             .await
             .expect("current-head-only repair must not delete generic cleanup candidates");
     }
@@ -1732,6 +1569,19 @@ mod tests {
             old_paths.push(path);
         }
         old_paths
+    }
+
+    async fn seed_unversioned_orphan(storage: &ScopedStorage, file: &str) -> String {
+        let path = format!("snapshots/catalog/{file}");
+        storage
+            .put_raw(
+                &path,
+                Bytes::from_static(b"orphan"),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("write unversioned orphan");
+        path
     }
 
     /// Seeds an active retention pin whose snapshot record requires the given
@@ -1820,32 +1670,27 @@ mod tests {
             .expect("write selector");
     }
 
-    /// Regression for #343: a snapshot version pinned by a retention record
-    /// with an unexpired `retained_until` must survive a Full repair pass,
-    /// while an aged unpinned candidate in the same superseded version is
-    /// deleted, and the pass settles the durable retention mutation epoch.
+    /// Regression for #343: the pin protects an otherwise eligible orphan,
+    /// and deleting the unpinned orphan settles the durable mutation epoch.
     #[tokio::test]
     async fn repair_full_scope_preserves_retention_pinned_paths_and_deletes_aged_unpinned() {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
-        let mut old_paths =
-            seed_current_v2_head_with_old_v1_files(&storage, &["pinned.parquet", "stale.parquet"])
-                .await
-                .into_iter();
-        let pinned_path = old_paths.next().expect("pinned path");
-        let stale_path = old_paths.next().expect("stale path");
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        let pinned_path = seed_unversioned_orphan(&storage, "pinned.parquet").await;
+        let stale_path = seed_unversioned_orphan(&storage, "stale.parquet").await;
         seed_active_pin_over(&storage, std::slice::from_ref(&pinned_path)).await;
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
-        let reconciler = reconciler_without_retention_window(storage.clone());
+        let reconciler = reconciler_without_minimum_age(storage.clone());
         let report = reconciler
             .check(CatalogDomain::Catalog)
             .await
             .expect("check");
         assert_eq!(
-            report.issues_of_type(IssueType::OldSnapshotVersion).len(),
+            report.issues_of_type(IssueType::OrphanedSnapshot).len(),
             2,
-            "both superseded v1 files must be flagged"
+            "both orphan files must be flagged"
         );
 
         let result = reconciler
@@ -1880,29 +1725,19 @@ mod tests {
         assert_eq!(epoch["operation_kind"], "catalog_repair");
     }
 
-    /// Regression for #343/#357: candidates younger than the minimum age
-    /// (default: the maximum signed-URL TTL) are never deleted, so an
-    /// unexpired signed URL for the previous version cannot start returning
-    /// 404 within seconds of an unrelated commit.
     #[tokio::test]
     async fn repair_full_scope_skips_candidates_younger_than_minimum_age() {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
-        let stale_path = seed_current_v2_head_with_old_v1_files(&storage, &["stale.parquet"])
-            .await
-            .into_iter()
-            .next()
-            .expect("stale path");
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        let stale_path = seed_unversioned_orphan(&storage, "stale.parquet").await;
 
         let reconciler = Reconciler::new(storage.clone());
         let report = reconciler
             .check(CatalogDomain::Catalog)
             .await
             .expect("check");
-        assert_eq!(
-            report.issues_of_type(IssueType::OldSnapshotVersion).len(),
-            1
-        );
+        assert_eq!(report.issues_of_type(IssueType::OrphanedSnapshot).len(), 1);
 
         let result = reconciler
             .repair_with_scope(&report, RepairScope::Full)
@@ -2116,7 +1951,7 @@ mod tests {
             format!("sha256:{}", "f".repeat(64)),
         )
         .expect("selector shape");
-        let reconciler = reconciler_without_retention_window(storage.clone());
+        let reconciler = reconciler_without_minimum_age(storage.clone());
         let report = reconciler
             .check(CatalogDomain::Catalog)
             .await
@@ -2190,16 +2025,12 @@ mod tests {
     async fn repair_continues_after_failed_delete_but_retains_uncertain_epoch() {
         let backend = Arc::new(RecordingDeleteBackend::new(Some("undeletable.parquet")));
         let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
-        let old_paths = seed_current_v2_head_with_old_v1_files(
-            &storage,
-            &["undeletable.parquet", "deletable.parquet"],
-        )
-        .await;
-        let undeletable = old_paths.first().expect("undeletable path").clone();
-        let deletable = old_paths.get(1).expect("deletable path").clone();
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        let undeletable = seed_unversioned_orphan(&storage, "undeletable.parquet").await;
+        let deletable = seed_unversioned_orphan(&storage, "deletable.parquet").await;
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
-        let reconciler = reconciler_without_retention_window(storage.clone());
+        let reconciler = reconciler_without_minimum_age(storage.clone());
         let report = reconciler
             .check(CatalogDomain::Catalog)
             .await
@@ -2252,11 +2083,8 @@ mod tests {
     async fn operator_recovery_unblocks_repair_after_a_dead_holder() {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
-        let stale_path = seed_current_v2_head_with_old_v1_files(&storage, &["stale.parquet"])
-            .await
-            .into_iter()
-            .next()
-            .expect("stale path");
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        let stale_path = seed_unversioned_orphan(&storage, "stale.parquet").await;
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
         // A holder claims the epoch and dies: the handle goes away without
@@ -2278,7 +2106,7 @@ mod tests {
         .expect("claim epoch");
         guard.release().await.expect("release retention lock");
 
-        let reconciler = reconciler_without_retention_window(storage.clone());
+        let reconciler = reconciler_without_minimum_age(storage.clone());
         let report = reconciler
             .check(CatalogDomain::Catalog)
             .await
@@ -2324,11 +2152,8 @@ mod tests {
     async fn repair_full_scope_fails_closed_while_a_retention_epoch_is_in_flight() {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
-        let stale_path = seed_current_v2_head_with_old_v1_files(&storage, &["stale.parquet"])
-            .await
-            .into_iter()
-            .next()
-            .expect("stale path");
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        let stale_path = seed_unversioned_orphan(&storage, "stale.parquet").await;
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
         // Leave a foreign epoch in flight (a crashed snapshot finalize).
@@ -2349,7 +2174,7 @@ mod tests {
         .expect("claim foreign epoch");
         guard.release().await.expect("release retention lock");
 
-        let reconciler = reconciler_without_retention_window(storage.clone());
+        let reconciler = reconciler_without_minimum_age(storage.clone());
         let report = reconciler
             .check(CatalogDomain::Catalog)
             .await

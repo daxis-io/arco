@@ -4211,6 +4211,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "Idempotent replay: the original deploy, whose manifest is the latest one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeployManifestResponse"
+                }
+              }
+            }
+          },
           "201": {
             "description": "Manifest deployed",
             "content": {
@@ -4233,6 +4243,16 @@
           },
           "404": {
             "description": "Workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Idempotency key used for a different manifest, another manifest deployed since this keyed deploy began, or conflicting orchestration state",
             "content": {
               "application/json": {
                 "schema": {

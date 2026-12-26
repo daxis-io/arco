@@ -2536,12 +2536,14 @@
       "root": "workspace",
       "prefix": "manifests/_index.json",
       "key_template": "manifests/_index.json",
-      "description": "deploy_manifest overwrites the latest-manifest index without a precondition",
+      "description": "a deploy with an Idempotency-Key creates the latest-manifest index if absent and replaces it only by matching the version it started from; a deploy without a key overwrites it without a precondition",
       "conditions": {
         "create": [
+          "if-absent",
           "unconditional"
         ],
         "overwrite": [
+          "if-match",
           "unconditional"
         ]
       },
@@ -2577,6 +2579,15 @@
           "file": "crates/arco-api/src/routes/manifests.rs",
           "item": "fn deploy_manifest",
           "shows": [
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/manifests.rs",
+          "item": "fn publish_keyed_manifest_index",
+          "shows": [
+            "read",
             "create",
             "overwrite"
           ]

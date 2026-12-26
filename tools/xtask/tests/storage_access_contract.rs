@@ -2735,8 +2735,8 @@ fn manifest_families() -> Vec<Family> {
                 always(Api, &[Read, Create, Overwrite]),
                 always(FlowAutomationReconciler, &[Read]),
             ],
-            create: UNCONDITIONAL,
-            overwrite: UNCONDITIONAL,
+            create: &[Cond::IfAbsent, Cond::Unconditional],
+            overwrite: &[Cond::IfMatch, Cond::Unconditional],
             unreached: None,
             shared_prefix_group: None,
             anchors: vec![
@@ -2758,6 +2758,24 @@ fn manifest_families() -> Vec<Family> {
                     "WritePrecondition::None,",
                 ),
                 does(
+                    Create,
+                    MANIFEST_ROUTES,
+                    Item::Fn("publish_keyed_manifest_index"),
+                    "None => WritePrecondition::DoesNotExist,",
+                ),
+                does(
+                    Overwrite,
+                    MANIFEST_ROUTES,
+                    Item::Fn("publish_keyed_manifest_index"),
+                    "WritePrecondition::MatchesVersion(version)",
+                ),
+                does(
+                    Read,
+                    MANIFEST_ROUTES,
+                    Item::Fn("publish_keyed_manifest_index"),
+                    ".get_raw(MANIFEST_LATEST_INDEX_PATH)",
+                ),
+                does(
                     Read,
                     ORCHESTRATION_ROUTES,
                     Item::Fn("load_latest_manifest"),
@@ -2770,7 +2788,7 @@ fn manifest_families() -> Vec<Family> {
                     "ApiPaths::manifest_latest_index_path()",
                 ),
             ],
-            note: "deploy_manifest overwrites the latest-manifest index without a precondition",
+            note: "a deploy with an Idempotency-Key creates the latest-manifest index if absent and replaces it only by matching the version it started from; a deploy without a key overwrites it without a precondition",
         },
     ]
 }

@@ -683,10 +683,13 @@ mod tests {
     use crate::orchestration::OrchestrationLedgerWriter;
     use crate::orchestration::accepted_plan::{AcceptedRunPlan, plan_path};
     use crate::orchestration::callbacks::{
-        CallbackContext, CallbackResult, TaskCompletedRequest, TaskState as CallbackTaskState,
-        TaskStateLookup, TaskTokenValidator, WorkerOutcome, handle_task_completed,
+        CallbackContext, CallbackResult, TaskCompletedRequest, TaskCompletedResponse,
+        TaskState as CallbackTaskState, TaskStateLookup, TaskTokenValidator, WorkerOutcome,
+        handle_task_completed,
     };
-    use crate::orchestration::compactor::fold::{DispatchStatus, FoldState, TaskRow, TaskState};
+    use crate::orchestration::compactor::fold::{
+        DispatchStatus, FoldState, RunState, TaskRow, TaskState,
+    };
     use crate::orchestration::compactor::manifest::Watermarks;
     use crate::orchestration::controllers::{ReadyDispatchAction, ReadyDispatchController};
     use crate::orchestration::events::{OutputVisibilityUpdate, TaskDef, TriggerInfo};
@@ -1556,6 +1559,23 @@ mod tests {
         attempt: u32,
         attempt_id: &str,
     ) {
+        let result =
+            complete_attempt_through_callback(state, attempt, attempt_id, WorkerOutcome::Failed)
+                .await;
+        assert!(
+            matches!(result, CallbackResult::Ok(_)),
+            "the failure callback must be accepted: {result:?}"
+        );
+    }
+
+    /// Reports `outcome` for an attempt of `extract` through the real callback
+    /// route and returns the route's answer.
+    async fn complete_attempt_through_callback(
+        state: &SweeperServiceState,
+        attempt: u32,
+        attempt_id: &str,
+        outcome: WorkerOutcome,
+    ) -> CallbackResult<TaskCompletedResponse> {
         let (_, fold_state) = state.compactor.load_state().await.expect("load state");
         let lookup = FoldStateLookup { state: fold_state };
         let ctx = CallbackContext::new(
@@ -1567,7 +1587,7 @@ mod tests {
             WORKSPACE,
         );
         // The locked, compacting ledger makes this future large; box it.
-        let result = Box::pin(handle_task_completed(
+        Box::pin(handle_task_completed(
             &ctx,
             &callback_task_id(RUN_ID, TASK_KEY),
             "token",
@@ -1576,7 +1596,7 @@ mod tests {
                 attempt_id: attempt_id.to_string(),
                 worker_id: "worker-1".to_string(),
                 traceparent: None,
-                outcome: WorkerOutcome::Failed,
+                outcome,
                 completed_at: None,
                 output: None,
                 error: None,
@@ -1586,11 +1606,7 @@ mod tests {
             },
             &lookup,
         ))
-        .await;
-        assert!(
-            matches!(result, CallbackResult::Ok(_)),
-            "the failure callback must be accepted: {result:?}"
-        );
+        .await
     }
 
     /// Seeds an idle workspace in which `extract` failed its first attempt
@@ -2226,5 +2242,387 @@ mod tests {
         })
         .into_response();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    /// Cancels the run through the event the cancel API records.
+    async fn cancel_run(state: &SweeperServiceState) {
+        append_and_compact(
+            state,
+            vec![OrchestrationEvent::new(
+                TENANT,
+                WORKSPACE,
+                OrchestrationEventData::RunCancelRequested {
+                    run_id: RUN_ID.to_string(),
+                    requested_by: "tester".to_string(),
+                    reason: None,
+                },
+            )],
+        )
+        .await;
+    }
+
+    async fn enable_lease_expiry(state: &SweeperServiceState) {
+        state
+            .compactor
+            .clone()
+            .with_lease_expiry_fold_support(true)
+            .compact_events(vec![])
+            .await
+            .expect("publish reader marker");
+    }
+
+    /// Seeds a run cancelled while its tasks were RUNNING, whose `extract`
+    /// task then reported a retryable failure. Returns the failed attempt's
+    /// identity and a sweeper clock past its retry deadline.
+    async fn seed_failure_after_cancel(
+        state: &SweeperServiceState,
+        task_keys: &[&str],
+    ) -> (u32, String, chrono::DateTime<Utc>) {
+        append_and_compact(state, vec![run_triggered()]).await;
+        append_and_compact(state, vec![plan_created_for(task_keys, 300)]).await;
+        let attempts = dispatch_ready_attempts(state).await;
+        let started = attempts
+            .iter()
+            .map(|(task_key, attempt, attempt_id)| {
+                OrchestrationEvent::new(
+                    TENANT,
+                    WORKSPACE,
+                    OrchestrationEventData::TaskStarted {
+                        run_id: RUN_ID.to_string(),
+                        task_key: task_key.clone(),
+                        attempt: *attempt,
+                        attempt_id: attempt_id.clone(),
+                        worker_id: "worker-1".to_string(),
+                    },
+                )
+            })
+            .collect();
+        append_and_compact(state, started).await;
+        cancel_run(state).await;
+
+        let (_, attempt, attempt_id) = attempts
+            .into_iter()
+            .find(|(task_key, ..)| task_key == TASK_KEY)
+            .expect("dispatched attempt");
+        fail_attempt_through_callback(state, attempt, &attempt_id).await;
+
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        let task = task_row(&fold_state, TASK_KEY);
+        assert_eq!(task.state, TaskState::RetryWait);
+        assert!(!run_row(&fold_state).state.is_terminal());
+        let clock = task.retry_not_before.expect("retry deadline") + chrono::Duration::seconds(1);
+        (attempt, attempt_id, clock)
+    }
+
+    fn run_row(fold_state: &FoldState) -> &RunRow {
+        fold_state.runs.get(RUN_ID).expect("run row")
+    }
+
+    /// Asserts that the run and its `extract` task are CANCELLED, that only
+    /// `dispatches` dispatches were ever requested, and that another sweep an
+    /// hour later appends nothing.
+    async fn assert_cancelled_for_good(state: &SweeperServiceState, dispatches: usize) {
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(
+            task_row(&fold_state, TASK_KEY).state,
+            TaskState::Cancelled,
+            "the sweep must settle the task instead of dispatching it"
+        );
+        let run = run_row(&fold_state);
+        assert_eq!(run.state, RunState::Cancelled);
+        assert_eq!(run.tasks_completed, run.tasks_total);
+        assert!(run.completed_at.is_some());
+
+        let events = read_ledger_events(&state.storage).await;
+        let requested = events
+            .iter()
+            .filter(|event| matches!(event.data, OrchestrationEventData::DispatchRequested { .. }))
+            .count();
+        assert_eq!(requested, dispatches, "no new attempt may be dispatched");
+
+        let later = Utc::now() + chrono::Duration::hours(1);
+        let (status, summary) = post_run_summary(at(state, later)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["repairs_created"], 0, "{summary}");
+        assert_eq!(
+            read_ledger_events(&state.storage).await.len(),
+            events.len(),
+            "a settled run needs no further events"
+        );
+    }
+
+    /// #900: a retryable failure reported after the cancel leaves RETRY_WAIT.
+    /// The next sweep finishes the cancel, and a late success stays refused.
+    #[tokio::test]
+    async fn sweeper_route_settles_a_cancelled_run_after_a_retryable_failure() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        let (attempt, attempt_id, clock) = seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_cancelled_for_good(&state, 1).await;
+
+        let late = complete_attempt_through_callback(
+            &state,
+            attempt,
+            &attempt_id,
+            WorkerOutcome::Succeeded,
+        )
+        .await;
+        assert!(matches!(late, CallbackResult::Conflict(_)), "{late:?}");
+        assert_cancelled_for_good(&state, 1).await;
+    }
+
+    /// #900: the bundled worker goes silent once it sees the cancel. The sweep
+    /// that expires its lease also finishes the cancel, with and without
+    /// checked lease expiry.
+    #[tokio::test]
+    async fn sweeper_route_settles_a_cancelled_run_in_the_sweep_that_expires_its_lease() {
+        for checked_expiry in [false, true] {
+            let state = test_state(memory_storage(), SweeperClock::system());
+            seed_stale_running_task(&state).await;
+            cancel_run(&state).await;
+            if checked_expiry {
+                enable_lease_expiry(&state).await;
+            }
+
+            let (status, summary) = post_run_summary(state.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{summary}");
+            assert_cancelled_for_good(&state, 1).await;
+        }
+    }
+
+    /// #900: checked expiry can also be folded before this sweep, by an older
+    /// sweeper. The expired attempt accepts no completion, so the settlement
+    /// must not depend on one.
+    #[tokio::test]
+    async fn sweeper_route_settles_a_cancelled_run_whose_lease_already_expired() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        let heartbeat_at = seed_stale_running_task(&state).await;
+        cancel_run(&state).await;
+        enable_lease_expiry(&state).await;
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        let task = task_row(&fold_state, TASK_KEY);
+        append_and_compact(
+            &state,
+            vec![OrchestrationEvent::new(
+                TENANT,
+                WORKSPACE,
+                OrchestrationEventData::TaskLeaseExpired {
+                    run_id: RUN_ID.to_string(),
+                    task_key: TASK_KEY.to_string(),
+                    attempt: task.attempt,
+                    attempt_id: task.attempt_id.expect("attempt id"),
+                    observed_row_version: task.row_version,
+                    observed_last_heartbeat_at: Some(heartbeat_at),
+                    heartbeat_timeout_sec: 300,
+                },
+            )],
+        )
+        .await;
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(task_row(&fold_state, TASK_KEY).state, TaskState::RetryWait);
+
+        let clock = Utc::now() + chrono::Duration::minutes(10);
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_cancelled_for_good(&state, 1).await;
+    }
+
+    /// #900: before the fix the sweeper dispatched attempt 2, whose start was
+    /// refused without a fact. Such a run settles on its next sweep, and the
+    /// stuck dispatch is not sent again.
+    #[tokio::test]
+    async fn sweeper_route_settles_a_run_already_stuck_cancelling() {
+        let queue = Arc::new(RecordingQueue::default());
+        let state = SweeperServiceState {
+            task_queue: queue.clone(),
+            ..test_state(memory_storage(), SweeperClock::system())
+        };
+        seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+        let dispatch_id = DispatchOutboxRow::dispatch_id(RUN_ID, TASK_KEY, 2);
+        append_and_compact(
+            &state,
+            vec![OrchestrationEvent::new(
+                TENANT,
+                WORKSPACE,
+                OrchestrationEventData::DispatchRequested {
+                    run_id: RUN_ID.to_string(),
+                    task_key: TASK_KEY.to_string(),
+                    attempt: 2,
+                    attempt_id: deterministic_attempt_id(&dispatch_id),
+                    worker_queue: "default-queue".to_string(),
+                    dispatch_id: dispatch_id.clone(),
+                },
+            )],
+        )
+        .await;
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        let stuck = task_row(&fold_state, TASK_KEY);
+        assert_eq!((stuck.state, stuck.attempt), (TaskState::Dispatched, 2));
+
+        let clock = Utc::now() + chrono::Duration::minutes(11);
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(summary["redispatch_attempted"], 0, "{summary}");
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_cancelled_for_good(&state, 2).await;
+        assert!(queue.envelopes.lock().expect("queue lock").is_empty());
+    }
+
+    /// A plan folded after the cancel leaves READY tasks in a cancelled run.
+    /// They are settled, not dispatched.
+    #[tokio::test]
+    async fn sweeper_route_settles_a_run_planned_after_its_cancel() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        append_and_compact(&state, vec![run_triggered()]).await;
+        cancel_run(&state).await;
+        append_and_compact(&state, vec![plan_created(300)]).await;
+
+        let clock = Utc::now() + chrono::Duration::minutes(6);
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_cancelled_for_good(&state, 0).await;
+    }
+
+    /// A task that still holds its lease is left to finish, and its genuine
+    /// result stands. The run ends when it does.
+    #[tokio::test]
+    async fn sweeper_route_leaves_a_live_task_of_a_cancelled_run_running() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        let (_, _, clock) = seed_failure_after_cancel(&state, &[TASK_KEY, PEER_TASK_KEY]).await;
+
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(task_row(&fold_state, TASK_KEY).state, TaskState::Cancelled);
+        let peer = task_row(&fold_state, PEER_TASK_KEY);
+        assert_eq!(peer.state, TaskState::Running);
+        assert!(!run_row(&fold_state).state.is_terminal());
+
+        let settled = read_ledger_events(&state.storage).await.len();
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(read_ledger_events(&state.storage).await.len(), settled);
+
+        append_and_compact(
+            &state,
+            vec![completed(
+                PEER_TASK_KEY,
+                peer.attempt,
+                peer.attempt_id.expect("attempt id"),
+            )],
+        )
+        .await;
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(
+            task_row(&fold_state, PEER_TASK_KEY).state,
+            TaskState::Succeeded
+        );
+        assert_cancelled_for_good(&state, 2).await;
+    }
+
+    /// A worker's success for one attempt.
+    fn completed(task_key: &str, attempt: u32, attempt_id: String) -> OrchestrationEvent {
+        OrchestrationEvent::new(
+            TENANT,
+            WORKSPACE,
+            OrchestrationEventData::TaskFinished {
+                run_id: RUN_ID.to_string(),
+                task_key: task_key.to_string(),
+                attempt,
+                attempt_id,
+                worker_id: "worker-1".to_string(),
+                outcome: TaskOutcome::Succeeded,
+                materialization_id: None,
+                error_message: None,
+                output: None,
+                error: None,
+                metrics: None,
+                cancelled_during_phase: None,
+                partial_progress_json: None,
+                asset_key: None,
+                partition_key: None,
+                code_version: None,
+            },
+        )
+    }
+
+    /// A heartbeat or a success accepted after the sweep loaded its state, but
+    /// before it appended, beats both the expiry and the settlement.
+    #[tokio::test]
+    async fn worker_facts_accepted_after_sweeper_load_win_over_cancel_settlement() {
+        for finishes in [false, true] {
+            let (backend, storage, inspection) = list_denied_storage();
+            let state = test_state(storage, SweeperClock::system());
+            seed_stale_running_task(&state).await;
+            cancel_run(&state).await;
+            enable_lease_expiry(&state).await;
+            let (_, folded) = state.compactor.load_state().await.expect("load state");
+            let task = task_row(&folded, TASK_KEY);
+            let attempt_id = task.attempt_id.expect("attempt id");
+
+            let (reached, release) = backend.pause_next_lock_read();
+            let running = tokio::spawn(post_run_summary(state.clone()));
+            tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
+                .await
+                .expect("sweeper reached the lock read");
+            let fact = if finishes {
+                completed(TASK_KEY, task.attempt, attempt_id)
+            } else {
+                OrchestrationEvent::new(
+                    TENANT,
+                    WORKSPACE,
+                    OrchestrationEventData::TaskHeartbeat {
+                        run_id: RUN_ID.to_string(),
+                        task_key: TASK_KEY.to_string(),
+                        attempt: task.attempt,
+                        attempt_id,
+                        worker_id: "worker-1".to_string(),
+                        heartbeat_at: Some(Utc::now()),
+                        progress_pct: None,
+                        message: None,
+                    },
+                )
+            };
+            append_events_and_compact(&LedgerWriter::new(inspection.clone()), None, vec![fact])
+                .await
+                .expect("accept the worker's fact");
+            release.notify_one();
+            let (status, summary) = running.await.expect("sweeper task");
+            assert_eq!(status, StatusCode::OK, "{summary}");
+
+            let (_, folded) = state.compactor.load_state().await.expect("load state");
+            let (task_state, run_state) = if finishes {
+                (TaskState::Succeeded, RunState::Succeeded)
+            } else {
+                (TaskState::Running, RunState::Running)
+            };
+            assert_eq!(task_row(&folded, TASK_KEY).state, task_state);
+            assert_eq!(run_row(&folded).state, run_state);
+        }
+    }
+
+    /// Settling keeps the freshness rule of the dispatch it replaces: while an
+    /// append epoch is unpublished in a lagging workspace, it waits.
+    #[tokio::test]
+    async fn sweeper_route_withholds_cancel_settlement_while_an_append_is_unpublished() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+        let guard = DistributedLock::new(
+            state.storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        )
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await
+        .expect("acquire lock");
+        guard.release().await.expect("release without compacting");
+
+        let clock = Utc::now() + chrono::Duration::minutes(6);
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["skipped_due_to_lag"], 1, "{summary}");
+        assert_eq!(summary["repairs_created"], 0, "{summary}");
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(task_row(&fold_state, TASK_KEY).state, TaskState::RetryWait);
     }
 }

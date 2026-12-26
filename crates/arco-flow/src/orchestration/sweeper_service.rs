@@ -655,6 +655,7 @@ mod tests {
     use crate::orchestration::controllers::LedgerFreshness;
 
     use crate::orchestration::OrchestrationLedgerWriter;
+    use crate::orchestration::accepted_plan::{AcceptedRunPlan, plan_path};
     use crate::orchestration::callbacks::{
         CallbackContext, CallbackResult, TaskCompletedRequest, TaskState as CallbackTaskState,
         TaskStateLookup, TaskTokenValidator, WorkerOutcome, handle_task_completed,
@@ -662,14 +663,16 @@ mod tests {
     use crate::orchestration::compactor::fold::{DispatchStatus, FoldState, TaskRow, TaskState};
     use crate::orchestration::compactor::manifest::Watermarks;
     use crate::orchestration::controllers::{ReadyDispatchAction, ReadyDispatchController};
-    use crate::orchestration::events::{TaskDef, TriggerInfo};
+    use crate::orchestration::events::{OutputVisibilityUpdate, TaskDef, TriggerInfo};
     use crate::orchestration::flow_service::test_support::ListDeniedBackend;
     use crate::orchestration_compaction_lock_path;
     use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
-    use arco_core::{FlowPaths, MemoryBackend, StorageBackend};
+    use arco_core::{FlowPaths, MemoryBackend, StorageBackend, WritePrecondition};
+    use arco_worker_contract::WorkerDispatchEnvelope;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use std::future::Future;
+    use std::sync::Mutex;
     use tower::ServiceExt;
 
     const TENANT: &str = "tenant-wiring";
@@ -1892,6 +1895,287 @@ mod tests {
         let (_, fold_state) = seeding.compactor.load_state().await.expect("load state");
         let task = task_row(&fold_state, TASK_KEY);
         assert_eq!((task.state, task.attempt), (TaskState::RetryWait, 1));
+    }
+
+    /// Runs whose only task is stuck in DISPATCHED. The unreadable ones sort
+    /// first, so the sweep meets them before any healthy repair.
+    const MISSING_PLAN_RUN: &str = "run_a_missing";
+    const CORRUPT_PLAN_RUN: &str = "run_b_corrupt";
+    const HEALTHY_RUN: &str = "run_c_healthy";
+
+    /// Accepts every task and keeps the envelopes it was given.
+    #[derive(Default)]
+    struct RecordingQueue {
+        envelopes: Mutex<Vec<WorkerDispatchEnvelope>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTaskEnqueuer for RecordingQueue {
+        async fn enqueue_http(
+            &self,
+            task_id: &str,
+            _target_url: &str,
+            body: &[u8],
+            _options: EnqueueOptions,
+            _audience: Option<&str>,
+            _extra_headers: Option<HashMap<String, String>>,
+        ) -> FlowResult<EnqueueResult> {
+            let envelope = serde_json::from_slice(body).expect("dispatch envelope");
+            self.envelopes.lock().expect("queue lock").push(envelope);
+            Ok(EnqueueResult::Enqueued {
+                message_id: task_id.to_string(),
+            })
+        }
+    }
+
+    fn plan_id_of(run_id: &str) -> String {
+        format!("plan_{run_id}")
+    }
+
+    /// A one-task accepted plan whose payload names its run.
+    fn accepted_plan(run_id: &str) -> AcceptedRunPlan {
+        let event = |data| OrchestrationEvent::new(TENANT, WORKSPACE, data);
+        AcceptedRunPlan {
+            version: 1,
+            manifest: None,
+            native_delta: None,
+            events: vec![
+                event(OrchestrationEventData::RunTriggered {
+                    run_id: run_id.to_string(),
+                    plan_id: plan_id_of(run_id),
+                    trigger: TriggerInfo::Manual {
+                        user_id: "tester".to_string(),
+                    },
+                    root_assets: vec![TASK_KEY.to_string()],
+                    run_key: None,
+                    labels: HashMap::new(),
+                    code_version: None,
+                }),
+                event(OrchestrationEventData::PlanCreated {
+                    run_id: run_id.to_string(),
+                    plan_id: plan_id_of(run_id),
+                    tasks: vec![TaskDef {
+                        key: TASK_KEY.to_string(),
+                        depends_on: Vec::new(),
+                        asset_key: None,
+                        partition_key: None,
+                        max_attempts: 3,
+                        heartbeat_timeout_sec: 300,
+                        requires_visible_output: false,
+                    }],
+                }),
+            ],
+            task_payloads: [(TASK_KEY.to_string(), serde_json::json!({"frozen": run_id}))].into(),
+        }
+    }
+
+    /// Completes the RUNNING peer task with an output claim that still awaits
+    /// verification. The claimed object is absent, so verification can reach a
+    /// definite verdict.
+    async fn complete_peer_with_pending_output(state: &SweeperServiceState) {
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        let peer = task_row(&fold_state, PEER_TASK_KEY);
+        let attempt_id = peer.attempt_id.expect("peer attempt id");
+        let object_path = task_output_path(RUN_ID, PEER_TASK_KEY, peer.attempt, &attempt_id);
+        append_and_compact(
+            state,
+            vec![OrchestrationEvent::new(
+                TENANT,
+                WORKSPACE,
+                OrchestrationEventData::TaskCompletionRecorded {
+                    run_id: RUN_ID.to_string(),
+                    task_key: PEER_TASK_KEY.to_string(),
+                    attempt: peer.attempt,
+                    attempt_id,
+                    worker_id: "worker-1".to_string(),
+                    outcome: TaskOutcome::Succeeded,
+                    materialization_id: None,
+                    error_message: None,
+                    output: None,
+                    error: None,
+                    metrics: None,
+                    cancelled_during_phase: None,
+                    partial_progress_json: None,
+                    asset_key: None,
+                    partition_key: None,
+                    code_version: None,
+                    output_visibility: Some(OutputVisibilityUpdate {
+                        visibility_state: OutputVisibilityState::Pending,
+                        published_at: None,
+                        publish_error: None,
+                        publication: Some(PublicationDescriptor::parquet_v1(
+                            object_path,
+                            "1",
+                            "a".repeat(64),
+                            4,
+                        )),
+                    }),
+                },
+            )],
+        )
+        .await;
+    }
+
+    /// Seeds a due retry, an output awaiting verification, and three stuck
+    /// dispatches: one whose accepted plan is gone, one whose accepted plan was
+    /// changed after acceptance, and one whose accepted plan is intact.
+    ///
+    /// Returns a sweeper clock past the retry deadline and the stuck-dispatch
+    /// timeout.
+    async fn seed_unreadable_plans_beside_healthy_work(
+        state: &SweeperServiceState,
+    ) -> chrono::DateTime<Utc> {
+        let retry_due = Box::pin(seed_idle_retry_wait(state, true)).await;
+        complete_peer_with_pending_output(state).await;
+
+        for run_id in [MISSING_PLAN_RUN, CORRUPT_PLAN_RUN, HEALTHY_RUN] {
+            let plan = accepted_plan(run_id);
+            let sha256 = plan
+                .persist(&state.storage, run_id, &plan_id_of(run_id))
+                .await
+                .expect("persist accepted plan");
+            append_and_compact(state, plan.publication_events(&sha256)).await;
+        }
+        let dispatched = dispatch_ready_attempts(state).await;
+        assert_eq!(dispatched.len(), 3, "{dispatched:?}");
+
+        let missing = plan_path(&plan_id_of(MISSING_PLAN_RUN)).expect("plan path");
+        state.storage.delete(&missing).await.expect("delete plan");
+        // Still a valid plan for the run, so only its checksum gives it away.
+        let mut changed = accepted_plan(CORRUPT_PLAN_RUN);
+        changed.task_payloads.insert(
+            TASK_KEY.to_string(),
+            serde_json::json!({"frozen": "changed"}),
+        );
+        let bytes = serde_json::to_vec(&changed).expect("encode changed plan");
+        state
+            .storage
+            .put_raw(
+                &plan_path(&plan_id_of(CORRUPT_PLAN_RUN)).expect("plan path"),
+                bytes.into(),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("overwrite plan");
+
+        retry_due.max(Utc::now() + chrono::Duration::hours(1))
+    }
+
+    /// #930: a stuck dispatch whose accepted plan cannot be read fails alone.
+    /// The healthy redispatch, the due retry and the output verification of the
+    /// same pass must all still reach the fold.
+    #[tokio::test]
+    async fn unreadable_accepted_plans_do_not_discard_the_other_repairs_of_a_pass() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        let clock = Box::pin(seed_unreadable_plans_beside_healthy_work(&state)).await;
+        let queue = Arc::new(RecordingQueue::default());
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let (status, summary) = post_run_summary(SweeperServiceState {
+            task_queue: queue.clone(),
+            ..at(&state, clock)
+        })
+        .await;
+
+        // Partial failure is reported the way the dispatcher reports it.
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{summary}");
+        assert_eq!(summary["redispatch_attempted"], 3, "{summary}");
+        assert_eq!(summary["redispatch_enqueued"], 1, "{summary}");
+        assert_eq!(summary["redispatch_failed"], 2, "{summary}");
+        assert_eq!(summary["repairs_created"], 1, "{summary}");
+        assert_eq!(summary["publication_verdicts_recorded"], 1, "{summary}");
+        let errors = summary["errors"].as_array().expect("errors");
+        assert_eq!(errors.len(), 2, "{summary}");
+        for (error, run_id, reason) in [
+            (&errors[0], MISSING_PLAN_RUN, "reference is missing"),
+            (&errors[1], CORRUPT_PLAN_RUN, "checksum mismatch"),
+        ] {
+            assert_eq!(error["kind"], "redispatch_prepare_failed", "{summary}");
+            assert_eq!(
+                error["id"],
+                DispatchOutboxRow::dispatch_id(run_id, TASK_KEY, 1),
+                "{summary}"
+            );
+            let message = error["message"].as_str().expect("message");
+            assert!(message.contains(run_id), "{summary}");
+            assert!(message.contains(reason), "{summary}");
+        }
+        assert!(
+            handle
+                .render()
+                .lines()
+                .any(|line| line == "arco_flow_dispatch_preparation_failed_total 2"),
+            "{}",
+            handle.render()
+        );
+
+        // Only the run with an intact plan is sent, with its frozen payload.
+        let envelopes = std::mem::take(&mut *queue.envelopes.lock().expect("queue lock"));
+        assert_eq!(envelopes.len(), 1, "{envelopes:?}");
+        assert_eq!(envelopes[0].run_id, HEALTHY_RUN);
+        assert_eq!(
+            envelopes[0].payload,
+            serde_json::json!({"frozen": HEALTHY_RUN})
+        );
+
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        for (run_id, repaired) in [
+            (MISSING_PLAN_RUN, false),
+            (CORRUPT_PLAN_RUN, false),
+            (HEALTHY_RUN, true),
+        ] {
+            let dispatch_id = DispatchOutboxRow::dispatch_id(run_id, TASK_KEY, 1);
+            let row = &fold_state.dispatch_outbox[&dispatch_id];
+            assert_eq!(row.cloud_task_id.is_some(), repaired, "{run_id}");
+        }
+        let retried = task_row(&fold_state, TASK_KEY);
+        assert_eq!(retried.state, TaskState::Dispatched);
+        assert_eq!(retried.attempt, 2);
+        assert_eq!(
+            task_row(&fold_state, PEER_TASK_KEY).output_visibility_state,
+            Some(OutputVisibilityState::Failed),
+            "the claimed object is absent, so verification must reject it"
+        );
+    }
+
+    /// Only the preparation of one redispatch is isolated. If the collected
+    /// repairs cannot be appended and folded, the pass still aborts with that
+    /// error and does not report a partial summary.
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    #[tokio::test]
+    async fn append_failure_still_aborts_a_pass_with_unreadable_plans() {
+        let mut state = test_state(memory_storage(), SweeperClock::system());
+        let clock = Box::pin(seed_unreadable_plans_beside_healthy_work(&state)).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let refusal = post(|| async { (StatusCode::FORBIDDEN, "compaction refused") });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/compact", refusal))
+                .await
+                .unwrap();
+        });
+        state.orch_compactor_url = Some(format!("http://{address}").into());
+
+        let (status, body) = post_run_summary(at(&state, clock)).await;
+        server.abort();
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body.get("redispatch_failed").is_none(), "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("error message")
+                .contains("compaction authorization failed"),
+            "{body}"
+        );
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(
+            task_row(&fold_state, PEER_TASK_KEY).output_visibility_state,
+            Some(OutputVisibilityState::Pending),
+            "no later step may run after a failed append"
+        );
     }
 
     #[test]

@@ -31,6 +31,8 @@ jobs:
       CARGO_TARGET_DIR: /mnt/target
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
+      # Reduce runtime for the full 32-seed models.
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
@@ -47,10 +49,29 @@ jobs:
         run: |
           sudo mkdir -p /mnt/target
           sudo chown -R "$(id -u):$(id -g)" /mnt/target
-      - run: cargo test --locked -p arco-catalog --test state_store_reclamation_schedules model_32_seeds -- --ignored
+      - name: Check that the target requires test-utils
+        shell: bash
+        run: |
+          if cargo test --locked -p arco-catalog --test state_store_reclamation_schedules model_32_seeds -- --ignored > "$RUNNER_TEMP/reclamation-no-feature.log" 2>&1; then
+            cat "$RUNNER_TEMP/reclamation-no-feature.log"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/reclamation-no-feature.log"
+          grep -E 'requires the features: .*test-utils' "$RUNNER_TEMP/reclamation-no-feature.log"
+      - name: Run both exhaustive reclamation models
+        shell: bash
+        run: |
+          cargo test --locked -p arco-catalog --features test-utils \
+            --test state_store_reclamation_schedules model_32_seeds -- --ignored \
+            | tee "$RUNNER_TEMP/reclamation-model.log"
+          if ! grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/reclamation-model.log"; then
+            echo "::error::Expected exactly two passing exhaustive reclamation tests"
+            exit 1
+          fi
 
   deterministic-orchestration:
     name: Deterministic orchestration coverage
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:

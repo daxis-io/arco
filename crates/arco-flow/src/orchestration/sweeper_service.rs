@@ -2461,13 +2461,15 @@ mod tests {
     }
 
     /// #900: a retryable failure reported after the cancel leaves RETRY_WAIT.
-    /// The next sweep finishes the cancel, and a late success stays refused.
+    /// The next sweep finishes the cancel without waiting for the retry
+    /// deadline, and a late success stays refused.
     #[tokio::test]
     async fn sweeper_route_settles_a_cancelled_run_after_a_retryable_failure() {
         let state = test_state(memory_storage(), SweeperClock::system());
         let (attempt, attempt_id, clock) = seed_failure_after_cancel(&state, &[TASK_KEY]).await;
 
-        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        let before_deadline = clock - chrono::Duration::seconds(2);
+        let (status, summary) = post_run_summary(at(&state, before_deadline)).await;
         assert_eq!(status, StatusCode::OK, "{summary}");
         assert_cancelled_for_good(&state, 1).await;
 
@@ -2726,13 +2728,20 @@ mod tests {
             .count()
     }
 
-    /// A run that cannot settle yet gets one request per observed state, not
-    /// one per sweep. Here a failure folded before its attempt's start, which
-    /// then reopened the attempt. Without checked expiry the fold drops every
-    /// reap as a duplicate of that failure, so the task stays RUNNING. New
-    /// work to settle still gets its own request.
+    /// While its tasks do not change, repeated sweeps of a run that cannot
+    /// settle request its cancellation once. A change to another task, or a new
+    /// attempt of the same one, allows one more.
+    ///
+    /// The run cannot settle here because a failure folded before its attempt's
+    /// start, which then reopened the attempt. Without checked expiry the fold
+    /// drops every reap as a duplicate of that failure. The sweeper still
+    /// appends those reaps, which this test does not bound.
     #[tokio::test]
-    async fn repeated_sweeps_do_not_repeat_a_cancel_settlement() {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "each task change must be observed in one continuous run"
+    )]
+    async fn repeated_sweeps_request_cancellation_once_per_task_change() {
         let state = test_state(memory_storage(), SweeperClock::system());
         append_and_compact(&state, vec![run_triggered()]).await;
         append_and_compact(
@@ -2748,8 +2757,7 @@ mod tests {
                 .map(|(_, attempt, attempt_id)| (*attempt, attempt_id.clone()))
                 .expect("dispatched attempt")
         };
-        let started = |key: &str, at| {
-            let (attempt, attempt_id) = attempt_of(key);
+        let started = |key: &str, attempt, attempt_id, at| {
             OrchestrationEvent::new_with_timestamp(
                 TENANT,
                 WORKSPACE,
@@ -2766,11 +2774,17 @@ mod tests {
         let (attempt, attempt_id) = attempt_of(TASK_KEY);
         fail_attempt_through_callback(&state, attempt, &attempt_id).await;
         let long_ago = Utc::now() - chrono::Duration::seconds(400);
+        let (peer_attempt, peer_attempt_id) = attempt_of(PEER_TASK_KEY);
         append_and_compact(
             &state,
             vec![
-                started(TASK_KEY, long_ago),
-                started(PEER_TASK_KEY, Utc::now()),
+                started(TASK_KEY, attempt, attempt_id, long_ago),
+                started(
+                    PEER_TASK_KEY,
+                    peer_attempt,
+                    peer_attempt_id.clone(),
+                    Utc::now(),
+                ),
             ],
         )
         .await;
@@ -2784,8 +2798,7 @@ mod tests {
         assert_eq!(task_row(&fold_state, TASK_KEY).state, TaskState::Running);
         assert_eq!(settlement_count(&state).await, 1);
 
-        let (attempt, attempt_id) = attempt_of(PEER_TASK_KEY);
-        let mut failed = completed(PEER_TASK_KEY, attempt, attempt_id);
+        let mut failed = completed(PEER_TASK_KEY, peer_attempt, peer_attempt_id);
         if let OrchestrationEventData::TaskFinished { outcome, .. } = &mut failed.data {
             *outcome = TaskOutcome::Failed;
         }
@@ -2800,14 +2813,98 @@ mod tests {
             TaskState::Cancelled
         );
         assert_eq!(settlement_count(&state).await, 2);
+
+        let next = attempt + 1;
+        let next_id =
+            deterministic_attempt_id(&DispatchOutboxRow::dispatch_id(RUN_ID, TASK_KEY, next));
+        append_and_compact(&state, vec![started(TASK_KEY, next, next_id, long_ago)]).await;
+        for _ in 0..5 {
+            let (status, summary) = post_run_summary(state.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{summary}");
+        }
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        let settled = task_row(&fold_state, TASK_KEY);
+        assert_eq!((settled.state, settled.attempt), (TaskState::Cancelled, 2));
+        assert_eq!(run_row(&fold_state).state, RunState::Cancelled);
+        assert_eq!(settlement_count(&state).await, 3);
     }
 
-    /// Settling keeps the freshness rule of the dispatch it replaces: while an
-    /// append epoch is unpublished in a lagging workspace, it waits.
+    /// A clock at which the idle workspace looks lagging by wall clock.
+    async fn lagging_clock(state: &SweeperServiceState) -> chrono::DateTime<Utc> {
+        let (manifest, _) = state.compactor.load_state().await.expect("load state");
+        manifest.watermarks.last_processed_at + chrono::Duration::minutes(6)
+    }
+
+    /// A settlement whose compaction fails leaves its append unpublished, and
+    /// nothing else publishes in an idle workspace. Sweeps append no further
+    /// request while compaction keeps failing. The first one after it recovers
+    /// settles the run, and folding the lost request later changes nothing.
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
     #[tokio::test]
-    async fn sweeper_route_withholds_cancel_settlement_while_an_append_is_unpublished() {
+    async fn sweeper_route_recovers_a_cancel_settlement_that_was_never_published() {
         let state = test_state(memory_storage(), SweeperClock::system());
         seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+        let clock = lagging_clock(&state).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let refusal = post(|| async { (StatusCode::FORBIDDEN, "compaction refused") });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/compact", refusal))
+                .await
+                .unwrap();
+        });
+        let failing = SweeperServiceState {
+            orch_compactor_url: Some(format!("http://{address}").into()),
+            ..at(&state, clock)
+        };
+        let (status, body) = post_run_summary(failing.clone()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(settlement_count(&state).await, 1);
+        for _ in 0..3 {
+            post_run_summary(failing.clone()).await;
+        }
+        server.abort();
+        assert_eq!(settlement_count(&state).await, 1);
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(task_row(&fold_state, TASK_KEY).state, TaskState::RetryWait);
+
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_cancelled_for_good(&state, 1).await;
+        assert_eq!(settlement_count(&state).await, 2);
+
+        compact_all_ledger_events(&state).await;
+        assert_cancelled_for_good(&state, 1).await;
+    }
+
+    /// Every workspace in a bucket shares the compaction lock, so a publish in
+    /// another one also makes this one look behind. The run still settles.
+    #[tokio::test]
+    async fn sweeper_route_settles_a_cancelled_run_after_another_workspace_published() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+        let clock = lagging_clock(&state).await;
+        let other = ScopedStorage::new(state.storage.backend().clone(), TENANT, "other-workspace")
+            .expect("scoped storage");
+        MicroCompactor::provision_workspace(&other).await.unwrap();
+        let event = OrchestrationEvent::new(TENANT, "other-workspace", run_triggered().data);
+        append_events_and_compact(&LedgerWriter::new(other), None, vec![event])
+            .await
+            .expect("publish in the other workspace");
+
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_cancelled_for_good(&state, 1).await;
+    }
+
+    /// While a writer holds the lock its append may be in flight, so a lagging
+    /// workspace waits for it instead of settling.
+    #[tokio::test]
+    async fn sweeper_route_withholds_cancel_settlement_while_the_lock_is_held() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+        let clock = lagging_clock(&state).await;
         let guard = DistributedLock::new(
             state.storage.backend().clone(),
             orchestration_compaction_lock_path(),
@@ -2815,14 +2912,11 @@ mod tests {
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await
         .expect("acquire lock");
-        guard.release().await.expect("release without compacting");
 
-        let clock = Utc::now() + chrono::Duration::minutes(6);
         let (status, summary) = post_run_summary(at(&state, clock)).await;
         assert_eq!(status, StatusCode::OK, "{summary}");
         assert_eq!(summary["skipped_due_to_lag"], 1, "{summary}");
-        assert_eq!(summary["repairs_created"], 0, "{summary}");
-        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
-        assert_eq!(task_row(&fold_state, TASK_KEY).state, TaskState::RetryWait);
+        assert_eq!(settlement_count(&state).await, 0);
+        guard.release().await.expect("release lock");
     }
 }

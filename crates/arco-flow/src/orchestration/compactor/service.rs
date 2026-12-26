@@ -358,9 +358,7 @@ impl From<PublishManifestError> for Error {
             PublishManifestError::SnapshotConflict { snapshot_path } => Self::storage(format!(
                 "immutable manifest snapshot already exists: {snapshot_path}"
             )),
-            PublishManifestError::ConcurrentWrite => {
-                Self::storage("manifest publish failed - concurrent write")
-            }
+            PublishManifestError::ConcurrentWrite => Self::ConcurrentPublish,
             PublishManifestError::Other(error) => error,
         }
     }
@@ -1141,7 +1139,7 @@ impl MicroCompactor {
                                 wait_for_publish_retry(delay_ms).await;
                                 continue 'retry;
                             }
-                            let error: Error = publish_error.into();
+                            let error = Box::pin(self.publish_failure(publish_error)).await;
                             record_compaction_metrics(
                                 self.durability_mode,
                                 ack_started.elapsed(),
@@ -1650,7 +1648,7 @@ impl MicroCompactor {
                             wait_for_publish_retry(delay_ms).await;
                             continue 'retry;
                         }
-                        let error: Error = publish_error.into();
+                        let error = Box::pin(self.publish_failure(publish_error)).await;
                         record_compaction_metrics(
                             self.durability_mode,
                             ack_started.elapsed(),
@@ -1864,6 +1862,22 @@ impl MicroCompactor {
             }));
         }
         Ok(required_capabilities)
+    }
+
+    /// A pointer write is also lost when the pointer is gone. That needs an
+    /// operator, unlike losing to another writer.
+    async fn publish_failure(&self, error: PublishManifestError) -> Error {
+        if matches!(error, PublishManifestError::ConcurrentWrite)
+            && matches!(
+                self.storage
+                    .head_raw(orchestration_manifest_pointer_path())
+                    .await,
+                Ok(None)
+            )
+        {
+            return super::bootstrap::missing_pointer(&self.storage).await;
+        }
+        error.into()
     }
 
     // Replicas with different rollout settings can select different manifest features.

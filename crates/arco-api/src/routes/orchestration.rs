@@ -3027,6 +3027,7 @@ fn api_error_from_flow_error(error: FlowError) -> ApiError {
         FlowError::MissingManifestPointer { .. }
         | FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
+        | FlowError::ConcurrentPublish
         | FlowError::Core(CoreError::PreconditionFailed { .. }) => {
             ApiError::conflict(error.to_string())
         }

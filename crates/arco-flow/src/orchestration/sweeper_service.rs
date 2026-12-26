@@ -1910,6 +1910,14 @@ mod tests {
     }
 
     #[test]
+    fn sweeper_keeps_a_lost_publish_race_retryable() {
+        assert_eq!(
+            ApiError::from(Error::ConcurrentPublish).status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
     fn sweeper_maps_missing_pointer_to_conflict() {
         let response = ApiError::from(Error::MissingManifestPointer {
             reason: crate::error::MissingPointerReason::CanonicalSnapshots(Vec::new()),

@@ -1014,8 +1014,7 @@ async fn pending_pointer_cas_loser_retries_from_the_winning_publication() {
         backend.resume.notify_one();
         selected
     });
-    assert!(matches!(first_attempt, Err(Error::Storage { message, .. })
-        if message == "manifest publish failed - concurrent write"));
+    assert!(matches!(first_attempt, Err(Error::ConcurrentPublish)));
     let retry = loser.compact_events(vec![]).await.unwrap();
     assert_eq!(retry.pointer_version, selected.pointer_version);
     assert_eq!(retry.manifest_revision, selected.manifest_revision);

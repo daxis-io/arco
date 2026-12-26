@@ -41,10 +41,16 @@ static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 /// Renders a Flow HTTP conflict, preserving the service error field.
 #[must_use]
 pub fn flow_conflict_response(message: &str) -> Response {
+    flow_conflict_response_with_code("CONFLICT", message)
+}
+
+/// Renders a Flow HTTP conflict that callers can tell apart by its code.
+#[must_use]
+pub fn flow_conflict_response_with_code(code: &str, message: &str) -> Response {
     (
         StatusCode::CONFLICT,
         Json(serde_json::json!({
-            "code": "CONFLICT",
+            "code": code,
             "message": message,
             "error": message,
         })),

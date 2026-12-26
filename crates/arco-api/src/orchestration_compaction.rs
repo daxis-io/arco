@@ -515,6 +515,7 @@ fn map_flow_compaction_error(error: FlowError) -> ApiError {
     match error {
         FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
+        | FlowError::ConcurrentPublish
         | FlowError::Core(arco_core::Error::PreconditionFailed { .. }) => {
             ApiError::conflict(error.to_string())
         }
@@ -782,6 +783,21 @@ mod tests {
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage");
         provision_test_workspace(&storage).unwrap();
         storage
+    }
+
+    #[test]
+    fn only_a_lost_publish_race_maps_to_conflict() {
+        let lost = map_flow_compaction_error(FlowError::ConcurrentPublish);
+        assert_eq!(lost.status(), StatusCode::CONFLICT);
+        for failure in [
+            FlowError::storage("disk unavailable"),
+            FlowError::Core(arco_core::Error::storage("disk unavailable")),
+        ] {
+            assert_eq!(
+                map_flow_compaction_error(failure).status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
     }
 
     #[tokio::test]

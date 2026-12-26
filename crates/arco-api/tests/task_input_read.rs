@@ -462,7 +462,10 @@ impl JoinedRun {
         config: Config,
         upstreams: Upstreams,
     ) -> Result<Self> {
-        let mut flow = Flow::new(backend, config).await?;
+        Self::start(Flow::new(backend, config).await?, upstreams).await
+    }
+
+    async fn start(mut flow: Flow, upstreams: Upstreams) -> Result<Self> {
         flow.trigger(&[JOINED], true).await?;
         let ready = flow.dispatch_ready().await?;
         anyhow::ensure!(
@@ -654,11 +657,12 @@ async fn the_dispatch_envelope_carries_the_bindings_the_route_serves() -> Result
 #[tokio::test]
 async fn an_upstream_output_that_is_not_verified_yet_is_409_and_retryable() -> Result<()> {
     let backend = Arc::new(FaultyBackend::default());
+    // The deploy publishes a manifest too, so fail only what comes after it.
+    let flow = Flow::new(backend.clone(), config(DEFAULT_CAP, 8)).await?;
     // The barrier's manifest publication fails, so the run keeps the legacy rule.
     backend.failing_manifest_writes.store(1, Ordering::SeqCst);
-    let run = Box::pin(JoinedRun::new(
-        backend.clone(),
-        config(DEFAULT_CAP, 8),
+    let run = Box::pin(JoinedRun::start(
+        flow,
         Upstreams {
             customers_published: false,
         },

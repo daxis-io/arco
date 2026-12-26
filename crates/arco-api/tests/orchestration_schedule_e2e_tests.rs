@@ -1198,8 +1198,9 @@ mod deploy_replay {
 
         async fn live_manifest(&self) -> Result<String> {
             let index: Value = serde_json::from_slice(&self.storage.get_raw(INDEX).await?)?;
-            Ok(index["latestManifestId"]
-                .as_str()
+            Ok(index
+                .get("latestManifestId")
+                .and_then(Value::as_str)
                 .context("latestManifestId")?
                 .to_string())
         }
@@ -1238,7 +1239,7 @@ mod deploy_replay {
             )
             .await?;
             assert_eq!(status, StatusCode::CREATED, "{body}");
-            let run_id = body["runId"].as_str().context("runId")?;
+            let run_id = body.get("runId").and_then(Value::as_str).context("runId")?;
             let (_, fold) = MicroCompactor::new(self.storage.clone())
                 .load_state()
                 .await?;
@@ -1274,18 +1275,19 @@ mod deploy_replay {
     }
 
     fn manifest_id(body: &Value) -> Result<String> {
-        Ok(body["manifestId"]
-            .as_str()
+        Ok(body
+            .get("manifestId")
+            .and_then(Value::as_str)
             .with_context(|| format!("manifestId in {body}"))?
             .to_string())
     }
 
     fn assert_superseded(status: StatusCode, body: &Value) {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(body.get("code").and_then(Value::as_str), Some("CONFLICT"));
         assert!(
-            body["message"]
-                .as_str()
+            body.get("message")
+                .and_then(Value::as_str)
                 .is_some_and(|message| message.contains("is not live")),
             "{body}"
         );

@@ -268,7 +268,11 @@ class HeartbeatSender:
 
     A cancelled attempt keeps its lease while its code stops, so heartbeats
     continue for ``CANCEL_GRACE_SECONDS`` after the first ``shouldCancel``.
-    Then they end, and the attempt is lost once its last deadline passes.
+    Then they end, and the attempt is lost once its last deadline passes. A
+    reply that lands after the grace period does not renew the lease either.
+
+    The heartbeat thread and the dispatch thread share this state, so every
+    change to it, and the choice of the terminal report, happens under a lock.
     """
 
     def __init__(
@@ -285,8 +289,10 @@ class HeartbeatSender:
         self._clock = clock
         self._deadline_seconds = timeout * 2 / 3
         self._deadline = clock() + self._deadline_seconds
-        self._lost = threading.Event()
-        self._cancelled = threading.Event()
+        self._lock = threading.RLock()
+        self._lost = False
+        self._cancelled = False
+        self._report_chosen = False
         self._grace_deadline: float | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(
@@ -298,16 +304,16 @@ class HeartbeatSender:
     @property
     def lost(self) -> bool:
         """Whether lease loss or a local deadline fenced the attempt."""
-        if self._lost.is_set():
-            return True
-        if self._clock() >= self._deadline:
-            self._lost.set()
-        return self._lost.is_set()
+        with self._lock:
+            if self._clock() >= self._deadline:
+                self._lost = True
+            return self._lost
 
     @property
     def cancelled(self) -> bool:
         """Whether the control plane asked this attempt to stop."""
-        return self._cancelled.is_set()
+        with self._lock:
+            return self._cancelled
 
     @property
     def should_stop(self) -> bool:
@@ -332,7 +338,29 @@ class HeartbeatSender:
 
     def fence(self) -> None:
         """Fence the attempt before a cooperative SDK boundary."""
-        self._lost.set()
+        with self._lock:
+            self._lost = True
+
+    def choose_report(self, outcome: str) -> str | None:
+        """Choose the attempt's one terminal report, once its code has stopped.
+
+        A cancel or lease loss recorded before this call decides the report. A
+        cancel that arrives later is ignored, because the chosen report may
+        already have been accepted. A later lease loss is still recorded and
+        stops further delivery attempts.
+
+        Args:
+            outcome: The outcome the attempt reached on its own.
+
+        Returns:
+            The outcome to report, or None if the lease is lost and nothing
+            may be sent.
+        """
+        with self._lock:
+            self._report_chosen = True
+            if self.lost:
+                return None
+            return "CANCELLED" if self._cancelled else outcome
 
     def stop(self, timeout_seconds: float = 5.0) -> None:
         """Stop the sender and bound the wait for an in-flight heartbeat."""
@@ -349,21 +377,7 @@ class HeartbeatSender:
                 return
             try:
                 response = self._post()
-                payload = getattr(response, "payload", response)
-                if (
-                    isinstance(payload, dict)
-                    and payload.get("shouldCancel")
-                    and self._grace_deadline is None
-                ):
-                    self._grace_deadline = self._clock() + CANCEL_GRACE_SECONDS
-                    self._cancelled.set()
-                if not isinstance(payload, dict) or payload.get("acknowledged") is not True:
-                    continue
-                now = self._clock()
-                if now >= self._deadline:
-                    self.fence()
-                    return
-                self._deadline = now + self._deadline_seconds
+                self._record_reply(getattr(response, "payload", response))
             except ApiError as exc:
                 if _is_lease_lost(exc):
                     self.fence()
@@ -371,6 +385,22 @@ class HeartbeatSender:
                 err_console.print(f"[yellow]![/yellow] Task heartbeat failed: {exc}")
             except Exception as exc:
                 err_console.print(f"[yellow]![/yellow] Task heartbeat failed: {exc}")
+
+    def _record_reply(self, payload: object) -> None:
+        """Apply one heartbeat reply: note a cancel, then renew the lease if allowed."""
+        if not isinstance(payload, dict):
+            return
+        with self._lock:
+            now = self._clock()
+            if payload.get("shouldCancel") and not self._cancelled and not self._report_chosen:
+                self._cancelled = True
+                self._grace_deadline = now + CANCEL_GRACE_SECONDS
+            if payload.get("acknowledged") is not True:
+                return
+            if now >= self._deadline:
+                self.fence()
+            elif self._grace_deadline is None or now < self._grace_deadline:
+                self._deadline = now + self._deadline_seconds
 
 
 def _now_iso() -> str:
@@ -784,11 +814,13 @@ class DispatchWorker:
                     "retryable": exc.retryable,
                 }
                 err_console.print(f"[red]✗[/red] {exc}")
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                # An async asset can end in CancelledError, which is not an
+                # Exception. KeyboardInterrupt and SystemExit still propagate.
                 outcome = "FAILED"
                 error_payload = {
                     "category": "USER_CODE",
-                    "message": str(exc),
+                    "message": str(exc) or type(exc).__name__,
                     "stackTrace": traceback.format_exc(),
                 }
             if not heartbeat.should_stop:
@@ -803,6 +835,8 @@ class DispatchWorker:
                         callback_base_url=payload.callback_base_url,
                     )
                 except Exception as err:
+                    if isinstance(err, ApiError) and _is_lease_lost(err):
+                        heartbeat.fence()
                     logger.warning(
                         "worker_log_upload_failed",
                         tenant_id=payload.tenant_id,
@@ -816,16 +850,16 @@ class DispatchWorker:
         finally:
             heartbeat.stop()
 
-        # The asset has stopped. Choose the report once: a later cancel must not
-        # replace a report that the control plane may already have accepted.
-        if heartbeat.cancelled:
-            return self._report_cancelled(payload, task_token, heartbeat)
-
         completed_at = _now_iso()
+        report = heartbeat.choose_report(outcome)
+        if report is None:
+            return self._lease_lost(payload)
+        if report == "CANCELLED":
+            return self._report_cancelled(payload, task_token, completed_at, heartbeat)
         if not self._complete_task(
             payload=payload,
             task_token=task_token,
-            outcome=outcome,
+            outcome=report,
             completed_at=completed_at,
             output=output_payload,
             error=error_payload,
@@ -839,6 +873,7 @@ class DispatchWorker:
         self,
         payload: WorkerDispatchEnvelope,
         task_token: str,
+        completed_at: str,
         heartbeat: HeartbeatSender,
     ) -> DispatchOutcome:
         """Report a stopped attempt as CANCELLED, without output or error.
@@ -852,7 +887,7 @@ class DispatchWorker:
                 payload=payload,
                 task_token=task_token,
                 outcome="CANCELLED",
-                completed_at=_now_iso(),
+                completed_at=completed_at,
                 output=None,
                 error=None,
                 heartbeat=heartbeat,
@@ -1182,7 +1217,13 @@ class DispatchWorker:
         )
         def checked_input(upstream: str) -> object:
             heartbeat.checkpoint()
-            return read_input(self._client, scope, upstream)
+            try:
+                return read_input(self._client, scope, upstream)
+            except TaskInputError as err:
+                if isinstance(err.__cause__, ApiError) and _is_lease_lost(err.__cause__):
+                    heartbeat.fence()
+                    raise LeaseLostError from err
+                raise
 
         inputs = {
             parameter: AssetIn.__class_getitem__(upstream).bind(

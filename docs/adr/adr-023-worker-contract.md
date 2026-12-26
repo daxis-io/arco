@@ -331,18 +331,36 @@ how to respond.
 
 The Python push worker sends one `CANCELLED` report, without output or error,
 after the task code returns or raises. It never reports `CANCELLED` while task
-code is running. If the cancel arrives after the worker has begun sending another
-outcome, it keeps resending that outcome. If the `CANCELLED` report cannot be
-delivered, the worker logs it and acknowledges the dispatch. The task then stays
-`RUNNING` until its lease expires.
+code is running.
+
+After the code has stopped and logs were uploaded, the worker chooses its report
+in one step, before it sends anything. That step is the boundary:
+
+- A cancel or lease loss recorded before it decides the report: `CANCELLED`, or
+  nothing after a lease loss.
+- A cancel recorded after it is ignored. The worker keeps resending the chosen
+  report, because the control plane may already have accepted it.
+- A lease loss recorded after it stops further delivery attempts.
+
+If the worker gets no acknowledgement for the `CANCELLED` report, it logs that and
+acknowledges the dispatch. The control plane may still have recorded the report,
+in which case the task is `CANCELLED`. If it did not, the task stays `RUNNING`
+until its lease expires.
+
+A refusal that fences the attempt counts as lease loss on every call made before
+the report: heartbeats, input reads, output uploads and log uploads. Any other log
+upload failure is not fatal.
 
 **Grace period:**
 - The Python push worker keeps sending heartbeats for 30 seconds after it first
-  sees `shouldCancel`, then stops sending them. The value is fixed in the worker
-  (`CANCEL_GRACE_SECONDS`); the dispatch envelope does not carry one.
+  sees `shouldCancel`, then stops sending them. A reply that lands after the 30
+  seconds does not renew the lease, but it can still report lease loss. The value
+  is fixed in the worker (`CANCEL_GRACE_SECONDS`); the dispatch envelope does not
+  carry one.
 - Code that stops later can still be reported as `CANCELLED` until the worker's
   local lease deadline, two thirds of the heartbeat timeout after the last
-  acknowledged heartbeat. After that deadline the worker reports nothing.
+  heartbeat acknowledged within the grace period. After that deadline the worker
+  reports nothing.
 - With the default 300-second timeout, heartbeats are 60 seconds apart. The one
   that delivers the cancel is therefore the last, and code has 200 seconds from
   then to stop.

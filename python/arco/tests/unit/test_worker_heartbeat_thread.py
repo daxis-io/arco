@@ -394,6 +394,7 @@ def test_should_cancel_fences_worker_runtime_before_completion(
     client = CancellingClient()
 
     senders: list[HeartbeatSender] = []
+    reached: list[bool] = []
 
     def asset(_ctx: AssetContext) -> AssetOut:
         deadline = time.monotonic() + 5
@@ -402,6 +403,7 @@ def test_should_cancel_fences_worker_runtime_before_completion(
             not senders[0].lost and len(client.heartbeat_calls) < 2 and time.monotonic() < deadline
         ):
             time.sleep(0.01)
+        reached.append(senders[0].lost or len(client.heartbeat_calls) >= 2)
         return AssetOut([], row_count=1)
 
     worker = object.__new__(DispatchWorker)
@@ -428,6 +430,7 @@ def test_should_cancel_fences_worker_runtime_before_completion(
     monkeypatch.setattr(worker, "_task_output", lambda *_args: processed_output.set())
     outcome = worker.handle_dispatch(WorkerDispatchEnvelope.from_dict(_sample_envelope_dict()))
 
+    assert reached == [True]
     assert not processed_output.is_set()
     if lease_lost:
         assert outcome.value == "lease_lost"

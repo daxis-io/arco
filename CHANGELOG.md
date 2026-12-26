@@ -425,7 +425,10 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   cancel the worker heartbeats for at most 30 more seconds, so code that never
   stops still loses its lease. After a lost lease it still reports nothing. That
   case, a crashed worker and an undelivered report still need lease expiry
-  (#338).
+  (#338). A log upload or input read refused because the attempt is over now
+  counts as a lost lease, so no completion follows. An async asset that ends in
+  `asyncio.CancelledError` without a run cancel is reported as `FAILED`; before,
+  nothing was reported.
 - The Flow sweeper retries verification of a successful attempt’s uploaded output
   after storage recovers, so waiting dependents can run without a worker replay.
 - The Python worker no longer sends its task token to the user-authenticated log endpoint, which returned 401. It uploads before completion, keeps the tail of oversized logs, and makes at most three attempts on busy log uploads with at most 15 seconds of retry waiting. Log upload failures remain non-fatal. Deploy the API before upgrading workers to enable log delivery.

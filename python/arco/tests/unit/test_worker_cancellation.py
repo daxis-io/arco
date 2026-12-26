@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import functools
 import threading
 from typing import TYPE_CHECKING, Any
@@ -24,7 +26,7 @@ from arco_flow.worker.server import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 TASK_KEY = "analytics.daily_sales"
 CONTINUE = ApiResponse(payload={"acknowledged": True, "shouldCancel": False})
@@ -33,6 +35,17 @@ LEASE_EXPIRED = ApiError(410, "gone", {"error": "task_expired", "reason": "lease
 # An alias keeps the upstream key out of the annotation, where linters would
 # read it as a quoted forward reference.
 Orders = AssetIn["raw.orders"]
+
+
+# Every wait a scenario depends on. The worker turns an assertion raised by an
+# asset into a task failure, so the fixture checks these after the test instead.
+_gates: list[bool] = []
+GATE_TIMEOUT = 10
+
+
+def _gate(reached: bool) -> None:
+    _gates.append(reached)
+    assert reached, "the scenario did not reach its interleaving in time"
 
 
 def _envelope() -> WorkerDispatchEnvelope:
@@ -86,10 +99,10 @@ class _Client:
             raise reply
         return reply
 
-    def wait_until_processed(self, replies: int) -> bool:
+    def wait_until_processed(self, replies: int) -> None:
         """Wait for one more heartbeat, which proves earlier replies were handled."""
         with self._beat:
-            return self._beat.wait_for(lambda: self._beats > replies, timeout=2)
+            _gate(self._beat.wait_for(lambda: self._beats > replies, timeout=GATE_TIMEOUT))
 
     def task_completed(self, **kwargs: Any) -> None:
         self.events.append("completed")
@@ -130,11 +143,14 @@ def _worker(asset: Callable[..., object], client: Any) -> DispatchWorker:
 
 
 @pytest.fixture(autouse=True)
-def _fast_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+def _fast_worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     import arco_flow.worker.server as server_module
 
     monkeypatch.setattr(server_module, "heartbeat_interval_seconds", lambda _timeout: 0.01)
     monkeypatch.setattr(server_module.time, "sleep", lambda _seconds: None)
+    _gates.clear()
+    yield
+    assert all(_gates), "a scenario ran without reaching its interleaving"
 
 
 def _assert_one_cancelled_report(client: _Client) -> None:
@@ -211,40 +227,102 @@ def test_cancel_learned_before_the_report_replaces_a_published_success() -> None
     _assert_one_cancelled_report(client)
 
 
-def test_cancel_learned_while_success_is_being_reported_keeps_the_success(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An uncertain report may already be accepted, so only the same one is resent."""
-    monkeypatch.setattr(
-        HeartbeatSender,
-        "stop",
-        functools.partialmethod(HeartbeatSender.stop, timeout_seconds=0.01),
-    )
-    in_flight = threading.Event()
-    answer = threading.Event()
-    heartbeat_threads: list[threading.Thread] = []
+class _InFlight(_Client):
+    """Holds one heartbeat unanswered past ``stop()`` until ``answer`` is called."""
 
-    class Client(_Client):
-        def task_heartbeat(self, **_kwargs: Any) -> ApiResponse:
-            heartbeat_threads.append(threading.current_thread())
-            in_flight.set()
-            assert answer.wait(timeout=5)
-            return CANCEL
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        reply: ApiResponse | Exception,
+        completions: list[Exception] | None = None,
+    ) -> None:
+        super().__init__([reply], completions)
+        self.stopped = False
+        self._sent = threading.Event()
+        self._answered = threading.Event()
+        self._thread: threading.Thread | None = None
+        original_stop = HeartbeatSender.stop
 
-        def task_completed(self, **kwargs: Any) -> None:
-            answer.set()
-            heartbeat_threads[0].join(timeout=5)
-            super().task_completed(**kwargs)
+        def stop(sender: HeartbeatSender) -> None:
+            original_stop(sender, timeout_seconds=0.01)
+            self.stopped = True
 
-    client = Client([], completions=[ApiError(503, "unavailable")])
+        monkeypatch.setattr(HeartbeatSender, "stop", stop)
 
-    def asset(_ctx: AssetContext) -> AssetOut:
-        assert in_flight.wait(timeout=5)
+    def task_heartbeat(self, **kwargs: Any) -> ApiResponse:
+        self._thread = threading.current_thread()
+        self._sent.set()
+        assert self._answered.wait(timeout=GATE_TIMEOUT)
+        return super().task_heartbeat(**kwargs)
+
+    def answer(self) -> None:
+        """Deliver the reply and wait until the sender has handled it."""
+        self._answered.set()
+        assert self._thread is not None
+        self._thread.join(timeout=GATE_TIMEOUT)
+        _gate(not self._thread.is_alive())
+
+    def asset(self, _ctx: AssetContext) -> AssetOut:
+        _gate(self._sent.wait(timeout=GATE_TIMEOUT))
         return AssetOut([], row_count=1)
 
-    assert _worker(asset, client).handle_dispatch(_envelope()) is DispatchOutcome.EXECUTED
-    assert [call["outcome"] for call in client.completed] == ["SUCCEEDED", "SUCCEEDED"]
-    assert client.completed[0] == client.completed[1]
+
+@pytest.mark.parametrize(
+    ("reply", "outcome", "reports"),
+    [(CANCEL, "cancelled", ["CANCELLED"]), (LEASE_EXPIRED, "lease_lost", [])],
+    ids=["cancel", "lease lost"],
+)
+def test_reply_landing_just_before_the_report_is_chosen_decides_it(
+    monkeypatch: pytest.MonkeyPatch,
+    reply: ApiResponse | Exception,
+    outcome: str,
+    reports: list[str],
+) -> None:
+    import arco_flow.worker.server as server_module
+
+    client = _InFlight(monkeypatch, reply)
+    main = threading.current_thread()
+    now_iso = server_module._now_iso
+    landed: list[bool] = []
+
+    def stamp() -> str:
+        # The worker stamps the completion after stop() and before sending.
+        if client.stopped and not landed and threading.current_thread() is main:
+            landed.append(True)
+            client.answer()
+        return now_iso()
+
+    monkeypatch.setattr(server_module, "_now_iso", stamp)
+
+    assert _worker(client.asset, client).handle_dispatch(_envelope()).value == outcome
+    assert landed == [True]
+    assert [call["outcome"] for call in client.completed] == reports
+
+
+@pytest.mark.parametrize(
+    ("reply", "outcome", "sends"),
+    [(CANCEL, "executed", 2), (LEASE_EXPIRED, "lease_lost", 1)],
+    ids=["cancel keeps the report", "lease loss stops the retry"],
+)
+def test_reply_landing_after_the_report_is_chosen_never_changes_it(
+    monkeypatch: pytest.MonkeyPatch,
+    reply: ApiResponse | Exception,
+    outcome: str,
+    sends: int,
+) -> None:
+    """An uncertain report may already be accepted, so only the same one is resent."""
+
+    class Client(_InFlight):
+        def task_completed(self, **kwargs: Any) -> None:
+            if not self.completed:
+                self.answer()
+            super().task_completed(**kwargs)
+
+    client = Client(monkeypatch, reply, [ApiError(503, "unavailable")])
+
+    assert _worker(client.asset, client).handle_dispatch(_envelope()).value == outcome
+    assert [call["outcome"] for call in client.completed] == ["SUCCEEDED"] * sends
+    assert client.completed[0] == client.completed[-1]
 
 
 @pytest.mark.parametrize(
@@ -266,7 +344,7 @@ def test_lost_lease_reports_nothing(
     monkeypatch.setattr(HeartbeatSender, "fence", fence)
 
     def asset(_ctx: AssetContext) -> pa.Table:
-        assert fenced.wait(timeout=5)
+        _gate(fenced.wait(timeout=GATE_TIMEOUT))
         return pa.table({"value": [1]})
 
     assert _worker(asset, client).handle_dispatch(_envelope()) is DispatchOutcome.LEASE_LOST
@@ -282,8 +360,13 @@ class _Timeline(_Client):
     heartbeats and the lease deadline they leave behind are exact.
     """
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, ticks: list[float]) -> None:
-        super().__init__([CANCEL])
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        ticks: list[float],
+        heartbeats: list[ApiResponse | Exception] | None = None,
+    ) -> None:
+        super().__init__(heartbeats or [CANCEL])
         self.now = 0.0
         self.ticks = ticks
         self.sender_thread: threading.Thread | None = None
@@ -300,9 +383,9 @@ class _Timeline(_Client):
 
     def heartbeats_ended(self) -> bool:
         """Wait for the sender to give up on its own."""
-        assert self.wait_until_processed(0)
+        self.wait_until_processed(0)
         assert self.sender_thread is not None
-        self.sender_thread.join(timeout=2)
+        self.sender_thread.join(timeout=GATE_TIMEOUT)
         return not self.sender_thread.is_alive()
 
 
@@ -313,7 +396,7 @@ def test_code_that_stops_within_the_grace_period_reports_cancelled(
 
     def asset(_ctx: AssetContext) -> AssetOut:
         # Heartbeats continue for as long as the clock stays inside the grace.
-        assert client.wait_until_processed(4)
+        client.wait_until_processed(4)
         return AssetOut([], row_count=1)
 
     assert _worker(asset, client).handle_dispatch(_envelope()).value == "cancelled"
@@ -322,9 +405,10 @@ def test_code_that_stops_within_the_grace_period_reports_cancelled(
 
 
 # The heartbeat timeout is 300s, so an acknowledged heartbeat holds the lease
-# for 200s. The last heartbeat inside the grace is acknowledged at 40s.
+# for 200s. The third heartbeat is sent at 20s, inside the grace, but its reply
+# lands at 40s, after the 30s cutoff. Only the reply at 20s renews the lease.
 PAST_GRACE = [0.0, 20.0, 40.0]
-LEASE_DEADLINE = 240.0
+LEASE_DEADLINE = 220.0
 
 
 @pytest.mark.parametrize(
@@ -350,6 +434,21 @@ def test_code_that_stops_after_the_grace_period_reports_only_with_a_lease(
     assert ended == [True]
     assert client._beats == len(PAST_GRACE)
     assert [call["outcome"] for call in client.completed] == reports
+
+
+def test_reply_after_the_grace_period_can_still_fence_the_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _Timeline(monkeypatch, PAST_GRACE, [CANCEL, CANCEL, LEASE_EXPIRED])
+
+    def asset(_ctx: AssetContext) -> AssetOut:
+        _gate(client.heartbeats_ended())
+        return AssetOut([], row_count=1)
+
+    # At 40s the lease deadline is far away, so only the reply can fence it.
+    assert _worker(asset, client).handle_dispatch(_envelope()) is DispatchOutcome.LEASE_LOST
+    assert client._beats == len(PAST_GRACE)
+    assert client.completed == []
 
 
 def test_code_that_never_stops_loses_its_lease_and_reports_nothing(
@@ -431,3 +530,91 @@ def test_fenced_cancelled_report_counts_as_a_lost_lease() -> None:
     assert len(client.completed) == 1
     assert worker.handle_dispatch(_envelope()) is DispatchOutcome.ALREADY_TERMINAL
     assert len(executions) == 1
+
+
+def test_asyncio_cancellation_after_a_run_cancel_reports_cancelled() -> None:
+    client = _Client([CANCEL])
+
+    async def asset(_ctx: AssetContext) -> AssetOut:
+        client.wait_until_processed(1)
+        raise asyncio.CancelledError
+
+    assert _worker(asset, client).handle_dispatch(_envelope()).value == "cancelled"
+    _assert_one_cancelled_report(client)
+
+
+def test_asyncio_cancellation_without_a_run_cancel_is_an_asset_failure() -> None:
+    client = _Client([CONTINUE])
+
+    async def asset(_ctx: AssetContext) -> AssetOut:
+        raise asyncio.CancelledError
+
+    assert _worker(asset, client).handle_dispatch(_envelope()) is DispatchOutcome.EXECUTED
+    assert [call["outcome"] for call in client.completed] == ["FAILED"]
+    error = client.completed[0]["error"]
+    assert error["category"] == "USER_CODE"
+    assert error["message"] == "CancelledError"
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])
+def test_process_exit_requests_are_not_swallowed(stop: type[BaseException]) -> None:
+    client = _Client([CONTINUE])
+
+    def asset(_ctx: AssetContext) -> AssetOut:
+        raise stop
+
+    with pytest.raises(stop):
+        _worker(asset, client).handle_dispatch(_envelope())
+    assert client.completed == []
+
+
+TASK_EXPIRED = ApiError(410, "gone", {"error": "task_expired", "state": "FAILED"})
+TASK_NOT_FOUND = ApiError(404, "not found", {"error": "task_not_found"})
+
+
+@pytest.mark.parametrize("heartbeats", [[CONTINUE], [CANCEL]], ids=["running", "cancelled"])
+@pytest.mark.parametrize("fence", [TASK_EXPIRED, TASK_NOT_FOUND], ids=["expired", "not found"])
+def test_input_read_fence_is_a_lost_lease_even_if_the_asset_hides_it(
+    fence: ApiError, heartbeats: list[ApiResponse | Exception]
+) -> None:
+    client = _Client([CONTINUE])
+
+    def read(**_kwargs: Any) -> None:
+        client.heartbeats = heartbeats
+        client.wait_until_processed(client._beats + 1)
+        raise fence
+
+    client.read_task_input = read  # type: ignore[method-assign]
+
+    def asset(_ctx: AssetContext, orders: Orders) -> AssetOut:
+        with contextlib.suppress(Exception):
+            orders.read()
+        return AssetOut([], row_count=1)
+
+    assert _worker(asset, client).handle_dispatch(_envelope()) is DispatchOutcome.LEASE_LOST
+    assert client.completed == []
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome", "reports"),
+    [
+        (TASK_EXPIRED, "lease_lost", []),
+        (TASK_NOT_FOUND, "lease_lost", []),
+        (ApiError(410, "gone"), "executed", ["SUCCEEDED"]),
+        (ApiError(409, "conflict", {"error": "logs_conflict"}), "executed", ["SUCCEEDED"]),
+    ],
+    ids=["expired", "not found", "gone without a code", "ordinary conflict"],
+)
+def test_log_upload_fence_is_a_lost_lease(
+    error: ApiError, outcome: str, reports: list[str]
+) -> None:
+    client = _Client([CONTINUE])
+
+    def upload_logs(**_kwargs: Any) -> None:
+        raise error
+
+    client.upload_task_logs = upload_logs  # type: ignore[method-assign]
+    worker = _worker(lambda _ctx: AssetOut([], row_count=1), client)
+
+    assert worker.handle_dispatch(_envelope()).value == outcome
+    assert [call["outcome"] for call in client.completed] == reports

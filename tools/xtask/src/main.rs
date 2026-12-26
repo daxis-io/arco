@@ -3549,6 +3549,43 @@ fn run_cmd_with_env(cmd: &str, args: &[&str], env: &[(&str, &str)]) -> Result<()
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn expired_lock_output_has_no_removal_advice() {
+        let storage = ScopedStorage::new(
+            std::sync::Arc::new(arco_core::MemoryBackend::new()),
+            "tenant",
+            "workspace",
+        )
+        .expect("scope storage");
+        let path = CatalogPaths::domain_lock(CatalogDomain::Catalog);
+        let record = LockInfo {
+            holder_id: "previous-writer".into(),
+            acquired_at: chrono::DateTime::UNIX_EPOCH,
+            expires_at: chrono::DateTime::UNIX_EPOCH,
+            sequence_number: 42,
+            operation: None,
+        };
+        let result = storage
+            .put_raw(
+                &path,
+                serde_json::to_vec(&record).expect("encode lock").into(),
+                arco_core::WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("seed expired lock");
+        assert!(matches!(result, arco_core::WriteResult::Success { .. }));
+
+        for lock_strict in [false, true] {
+            let (errors, warnings) = verify_locks(&storage, false, lock_strict).await;
+            let output = [errors.as_slice(), warnings.as_slice()].concat().join("\n");
+            assert!(output.contains(&path), "{output}");
+            assert!(!output.contains("cleanup"), "{output}");
+            assert!(!output.contains("delete"), "{output}");
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+    }
+
     #[test]
     fn standalone_ai_detection_requires_word_boundaries() {
         let ai_upper: String = ['A', 'I'].into_iter().collect();

@@ -403,10 +403,17 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 ### Fixed
 - The compactor's automatic anti-entropy pass no longer covers the `catalog`
   domain (#890). It could apply an event that compaction had refused for a stale
-  fencing token and so revert a newer acknowledged update. Catalog requests
-  succeed only after their own compaction, so no acknowledged write relied on the
-  pass. A catalog event whose request failed is no longer applied later in the
-  background; send the request again. A failing catalog pass also no longer keeps
+  fencing token and so revert a newer acknowledged update. API requests and
+  `CatalogWriter` calls succeed only after their own compaction, so they never
+  relied on the pass. **Behavior change:** a catalog event that was stored but not
+  compacted is no longer published later in the background. This affects failed
+  requests, which must be sent again, and Rust callers that append catalog events
+  with `EventWriter::append`, `EventWriter::append_with_id`,
+  `Tier1Writer::append_ledger_event` or `Tier1Writer::append_ledger_event_after`,
+  where `Ok` means stored, not published. Migrate those callers to
+  `CatalogWriter`, or hold the catalog lock across the append and compact the
+  exact event path with `Tier1Compactor::sync_compact` and the lock's fencing
+  token. A failing catalog pass also no longer keeps
   `lineage` and `executions` from being processed. `arco-compactor anti-entropy
   --domain catalog` is unchanged and still carries this risk: see the warning in
   `docs/runbooks/control-plane-repair-and-dark-launch.md`.

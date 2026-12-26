@@ -94,8 +94,9 @@ const COMPACTION_DOMAINS: [&str; 4] = ["catalog", "lineage", "executions", "sear
 ///
 /// `catalog` is left out on purpose. A pass cannot tell a missed catalog event
 /// from one that compaction refused for a stale fencing token, and applying a
-/// refused event can revert a newer acknowledged update (#890). Catalog writers
-/// wait for their own compaction, so an unapplied event was never acknowledged.
+/// refused event can revert a newer acknowledged update (#890). `CatalogWriter`
+/// waits for its own compaction, so it never acknowledges an unapplied event.
+/// Code that appends catalog events directly must compact them itself.
 const AUTO_ANTI_ENTROPY_DOMAINS: [CatalogDomain; 2] =
     [CatalogDomain::Lineage, CatalogDomain::Executions];
 const COMPACTION_LAG_UPDATE_SECS: u64 = 30;
@@ -3241,7 +3242,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_anti_entropy_still_reprocesses_catalog_events() {
+    async fn manual_anti_entropy_route_still_reprocesses_catalog_events() {
         let state = serving_state_with_auto_anti_entropy().await;
         let tier1 = Tier1Writer::new(state.storage.clone());
         tier1.initialize().await.expect("initialize");
@@ -3250,20 +3251,32 @@ mod tests {
             .await
             .expect("append catalog event");
 
-        let mut job = anti_entropy::AntiEntropyJob::new(
-            state.storage.clone(),
-            anti_entropy::AntiEntropyConfig {
-                domain: "catalog".to_string(),
-                tenant_id: state.tenant_id.clone(),
-                workspace_id: state.workspace_id.clone(),
-                compactor_url: Some(state.auto_anti_entropy.compactor_url.clone()),
-                compactor_id_token: state.auto_anti_entropy.compactor_id_token.clone(),
-                ..anti_entropy::AntiEntropyConfig::default()
-            },
+        let router = build_router(
+            Arc::clone(&state),
+            None,
+            test_report_only_internal_auth_state(),
         );
-        let result = job.run_pass().await.expect("manual pass");
+        let request = Request::builder()
+            .method("POST")
+            .uri("/internal/anti-entropy")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "domain": "catalog",
+                    "tenant_id": state.tenant_id,
+                    "workspace_id": state.workspace_id,
+                    "max_objects_per_run": 100,
+                    "compactor_url": state.auto_anti_entropy.compactor_url.expose_str(),
+                    "compactor_id_token": "test-token"
+                })
+                .to_string(),
+            ))
+            .expect("request build failed");
+        let (status, body) = status_and_body(router, request).await;
 
-        assert_eq!(result.missed_events, 1);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result: serde_json::Value = serde_json::from_str(&body).expect("response JSON");
+        assert_eq!(result["missed_events"], 1);
         assert_eq!(
             tier1
                 .read_manifest()

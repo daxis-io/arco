@@ -96,6 +96,9 @@ impl EventWriter {
     ///
     /// Returns the generated event ID.
     ///
+    /// `Ok` means the event is stored in the ledger, not published. See
+    /// [`Self::append_with_id`] for what publishes it.
+    ///
     /// # Errors
     ///
     /// Returns an error if serialization or storage fails.
@@ -117,6 +120,17 @@ impl EventWriter {
     ///
     /// IDEMPOTENCY: Path is deterministic based on `event_id` only.
     /// Same `event_id` always maps to same path, enabling `DoesNotExist` to prevent duplicates.
+    ///
+    /// # Publication
+    ///
+    /// `Ok` means the event is stored in the ledger, not published. Readers do
+    /// not see it until it is compacted, and no automatic pass publishes
+    /// [`CatalogDomain::Catalog`] events. Use [`crate::CatalogWriter`] for
+    /// catalog changes. To publish a catalog event appended here, hold the
+    /// catalog lock from before the append, then pass the exact event path and
+    /// the lock's fencing token to [`crate::Tier1Compactor::sync_compact`].
+    /// Check that it processed the event: one that is not above the catalog
+    /// watermark is skipped without an error and is never applied.
     ///
     /// # Errors
     ///

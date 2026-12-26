@@ -303,9 +303,16 @@ by hand and accepts `catalog`, as does `POST /internal/anti-entropy`.
 > table update replaces the whole table record, including changes acknowledged after the stalled
 > writer read it (#890). Sending such an event to `POST /internal/notify` has the same effect.
 
-A `catalog` pass is not needed to recover acknowledged writes: a catalog request succeeds only after
-its own event is compacted. If a catalog request failed, read the current state and send the request
-again. Retry a catalog transaction with its original idempotency key.
+A `catalog` pass is not needed to recover acknowledged API writes: a catalog request succeeds only
+after its own event is compacted. The exception is Rust code that appends catalog events directly
+with `EventWriter` or `Tier1Writer`: there, success means the event is stored, and the caller must
+compact it.
+
+If a catalog request failed, read the current state and send the request again. Retry a catalog
+transaction with its original idempotency key. The retry does not always settle it: if the recorded
+event would overwrite newer acknowledged state, the retry is refused with `412` and the transaction
+stays `PREPARED`. Do not run a `catalog` pass to clear it, because the pass has no such check and
+would apply the event. Read the current state and decide whether the change is still wanted.
 
 If you still need a `catalog` pass:
 

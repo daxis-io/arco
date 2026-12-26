@@ -311,14 +311,16 @@ compact it.
 If a catalog request failed, read the current state and send the request again. Retry a catalog
 transaction with its original idempotency key. The retry does not always settle it: if the recorded
 event would overwrite newer acknowledged state, the retry is refused with `412` and the transaction
-stays `PREPARED`. Do not run a `catalog` pass to clear it, because the pass has no such check and
-would apply the event. Read the current state and decide whether the change is still wanted.
+stays `PREPARED`. Do not run a `catalog` pass to clear it. The pass has no such check and can apply
+the event if its ledger object exists, is still above the watermark and is reached by the scan. The
+object can be missing, because the transaction records the event before writing it to the ledger.
+Read the current state and decide whether the change is still wanted.
 
 If you still need a `catalog` pass:
 
 1. Stop catalog writers for the workspace.
 2. List the events in `ledger/catalog/` with IDs above `watermarkEventId` in the current catalog
-   manifest. These are the events the pass would apply.
+   manifest. These are the events the pass can apply.
 3. Compare each one with the current catalog state. Do not run the pass if any of them would undo a
    newer change or came from a request that failed and should stay failed. The pass cannot skip
    individual events.

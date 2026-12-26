@@ -411,9 +411,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   with `EventWriter::append`, `EventWriter::append_with_id`,
   `Tier1Writer::append_ledger_event` or `Tier1Writer::append_ledger_event_after`,
   where `Ok` means stored, not published. Migrate those callers to
-  `CatalogWriter`, or hold the catalog lock across the append and compact the
-  exact event path with `Tier1Compactor::sync_compact` and the lock's fencing
-  token. A failing catalog pass also no longer keeps
+  `CatalogWriter`. The `EventWriter::append_with_id` rustdoc covers the low-level
+  path. A failing catalog pass also no longer keeps
   `lineage` and `executions` from being processed. `arco-compactor anti-entropy
   --domain catalog` is unchanged and still carries this risk: see the warning in
   `docs/runbooks/control-plane-repair-and-dark-launch.md`.

@@ -144,7 +144,7 @@ pub struct AppState {
     /// Rate limiting state (shared across tenants).
     rate_limit: Arc<RateLimitState>,
     /// Sync compaction client (Tier-1 DDL).
-    sync_compactor: Option<Arc<dyn SyncCompactor>>,
+    pub(crate) sync_compactor: Option<Arc<dyn SyncCompactor>>,
     /// Sensor evaluator used by manual sensor evaluate.
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     /// Audit event emitter for security decision logging.

@@ -5,6 +5,7 @@
 #![allow(clippy::default_trait_access)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -19,8 +20,10 @@ use tonic::transport::{Channel, Endpoint, Server};
 use super::service;
 use crate::server::AppState;
 use crate::{config::Posture, rate_limit::RateLimitConfig};
+use arco_catalog::{CatalogError, CatalogReader, SyncCompactor, Tier1Compactor};
 use arco_core::control_plane_transactions::ControlPlaneTxPaths;
 use arco_core::storage::{MemoryBackend, StorageBackend};
+use arco_core::sync_compact::{SyncCompactRequest, SyncCompactResponse};
 use arco_core::{ControlPlaneTxDomain, ScopedStorage};
 use arco_proto::arco::catalog::v1::{
     CatalogDdlOperation, ColumnDefinition, CreateCatalogOp, CreateSchemaOp, DropTableOp,
@@ -298,8 +301,16 @@ async fn spawn_grpc_client_with_config(
     ControlPlaneTransactionServiceClient<Channel>,
     tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
 )> {
-    let state = Arc::new(AppState::new(config, backend));
-    let grpc_service = service(state);
+    spawn_grpc_client_with_state(AppState::new(config, backend)).await
+}
+
+async fn spawn_grpc_client_with_state(
+    state: AppState,
+) -> Result<(
+    ControlPlaneTransactionServiceClient<Channel>,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+)> {
+    let grpc_service = service(Arc::new(state));
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -517,8 +528,7 @@ async fn grpc_apply_catalog_ddl_refuses_operations_without_a_privilege_model() -
 }
 
 /// Every table operation over gRPC, alone and as a root participant: refused
-/// without a principal or grant, with only `SELECT` and (for drop) after a
-/// revocation, with nothing written, then applied with the grant.
+/// without a principal or grant, with only `SELECT` and after a revocation, with nothing written, then applied with the grant.
 #[tokio::test]
 async fn grpc_table_operations_need_their_grant() -> Result<()> {
     for root in [false, true] {
@@ -565,21 +575,38 @@ async fn grpc_table_operations_need_their_grant() -> Result<()> {
             ),
         ] {
             let what = format!("{name} root={root}");
-            if name == "drop" {
-                catalog_grants::revoke(&storage, TEST_USER_ID, privilege, object).await?;
+            // First without the grant, then after it is revoked. The drop
+            // starts with the grant the update used.
+            for revoked in [false, true] {
+                if revoked {
+                    let add = format!("add_{name}");
+                    let revoke = format!("revoke_{name}");
+                    catalog_grants::grant_again(&storage, TEST_USER_ID, privilege, object, &add)
+                        .await?;
+                    catalog_grants::revoke_again(
+                        &storage,
+                        TEST_USER_ID,
+                        privilege,
+                        object,
+                        &revoke,
+                    )
+                    .await?;
+                } else if name == "drop" {
+                    catalog_grants::revoke(&storage, TEST_USER_ID, privilege, object).await?;
+                }
+                let before = catalog_grants::store_cut(&backend).await?;
+                for user in [None, Some("stranger"), Some(TEST_USER_ID)] {
+                    let refused = send_catalog(&mut client, root, op.clone(), name, user)
+                        .await
+                        .expect_err("refused without the grant");
+                    assert_eq!(refused.code(), Code::PermissionDenied, "{what} {user:?}");
+                }
+                assert_eq!(
+                    catalog_grants::store_cut(&backend).await?,
+                    before,
+                    "{what} wrote"
+                );
             }
-            let before = catalog_grants::store_cut(&backend).await?;
-            for user in [None, Some("stranger"), Some(TEST_USER_ID)] {
-                let refused = send_catalog(&mut client, root, op.clone(), name, user)
-                    .await
-                    .expect_err("refused without the grant");
-                assert_eq!(refused.code(), Code::PermissionDenied, "{what} {user:?}");
-            }
-            assert_eq!(
-                catalog_grants::store_cut(&backend).await?,
-                before,
-                "{what} wrote"
-            );
             catalog_grants::grant_again(&storage, TEST_USER_ID, privilege, object, name).await?;
             send_catalog(&mut client, root, op.clone(), name, Some(TEST_USER_ID)).await?;
 
@@ -595,6 +622,158 @@ async fn grpc_table_operations_need_their_grant() -> Result<()> {
         }
         handle.abort();
     }
+    Ok(())
+}
+
+fn update_orders() -> CatalogDdlOperation {
+    CatalogDdlOperation {
+        op: Some(catalog_ddl_operation::Op::UpdateTable(UpdateTableOp {
+            catalog: "default".to_string(),
+            schema: SCHEMA.to_string(),
+            table: "orders".to_string(),
+            description: Some("changed".to_string()),
+            location: None,
+            format: None,
+        })),
+    }
+}
+
+fn drop_orders() -> CatalogDdlOperation {
+    CatalogDdlOperation {
+        op: Some(catalog_ddl_operation::Op::DropTable(DropTableOp {
+            catalog: "default".to_string(),
+            schema: SCHEMA.to_string(),
+            table: "orders".to_string(),
+        })),
+    }
+}
+
+/// The table is replaced after it was authorized and before the commit.
+#[tokio::test]
+async fn grpc_operations_do_not_apply_to_a_replacement_table() -> Result<()> {
+    for root in [false, true] {
+        for (key, op) in [("update", update_orders()), ("drop", drop_orders())] {
+            let what = format!("{key} root={root}");
+            let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+            let storage = scoped_storage(backend.clone());
+            seed_catalog(&backend).await?;
+            let original =
+                catalog_grants::register_ungranted_table(&storage, SCHEMA, "orders").await?;
+            let source = Arc::new(catalog_grants::ReplacingPermissions::new(
+                backend.clone(),
+                storage.clone(),
+                SCHEMA,
+                "orders",
+            ));
+            let config = crate::config::Config {
+                debug: true,
+                ..Default::default()
+            };
+            let mut state = AppState::new(config, backend.clone());
+            state.catalog_permissions = source.clone();
+            let (mut client, handle) = spawn_grpc_client_with_state(state).await?;
+
+            let refused = send_catalog(&mut client, root, Some(op), key, Some(TEST_USER_ID))
+                .await
+                .expect_err("the authorized table is gone");
+            assert_eq!(refused.code(), Code::FailedPrecondition, "{what}");
+            assert_eq!(
+                refused.message(),
+                "table identity changed after authorization",
+                "{what}"
+            );
+            let replacement = source.replacement().context("the table was replaced")?;
+            assert_ne!(replacement, original, "{what}");
+            let table = CatalogReader::new(storage)
+                .get_table_in_schema("default", SCHEMA, "orders")
+                .await?
+                .context("replacement")?;
+            assert_eq!(table.id, replacement, "{what}");
+            assert_eq!(table.description, None, "{what}");
+            handle.abort();
+        }
+    }
+    Ok(())
+}
+
+/// Publishes every change, and while `lose_replies` is set reports a failure.
+struct LossyCompactor {
+    inner: Tier1Compactor,
+    lose_replies: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl SyncCompactor for LossyCompactor {
+    async fn sync_compact(
+        &self,
+        request: SyncCompactRequest,
+    ) -> arco_catalog::Result<SyncCompactResponse> {
+        let response = SyncCompactor::sync_compact(&self.inner, request).await?;
+        if self.lose_replies.load(Ordering::SeqCst) {
+            return Err(CatalogError::Storage {
+                message: "reply lost after publish".to_string(),
+            });
+        }
+        Ok(response)
+    }
+}
+
+/// The caller manages only the dropped table, so the retry must be authorized
+/// on the table the first attempt recorded: the name no longer resolves.
+#[tokio::test]
+async fn grpc_drop_retry_succeeds_after_a_lost_reply() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let storage = scoped_storage(backend.clone());
+    catalog_grants::seed_table_fixture(&storage, SCHEMA, TEST_USER_ID).await?;
+    let table = catalog_grants::register_table(&storage, SCHEMA, "orders", TEST_USER_ID).await?;
+    catalog_grants::grant(&storage, TEST_USER_ID, "MANAGE", ("TABLE", &table)).await?;
+    let compactor = Arc::new(LossyCompactor {
+        inner: Tier1Compactor::new(storage.clone()),
+        lose_replies: AtomicBool::new(true),
+    });
+    let config = crate::config::Config {
+        debug: true,
+        ..Default::default()
+    };
+    let mut state = AppState::new(config, backend.clone());
+    state.sync_compactor = Some(compactor.clone());
+    let (mut client, handle) = spawn_grpc_client_with_state(state).await?;
+
+    send_catalog(
+        &mut client,
+        false,
+        Some(drop_orders()),
+        "drop",
+        Some(TEST_USER_ID),
+    )
+    .await
+    .expect_err("the reply is lost");
+    let resolved = CatalogReader::new(storage.clone())
+        .get_table_in_schema("default", SCHEMA, "orders")
+        .await?;
+    assert!(resolved.is_none(), "the drop was published");
+
+    compactor.lose_replies.store(false, Ordering::SeqCst);
+    let before = catalog_grants::store_cut(&backend).await?;
+    for user in [None, Some("stranger")] {
+        let refused = send_catalog(&mut client, false, Some(drop_orders()), "drop", user)
+            .await
+            .expect_err("unauthorized retry");
+        assert_eq!(refused.code(), Code::PermissionDenied, "{user:?}");
+    }
+    assert_eq!(catalog_grants::store_cut(&backend).await?, before);
+
+    let request = ApplyCatalogDdlRequest {
+        ddl: Some(drop_orders()),
+    };
+    let mut receipts = Vec::new();
+    for _ in 0..2 {
+        let request = as_user(request.clone(), "drop", Some(TEST_USER_ID));
+        let reply = client.apply_catalog_ddl(request).await?.into_inner();
+        receipts.push(reply.receipt.context("drop receipt")?);
+    }
+    assert_eq!(receipts[0], receipts[1]);
+    handle.abort();
     Ok(())
 }
 

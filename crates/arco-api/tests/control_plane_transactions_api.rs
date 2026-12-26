@@ -757,6 +757,7 @@ impl StorageBackend for ReplaceIdempotencyBeforeFinalizeBackend {
                             visible_at: None,
                             tx_record: None,
                             binding: None,
+                            authorized_table_id: None,
                         };
                         self.inner
                             .put(
@@ -3735,6 +3736,7 @@ async fn pre_upgrade_idempotency_marker_does_not_exempt_ulid_format() -> Result<
         visible_at: None,
         tx_record: None,
         binding: None,
+        authorized_table_id: None,
     };
     let path = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Orchestration, key);
     let bytes = Bytes::from(serde_json::to_vec(&marker)?);

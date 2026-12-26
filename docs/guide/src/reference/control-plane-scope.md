@@ -85,9 +85,16 @@ An update or drop applies only to the table ID it was authorized on; if the name
 refers to another table at commit, the request gets `412`
 (`FAILED_PRECONDITION`).
 
-A retry is authorized again. A caller who may manage the table an earlier
-attempt changed gets its recorded outcome, even after the name was dropped or
-reused. Transactions on a `control/v1` scope are still refused with `503`.
+A retry is authorized again, on the table the earlier attempt was for. A caller
+who may manage that table gets the recorded outcome, even after the name was
+dropped or reused. A caller who may manage only a later table of the same name
+gets the same `403` whatever state the earlier transaction is in. If a claim from
+an earlier version does not record its table, the retry needs `MANAGE` on the
+schema.
+
+Grants are read when a request is authorized, as on the native table routes, so
+revoking one does not stop a request that already passed the check. Transactions
+on a `control/v1` scope are still refused with `503`.
 
 ## Current thesis
 

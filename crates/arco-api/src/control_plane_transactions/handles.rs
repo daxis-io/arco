@@ -2458,7 +2458,7 @@ impl ControlPlaneTransactionHandleService<'_> {
                     ));
                 }
                 // Rejection before this CAS leaves the handle abortable and expirable.
-                self.load_execution_staged(&stored.record).await?;
+                self.authorize_catalog_participants(&stored.record).await?;
                 ensure_revision_capacity(
                     &stored.record,
                     remaining_participant_count(&stored.record)
@@ -2494,7 +2494,9 @@ impl ControlPlaneTransactionHandleService<'_> {
                     stored = winner;
                 }
             }
-            ControlPlaneHandleStatus::Committing => {}
+            ControlPlaneHandleStatus::Committing => {
+                self.authorize_catalog_participants(&stored.record).await?;
+            }
             ControlPlaneHandleStatus::RepairRequired => {
                 return Err(ApiError::conflict(
                     "repair-required transaction handle must use recovery",
@@ -2539,12 +2541,54 @@ impl ControlPlaneTransactionHandleService<'_> {
                 Ok(stored.record)
             }
             ControlPlaneHandleStatus::Committing | ControlPlaneHandleStatus::RepairRequired => {
+                self.authorize_catalog_participants(&stored.record).await?;
                 Box::pin(self.drive_commit(stored, now, HandleDriveMode::Recovery)).await
             }
             _ => Err(ApiError::conflict(
                 "transaction handle is not in a recoverable visibility state",
             )),
         }
+    }
+
+    /// Authorizes every catalog operation in the handle, directly staged or in
+    /// a root, for the request principal.
+    ///
+    /// This only reads, and runs before a commit or recovery changes the
+    /// handle, so a refusal leaves the handle usable. Each participant is
+    /// authorized again when it executes.
+    async fn authorize_catalog_participants(
+        &self,
+        handle: &ControlPlaneHandleRecord,
+    ) -> Result<(), ApiError> {
+        let staged = self.load_execution_staged(handle).await?;
+        for (participant, mutation) in handle.participants.iter().zip(&staged) {
+            let metadata =
+                self.handle_metadata(&participant.request_id, &participant.idempotency_key);
+            match &mutation.mutation {
+                StagedMutation::Catalog { operation } => {
+                    Box::pin(self.transaction_service.authorize_catalog_mutation(
+                        &metadata,
+                        operation.to_runtime(),
+                        None,
+                    ))
+                    .await?;
+                }
+                StagedMutation::Root { mutations } => {
+                    for mutation in mutations {
+                        if let StagedRootMutation::Catalog { operation } = mutation {
+                            Box::pin(self.transaction_service.authorize_root_catalog_mutation(
+                                &metadata,
+                                &participant.request_hash,
+                                operation.to_runtime(),
+                            ))
+                            .await?;
+                        }
+                    }
+                }
+                StagedMutation::Orchestration { .. } => {}
+            }
+        }
+        Ok(())
     }
 
     async fn load_execution_staged(

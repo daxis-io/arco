@@ -3,12 +3,13 @@
 //! Permissions are seeded as events on the workspace's own permission ledger,
 //! so the service under test compiles them the way it does in production.
 
-#![allow(dead_code)]
+#![allow(dead_code, clippy::expect_used)]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_catalog::metastore::events::{
     CatalogObjectRecord, GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
     PrincipalKind, PrincipalRecord,
@@ -17,6 +18,7 @@ use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::{CatalogWriter, RegisterTableInSchemaRequest, Tier1Compactor, WriteOptions};
 use arco_core::storage::StorageBackend;
 use arco_core::{ControlPlaneScope, ScopedStorage};
+use arco_uc::permissions::{CompiledPermissionSource, MetastorePermissionSource};
 use bytes::Bytes;
 
 /// Owns every seeded securable, so no other principal gets access by ownership.
@@ -159,13 +161,25 @@ pub async fn revoke(
     privilege: &str,
     object: (&str, &str),
 ) -> Result<()> {
+    revoke_again(storage, principal, privilege, object, "revoke").await
+}
+
+/// Revokes a grant that may have been revoked before. `event` tells it apart
+/// from the earlier events on the same grant.
+pub async fn revoke_again(
+    storage: &ScopedStorage,
+    principal: &str,
+    privilege: &str,
+    object: (&str, &str),
+    event: &str,
+) -> Result<()> {
     upsert_grant(
         storage,
         principal,
         privilege,
         object,
         LifecycleState::Deleted,
-        "revoke",
+        event,
     )
     .await
 }
@@ -193,11 +207,11 @@ pub async fn catalog_writer(storage: &ScopedStorage) -> Result<CatalogWriter> {
     Ok(writer)
 }
 
-/// Creates `default.{schema}` for the transactions under test to use.
+/// Creates `default.{schema}`, and the default catalog if needed, for the transactions under test to use.
 pub async fn seed_schema(storage: &ScopedStorage, schema: &str) -> Result<()> {
     catalog_writer(storage)
         .await?
-        .create_schema("default", schema, None, WriteOptions::default())
+        .create_namespace(schema, None, WriteOptions::default())
         .await?;
     Ok(())
 }
@@ -227,7 +241,19 @@ pub async fn register_table(
     table: &str,
     reader: &str,
 ) -> Result<String> {
-    let id = catalog_writer(storage)
+    let id = register_ungranted_table(storage, schema, table).await?;
+    seed_securable(storage, "TABLE", &id).await?;
+    grant(storage, reader, "SELECT", ("TABLE", &id)).await?;
+    Ok(id)
+}
+
+/// Registers a table without touching the permission ledger. Returns its ID.
+pub async fn register_ungranted_table(
+    storage: &ScopedStorage,
+    schema: &str,
+    table: &str,
+) -> Result<String> {
+    Ok(catalog_writer(storage)
         .await?
         .register_table_in_schema(
             "default",
@@ -244,10 +270,68 @@ pub async fn register_table(
             WriteOptions::default(),
         )
         .await?
-        .id;
-    seed_securable(storage, "TABLE", &id).await?;
-    grant(storage, reader, "SELECT", ("TABLE", &id)).await?;
-    Ok(id)
+        .id)
+}
+
+/// Resolves permissions like production, and on the first resolution drops the
+/// table and registers another under its name. That resolution follows the read
+/// of the table to authorize, so the table changes between check and commit.
+pub struct ReplacingPermissions {
+    inner: MetastorePermissionSource,
+    storage: ScopedStorage,
+    schema: String,
+    table: String,
+    armed: Mutex<bool>,
+    replacement: Mutex<Option<String>>,
+}
+
+impl ReplacingPermissions {
+    /// Replaces `default.{schema}.{table}` once.
+    pub fn new(
+        backend: Arc<dyn StorageBackend>,
+        storage: ScopedStorage,
+        schema: &str,
+        table: &str,
+    ) -> Self {
+        Self {
+            inner: MetastorePermissionSource::new(backend),
+            storage,
+            schema: schema.to_string(),
+            table: table.to_string(),
+            armed: Mutex::new(true),
+            replacement: Mutex::new(None),
+        }
+    }
+
+    /// The ID of the replacement, once it exists.
+    pub fn replacement(&self) -> Option<String> {
+        self.replacement.lock().expect("replacement").clone()
+    }
+
+    async fn replace(&self) -> Result<String> {
+        catalog_writer(&self.storage)
+            .await?
+            .drop_table(&self.schema, &self.table, WriteOptions::default())
+            .await?;
+        // Permissions are being resolved: only the catalog may change here.
+        register_ungranted_table(&self.storage, &self.schema, &self.table).await
+    }
+}
+
+#[async_trait::async_trait]
+impl CompiledPermissionSource for ReplacingPermissions {
+    async fn compiled_permissions(
+        &self,
+        tenant: &str,
+        workspace: &str,
+    ) -> arco_catalog::Result<Arc<CompiledPermissionSet>> {
+        let armed = std::mem::take(&mut *self.armed.lock().expect("armed"));
+        if armed {
+            let replacement = self.replace().await.expect("replace the table");
+            *self.replacement.lock().expect("replacement") = Some(replacement);
+        }
+        self.inner.compiled_permissions(tenant, workspace).await
+    }
 }
 
 /// Every stored object: catalog state, ledger events, transaction records,

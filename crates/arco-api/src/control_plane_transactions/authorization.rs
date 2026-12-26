@@ -25,9 +25,27 @@ use crate::error::ApiError;
 use crate::routes::catalog_authz;
 
 use super::{
-    CatalogMutation, ControlPlaneTransactionService, ResolvedRequestMetadata, RootMutation,
-    admit_bound_claim, tx_kind_family,
+    CatalogMutation, ControlPlaneTransactionService, IdempotencyClaim, ResolvedRequestMetadata,
+    RootMutation, TxRecordLifecycle, admit_bound_claim, tx_kind_family,
 };
+
+/// The table an earlier claim of the same request is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordedTarget {
+    /// There is no claim, or it cannot answer this request.
+    None,
+    /// The claim updates or drops this table.
+    Table(String),
+    /// There is a claim, and nothing records its table.
+    Unknown,
+}
+
+/// The root transaction a catalog operation belongs to.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ParentRoot<'a> {
+    meta: &'a ResolvedRequestMetadata,
+    request_hash: &'a str,
+}
 
 /// A catalog operation the request principal may perform, with the table
 /// identity the decision covers.
@@ -35,6 +53,9 @@ use super::{
 pub(super) struct AuthorizedCatalogMutation {
     command: CatalogMutation,
     target: TableExpectation,
+    /// Whether the principal may manage the schema, so that a claim whose table
+    /// nothing records is theirs to resolve too.
+    manages_schema: bool,
 }
 
 impl AuthorizedCatalogMutation {
@@ -46,6 +67,28 @@ impl AuthorizedCatalogMutation {
     /// The identity an update or drop must bind at commit.
     pub(super) const fn target(&self) -> &TableExpectation {
         &self.target
+    }
+
+    /// The existing table the decision covers, which the claim records.
+    pub(super) fn table_id(&self) -> Option<&str> {
+        match &self.target {
+            TableExpectation::Existing(id) => Some(id),
+            TableExpectation::Absent | TableExpectation::Unchecked => None,
+        }
+    }
+
+    /// Whether this decision covers a claim for `recorded`. A claim of an
+    /// unknown table needs a principal who manages the schema, unless it is
+    /// `resumable`: continuing it applies only to the bound table and reports
+    /// no earlier state.
+    fn covers(&self, recorded: &RecordedTarget, resumable: bool) -> bool {
+        match (recorded, &self.target) {
+            (RecordedTarget::Table(recorded), TableExpectation::Existing(authorized)) => {
+                recorded == authorized
+            }
+            (RecordedTarget::Table(_), _) => false,
+            (RecordedTarget::None | RecordedTarget::Unknown, _) => resumable || self.manages_schema,
+        }
     }
 
     /// Whether the operation changes a table that already exists, so that its
@@ -62,16 +105,28 @@ fn no_privilege_model(operation: &str) -> ApiError {
     ApiError::forbidden(format!("{operation}:no_privilege_model"))
 }
 
+/// The refusal for a claim whose table the caller may not manage.
+///
+/// It is the native refusal for a table without a grant, and is the same
+/// whatever state the claim is in, so it discloses none of it.
+fn unmanaged_claim(operation: &str) -> ApiError {
+    ApiError::forbidden(format!(
+        "{operation}:authz_absence_of_allow:requires_MANAGE_on_TABLE"
+    ))
+}
+
 impl ControlPlaneTransactionService<'_> {
     /// Authorizes one catalog operation for the request principal.
     ///
-    /// Reads only. Callers run it before they claim an idempotency key, look up
-    /// an earlier outcome, or write anything. `meta` names the operation's own
-    /// idempotency key: a root participant's derived key inside a root.
+    /// Reads only. Callers run it before they claim an idempotency key,
+    /// disclose an earlier outcome, or write anything. `meta` names the
+    /// operation's own idempotency key: a root participant's derived key inside
+    /// `root`.
     pub(super) async fn authorize_catalog_mutation(
         &self,
         meta: &ResolvedRequestMetadata,
         command: CatalogMutation,
+        root: Option<ParentRoot<'_>>,
     ) -> Result<AuthorizedCatalogMutation, ApiError> {
         // This transaction stack is part of the legacy synchronous-compactor
         // authority. A control/v1 root must never reach it, including through
@@ -93,7 +148,7 @@ impl ControlPlaneTransactionService<'_> {
             .await
             .map_err(ApiError::from)?;
 
-        let target = match &command {
+        let (target, manages_schema) = match &command {
             CatalogMutation::RegisterTable {
                 catalog, schema, ..
             } => {
@@ -102,7 +157,7 @@ impl ControlPlaneTransactionService<'_> {
                     "create_table_denied",
                 )
                 .await?;
-                TableExpectation::Absent
+                (TableExpectation::Absent, false)
             }
             CatalogMutation::UpdateTable {
                 catalog,
@@ -113,6 +168,7 @@ impl ControlPlaneTransactionService<'_> {
                 self.authorize_table_change(
                     meta,
                     &command,
+                    root,
                     [catalog, schema, table],
                     "update_table_denied",
                 )
@@ -126,6 +182,7 @@ impl ControlPlaneTransactionService<'_> {
                 self.authorize_table_change(
                     meta,
                     &command,
+                    root,
                     [catalog, schema, table],
                     "drop_table_denied",
                 )
@@ -141,21 +198,26 @@ impl ControlPlaneTransactionService<'_> {
                 return Err(no_privilege_model("rename_table_denied"));
             }
         };
-        Ok(AuthorizedCatalogMutation { command, target })
+        Ok(AuthorizedCatalogMutation {
+            command,
+            target,
+            manages_schema,
+        })
     }
 
     /// Authorizes every catalog operation of a root transaction, in order.
+    /// `request_hash` is the root's.
     pub(super) async fn authorize_root_catalog_mutations(
         &self,
         meta: &ResolvedRequestMetadata,
+        request_hash: &str,
         mutations: &[RootMutation],
     ) -> Result<Vec<AuthorizedCatalogMutation>, ApiError> {
         let mut authorized = Vec::new();
         for mutation in mutations {
             if let RootMutation::Catalog(command) = mutation {
-                let participant = self.root_participant_metadata(meta, mutation.domain());
                 authorized.push(
-                    self.authorize_catalog_mutation(&participant, command.clone())
+                    self.authorize_root_catalog_mutation(meta, request_hash, command.clone())
                         .await?,
                 );
             }
@@ -163,46 +225,90 @@ impl ControlPlaneTransactionService<'_> {
         Ok(authorized)
     }
 
-    /// Refuses an earlier outcome that the authorization does not cover.
+    /// Authorizes one catalog operation of the root that `meta` and
+    /// `request_hash` identify.
+    pub(super) async fn authorize_root_catalog_mutation(
+        &self,
+        meta: &ResolvedRequestMetadata,
+        request_hash: &str,
+        command: CatalogMutation,
+    ) -> Result<AuthorizedCatalogMutation, ApiError> {
+        let participant = self.root_participant_metadata(meta, ControlPlaneTxDomain::Catalog);
+        self.authorize_catalog_mutation(
+            &participant,
+            command,
+            Some(ParentRoot { meta, request_hash }),
+        )
+        .await
+    }
+
+    /// Refuses an earlier claim that the authorization does not cover, before
+    /// its state is disclosed or it is settled, replayed or resumed.
     ///
-    /// An outcome can be recorded after authorization looked for one, or belong
-    /// to a table the caller cannot manage. The refusal is the one a changed
-    /// live identity gets, so it does not disclose the outcome.
-    pub(super) async fn require_covered_outcome(
+    /// Authorization already looked for one, so this meets only a claim made or
+    /// changed since. The refusal is the one a changed live identity gets.
+    pub(super) async fn require_covered_claim(
         &self,
         mutation: &AuthorizedCatalogMutation,
-        marker: &ControlPlaneIdempotencyRecord,
+        claim: &IdempotencyClaim,
     ) -> Result<(), ApiError> {
+        let Some(existing) = claim.existing() else {
+            return Ok(());
+        };
         if !mutation.changes_existing_table() {
             return Ok(());
         }
-        match (self.recorded_table(marker).await?, mutation.target()) {
-            (Some(recorded), TableExpectation::Existing(authorized)) if recorded == *authorized => {
-                Ok(())
-            }
-            _ => Err(table_identity_changed()),
-        }
+        let recorded = self.recorded_target(existing).await;
+        self.require_covered(mutation, recorded, claim.is_resumable())
     }
 
-    /// Applies [`Self::require_covered_outcome`] to a visible root's catalog
-    /// participants.
-    pub(super) async fn require_covered_root_outcome(
+    /// Applies [`Self::require_covered_claim`] to the catalog participants of a
+    /// root whose own claim is `root`.
+    pub(super) async fn require_covered_root_claim(
         &self,
         meta: &ResolvedRequestMetadata,
         authorized: &[AuthorizedCatalogMutation],
+        root: &ControlPlaneIdempotencyRecord,
+        resumable: bool,
     ) -> Result<(), ApiError> {
-        let participant = self.root_participant_metadata(meta, ControlPlaneTxDomain::Catalog);
         for mutation in authorized
             .iter()
             .filter(|mutation| mutation.changes_existing_table())
         {
-            let marker = self
-                .catalog_claim(&participant)
-                .await?
-                .ok_or_else(table_identity_changed)?;
-            self.require_covered_outcome(mutation, &marker).await?;
+            let recorded = self.recorded_participant_target(meta, root).await;
+            self.require_covered(mutation, recorded, resumable)?;
         }
         Ok(())
+    }
+
+    fn require_covered(
+        &self,
+        mutation: &AuthorizedCatalogMutation,
+        recorded: Result<RecordedTarget, ApiError>,
+        resumable: bool,
+    ) -> Result<(), ApiError> {
+        let covered = match recorded {
+            Ok(recorded) => mutation.covers(&recorded, resumable),
+            Err(error) => {
+                self.log_unreadable_claim(&error);
+                false
+            }
+        };
+        if covered {
+            Ok(())
+        } else {
+            Err(ApiError::precondition_failed(
+                "table identity changed after authorization",
+            ))
+        }
+    }
+
+    fn log_unreadable_claim(&self, error: &ApiError) {
+        tracing::warn!(
+            error = ?error,
+            request_id = %self.ctx.request_id,
+            "the table of an earlier catalog transaction claim is unreadable"
+        );
     }
 
     async fn require_access(
@@ -213,22 +319,30 @@ impl ControlPlaneTransactionService<'_> {
         catalog_authz::require(self.state, &self.ctx, access, operation).await
     }
 
-    /// Authorizes an update or drop and returns the identity it must bind.
+    /// Authorizes an update or drop. Returns the identity it must bind, and
+    /// whether the decision established that the principal manages the schema.
     ///
     /// The target is the table the name resolves to, or its schema when the
-    /// name does not resolve. A retry whose first attempt recorded another
-    /// table, such as a drop that already applied, is authorized on the
-    /// recorded table instead, but only for a caller who may manage that table.
-    /// Anyone else gets the answer they would get without a recorded outcome.
+    /// name does not resolve. When an earlier attempt at the same request holds
+    /// the key, the target is the table that attempt was for, such as one its
+    /// drop already removed. A claim whose table is not recorded needs the
+    /// schema, which covers any table the name resolved to.
+    ///
+    /// The decision on the current target comes first. A caller it refuses gets
+    /// that refusal whether or not the key is in use, and a caller it allows
+    /// gets one fixed refusal for a claim they may not manage. Neither depends
+    /// on the claim's state, and an unreadable claim is reported as such only to
+    /// a caller who may manage the schema.
     async fn authorize_table_change(
         &self,
         meta: &ResolvedRequestMetadata,
         command: &CatalogMutation,
+        root: Option<ParentRoot<'_>>,
         [catalog, schema, table]: [&str; 3],
         operation: &str,
-    ) -> Result<TableExpectation, ApiError> {
-        // Resolve the name before looking for an outcome, so that a name which
-        // a concurrent attempt already dropped always has an outcome to find.
+    ) -> Result<(TableExpectation, bool), ApiError> {
+        // Resolve the name before looking for a claim, so that a name which a
+        // concurrent attempt already dropped always has a claim to find.
         let current = match CatalogReader::new(self.storage.clone())
             .get_table_in_schema(catalog, schema, table)
             .await
@@ -237,95 +351,196 @@ impl ControlPlaneTransactionService<'_> {
             Err(CatalogError::NotFound { .. }) => None,
             Err(error) => return Err(ApiError::from(error)),
         };
-        if let Some(recorded) = self.recorded_table_for(meta, command).await?
-            && current.as_deref() != Some(recorded.as_str())
-            && self
-                .require_access(
-                    &CatalogAccess::manage_table(catalog, schema, &recorded),
-                    operation,
-                )
-                .await
-                .is_ok()
-        {
-            return Ok(TableExpectation::Existing(recorded));
+        let manage_schema = CatalogAccess::manage_schema(catalog, schema);
+        let (decision, target) = if let Some(id) = current {
+            let access = CatalogAccess::manage_table(catalog, schema, &id);
+            (
+                self.require_access(&access, operation).await,
+                TableExpectation::Existing(id),
+            )
+        } else {
+            (
+                self.require_access(&manage_schema, operation).await,
+                TableExpectation::Absent,
+            )
+        };
+
+        let recorded = match self.recorded_target_for(meta, command, root).await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                self.log_unreadable_claim(&error);
+                decision?;
+                return Err(match self.require_access(&manage_schema, operation).await {
+                    Ok(()) => error,
+                    Err(_) => unmanaged_claim(operation),
+                });
+            }
+        };
+        // An absent target was decided on the schema.
+        let on_schema = target == TableExpectation::Absent;
+        match recorded {
+            RecordedTarget::None => decision.map(|()| (target, on_schema)),
+            RecordedTarget::Table(recorded) => {
+                let access = CatalogAccess::manage_table(catalog, schema, &recorded);
+                let recorded = TableExpectation::Existing(recorded);
+                if recorded == target {
+                    return decision.map(|()| (target, false));
+                }
+                if self.require_access(&access, operation).await.is_ok() {
+                    return Ok((recorded, false));
+                }
+                decision?;
+                Err(unmanaged_claim(operation))
+            }
+            RecordedTarget::Unknown => {
+                decision?;
+                self.require_access(&manage_schema, operation)
+                    .await
+                    .map_err(|_| unmanaged_claim(operation))?;
+                Ok((target, true))
+            }
         }
-        let (access, target) = current.map_or_else(
-            || {
-                (
-                    CatalogAccess::manage_schema(catalog, schema),
-                    TableExpectation::Absent,
-                )
-            },
-            |id| {
-                (
-                    CatalogAccess::manage_table(catalog, schema, &id),
-                    TableExpectation::Existing(id),
-                )
-            },
-        );
-        self.require_access(&access, operation).await?;
-        Ok(target)
     }
 
-    /// The table an earlier attempt at exactly this request changed, when its
+    /// The table an earlier attempt at exactly this request is for, when its
     /// claim admits the caller.
-    async fn recorded_table_for(
+    async fn recorded_target_for(
         &self,
         meta: &ResolvedRequestMetadata,
         command: &CatalogMutation,
-    ) -> Result<Option<String>, ApiError> {
-        let Some(marker) = self.catalog_claim(meta).await? else {
+        root: Option<ParentRoot<'_>>,
+    ) -> Result<RecordedTarget, ApiError> {
+        let own = self
+            .admitted_claim(
+                ControlPlaneTxDomain::Catalog,
+                ControlPlaneTxKind::CatalogDdl,
+                meta,
+                &command.request_hash()?,
+            )
+            .await?;
+        if let Some(claim) = own {
+            let recorded = self.recorded_target(&claim).await?;
+            if recorded != RecordedTarget::None {
+                return Ok(recorded);
+            }
+        }
+        // A root claims its own key first, so it can hold one while its catalog
+        // participant has none.
+        let Some(root) = root else {
+            return Ok(RecordedTarget::None);
+        };
+        match self
+            .admitted_claim(
+                ControlPlaneTxDomain::Root,
+                ControlPlaneTxKind::RootCommit,
+                root.meta,
+                root.request_hash,
+            )
+            .await?
+        {
+            Some(claim) => self.recorded_root_target(&claim).await,
+            None => Ok(RecordedTarget::None),
+        }
+    }
+
+    /// The claim on `meta`'s key, if it is for this request and admits the
+    /// caller. Claiming the key reports any other claim as a conflict.
+    async fn admitted_claim(
+        &self,
+        domain: ControlPlaneTxDomain,
+        kind: ControlPlaneTxKind,
+        meta: &ResolvedRequestMetadata,
+        request_hash: &str,
+    ) -> Result<Option<ControlPlaneIdempotencyRecord>, ApiError> {
+        let Some(claim) =
+            self.load_json_required::<ControlPlaneIdempotencyRecord>(
+                &ControlPlaneTxPaths::idempotency(domain, &meta.idempotency_key),
+            )
+            .await?
+        else {
             return Ok(None);
         };
-        let request_hash = command.request_hash()?;
-        if marker.kind != ControlPlaneTxKind::CatalogDdl || marker.request_hash != request_hash {
+        if claim.kind != kind || claim.request_hash != request_hash {
             return Ok(None);
         }
         let bindings = Box::pin(request_replay_bindings(
             &self.storage,
             self.ctx.catalog_caller().as_ref(),
-            tx_kind_family(ControlPlaneTxKind::CatalogDdl),
-            &request_hash,
+            tx_kind_family(kind),
+            request_hash,
         ))
         .await
         .map_err(ApiError::from)?;
-        if admit_bound_claim(&marker, bindings.request.as_ref()).is_err() {
-            return Ok(None);
-        }
-        self.recorded_table(&marker).await
+        Ok(admit_bound_claim(&claim, bindings.request.as_ref())
+            .is_ok()
+            .then_some(claim))
     }
 
-    async fn catalog_claim(
+    /// The table of a root's catalog participant: from the participant's own
+    /// claim, or from the root's when the participant has none.
+    async fn recorded_participant_target(
         &self,
         meta: &ResolvedRequestMetadata,
-    ) -> Result<Option<ControlPlaneIdempotencyRecord>, ApiError> {
-        self.load_json_required(&ControlPlaneTxPaths::idempotency(
-            ControlPlaneTxDomain::Catalog,
-            &meta.idempotency_key,
-        ))
-        .await
+        root: &ControlPlaneIdempotencyRecord,
+    ) -> Result<RecordedTarget, ApiError> {
+        let participant = self.root_participant_metadata(meta, ControlPlaneTxDomain::Catalog);
+        let claim = self
+            .load_json_required::<ControlPlaneIdempotencyRecord>(&ControlPlaneTxPaths::idempotency(
+                ControlPlaneTxDomain::Catalog,
+                &participant.idempotency_key,
+            ))
+            .await?;
+        if let Some(claim) = claim {
+            let recorded = self.recorded_target(&claim).await?;
+            if recorded != RecordedTarget::None {
+                return Ok(recorded);
+            }
+        }
+        self.recorded_root_target(root).await
     }
 
-    /// The table ID in the event a claim's transaction recorded, or `None` when
-    /// it recorded no event or was aborted.
-    async fn recorded_table(
+    /// The table a root claim records. An aborted root frees its key.
+    async fn recorded_root_target(
         &self,
-        marker: &ControlPlaneIdempotencyRecord,
-    ) -> Result<Option<String>, ApiError> {
+        claim: &ControlPlaneIdempotencyRecord,
+    ) -> Result<RecordedTarget, ApiError> {
+        let record: Option<TxRecordLifecycle> = self
+            .load_json_required(&ControlPlaneTxPaths::record(
+                ControlPlaneTxDomain::Root,
+                &claim.tx_id,
+            ))
+            .await?;
+        if claim.tx_record.is_none()
+            && record.is_some_and(|record| record.status == ControlPlaneTxStatus::Aborted)
+        {
+            return Ok(RecordedTarget::None);
+        }
+        Ok(claimed_table(claim))
+    }
+
+    /// The table a catalog claim is for: the one its event changes, or before
+    /// it has an event, the one its caller was authorized on. An aborted
+    /// attempt frees its key.
+    async fn recorded_target(
+        &self,
+        claim: &ControlPlaneIdempotencyRecord,
+    ) -> Result<RecordedTarget, ApiError> {
         let mut record: Option<CatalogTxRecord> =
-            self.record_from_idempotency::<CatalogTxReceipt>(marker)?;
+            self.record_from_idempotency::<CatalogTxReceipt>(claim)?;
         if record.is_none() {
             record = self
                 .load_json_required(&ControlPlaneTxPaths::record(
                     ControlPlaneTxDomain::Catalog,
-                    &marker.tx_id,
+                    &claim.tx_id,
                 ))
                 .await?;
         }
-        let Some(record) = record.filter(|record| record.status != ControlPlaneTxStatus::Aborted)
-        else {
-            return Ok(None);
+        let Some(record) = record else {
+            return Ok(claimed_table(claim));
         };
+        if record.status == ControlPlaneTxStatus::Aborted {
+            return Ok(RecordedTarget::None);
+        }
         let event: Option<CatalogEvent<CatalogDdlEvent>> = if let Some(json) = record
             .durable_append
             .as_ref()
@@ -343,15 +558,22 @@ impl ControlPlaneTransactionService<'_> {
         } else {
             None
         };
-        Ok(event.and_then(|event| match event.payload {
-            CatalogDdlEvent::TableUpdated { table } => Some(table.id),
-            CatalogDdlEvent::TableDropped { table_id, .. } => Some(table_id),
-            _ => None,
-        }))
+        let table = match event {
+            Some(event) => event.payload.changed_table_id().map(str::to_string),
+            // A durable handle's transaction keeps its event in an intent.
+            None => self
+                .catalog_writer()?
+                .catalog_transaction_intent_table(&claim.tx_id)
+                .await
+                .map_err(ApiError::from)?,
+        };
+        Ok(table.map_or_else(|| claimed_table(claim), RecordedTarget::Table))
     }
 }
 
-/// The refusal the catalog writer gives for a changed live identity.
-fn table_identity_changed() -> ApiError {
-    ApiError::precondition_failed("table identity changed after authorization")
+fn claimed_table(claim: &ControlPlaneIdempotencyRecord) -> RecordedTarget {
+    claim
+        .authorized_table_id
+        .clone()
+        .map_or(RecordedTarget::Unknown, RecordedTarget::Table)
 }

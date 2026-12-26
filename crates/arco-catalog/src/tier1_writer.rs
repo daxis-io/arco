@@ -1026,6 +1026,54 @@ impl Tier1Writer {
         Ok(self.storage.head_raw(&path).await?.is_some())
     }
 
+    /// The existing table a frozen transaction's validated intent changes.
+    pub(crate) async fn frozen_transaction_table(
+        &self,
+        identity: &CatalogTransactionIdentity,
+    ) -> Result<Option<String>> {
+        let intent = self
+            .load_catalog_transaction_intent(identity)
+            .await?
+            .ok_or_else(|| CatalogError::InvariantViolation {
+                message: "catalog transaction event intent is missing".to_string(),
+            })?;
+        Self::intent_table(&intent.value)
+    }
+
+    /// The existing table the intent stored for `tx_id` changes, or `None`
+    /// without an intent. The intent is not validated against its transaction,
+    /// so this selects what to authorize and never proves an outcome.
+    pub(crate) async fn catalog_transaction_intent_table(
+        &self,
+        tx_id: &str,
+    ) -> Result<Option<String>> {
+        let path = format!("transactions/catalog/{tx_id}.intent.json");
+        if self.storage.head_raw(&path).await?.is_none() {
+            return Ok(None);
+        }
+        let bytes = self.storage.get_raw(&path).await?;
+        let intent: CatalogTransactionEventIntent = serde_json::from_slice(bytes.as_ref())
+            .map_err(|_| CatalogError::InvariantViolation {
+                message: "catalog transaction event intent is corrupt".to_string(),
+            })?;
+        Self::intent_table(&intent)
+    }
+
+    fn intent_table(intent: &CatalogTransactionEventIntent) -> Result<Option<String>> {
+        let invalid = |_| CatalogError::InvariantViolation {
+            message: "catalog transaction event intent contains invalid event JSON".to_string(),
+        };
+        let event: CatalogEvent<serde_json::Value> =
+            serde_json::from_str(&intent.event_json).map_err(invalid)?;
+        // Later event versions change catalogs only.
+        if event.event_version != crate::tier1_events::CatalogDdlEvent::EVENT_VERSION {
+            return Ok(None);
+        }
+        let payload: crate::tier1_events::CatalogDdlEvent =
+            serde_json::from_value(event.payload).map_err(invalid)?;
+        Ok(payload.changed_table_id().map(str::to_string))
+    }
+
     async fn load_stable_catalog_manifest_pointer(
         &self,
     ) -> Result<(DomainManifestPointer, String)> {

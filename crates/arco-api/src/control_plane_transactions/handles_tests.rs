@@ -34,8 +34,8 @@ use arco_core::storage::{
 };
 use arco_proto::arco::catalog::v1::{
     CatalogDdlOperation, CatalogObjectLifecycleState, ColumnDefinition as ProtoColumnDefinition,
-    MetastoreMutation, RegisterTableOp, StorageCredential, TableFormat, catalog_ddl_operation,
-    metastore_mutation,
+    DropTableOp, MetastoreMutation, RegisterTableOp, StorageCredential, TableFormat,
+    catalog_ddl_operation, metastore_mutation,
 };
 use arco_proto::arco::common::v1::{PartitionDimension, PartitionKey};
 use arco_proto::arco::controlplane::v1::ApplyCatalogDdlRequest;
@@ -124,12 +124,7 @@ fn workspace_backend() -> Arc<MemoryBackend> {
     futures::executor::block_on(async {
         writer.initialize().await.unwrap();
         writer
-            .create_schema(
-                "default",
-                "default",
-                None,
-                arco_catalog::WriteOptions::default(),
-            )
+            .create_namespace("default", None, arco_catalog::WriteOptions::default())
             .await
             .unwrap();
     });
@@ -152,21 +147,107 @@ impl arco_uc::permissions::CompiledPermissionSource for FixtureAdmin {
             "fixture",
             "fixture",
             true,
-            vec![CompiledPermissionRow {
-                principal_id: USER.to_string(),
-                object_id: workspace.to_string(),
-                object_type: "METASTORE".to_string(),
-                privilege: Privilege::Manage,
-                source: "grant".to_string(),
-                source_grant_id: Some("grant_fixture_admin".to_string()),
-                source_principal_id: USER.to_string(),
-                source_object_id: workspace.to_string(),
-                inheritance_path: workspace.to_string(),
-                grant_option: false,
-                group_snapshot_version: "fixture".to_string(),
-            }],
+            vec![user_grant("METASTORE", workspace, Privilege::Manage)],
         )))
     }
+}
+
+/// One direct grant to the fixture user.
+fn user_grant(object_type: &str, object_id: &str, privilege: Privilege) -> CompiledPermissionRow {
+    CompiledPermissionRow {
+        principal_id: USER.to_string(),
+        object_id: object_id.to_string(),
+        object_type: object_type.to_string(),
+        privilege,
+        source: "grant".to_string(),
+        source_grant_id: Some("grant_fixture_user".to_string()),
+        source_principal_id: USER.to_string(),
+        source_object_id: object_id.to_string(),
+        inheritance_path: object_id.to_string(),
+        grant_option: false,
+        group_snapshot_version: "fixture".to_string(),
+    }
+}
+
+/// Grants the fixture user what the test last set. It reads no storage.
+#[derive(Debug, Default)]
+struct SettableGrants(Mutex<Vec<CompiledPermissionRow>>);
+
+impl SettableGrants {
+    /// Replaces every grant with the usage privileges and `privilege`.
+    fn set(&self, object_type: &str, object_id: &str, privilege: Privilege) {
+        *self.0.lock().expect("grants mutex") = vec![
+            user_grant("CATALOG", "default", Privilege::UseCatalog),
+            user_grant("SCHEMA", "default.default", Privilege::UseSchema),
+            user_grant(object_type, object_id, privilege),
+        ];
+    }
+}
+
+#[async_trait]
+impl arco_uc::permissions::CompiledPermissionSource for SettableGrants {
+    async fn compiled_permissions(
+        &self,
+        _tenant: &str,
+        _workspace: &str,
+    ) -> arco_catalog::Result<Arc<CompiledPermissionSet>> {
+        let rows = self.0.lock().expect("grants mutex").clone();
+        Ok(Arc::new(CompiledPermissionSet::new(
+            "fixture", "fixture", true, rows,
+        )))
+    }
+}
+
+/// Registers `default.default.{name}` outside the transaction service.
+async fn register_fixture_table(backend: Arc<dyn StorageBackend>, name: &str) -> String {
+    let storage = request_context()
+        .scoped_storage(backend)
+        .expect("scoped storage");
+    let compactor = Arc::new(arco_catalog::Tier1Compactor::new(storage.clone()));
+    arco_catalog::CatalogWriter::new(storage)
+        .with_sync_compactor(compactor)
+        .register_table_in_schema(
+            "default",
+            "default",
+            arco_catalog::RegisterTableInSchemaRequest {
+                name: name.to_string(),
+                description: None,
+                location: None,
+                format: None,
+                table_type: None,
+                properties: None,
+                columns: Vec::new(),
+            },
+            arco_catalog::WriteOptions::default(),
+        )
+        .await
+        .expect("register fixture table")
+        .id
+}
+
+async fn fixture_table_id(backend: Arc<dyn StorageBackend>, name: &str) -> Option<String> {
+    let storage = request_context()
+        .scoped_storage(backend)
+        .expect("scoped storage");
+    arco_catalog::CatalogReader::new(storage)
+        .get_table_in_schema("default", "default", name)
+        .await
+        .expect("read fixture table")
+        .map(|table| table.id)
+}
+
+/// Every stored object, read past the backend's LIST guard.
+async fn stored_objects(backend: &NoListFaultBackend) -> BTreeMap<String, Bytes> {
+    let mut objects = BTreeMap::new();
+    for object in backend.inner.list("").await.expect("list stored objects") {
+        let bytes = backend
+            .inner
+            .get(&object.path)
+            .await
+            .expect("read stored object");
+        objects.insert(object.path, bytes);
+    }
+    objects
 }
 
 impl NoListFaultBackend {
@@ -695,6 +776,7 @@ async fn seed_aborted_catalog_claim(
             visible_at: None,
             tx_record: None,
             binding: None,
+            authorized_table_id: None,
         },
     )
     .await;
@@ -943,6 +1025,7 @@ async fn seed_visible_catalog_claim(
         visible_at: Some(now),
         tx_record: None,
         binding: None,
+        authorized_table_id: None,
     };
     let record = ControlPlaneTxRecord::<serde_json::Value> {
         tx_id: tx_id.clone(),
@@ -1769,6 +1852,7 @@ async fn cached_visible_and_exact_record_results_must_match_before_adoption() {
         visible_at: Some(now),
         tx_record: Some(serde_json::to_value(cached_record).expect("cached record value")),
         binding: None,
+        authorized_table_id: None,
     };
     put_json(
         backend.clone(),
@@ -2022,6 +2106,7 @@ async fn marker_without_a_transaction_record_requires_repair_without_ambiguous_i
             visible_at: None,
             tx_record: None,
             binding: None,
+            authorized_table_id: None,
         },
     )
     .await;
@@ -3364,6 +3449,7 @@ async fn existing_low_level_prepared_status_maps_to_repair_required() {
         visible_at: None,
         tx_record: None,
         binding: None,
+        authorized_table_id: None,
     };
     let low_record = ControlPlaneTxRecord::<serde_json::Value> {
         tx_id: tx_id.clone(),
@@ -3509,6 +3595,7 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
             visible_at: None,
             tx_record: None,
             binding: None,
+            authorized_table_id: None,
         };
         let record = ControlPlaneTxRecord::<serde_json::Value> {
             tx_id: tx_id.clone(),
@@ -3693,6 +3780,183 @@ async fn catalog_publication_before_low_level_finalize_recovers_without_reapplyi
     assert_eq!(backend.list_calls(), 0);
 }
 
+/// A drop of one table publishes and its finalization is interrupted. After the
+/// name is reused, a manager of only the new table cannot recover the drop.
+#[tokio::test]
+async fn recovery_is_authorized_on_the_table_the_published_event_changed() {
+    let backend = Arc::new(NoListFaultBackend::new());
+    let erased: Arc<dyn StorageBackend> = backend.clone();
+    let grants = Arc::new(SettableGrants::default());
+    let (mut state, ctx) = service(erased.clone());
+    state.catalog_permissions = grants.clone();
+    let handles = ControlPlaneTransactionHandleService::new(&state, ctx)
+        .expect("construct recovery authorization service");
+    let now = instant(1_784_000_932);
+    let original = register_fixture_table(erased.clone(), "orders").await;
+    grants.set("TABLE", &original, Privilege::Manage);
+
+    let created = handles
+        .create_handle(Duration::from_mins(10), now)
+        .await
+        .expect("create recovery authorization handle");
+    let token = created.review_token.expose();
+    handles
+        .stage_catalog(
+            &created.handle.handle_id,
+            token,
+            1,
+            CatalogDdlOperation {
+                op: Some(catalog_ddl_operation::Op::DropTable(DropTableOp {
+                    catalog: "default".to_string(),
+                    schema: "default".to_string(),
+                    table: "orders".to_string(),
+                })),
+            },
+            now + chrono::Duration::seconds(1),
+        )
+        .await
+        .expect("stage drop");
+    let prepared = handles
+        .prepare_handle(
+            &created.handle.handle_id,
+            token,
+            now + chrono::Duration::seconds(2),
+        )
+        .await
+        .expect("prepare drop");
+
+    let (entered, release, attempted) = backend.gate_matching_put_after("transactions/catalog/", 0);
+    let commit = handles.commit_handle(
+        &prepared.handle_id,
+        token,
+        now + chrono::Duration::seconds(3),
+    );
+    let inject = async {
+        entered.notified().await;
+        let attempted = attempted
+            .lock()
+            .expect("prepared drop record mutex")
+            .clone()
+            .expect("captured prepared drop record");
+        let record: ControlPlaneTxRecord<serde_json::Value> =
+            serde_json::from_slice(attempted.as_ref()).expect("decode prepared drop record");
+        backend.fail_next_matching_put(
+            ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &record.tx_id),
+            0,
+        );
+        release.notify_one();
+    };
+    let (result, ()) = tokio::join!(commit, inject);
+    result.expect_err("the interrupted finalize needs recovery");
+    backend.clear_failure();
+    assert_eq!(
+        fixture_table_id(erased.clone(), "orders").await,
+        None,
+        "the drop was published"
+    );
+
+    let replacement = register_fixture_table(erased.clone(), "orders").await;
+    grants.set("TABLE", &replacement, Privilege::Manage);
+    let before = stored_objects(&backend).await;
+    let refused = handles
+        .recover_handle(
+            &prepared.handle_id,
+            token,
+            now + chrono::Duration::seconds(4),
+        )
+        .await
+        .expect_err("a manager of only the replacement cannot recover the drop");
+    assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(
+        refused.message(),
+        "drop_table_denied:authz_absence_of_allow:requires_MANAGE_on_TABLE"
+    );
+    assert_eq!(stored_objects(&backend).await, before);
+
+    grants.set("TABLE", &original, Privilege::Manage);
+    let visible = handles
+        .recover_handle(
+            &prepared.handle_id,
+            token,
+            now + chrono::Duration::seconds(5),
+        )
+        .await
+        .expect("a manager of the dropped table recovers the drop");
+    assert_eq!(visible.status, ControlPlaneHandleStatus::Visible);
+    assert_eq!(
+        fixture_table_id(erased, "orders").await,
+        Some(replacement),
+        "recovery left the replacement alone"
+    );
+}
+
+/// A refused commit changes nothing, for a catalog operation staged directly
+/// or in a root, so the handle commits once the grant exists.
+#[tokio::test]
+async fn a_refused_commit_leaves_the_handle_prepared() {
+    for root in [false, true] {
+        let backend = Arc::new(NoListFaultBackend::new());
+        let erased: Arc<dyn StorageBackend> = backend.clone();
+        let grants = Arc::new(SettableGrants::default());
+        let (mut state, ctx) = service(erased.clone());
+        state.catalog_permissions = grants.clone();
+        let handles = ControlPlaneTransactionHandleService::new(&state, ctx)
+            .expect("construct refused commit service");
+        let now = instant(1_784_000_933);
+        let created = handles
+            .create_handle(Duration::from_mins(10), now)
+            .await
+            .expect("create refused commit handle");
+        let handle_id = &created.handle.handle_id;
+        let token = created.review_token.expose();
+        let staged_at = now + chrono::Duration::seconds(1);
+        if root {
+            handles
+                .stage_root(
+                    handle_id,
+                    token,
+                    1,
+                    vec![catalog_domain_mutation("orders")],
+                    staged_at,
+                )
+                .await
+                .expect("stage root");
+        } else {
+            handles
+                .stage_catalog(handle_id, token, 1, catalog_operation("orders"), staged_at)
+                .await
+                .expect("stage catalog");
+        }
+        handles
+            .prepare_handle(handle_id, token, now + chrono::Duration::seconds(2))
+            .await
+            .expect("prepare handle");
+
+        grants.set("SCHEMA", "default.default", Privilege::UseSchema);
+        let before = stored_objects(&backend).await;
+        let refused = handles
+            .commit_handle(handle_id, token, now + chrono::Duration::seconds(3))
+            .await
+            .expect_err("commit without the grant");
+        assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            refused.message(),
+            "create_table_denied:authz_absence_of_allow:requires_CREATE_TABLE_on_SCHEMA"
+        );
+        assert_eq!(stored_objects(&backend).await, before, "root={root}");
+        let handle = handles.get_handle(handle_id).await.expect("load handle");
+        assert_eq!(handle.status, ControlPlaneHandleStatus::Prepared);
+
+        grants.set("SCHEMA", "default.default", Privilege::CreateTable);
+        let visible = handles
+            .commit_handle(handle_id, token, now + chrono::Duration::seconds(4))
+            .await
+            .expect("commit with the grant");
+        assert_eq!(visible.status, ControlPlaneHandleStatus::Visible);
+        assert!(fixture_table_id(erased, "orders").await.is_some());
+    }
+}
+
 #[tokio::test]
 async fn frozen_catalog_identity_rejects_a_different_prepublished_payload() {
     let backend = Arc::new(NoListFaultBackend::new());
@@ -3749,6 +4013,7 @@ async fn frozen_catalog_identity_rejects_a_different_prepublished_payload() {
             visible_at: None,
             tx_record: None,
             binding: None,
+            authorized_table_id: None,
         },
     )
     .await;
@@ -3978,6 +4243,7 @@ async fn frozen_catalog_authorizer_rejects_claims_not_owned_by_the_exact_staged_
             visible_at: None,
             tx_record: None,
             binding: None,
+            authorized_table_id: None,
         },
     )
     .await;
@@ -4349,6 +4615,7 @@ async fn aborted_catalog_claim_never_replaces_the_frozen_transaction_id() {
         visible_at: None,
         tx_record: None,
         binding: None,
+        authorized_table_id: None,
     };
     let record = ControlPlaneTxRecord::<serde_json::Value> {
         tx_id: tx_id.clone(),
@@ -6621,6 +6888,7 @@ async fn exact_aborted_root_without_child_claim_recovers_in_place() {
         visible_at: None,
         tx_record: None,
         binding: None,
+        authorized_table_id: None,
     };
     put_json(
         erased.clone(),
@@ -6689,6 +6957,7 @@ async fn handle_shaped_public_key_keeps_legacy_aborted_retry_behavior() {
             visible_at: None,
             tx_record: None,
             binding: None,
+            authorized_table_id: None,
         },
     )
     .await;
@@ -6777,6 +7046,7 @@ async fn frozen_root_handle_wrapper_never_replaces_an_aborted_claim() {
             visible_at: None,
             tx_record: None,
             binding: None,
+            authorized_table_id: None,
         },
     )
     .await;
@@ -6871,6 +7141,7 @@ async fn post_lock_root_visibility_must_match_the_frozen_request_hash() {
             visible_at: Some(now),
             tx_record: Some(serde_json::to_value(&record).expect("cached root record")),
             binding: None,
+            authorized_table_id: None,
         },
     )
     .await;
@@ -7875,6 +8146,7 @@ async fn typed_invalid_cached_catalog_visibility_never_mutates_exact_or_marker()
                     .caches_visible_record()
                     .then(|| serde_json::to_value(&cached).expect("cached catalog record")),
                 binding: None,
+                authorized_table_id: None,
             },
         )
         .await;
@@ -8008,6 +8280,7 @@ async fn typed_invalid_cached_orchestration_visibility_never_mutates_exact_or_ma
                     .caches_visible_record()
                     .then(|| serde_json::to_value(&cached).expect("cached orchestration record")),
                 binding: None,
+                authorized_table_id: None,
             },
         )
         .await;
@@ -8137,6 +8410,7 @@ async fn typed_invalid_cached_root_visibility_never_mutates_exact_or_marker() {
                     .caches_visible_record()
                     .then(|| serde_json::to_value(&cached).expect("cached root record")),
                 binding: None,
+                authorized_table_id: None,
             },
         )
         .await;
@@ -8273,6 +8547,7 @@ async fn direct_catalog_visible_authority_rejects_overflow_and_wrong_read_tokens
                 visible_at: Some(now),
                 tx_record: Some(serde_json::to_value(record).expect("cached catalog record")),
                 binding: None,
+                authorized_table_id: None,
             },
         )
         .await;
@@ -8582,6 +8857,7 @@ async fn direct_orchestration_visible_authority_requires_its_audit_receipt() {
             visible_at: Some(now),
             tx_record: Some(serde_json::to_value(record).expect("cached orchestration record")),
             binding: None,
+            authorized_table_id: None,
         },
     )
     .await;
@@ -8647,6 +8923,7 @@ async fn child_claim_without_root_marker_is_durably_retained_for_every_entry_poi
                 visible_at: None,
                 tx_record: None,
                 binding: None,
+                authorized_table_id: None,
             },
         )
         .await;

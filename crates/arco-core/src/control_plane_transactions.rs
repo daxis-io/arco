@@ -1075,6 +1075,14 @@ pub struct ControlPlaneIdempotencyRecord {
     /// request hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<crate::ReplayBinding>,
+    /// Stable ID of the existing table a catalog update or drop, or a root that
+    /// contains one, was authorized on.
+    ///
+    /// A retry is authorized on this table before it learns anything about the
+    /// claim. Absent on claims that change no existing table and on claims
+    /// written before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_table_id: Option<String>,
 }
 
 /// Type alias for catalog transaction records.

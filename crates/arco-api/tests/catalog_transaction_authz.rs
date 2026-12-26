@@ -19,6 +19,9 @@ use tower::ServiceExt;
 
 use arco_catalog::CatalogReader;
 use arco_core::ScopedStorage;
+use arco_core::control_plane_transactions::{
+    ControlPlaneTxDomain, ControlPlaneTxPaths, ControlPlaneTxRecord, ControlPlaneTxStatus,
+};
 use arco_core::storage::{MemoryBackend, StorageBackend};
 use arco_proto::arco::controlplane::v1::{
     ApplyCatalogDdlRequest, ApplyCatalogDdlResponse, CommitRootTransactionRequest, DomainMutation,
@@ -37,7 +40,8 @@ use support::catalog_grants::{
 use support::{
     SCHEMA, USER, catalog_create_catalog_request, catalog_create_schema_request,
     catalog_drop_table_request, catalog_rename_table_request, catalog_request,
-    catalog_update_table_request, root_request, scoped_storage, test_router_with_backend,
+    catalog_update_table_request, load_catalog_tx_record, load_idempotency_record, root_request,
+    scoped_storage, test_router_with_backend,
 };
 
 const APPLY: &str = "/api/v1/transactions/applyCatalogDdl";
@@ -63,7 +67,7 @@ impl Reply {
     fn message(&self) -> String {
         serde_json::from_slice::<Value>(&self.body)
             .ok()
-            .and_then(|body| body["message"].as_str().map(str::to_string))
+            .and_then(|body| body.get("message")?.as_str().map(str::to_string))
             .unwrap_or_default()
     }
 
@@ -397,7 +401,6 @@ async fn an_unauthorized_replay_does_not_disclose_the_outcome() -> Result<()> {
 #[tokio::test]
 async fn a_drop_retry_is_authorized_on_the_table_it_dropped() -> Result<()> {
     let fixture = Fixture::new().await?;
-    let schema = format!("default.{SCHEMA}");
     grant(
         &fixture.storage,
         USER,
@@ -448,27 +451,230 @@ async fn a_drop_retry_is_authorized_on_the_table_it_dropped() -> Result<()> {
         .await?,
     )?;
 
-    seed_principal(&fixture.storage, "newcomer").await?;
-    for (privilege, object) in [
-        ("USE_CATALOG", ("CATALOG", "default")),
-        ("USE_SCHEMA", ("SCHEMA", schema.as_str())),
-        ("MANAGE", ("TABLE", replacement.as_str())),
-    ] {
-        grant(&fixture.storage, "newcomer", privilege, object).await?;
-    }
-    let refused = send(
-        &fixture.router,
-        Surface::Apply,
-        &drop_table(),
-        "drop",
-        Some("newcomer"),
-    )
-    .await?;
-    assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
+    seed_newcomer(&fixture.storage, &replacement).await?;
+    fixture
+        .assert_refused(
+            Surface::Apply,
+            &drop_table(),
+            "drop",
+            Some(NEWCOMER),
+            UNMANAGED_DROP,
+        )
+        .await?;
     assert_eq!(
         fixture.table(TABLE).await?.context("replacement")?.id,
         replacement
     );
+    Ok(())
+}
+
+const NEWCOMER: &str = "newcomer";
+const UNMANAGED_DROP: &str = "drop_table_denied:authz_absence_of_allow:requires_MANAGE_on_TABLE";
+
+/// A principal who may manage only `table_id`.
+async fn seed_newcomer(storage: &ScopedStorage, table_id: &str) -> Result<()> {
+    let schema = format!("default.{SCHEMA}");
+    seed_principal(storage, NEWCOMER).await?;
+    for (privilege, object) in [
+        ("USE_CATALOG", ("CATALOG", "default")),
+        ("USE_SCHEMA", ("SCHEMA", schema.as_str())),
+        ("MANAGE", ("TABLE", table_id)),
+    ] {
+        grant(storage, NEWCOMER, privilege, object).await?;
+    }
+    Ok(())
+}
+
+/// The idempotency key of the catalog claim that `key` makes on `surface`.
+fn catalog_key(surface: Surface, key: &str) -> String {
+    match surface {
+        Surface::Apply => key.to_string(),
+        Surface::Root => format!("root:{key}:catalog"),
+    }
+}
+
+/// The states an earlier claim can be found in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimState {
+    Visible,
+    InProgress,
+    RepairPending,
+    /// In progress, from a version that did not record the table.
+    Unrecorded,
+    Malformed,
+}
+
+impl Fixture {
+    async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
+        self.storage
+            .put_raw(
+                path,
+                bytes::Bytes::from(bytes),
+                arco_core::storage::WritePrecondition::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Rewrites an applied claim to `state`. Returns its transaction ID.
+    async fn rewrite_claim(
+        &self,
+        domain: ControlPlaneTxDomain,
+        key: &str,
+        state: ClaimState,
+    ) -> Result<String> {
+        let mut claim = load_idempotency_record(self.backend.clone(), domain, key).await?;
+        let claim_path = ControlPlaneTxPaths::idempotency(domain, key);
+        if state == ClaimState::Malformed {
+            self.put(&claim_path, b"{\"txId\": 7}".to_vec()).await?;
+        } else if state != ClaimState::Visible {
+            let record_path = ControlPlaneTxPaths::record(domain, &claim.tx_id);
+            let mut record: ControlPlaneTxRecord<Value> =
+                serde_json::from_slice(&self.storage.get_raw(&record_path).await?)?;
+            record.status = ControlPlaneTxStatus::Prepared;
+            record.repair_pending = state == ClaimState::RepairPending;
+            record.visible_at = None;
+            record.result = None;
+            self.put(&record_path, serde_json::to_vec(&record)?).await?;
+            claim.visible_at = None;
+            claim.tx_record = None;
+            if state == ClaimState::Unrecorded {
+                claim.authorized_table_id = None;
+            }
+            self.put(&claim_path, serde_json::to_vec(&claim)?).await?;
+        }
+        Ok(claim.tx_id)
+    }
+}
+
+/// A caller who may manage only the replacement of a dropped table gets one
+/// refusal for the used key, whatever state the claim is in. Callers who may
+/// not manage the replacement either get the answer an unused key gives.
+#[tokio::test]
+async fn a_claim_on_another_table_discloses_no_state() -> Result<()> {
+    for surface in SURFACES {
+        for state in [
+            ClaimState::Visible,
+            ClaimState::InProgress,
+            ClaimState::RepairPending,
+            ClaimState::Unrecorded,
+            ClaimState::Malformed,
+        ] {
+            let what = format!("{surface:?} {state:?}");
+            let fixture = Fixture::new().await?;
+            send(&fixture.router, surface, &drop_table(), "drop", Some(ADMIN))
+                .await?
+                .assert_ok(&what);
+            let replacement = register_table(&fixture.storage, SCHEMA, TABLE, USER).await?;
+            seed_newcomer(&fixture.storage, &replacement).await?;
+            let tx_id = fixture
+                .rewrite_claim(
+                    ControlPlaneTxDomain::Catalog,
+                    &catalog_key(surface, "drop"),
+                    state,
+                )
+                .await?;
+
+            fixture
+                .assert_refused(
+                    surface,
+                    &drop_table(),
+                    "drop",
+                    Some(NEWCOMER),
+                    UNMANAGED_DROP,
+                )
+                .await?;
+            for key in ["drop", "unused"] {
+                for (user, reason) in [
+                    (None, "unauthenticated_principal"),
+                    (
+                        Some("stranger"),
+                        "authz_absence_of_allow:requires_USE_CATALOG_on_CATALOG",
+                    ),
+                    (
+                        Some(USER),
+                        "authz_absence_of_allow:requires_MANAGE_on_TABLE",
+                    ),
+                ] {
+                    fixture
+                        .assert_refused(
+                            surface,
+                            &drop_table(),
+                            key,
+                            user,
+                            &format!("drop_table_denied:{reason}"),
+                        )
+                        .await?;
+                }
+            }
+
+            // An administrator still learns the state of the claim.
+            if surface == Surface::Apply
+                && matches!(state, ClaimState::InProgress | ClaimState::Unrecorded)
+            {
+                let reply =
+                    send(&fixture.router, surface, &drop_table(), "drop", Some(ADMIN)).await?;
+                assert_eq!(reply.status, StatusCode::CONFLICT, "{what}");
+                assert!(reply.message().contains(&tx_id), "{what}");
+            }
+            assert_eq!(
+                fixture.table(TABLE).await?.context("replacement")?.id,
+                replacement,
+                "{what}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A root claims its key before its catalog participant does. Its transaction
+/// ID is not returned to a caller who may not manage the table it is for.
+#[tokio::test]
+async fn a_root_claim_without_a_catalog_claim_discloses_no_state() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    send(
+        &fixture.router,
+        Surface::Root,
+        &drop_table(),
+        "drop",
+        Some(ADMIN),
+    )
+    .await?
+    .assert_ok("root drop");
+    let replacement = register_table(&fixture.storage, SCHEMA, TABLE, USER).await?;
+    seed_newcomer(&fixture.storage, &replacement).await?;
+    fixture
+        .storage
+        .delete(&ControlPlaneTxPaths::idempotency(
+            ControlPlaneTxDomain::Catalog,
+            &catalog_key(Surface::Root, "drop"),
+        ))
+        .await?;
+
+    for state in [ClaimState::InProgress, ClaimState::Unrecorded] {
+        let tx_id = fixture
+            .rewrite_claim(ControlPlaneTxDomain::Root, "drop", state)
+            .await?;
+        fixture
+            .assert_refused(
+                Surface::Root,
+                &drop_table(),
+                "drop",
+                Some(NEWCOMER),
+                UNMANAGED_DROP,
+            )
+            .await?;
+        let reply = send(
+            &fixture.router,
+            Surface::Root,
+            &drop_table(),
+            "drop",
+            Some(ADMIN),
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{state:?}");
+        assert!(reply.message().contains(&tx_id), "{state:?}");
+    }
     Ok(())
 }
 
@@ -510,71 +716,11 @@ async fn an_unreadable_permission_ledger_refuses_every_table_operation() -> Resu
 /// before the operation commits.
 #[cfg(feature = "test-utils")]
 mod replaced_during_the_request {
-    use std::sync::Mutex;
-
     use arco_api::config::Config;
     use arco_api::server::Server;
-    use arco_catalog::WriteOptions;
-    use arco_catalog::authz::compiler::CompiledPermissionSet;
-    use arco_core::control_plane_transactions::{ControlPlaneTxDomain, ControlPlaneTxStatus};
-    use arco_uc::permissions::{CompiledPermissionSource, MetastorePermissionSource};
 
-    use super::support::catalog_grants::catalog_writer;
-    use super::support::{load_catalog_tx_record, load_idempotency_record};
+    use super::support::catalog_grants::ReplacingPermissions;
     use super::*;
-
-    /// Resolves permissions like production, and replaces the table on the
-    /// first resolution, which follows the read of the table to authorize.
-    struct ReplacingPermissions {
-        inner: MetastorePermissionSource,
-        storage: ScopedStorage,
-        armed: Mutex<bool>,
-        replacement: Mutex<Option<String>>,
-    }
-
-    impl ReplacingPermissions {
-        async fn replace(&self) -> Result<String> {
-            catalog_writer(&self.storage)
-                .await?
-                .drop_table_in_schema("default", SCHEMA, TABLE, WriteOptions::default())
-                .await?;
-            // Permissions are being resolved: only the catalog may change here.
-            Ok(catalog_writer(&self.storage)
-                .await?
-                .register_table_in_schema(
-                    "default",
-                    SCHEMA,
-                    arco_catalog::RegisterTableInSchemaRequest {
-                        name: TABLE.to_string(),
-                        description: None,
-                        location: None,
-                        format: None,
-                        table_type: None,
-                        properties: None,
-                        columns: Vec::new(),
-                    },
-                    WriteOptions::default(),
-                )
-                .await?
-                .id)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl CompiledPermissionSource for ReplacingPermissions {
-        async fn compiled_permissions(
-            &self,
-            tenant: &str,
-            workspace: &str,
-        ) -> arco_catalog::Result<Arc<CompiledPermissionSet>> {
-            let armed = std::mem::take(&mut *self.armed.lock().expect("armed"));
-            if armed {
-                let replacement = self.replace().await.expect("replace the table");
-                *self.replacement.lock().expect("replacement") = Some(replacement);
-            }
-            self.inner.compiled_permissions(tenant, workspace).await
-        }
-    }
 
     #[tokio::test]
     async fn no_operation_applies_the_authorization_to_the_replacement() -> Result<()> {
@@ -582,12 +728,12 @@ mod replaced_during_the_request {
             for (key, request) in [("update", update("changed")), ("drop", drop_table())] {
                 let what = format!("{surface:?} {key}");
                 let fixture = Fixture::new().await?;
-                let source = Arc::new(ReplacingPermissions {
-                    inner: MetastorePermissionSource::new(fixture.backend.clone()),
-                    storage: fixture.storage.clone(),
-                    armed: Mutex::new(true),
-                    replacement: Mutex::new(None),
-                });
+                let source = Arc::new(ReplacingPermissions::new(
+                    fixture.backend.clone(),
+                    fixture.storage.clone(),
+                    SCHEMA,
+                    TABLE,
+                ));
                 let config = Config {
                     debug: true,
                     ..Config::default()
@@ -602,22 +748,14 @@ mod replaced_during_the_request {
                     "table identity changed after authorization",
                     "{what}"
                 );
-                let replacement = source
-                    .replacement
-                    .lock()
-                    .expect("replacement")
-                    .clone()
-                    .context("the table was replaced")?;
+                let replacement = source.replacement().context("the table was replaced")?;
                 assert_ne!(replacement, fixture.table_id);
                 let table = fixture.table(TABLE).await?.context("replacement")?;
                 assert_eq!(table.id, replacement, "{what}");
                 assert_eq!(table.description, None, "{what}");
 
                 // The attempt recorded no event, so nothing can apply it later.
-                let claim_key = match surface {
-                    Surface::Apply => key.to_string(),
-                    Surface::Root => format!("root:{key}:catalog"),
-                };
+                let claim_key = catalog_key(surface, key);
                 let claim = load_idempotency_record(
                     fixture.backend.clone(),
                     ControlPlaneTxDomain::Catalog,

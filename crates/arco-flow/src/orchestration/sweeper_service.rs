@@ -1,6 +1,6 @@
 //! Operator-hosted Flow anti-entropy sweeper routes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -10,6 +10,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 #[cfg(test)]
 use ulid::Ulid;
 
@@ -261,6 +262,10 @@ async fn run_handler(
     tasks.sort_by(|left, right| {
         (&left.run_id, &left.task_key).cmp(&(&right.run_id, &right.task_key))
     });
+    // A cancelled run gets no new attempt: its waiting tasks are settled below.
+    let (unsettled, tasks): (Vec<_>, Vec<_>) = tasks
+        .into_iter()
+        .partition(|task| awaits_cancellation(&fold_state, task));
     let outbox: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
     let outbox_by_id: HashMap<String, DispatchOutboxRow> = outbox
         .iter()
@@ -296,6 +301,19 @@ async fn run_handler(
     let mut redispatch_deduplicated = 0;
     let mut redispatch_failed = 0;
     let mut skipped_due_to_lag = 0;
+    let mut settlements: BTreeMap<String, CancelSettlement> = BTreeMap::new();
+    let withholds_settlement =
+        sweeper.withholds_for_lag(&manifest.watermarks, ledger_freshness, now);
+    if withholds_settlement {
+        skipped_due_to_lag += unsettled.len();
+    } else {
+        for task in unsettled {
+            settlements
+                .entry(task.run_id)
+                .or_default()
+                .observe(&task.task_key, task.row_version);
+        }
+    }
 
     for repair in repairs {
         match repair {
@@ -483,6 +501,14 @@ async fn run_handler(
                 heartbeat_timeout_sec,
                 reason,
             } => {
+                // The expiry can leave the task waiting for a retry that a
+                // cancelled run must not start.
+                if !withholds_settlement && cancel_requested(&fold_state, &run_id) {
+                    settlements
+                        .entry(run_id.clone())
+                        .or_default()
+                        .observe(&task_key, observed_row_version.clone());
+                }
                 events.push(OrchestrationEvent::new(
                     state.tenant_id.clone(),
                     state.workspace_id.clone(),
@@ -526,6 +552,15 @@ async fn run_handler(
         }
     }
 
+    // Minted last, so the fold applies each one after this pass's expiries.
+    for (run_id, settlement) in settlements {
+        if let Some(event) = settlement.into_event(&state, &fold_state, &run_id) {
+            tracing::info!(%run_id, "finishing a requested run cancellation");
+            events.push(event);
+            repairs_created += 1;
+        }
+    }
+
     if !events.is_empty() {
         append_events_and_compact(
             &state.ledger,
@@ -552,6 +587,80 @@ async fn run_handler(
         Ok(Json(summary))
     } else {
         Err(ApiError::from_summary(summary))
+    }
+}
+
+fn cancel_requested(fold: &FoldState, run_id: &str) -> bool {
+    fold.runs
+        .get(run_id)
+        .is_some_and(|run| run.cancel_requested && !run.state.is_terminal())
+}
+
+/// Whether the task's run was cancelled but the task neither finished nor
+/// still holds a lease. A start callback for it would be refused, so nothing
+/// else can move it on.
+fn awaits_cancellation(fold: &FoldState, task: &TaskRow) -> bool {
+    task.state != TaskState::Running
+        && !task.state.is_terminal()
+        && cancel_requested(fold, &task.run_id)
+}
+
+/// The tasks of a cancelled run that this pass found unfinished, each at the
+/// row version it was seen in.
+#[derive(Default)]
+struct CancelSettlement {
+    observed: BTreeSet<(String, String)>,
+}
+
+impl CancelSettlement {
+    fn observe(&mut self, task_key: &str, row_version: String) {
+        self.observed.insert((task_key.to_string(), row_version));
+    }
+
+    /// Requests the run's cancellation again, so the fold cancels every task
+    /// that is neither running nor finished when it accepts the event.
+    ///
+    /// A `TaskFinished` cannot do this. The fold drops one for an attempt whose
+    /// lease expired, or whose failure already used the attempt's idempotency
+    /// key.
+    ///
+    /// The original request used the run's default key, so this one is keyed by
+    /// the rows it was decided on. Once that key has folded, another request
+    /// waits for one of those rows to change. A run that cannot settle yet
+    /// therefore gets at most one request per task fact, not one per sweep.
+    fn into_event(
+        self,
+        state: &SweeperServiceState,
+        fold: &FoldState,
+        run_id: &str,
+    ) -> Option<OrchestrationEvent> {
+        let run = fold.runs.get(run_id)?;
+        let mut hasher = Sha256::new();
+        for (task_key, row_version) in &self.observed {
+            hasher.update(format!("{task_key}\0{row_version}\0"));
+        }
+        let key = format!("cancel_settle:{run_id}:{}", hex::encode(hasher.finalize()));
+        if fold.idempotency_keys.contains_key(&key) {
+            return None;
+        }
+        let mut event = OrchestrationEvent::new_with_idempotency_key(
+            &state.tenant_id,
+            &state.workspace_id,
+            OrchestrationEventData::RunCancelRequested {
+                run_id: run_id.to_string(),
+                reason: Some("finish_requested_cancellation".to_string()),
+                requested_by: "anti-entropy".to_string(),
+            },
+            key,
+        );
+        let mut after: Vec<String> = self
+            .observed
+            .into_iter()
+            .map(|(_, version)| version)
+            .collect();
+        after.push(run.row_version.clone());
+        mint_after(&mut event, &after);
+        Some(event)
     }
 }
 
@@ -2600,6 +2709,97 @@ mod tests {
             assert_eq!(task_row(&folded, TASK_KEY).state, task_state);
             assert_eq!(run_row(&folded).state, run_state);
         }
+    }
+
+    /// Counts the cancellations the sweeper requested itself.
+    async fn settlement_count(state: &SweeperServiceState) -> usize {
+        read_ledger_events(&state.storage)
+            .await
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.data,
+                    OrchestrationEventData::RunCancelRequested { requested_by, .. }
+                        if requested_by == "anti-entropy"
+                )
+            })
+            .count()
+    }
+
+    /// A run that cannot settle yet gets one request per observed state, not
+    /// one per sweep. Here a failure folded before its attempt's start, which
+    /// then reopened the attempt. Without checked expiry the fold drops every
+    /// reap as a duplicate of that failure, so the task stays RUNNING. New
+    /// work to settle still gets its own request.
+    #[tokio::test]
+    async fn repeated_sweeps_do_not_repeat_a_cancel_settlement() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        append_and_compact(&state, vec![run_triggered()]).await;
+        append_and_compact(
+            &state,
+            vec![plan_created_for(&[TASK_KEY, PEER_TASK_KEY], 300)],
+        )
+        .await;
+        let attempts = dispatch_ready_attempts(&state).await;
+        let attempt_of = |key: &str| {
+            attempts
+                .iter()
+                .find(|(task_key, ..)| task_key == key)
+                .map(|(_, attempt, attempt_id)| (*attempt, attempt_id.clone()))
+                .expect("dispatched attempt")
+        };
+        let started = |key: &str, at| {
+            let (attempt, attempt_id) = attempt_of(key);
+            OrchestrationEvent::new_with_timestamp(
+                TENANT,
+                WORKSPACE,
+                OrchestrationEventData::TaskStarted {
+                    run_id: RUN_ID.to_string(),
+                    task_key: key.to_string(),
+                    attempt,
+                    attempt_id,
+                    worker_id: "worker-1".to_string(),
+                },
+                at,
+            )
+        };
+        let (attempt, attempt_id) = attempt_of(TASK_KEY);
+        fail_attempt_through_callback(&state, attempt, &attempt_id).await;
+        let long_ago = Utc::now() - chrono::Duration::seconds(400);
+        append_and_compact(
+            &state,
+            vec![
+                started(TASK_KEY, long_ago),
+                started(PEER_TASK_KEY, Utc::now()),
+            ],
+        )
+        .await;
+        cancel_run(&state).await;
+
+        for _ in 0..5 {
+            let (status, summary) = post_run_summary(state.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{summary}");
+        }
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(task_row(&fold_state, TASK_KEY).state, TaskState::Running);
+        assert_eq!(settlement_count(&state).await, 1);
+
+        let (attempt, attempt_id) = attempt_of(PEER_TASK_KEY);
+        let mut failed = completed(PEER_TASK_KEY, attempt, attempt_id);
+        if let OrchestrationEventData::TaskFinished { outcome, .. } = &mut failed.data {
+            *outcome = TaskOutcome::Failed;
+        }
+        append_and_compact(&state, vec![failed]).await;
+        for _ in 0..5 {
+            let (status, summary) = post_run_summary(state.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{summary}");
+        }
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(
+            task_row(&fold_state, PEER_TASK_KEY).state,
+            TaskState::Cancelled
+        );
+        assert_eq!(settlement_count(&state).await, 2);
     }
 
     /// Settling keeps the freshness rule of the dispatch it replaces: while an

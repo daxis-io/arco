@@ -1985,7 +1985,12 @@ mod tests {
     use std::ops::Range;
 
     use super::*;
-    use arco_catalog::{CatalogDomainManifest, RootManifest};
+    use arco_catalog::parquet_util::{LineageEdgeRecord, NamespaceRecord, TableRecord};
+    use arco_catalog::{
+        CatalogDdlEvent, CatalogDomainManifest, CatalogReader, CatalogWriter, EventWriter,
+        LineageDdlEvent, LockGuard, MaterializationRecord, RegisterTableRequest, RootManifest,
+        TablePatch, Tier1CompactionError, Tier1Compactor, Tier1Writer, WriteOptions,
+    };
     use arco_core::error::Error as CoreError;
     use arco_core::lifecycle::LifecycleConfig;
     use arco_core::storage::{ListPage, MemoryBackend, ObjectMeta, StorageBackend, WriteResult};
@@ -2983,6 +2988,288 @@ mod tests {
         // Both the tick and the shutdown are ready: shutdown must win.
         shutdown.trigger();
         assert!(!next_tick_or_shutdown(&mut interval, &shutdown, "test").await);
+    }
+
+    /// Serves the compactor's own routes on a local port and returns a state
+    /// whose automatic anti-entropy pass resubmits missed events to them.
+    async fn serving_state_with_auto_anti_entropy() -> Arc<ServiceState> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let mut state = Arc::try_unwrap(test_state())
+            .unwrap_or_else(|_| panic!("fresh test state is uniquely owned"));
+        // The domains `serve` accepts.
+        state.notification_consumer = Arc::new(Mutex::new(NotificationConsumer::new(
+            state.storage.clone(),
+            NotificationConsumerConfig {
+                domains: COMPACTION_DOMAINS.map(String::from).to_vec(),
+                ..NotificationConsumerConfig::default()
+            },
+        )));
+        state.auto_anti_entropy = AutoAntiEntropyConfig {
+            compactor_url: Redacted::new(format!("http://{addr}")),
+            compactor_audience: None,
+            compactor_id_token: Some("test-token".into()),
+            max_objects_per_run: 100,
+            reprocess_batch_size: 100,
+            reprocess_timeout_secs: 30,
+        };
+        let state = Arc::new(state);
+        let router = build_router(
+            Arc::clone(&state),
+            None,
+            test_report_only_internal_auth_state(),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        state
+    }
+
+    fn catalog_writer(storage: &ScopedStorage) -> CatalogWriter {
+        CatalogWriter::new(storage.clone())
+            .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())))
+    }
+
+    /// Takes the catalog lock and stalls until it has expired.
+    async fn stall_past_catalog_lock(tier1: &Tier1Writer) -> LockGuard<dyn StorageBackend> {
+        let stalled = tier1
+            .acquire_lock(Duration::from_millis(50), 1)
+            .await
+            .expect("stalled writer takes the lock");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stalled
+    }
+
+    /// Appends `event` as the stalled writer and checks that compaction
+    /// refuses its fencing token.
+    async fn append_refused_event(
+        storage: &ScopedStorage,
+        tier1: &Tier1Writer,
+        stalled: &LockGuard<dyn StorageBackend>,
+        event: &CatalogDdlEvent,
+    ) {
+        let event_id = tier1
+            .append_ledger_event(stalled, CatalogDomain::Catalog, event, "stalled")
+            .await
+            .expect("the append does not check the lock");
+        let refused = Tier1Compactor::new(storage.clone())
+            .sync_compact(
+                "catalog",
+                vec![CatalogPaths::ledger_event(
+                    CatalogDomain::Catalog,
+                    &event_id.to_string(),
+                )],
+                stalled.fencing_token().sequence(),
+            )
+            .await
+            .expect_err("compaction refuses the stalled writer");
+        assert!(
+            matches!(refused, Tier1CompactionError::StaleFencingToken { .. }),
+            "unexpected refusal: {refused}"
+        );
+    }
+
+    fn namespace_created(name: &str) -> CatalogDdlEvent {
+        CatalogDdlEvent::NamespaceCreated {
+            namespace: NamespaceRecord {
+                id: "018f0000-0000-7000-8000-000000000890".to_string(),
+                catalog_id: None,
+                name: name.to_string(),
+                description: None,
+                properties_json: None,
+                storage_root: None,
+                created_at: 1_710_000_000_000,
+                updated_at: 1_710_000_000_000,
+                owner_principal_id: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_anti_entropy_does_not_revert_an_update_with_a_refused_catalog_event() {
+        let state = serving_state_with_auto_anti_entropy().await;
+        let writer = catalog_writer(&state.storage);
+        writer.initialize().await.expect("initialize");
+        writer
+            .create_namespace("sales", None, WriteOptions::default())
+            .await
+            .expect("create namespace");
+        let loaded = writer
+            .register_table(
+                RegisterTableRequest {
+                    namespace: "sales".to_string(),
+                    name: "orders".to_string(),
+                    description: None,
+                    location: None,
+                    format: Some("parquet".to_string()),
+                    columns: Vec::new(),
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("register table");
+
+        // Writer A loads the table under the lock, then stalls past its lease.
+        let tier1 = Tier1Writer::new(state.storage.clone());
+        let stalled = stall_past_catalog_lock(&tier1).await;
+        let mut stale_table = TableRecord::try_from(&loaded).expect("table record");
+        stale_table.description = Some("stalled writer".to_string());
+
+        // Writer B takes the lock over and its update is acknowledged.
+        writer
+            .update_table(
+                "sales",
+                "orders",
+                TablePatch {
+                    description: Some(Some("acknowledged".to_string())),
+                    ..TablePatch::default()
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("acknowledged update");
+
+        append_refused_event(
+            &state.storage,
+            &tier1,
+            &stalled,
+            &CatalogDdlEvent::TableUpdated { table: stale_table },
+        )
+        .await;
+
+        run_compaction_cycle(&state).await.expect("automatic pass");
+
+        let table = CatalogReader::new(state.storage.clone())
+            .get_table("sales", "orders")
+            .await
+            .expect("read table")
+            .expect("table exists");
+        assert_eq!(
+            table.description.as_deref(),
+            Some("acknowledged"),
+            "the automatic pass applied an event that fencing refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_anti_entropy_leaves_a_refused_catalog_event_unapplied_without_a_later_commit() {
+        let state = serving_state_with_auto_anti_entropy().await;
+        let tier1 = Tier1Writer::new(state.storage.clone());
+        tier1.initialize().await.expect("initialize");
+        let before = tier1.read_manifest().await.expect("manifest").catalog;
+
+        let stalled = stall_past_catalog_lock(&tier1).await;
+        append_refused_event(
+            &state.storage,
+            &tier1,
+            &stalled,
+            &namespace_created("refused"),
+        )
+        .await;
+
+        run_compaction_cycle(&state).await.expect("automatic pass");
+
+        let after = tier1.read_manifest().await.expect("manifest").catalog;
+        assert_eq!(
+            after.manifest_id, before.manifest_id,
+            "the automatic pass applied an event that fencing refused"
+        );
+        assert_eq!(after.watermark_event_id, before.watermark_event_id);
+    }
+
+    #[tokio::test]
+    async fn auto_anti_entropy_processes_lineage_and_executions_despite_a_bad_catalog_event() {
+        let state = serving_state_with_auto_anti_entropy().await;
+        let tier1 = Tier1Writer::new(state.storage.clone());
+        tier1.initialize().await.expect("initialize");
+        // A pass over the catalog domain fails on this event.
+        state
+            .storage
+            .put_raw(
+                "ledger/catalog/01JFXYZ0000000000000000000.json",
+                Bytes::from_static(b"not an event"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("seed bad catalog event");
+        let events = EventWriter::new(state.storage.clone());
+        let lineage = events
+            .append(
+                CatalogDomain::Lineage,
+                &LineageDdlEvent::EdgesAdded {
+                    edges: vec![LineageEdgeRecord {
+                        id: "edge-1".to_string(),
+                        source_id: "a".to_string(),
+                        target_id: "b".to_string(),
+                        edge_type: "derives_from".to_string(),
+                        run_id: None,
+                        created_at: 1_710_000_000_000,
+                    }],
+                },
+            )
+            .await
+            .expect("append lineage event");
+        let execution = events
+            .append(
+                CatalogDomain::Executions,
+                &MaterializationRecord {
+                    materialization_id: "mat-1".to_string(),
+                    asset_id: "asset-1".to_string(),
+                    row_count: 1,
+                    byte_size: 1,
+                },
+            )
+            .await
+            .expect("append executions event");
+
+        run_compaction_cycle(&state).await.expect("automatic pass");
+
+        let manifest = tier1.read_manifest().await.expect("manifest");
+        assert_eq!(
+            manifest.lineage.watermark_event_id,
+            Some(lineage.to_string())
+        );
+        assert_eq!(
+            manifest.executions.watermark_event_id,
+            Some(format!("{execution}.json"))
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_anti_entropy_still_reprocesses_catalog_events() {
+        let state = serving_state_with_auto_anti_entropy().await;
+        let tier1 = Tier1Writer::new(state.storage.clone());
+        tier1.initialize().await.expect("initialize");
+        let missed = EventWriter::new(state.storage.clone())
+            .append(CatalogDomain::Catalog, &namespace_created("missed"))
+            .await
+            .expect("append catalog event");
+
+        let mut job = anti_entropy::AntiEntropyJob::new(
+            state.storage.clone(),
+            anti_entropy::AntiEntropyConfig {
+                domain: "catalog".to_string(),
+                tenant_id: state.tenant_id.clone(),
+                workspace_id: state.workspace_id.clone(),
+                compactor_url: Some(state.auto_anti_entropy.compactor_url.clone()),
+                compactor_id_token: state.auto_anti_entropy.compactor_id_token.clone(),
+                ..anti_entropy::AntiEntropyConfig::default()
+            },
+        );
+        let result = job.run_pass().await.expect("manual pass");
+
+        assert_eq!(result.missed_events, 1);
+        assert_eq!(
+            tier1
+                .read_manifest()
+                .await
+                .expect("manifest")
+                .catalog
+                .watermark_event_id,
+            Some(missed.to_string())
+        );
     }
 
     #[test]

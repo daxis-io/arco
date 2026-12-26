@@ -4180,7 +4180,7 @@
       "root": "workspace",
       "prefix": "state/executions/",
       "key_template": "state/executions/snapshot_v{version}_{ulid}.parquet",
-      "description": "The executions compactor writes Tier-2 Parquet create-only. Repair checks list it for the executions domain. Full repair retains versioned snapshots and can delete eligible unversioned orphans under the state prefix.",
+      "description": "The executions compactor writes Tier-2 Parquet create-only. Repair checks list it for the executions domain. Full repair retains versioned snapshots. A selected snapshot protects the entire state/executions/ prefix. Full repair can delete eligible unversioned orphans while the executions manifest selects no snapshot.",
       "conditions": {
         "create": [
           "if-absent"

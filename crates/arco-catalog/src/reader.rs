@@ -1897,10 +1897,16 @@ mod tests {
         let first_manifest: CatalogDomainManifest =
             serde_json::from_slice(&first_manifest_bytes).expect("parse first manifest");
 
-        writer
-            .create_namespace("silver", None, WriteOptions::default())
-            .await
-            .expect("create silver namespace");
+        let newer_versions = 11;
+        let mut expected_namespaces = vec!["bronze".to_owned()];
+        for version in 1..=newer_versions {
+            let name = format!("silver_{version:02}");
+            writer
+                .create_namespace(&name, None, WriteOptions::default())
+                .await
+                .expect("publish a newer catalog snapshot");
+            expected_namespaces.push(name);
+        }
 
         let reader = CatalogReader::new(storage.clone());
         let mut current_namespaces = reader
@@ -1910,10 +1916,10 @@ mod tests {
         current_namespaces.sort_by(|left, right| left.name.cmp(&right.name));
         assert_eq!(
             current_namespaces
-                .iter()
-                .map(|namespace| namespace.name.as_str())
+                .into_iter()
+                .map(|namespace| namespace.name)
                 .collect::<Vec<_>>(),
-            vec!["bronze", "silver"]
+            expected_namespaces
         );
 
         let tx_id = "01JROOTREADTOKEN000000000001";
@@ -1989,6 +1995,10 @@ mod tests {
             .check(CatalogDomain::Catalog)
             .await
             .expect("check superseded snapshot");
+        assert_eq!(
+            report.manifest_snapshot_version,
+            first_manifest.snapshot_version + newer_versions
+        );
         reconciler.repair(&report).await.expect("full repair");
 
         let pinned = reader

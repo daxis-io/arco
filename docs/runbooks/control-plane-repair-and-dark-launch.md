@@ -187,14 +187,23 @@ with `repairScope=full` retain every versioned snapshot. The file's modification
 not establish when the head stopped referencing it. Abandoned writes in versioned directories
 are retained too because the check cannot distinguish them from previously published files.
 These findings remain visible in reports with `repairable: false` and are excluded from the
-repair backlog. Root read tokens reference historical snapshots without creating a retention
-pin. Keeping versioned files during repair also preserves the snapshots those tokens reference.
+repair backlog. Use `arco_catalog_reconciler_issues_total{repairable="false"}` to see retained
+findings by issue type. This counter records findings on each scan, including scans that
+need no repair pass. Root read tokens reference historical snapshots without creating a
+retention pin. Keeping versioned files during repair also preserves those snapshots.
+
+There is no legacy snapshot collector. As compaction publishes new snapshots, storage under
+`snapshots/` grows without a retention bound. Listing cost and reconciliation report size
+also grow as more versioned files accumulate. Do not manually delete old snapshots or apply
+age-based bucket expiration to these prefixes. A day-old file can still be current, and a
+recently replaced file can still back a valid signed URL (#925).
 
 Full repair can still delete unversioned orphans after the minimum object age elapses. The
 default age uses the legacy browser and catalog reader URL cap of 60 minutes. The control-store
 catalog read descriptor issues 15-minute URLs. The age threshold applies only to orphan cleanup.
 Deletes hold the workspace retention lock and durable mutation epoch and consult the current
-heads and validated retention pins.
+heads and validated retention pins. A selected executions snapshot protects the entire
+`state/executions/` prefix.
 
 Flow repair defaults to `disabled`; opt in to `dry_run` for periodic diagnostics or `enforce`
 for existing repair attempts. Flow orphan deletion is not effective through either the loop or

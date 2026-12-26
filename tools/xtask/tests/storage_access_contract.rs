@@ -3913,7 +3913,7 @@ fn compactor_families() -> Vec<Family> {
                     "epoch.delete(&issue.path)",
                 ),
             ],
-            note: "The executions compactor writes Tier-2 Parquet create-only. Repair checks list it for the executions domain. Full repair retains versioned snapshots and can delete eligible unversioned orphans under the state prefix.",
+            note: "The executions compactor writes Tier-2 Parquet create-only. Repair checks list it for the executions domain. Full repair retains versioned snapshots. A selected snapshot protects the entire state/executions/ prefix. Full repair can delete eligible unversioned orphans while the executions manifest selects no snapshot.",
         },
         Family {
             id: "catalog-quarantine",

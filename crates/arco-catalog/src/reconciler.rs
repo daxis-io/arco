@@ -1034,22 +1034,29 @@ mod tests {
             .await
             .unwrap();
 
-        // Write an orphan file in the snapshot dir.
-        storage
-            .put_raw(
-                &CatalogPaths::snapshot_file(CatalogDomain::Catalog, 1, "b.parquet"),
-                Bytes::from_static(b"x"),
-                WritePrecondition::None,
-            )
-            .await
-            .unwrap();
+        let superseded = CatalogPaths::snapshot_file(CatalogDomain::Catalog, 0, "b.parquet");
+        let abandoned = "snapshots/catalog/v1/attempts/abandoned/b.parquet";
+        for path in [superseded.as_str(), abandoned] {
+            storage
+                .put_raw(path, Bytes::from_static(b"x"), WritePrecondition::None)
+                .await
+                .unwrap();
+        }
 
         let reconciler = Reconciler::new(storage);
         let report = reconciler.check(CatalogDomain::Catalog).await.unwrap();
 
         assert!(report.has_issues());
         assert_eq!(report.issues_of_type(IssueType::MissingSnapshot).len(), 1);
-        assert_eq!(report.issues_of_type(IssueType::OrphanedSnapshot).len(), 1);
+        for (issue_type, path) in [
+            (IssueType::OldSnapshotVersion, superseded.as_str()),
+            (IssueType::OrphanedSnapshot, abandoned),
+        ] {
+            let issues = report.issues_of_type(issue_type);
+            assert!(
+                matches!(issues.as_slice(), [issue] if issue.path == path && !issue.repairable)
+            );
+        }
 
         // Paths in the report are scope-relative (no tenant/workspace prefix).
         for issue in &report.issues {

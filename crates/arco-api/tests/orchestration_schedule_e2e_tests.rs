@@ -1576,4 +1576,36 @@ mod deploy_replay {
         assert_eq!(ws.live_cron().await?, CRON_C);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn deploy_never_recreates_a_pointer_lost_during_its_fence() -> Result<()> {
+        // The pointer disappears after the fence read it and before the fence
+        // replaces it.
+        for cron in [CRON_B, NO_SCHEDULE] {
+            let ws = Workspace::new()?;
+            let v1 = ws.deployed("v1", CRON_A, None).await?;
+            FaultBackend::arm(&ws.backend.hold_next, POINTER);
+            let paused = tokio::spawn(deploy(ws.router.clone(), "v2", cron, None));
+            ws.backend.wait_until_held().await?;
+            ws.storage.delete(POINTER).await?;
+            ws.backend.resume.notify_one();
+
+            let (status, body) = paused.await??;
+            assert!(ws.storage.head_raw(POINTER).await?.is_none(), "{body}");
+            if cron == NO_SCHEDULE {
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+                assert_eq!(ws.live_manifest().await?, manifest_id(&body)?);
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert!(
+                    body.get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| message.contains("bootstrap refused")),
+                    "{body}"
+                );
+                assert_eq!(ws.live_manifest().await?, v1);
+            }
+        }
+        Ok(())
+    }
 }

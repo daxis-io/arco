@@ -1998,58 +1998,80 @@ mod manifests {
 
     #[tokio::test]
     async fn manifest_deploy_reports_a_missing_manifest_pointer_as_conflict() -> Result<()> {
-        let backend = Arc::new(arco_core::MemoryBackend::new());
-        flow_workspace::provision(backend.clone());
-        let storage =
-            arco_core::ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
-        let router = ServerBuilder::new()
-            .debug(true)
-            .storage_backend(backend)
-            .build()
-            .test_router();
+        const POINTER: &str = "state/orchestration/manifest.pointer.json";
+        const SNAPSHOT: &str = "state/orchestration/manifests/00000000000000000001.json";
 
-        let request = serde_json::json!({
-            "manifestVersion": "1.0",
-            "codeVersionId": "abc123",
-            "assets": [{
-                "key": {"namespace": "analytics", "name": "users"},
-                "id": "01HQXYZ123"
-            }],
-            "schedules": [{
-                "id": "daily-users",
-                "cron": "0 0 * * *",
-                "assets": ["analytics/users"],
-                "timezone": "UTC"
-            }]
-        });
-        let path = "/api/v1/workspaces/test-workspace/manifests";
-        let mut unscheduled = request.clone();
-        unscheduled["schedules"] = serde_json::json!([]);
-        let (status, _): (_, serde_json::Value) =
-            helpers::post_json(router.clone(), path, unscheduled.clone()).await?;
-        assert_eq!(status, StatusCode::CREATED);
-        storage
-            .delete(arco_flow::orchestration_manifest_pointer_path())
+        // The pointer is lost before anything was published, or after the first
+        // deploy published a snapshot through it.
+        for published in [false, true] {
+            let backend = Arc::new(arco_core::MemoryBackend::new());
+            flow_workspace::provision(backend.clone());
+            let storage =
+                arco_core::ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
+            let router = ServerBuilder::new()
+                .debug(true)
+                .storage_backend(backend)
+                .build()
+                .test_router();
+
+            let request = serde_json::json!({
+                "manifestVersion": "1.0",
+                "codeVersionId": "abc123",
+                "assets": [{
+                    "key": {"namespace": "analytics", "name": "users"},
+                    "id": "01HQXYZ123"
+                }],
+                "schedules": [{
+                    "id": "daily-users",
+                    "cron": "0 0 * * *",
+                    "assets": ["analytics/users"],
+                    "timezone": "UTC"
+                }]
+            });
+            let path = "/api/v1/workspaces/test-workspace/manifests";
+            let mut unscheduled = request.clone();
+            unscheduled["schedules"] = serde_json::json!([]);
+            let mut snapshots: Vec<&str> = Vec::new();
+            if published {
+                let (status, _): (_, serde_json::Value) =
+                    helpers::post_json(router.clone(), path, unscheduled.clone()).await?;
+                assert_eq!(status, StatusCode::CREATED);
+                snapshots.push(SNAPSHOT);
+            }
+            assert_eq!(arco_flow::orchestration_manifest_pointer_path(), POINTER);
+            storage.delete(POINTER).await?;
+            let before = scoped_versions(&storage).await?;
+            let (status, body): (_, serde_json::Value) = helpers::post_json_with_headers(
+                router.clone(),
+                path,
+                request,
+                &[("Idempotency-Key", "scheduled")],
+            )
             .await?;
-        let before = scoped_versions(&storage).await?;
-        let (status, body): (_, serde_json::Value) = helpers::post_json_with_headers(
-            router.clone(),
-            path,
-            request,
-            &[("Idempotency-Key", "scheduled")],
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], "CONFLICT");
-        assert_eq!(
-            body["message"],
-            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [\"state/orchestration/manifests/00000000000000000001.json\"])"
-        );
-        assert_eq!(scoped_versions(&storage).await?, before);
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "CONFLICT");
+            assert_eq!(
+                body["message"],
+                format!(
+                    "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: {snapshots:?})"
+                )
+            );
+            assert_eq!(scoped_versions(&storage).await?, before);
 
-        let (status, _): (_, serde_json::Value) =
-            helpers::post_json(router, path, unscheduled).await?;
-        assert_eq!(status, StatusCode::CREATED);
+            // A deploy without schedules needs no orchestration state. It still
+            // must not start a new chain in place of the lost pointer.
+            let (status, _): (_, serde_json::Value) =
+                helpers::post_json(router, path, unscheduled).await?;
+            assert_eq!(status, StatusCode::CREATED);
+            let state = |versions: std::collections::BTreeMap<String, String>| {
+                versions
+                    .into_iter()
+                    .filter(|(path, _)| path.starts_with("state/"))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(state(scoped_versions(&storage).await?), state(before));
+            assert!(storage.head_raw(POINTER).await?.is_none());
+        }
         Ok(())
     }
 }
@@ -2228,7 +2250,9 @@ mod orchestration {
     async fn push_submission_refuses_pointer_loss_after_capability_establishment() -> Result<()> {
         use arco_core::{OrchestrationCompactRequest, OrchestrationCompactionResponse};
         use arco_flow::orchestration::compactor::CompactionVisibility;
-        use arco_flow::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+        use arco_flow::orchestration::fold_capabilities::{
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_supports,
+        };
         use arco_flow::orchestration::run_key::get_reservation;
         use arco_flow::orchestration_manifest_pointer_path;
         use axum::Json;
@@ -2311,6 +2335,16 @@ mod orchestration {
             !deploying.load(Ordering::SeqCst),
             "a deploy without schedules must fence through the remote compactor"
         );
+        // The deploy published through the pointer without enabling the
+        // capability, so the run still has to establish it.
+        let deployed = MicroCompactor::new(storage.clone())
+            .visible_manifest()
+            .await?
+            .context("the deploy publishes the first snapshot")?;
+        assert!(!manifest_supports(
+            &deployed,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
 
         let reply = helpers::post_json::<Value>(
             router,
@@ -2331,6 +2365,13 @@ mod orchestration {
         assert!(storage.list("ledger/orchestration/").await?.is_empty());
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "CONFLICT");
+        assert!(
+            storage
+                .head_raw(orchestration_manifest_pointer_path())
+                .await?
+                .is_none(),
+            "a lost pointer must not be recreated"
+        );
         let refusal = MicroCompactor::new(storage)
             .visible_manifest()
             .await

@@ -37,12 +37,18 @@ path. The command requires Git 2.31 or later.
 echo "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target"
 ```
 
-Set `CARGO_TARGET_DIR` to that path in `rust-analyzer.cargo.extraEnv` in your
-per-user (user-level) editor settings. Keep the absolute path out of committed
-config because it is specific to your machine.
+Set `CARGO_TARGET_DIR` to that path in `rust-analyzer.cargo.extraEnv` in each
+worktree's workspace settings. For VS Code this is `.vscode/settings.json`,
+which Git ignores here; in other editors, keep the absolute path out of
+committed config because it is specific to your machine. Do not put it in
+user-level settings: that would send every Rust project you open to Arco's
+target directory.
 
-An explicit `CARGO_TARGET_DIR` or `--target-dir` overrides the shared default.
+This affects only rust-analyzer. Cargo commands in a terminal still use each
+worktree's own `target/` unless you set `CARGO_TARGET_DIR` or `--target-dir`.
 Keep the dedicated paths in qualification scripts and fixed-path workflows.
+Running `cargo clean` in the main checkout clears the shared cache for every
+worktree.
 Concurrent Cargo runs from different worktrees serialize on Cargo's
 build-directory lock when sharing a target. This is expected.
 

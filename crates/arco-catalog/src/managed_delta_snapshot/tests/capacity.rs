@@ -5,15 +5,12 @@
 //! expired or live at a chosen time: they run the production record writers with
 //! fixed instants, [`long_ago`] or [`far_ahead`], so no pause can expire it.
 //!
-//! What still depends on real time:
-//! - Production admission and release read `Utc::now` directly. The release test
-//!   must therefore finish its releases within the five-minute hold and without a
-//!   backward clock step, as must
-//!   `admitted_reader_holds_keep_metadata_charged_after_release_and_expiry`.
-//! - Each operation must finish within the 30-second workspace lock lease. With
-//!   the `test-utils` feature, which hosted CI enables, `FixedInputs` freezes that
-//!   lease. Without it these tests depend on the lease like the rest of the module,
-//!   for example `persisted_hold_limits_include_partial_publications_and_reserve_release`.
+//! With the `test-utils` feature, which hosted CI enables, `FixedInputs` freezes
+//! the clock that production admission, production release and the 30-second
+//! workspace lock lease read, so a slow run cannot expire a hold or a lease. The
+//! release test needs that clock and is compiled only with the feature. Without it
+//! the other tests here depend on the lease like the rest of the module, for example
+//! `persisted_hold_limits_include_partial_publications_and_reserve_release`.
 //!
 //! A reopened handle is a fresh `ScopedStorage` over the same process-local
 //! store, not a restart.
@@ -125,7 +122,7 @@ async fn admit_at(
 }
 
 /// Seeds the release of a hold whose times are injected. Production release would
-/// refuse it, because the wall clock lies outside such a hold.
+/// not release it, because the clock it reads lies outside such a hold.
 async fn release_at(storage: &ScopedStorage, (_, pin, _): &ReaderHold, at: DateTime<Utc>) {
     let path = retention_pin_latest_path(pin).unwrap();
     let mut budget = WorkspaceIoBudget::new();
@@ -172,18 +169,27 @@ async fn assert_full(storage: &ScopedStorage, descriptor: &Descriptor) {
     assert_eq!(after, before);
 }
 
+/// Every admission and release decision reads one frozen instant, so all releases
+/// happen inside the five-minute hold however long the run takes.
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn releases_shrink_the_room_left_after_one_hundred_admissions() {
-    #[cfg(feature = "test-utils")]
-    let _lock_lease = FixedInputs::scoped();
+    let _clock = FixedInputs::scoped();
+    let now = arco_core::test_inputs::now();
     for (released, room) in [(0, 28), (1, 27), (99, 0)] {
         let (storage, descriptor, _) = fixture().await;
         let s1 = reference(&storage, &descriptor);
         let holds = admit_pressure_holds(&storage, &descriptor, &s1, 1..=100).await;
+        assert!(holds.iter().all(|(_, _, until)| *until == now + HOLD_TTL));
         for (index, (plan, pin, _)) in holds[..released].iter().enumerate() {
             release_reader_hold(&storage, plan, pin, &s1, None)
                 .await
                 .unwrap();
+            let (_, latest) = WorkspaceIoBudget::new()
+                .read_pin(&storage, pin)
+                .await
+                .unwrap();
+            assert_eq!(latest.released_at(), Some(now));
             // An expired hold would make production release a silent no-op.
             assert_eq!(
                 pin_inventory(&storage).await,
@@ -371,7 +377,7 @@ async fn live_holds(
 /// [`readers_admitted_together_leave_no_reclamation_window`]. The first wave and
 /// its reclamation use injected time that starts at [`far_ahead`], so this shows
 /// what an operator could do in that window, not a live cleanup. The survivor is
-/// therefore also live by the wall clock that production admission reads. The
+/// therefore also live by the clock that production admission reads. The
 /// second snapshot is published, and all its readers admitted, by production.
 #[tokio::test]
 async fn reclaimed_pins_admit_one_hundred_readers_of_the_second_snapshot() {
@@ -444,7 +450,7 @@ async fn reclaimed_pins_admit_one_hundred_readers_of_the_second_snapshot() {
         BTreeSet::from([s1_record, s2_record])
     );
     // Just before the first second-wave deadline all 101 holds are live, whatever
-    // the wall clock did while they were admitted.
+    // the admission clock did while they were admitted.
     let all_live = second.iter().map(|(_, _, until)| *until).min().unwrap() - TICK;
     assert_eq!(
         live_holds(&storage, all_live, [(&s1, &s1_paths), (&s2, &s2_paths)]).await,

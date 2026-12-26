@@ -4692,7 +4692,12 @@ impl ControlMvpMaintenanceWorker {
             let head_version = if plan.candidates.is_empty() {
                 plan.head_version.clone()
             } else {
-                self.fence_reclamation(&plan.head_version).await?
+                let version = self.fence_reclamation(&plan.head_version).await?;
+                let pointer = self.store.load_pointer().await?;
+                epoch
+                    .delete_reclaimable(&self.store.paths.manifest_object(&pointer.manifest_id))
+                    .await?;
+                version
             };
             for candidate in &plan.candidates {
                 let head = self

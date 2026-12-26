@@ -27,7 +27,7 @@ use chrono::{TimeZone, Utc};
 #[path = "support/flow_workspace.rs"]
 mod flow_workspace;
 
-fn test_router(backend: Arc<MemoryBackend>) -> axum::Router {
+fn test_router(backend: Arc<dyn StorageBackend>) -> axum::Router {
     flow_workspace::provision(backend.clone());
     ServerBuilder::new()
         .debug(true)
@@ -1056,4 +1056,402 @@ async fn schedule_upsert_validates_cron_timezone_and_assets() -> Result<()> {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     Ok(())
+}
+
+mod deploy_replay {
+    //! Same-key deploy retries against the latest-manifest index.
+
+    use super::*;
+
+    use std::ops::Range;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use arco_core::storage::{ListPage, ObjectMeta, WritePrecondition, WriteResult};
+    use arco_core::{ApiPaths, Error as CoreError};
+    use bytes::Bytes;
+    use serde_json::{Value, json};
+    use tokio::sync::Notify;
+
+    const MANIFESTS: &str = "/api/v1/workspaces/test-workspace/manifests";
+    const INDEX: &str = "manifests/_index.json";
+    const RECORDS: &str = "manifests/idempotency/";
+    const CRON_A: &str = "0 0 * * *";
+    const CRON_B: &str = "0 6 * * *";
+    const CRON_C: &str = "0 12 * * *";
+
+    /// Memory storage that can fail, or hold back, the next write whose path
+    /// contains an armed fragment.
+    #[derive(Default)]
+    struct FaultBackend {
+        inner: MemoryBackend,
+        fail_next: Mutex<Option<&'static str>>,
+        hold_next: Mutex<Option<&'static str>>,
+        held: Notify,
+        resume: Notify,
+    }
+
+    impl FaultBackend {
+        fn take(slot: &Mutex<Option<&'static str>>, path: &str) -> bool {
+            slot.lock()
+                .is_ok_and(|mut armed| armed.take_if(|part| path.contains(*part)).is_some())
+        }
+
+        fn arm(slot: &Mutex<Option<&'static str>>, part: &'static str) {
+            if let Ok(mut armed) = slot.lock() {
+                *armed = Some(part);
+            }
+        }
+
+        async fn wait_until_held(&self) -> Result<()> {
+            tokio::time::timeout(Duration::from_secs(20), self.held.notified())
+                .await
+                .context("the deploy never attempted the held write")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for FaultBackend {
+        async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            self.inner.get(path).await
+        }
+
+        async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+            self.inner.get_range(path, range).await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            precondition: WritePrecondition,
+        ) -> arco_core::Result<WriteResult> {
+            if Self::take(&self.fail_next, path) {
+                return Err(CoreError::storage(format!(
+                    "injected write failure: {path}"
+                )));
+            }
+            if Self::take(&self.hold_next, path) {
+                self.held.notify_one();
+                self.resume.notified().await;
+            }
+            self.inner.put(path, data, precondition).await
+        }
+
+        async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &str,
+            start_after: Option<&str>,
+            limit: usize,
+        ) -> arco_core::Result<ListPage> {
+            self.inner.list_page(prefix, start_after, limit).await
+        }
+
+        async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+            self.inner.head(path).await
+        }
+
+        async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+            self.inner.signed_url(path, expiry).await
+        }
+    }
+
+    struct Workspace {
+        backend: Arc<FaultBackend>,
+        router: axum::Router,
+        storage: ScopedStorage,
+    }
+
+    impl Workspace {
+        fn new() -> Result<Self> {
+            let backend = Arc::new(FaultBackend::default());
+            Ok(Self {
+                router: test_router(backend.clone()),
+                storage: ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?,
+                backend,
+            })
+        }
+
+        async fn deploy(
+            &self,
+            code: &str,
+            cron: &str,
+            key: Option<&str>,
+        ) -> Result<(StatusCode, Value)> {
+            deploy(self.router.clone(), code, cron, key).await
+        }
+
+        /// Deploys and returns the ID of a manifest that must be accepted.
+        async fn deployed(&self, code: &str, cron: &str, key: Option<&str>) -> Result<String> {
+            let (status, body) = self.deploy(code, cron, key).await?;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            manifest_id(&body)
+        }
+
+        async fn live_manifest(&self) -> Result<String> {
+            let index: Value = serde_json::from_slice(&self.storage.get_raw(INDEX).await?)?;
+            Ok(index["latestManifestId"]
+                .as_str()
+                .context("latestManifestId")?
+                .to_string())
+        }
+
+        async fn live_cron(&self) -> Result<String> {
+            let (_, fold) = MicroCompactor::new(self.storage.clone())
+                .load_state()
+                .await?;
+            Ok(fold
+                .schedule_definitions
+                .get("daily-users")
+                .context("schedule definition")?
+                .cron_expression
+                .clone())
+        }
+
+        async fn versions(&self) -> Result<Vec<(String, String)>> {
+            let mut versions: Vec<_> = self
+                .backend
+                .list("")
+                .await?
+                .into_iter()
+                .map(|meta| (meta.path, meta.version))
+                .collect();
+            versions.sort();
+            Ok(versions)
+        }
+
+        /// The code version that a run submitted now is planned from.
+        async fn next_run_code_version(&self) -> Result<Option<String>> {
+            let (status, body): (_, Value) = helpers::post_json_with_headers(
+                self.router.clone(),
+                "/api/v1/workspaces/test-workspace/runs",
+                json!({"selection": ["analytics.users"], "runKey": "after-retry"}),
+                &[],
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let run_id = body["runId"].as_str().context("runId")?;
+            let (_, fold) = MicroCompactor::new(self.storage.clone())
+                .load_state()
+                .await?;
+            Ok(fold.runs.get(run_id).context("run")?.code_version.clone())
+        }
+    }
+
+    async fn deploy(
+        router: axum::Router,
+        code: &str,
+        cron: &str,
+        key: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
+        let manifest = json!({
+            "manifestVersion": "1.0",
+            "codeVersionId": code,
+            "assets": [{
+                "key": {"namespace": "analytics", "name": "users"},
+                "id": "01HQXYZ123"
+            }],
+            "schedules": [{
+                "id": "daily-users",
+                "cron": cron,
+                "assets": ["analytics/users"],
+                "timezone": "UTC"
+            }]
+        });
+        let headers: Vec<_> = key
+            .map(|key| ("Idempotency-Key", key))
+            .into_iter()
+            .collect();
+        helpers::post_json_with_headers(router, MANIFESTS, manifest, &headers).await
+    }
+
+    fn manifest_id(body: &Value) -> Result<String> {
+        Ok(body["manifestId"]
+            .as_str()
+            .with_context(|| format!("manifestId in {body}"))?
+            .to_string())
+    }
+
+    fn assert_superseded(status: StatusCode, body: &Value) {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "CONFLICT");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("is not live")),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_finishes_a_deploy_whose_index_write_failed() -> Result<()> {
+        // With and without an earlier deploy, so both the replacing and the
+        // creating index write are repaired.
+        for first in [false, true] {
+            let ws = Workspace::new()?;
+            if !first {
+                ws.deployed("v1", CRON_A, None).await?;
+            }
+            FaultBackend::arm(&ws.backend.fail_next, INDEX);
+            let (status, body) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+            let (status, body) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(ws.live_manifest().await?, manifest_id(&body)?);
+            assert_eq!(ws.live_cron().await?, CRON_B);
+            assert_eq!(ws.next_run_code_version().await?.as_deref(), Some("v2"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_retry_of_a_superseded_deploy_changes_nothing() -> Result<()> {
+        // M2 keeps M1's schedule, so its first attempt records no schedule
+        // event and a replayed one would not be dropped as a duplicate.
+        for index_write_fails in [false, true] {
+            let ws = Workspace::new()?;
+            ws.deployed("v1", CRON_A, None).await?;
+            if index_write_fails {
+                FaultBackend::arm(&ws.backend.fail_next, INDEX);
+            }
+            let (status, body) = ws.deploy("v2", CRON_A, Some("k2")).await?;
+            assert_eq!(
+                status,
+                if index_write_fails {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::CREATED
+                },
+                "{body}"
+            );
+            let m3 = ws.deployed("v3", CRON_B, Some("k3")).await?;
+            let before = ws.versions().await?;
+
+            let (status, body) = ws.deploy("v2", CRON_A, Some("k2")).await?;
+            assert_superseded(status, &body);
+            assert_eq!(ws.versions().await?, before);
+            assert_eq!(ws.live_manifest().await?, m3);
+            assert_eq!(ws.live_cron().await?, CRON_B);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn immediate_retry_and_key_reuse_change_nothing() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        let (status, original) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let before = ws.versions().await?;
+
+        let (status, replay) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay, original);
+        assert_eq!(ws.versions().await?, before);
+
+        let (status, body) = ws.deploy("other", CRON_C, Some("k2")).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["message"],
+            "idempotency key already used for a different manifest"
+        );
+        assert_eq!(ws.versions().await?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deploy_landing_during_a_replay_is_not_overwritten() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        FaultBackend::arm(&ws.backend.fail_next, INDEX);
+        let (status, _) = ws.deploy("v2", CRON_C, Some("k2")).await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        FaultBackend::arm(&ws.backend.hold_next, INDEX);
+        let replay = tokio::spawn(deploy(ws.router.clone(), "v2", CRON_C, Some("k2")));
+        ws.backend.wait_until_held().await?;
+        let m3 = ws.deployed("v3", CRON_B, None).await?;
+        ws.backend.resume.notify_one();
+
+        let (status, body) = replay.await??;
+        assert_superseded(status, &body);
+        assert_eq!(ws.live_manifest().await?, m3);
+        assert_eq!(ws.live_cron().await?, CRON_B);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_first_attempt_does_not_undo_later_deploys() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        FaultBackend::arm(&ws.backend.hold_next, INDEX);
+        let stalled = tokio::spawn(deploy(ws.router.clone(), "v2", CRON_C, Some("k2")));
+        ws.backend.wait_until_held().await?;
+        let (status, body) = ws.deploy("v2", CRON_C, Some("k2")).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let m3 = ws.deployed("v3", CRON_B, Some("k3")).await?;
+        ws.backend.resume.notify_one();
+
+        let (status, body) = stalled.await??;
+        assert_superseded(status, &body);
+        assert_eq!(ws.live_manifest().await?, m3);
+        assert_eq!(ws.live_cron().await?, CRON_B);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_attempts_with_one_key_settle_on_one_manifest() -> Result<()> {
+        let ws = Workspace::new()?;
+        FaultBackend::arm(&ws.backend.hold_next, RECORDS);
+        let loser = tokio::spawn(deploy(ws.router.clone(), "v1", CRON_A, Some("k1")));
+        ws.backend.wait_until_held().await?;
+        let winner = ws.deployed("v1", CRON_A, Some("k1")).await?;
+        ws.backend.resume.notify_one();
+
+        let (status, body) = loser.await??;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(manifest_id(&body)?, winner);
+        assert_eq!(ws.live_manifest().await?, winner);
+        let (status, body) = ws.deploy("v1", CRON_A, Some("k1")).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn records_without_an_index_baseline_never_replace_the_index() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        ws.deployed("v2", CRON_A, Some("k2")).await?;
+        let path = ApiPaths::manifest_idempotency_path("k2");
+        let mut record: Value = serde_json::from_slice(&ws.storage.get_raw(&path).await?)?;
+        record
+            .as_object_mut()
+            .context("record object")?
+            .remove("indexVersionBefore");
+        ws.storage
+            .put_raw(
+                &path,
+                Bytes::from(serde_json::to_vec(&record)?),
+                WritePrecondition::None,
+            )
+            .await?;
+
+        let (status, body) = ws.deploy("v2", CRON_A, Some("k2")).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let m3 = ws.deployed("v3", CRON_B, None).await?;
+        let (status, body) = ws.deploy("v2", CRON_A, Some("k2")).await?;
+        assert_superseded(status, &body);
+        assert_eq!(ws.live_manifest().await?, m3);
+        assert_eq!(ws.live_cron().await?, CRON_B);
+        Ok(())
+    }
 }

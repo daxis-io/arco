@@ -371,7 +371,8 @@ async fn measure(schemas: usize) {
         report["schemas"] = schemas.into();
         report["delays"] = file.as_ref().map_or("synthetic", |_| "samples file").into();
         // The test runner does not capture this handle, so a passing run shows it.
-        writeln!(std::io::stdout(), "\ncommit-load {report}").unwrap();
+        let line = format!("\ncommit-load {report}\n");
+        std::io::stdout().write_all(line.as_bytes()).unwrap();
         history.check(&run).await;
     }
 }

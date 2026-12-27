@@ -2177,7 +2177,7 @@ mod tests {
         })
     }
 
-    async fn seed_catalog_reconcile_state_with_old_snapshot(storage: &ScopedStorage) -> String {
+    async fn initialize_catalog_reconcile_state(storage: &ScopedStorage) {
         // Full-scope repair deletions build the fail-closed GC protection set,
         // which requires every domain head to be readable.
         arco_catalog::Tier1Writer::new(storage.clone())
@@ -2195,9 +2195,11 @@ mod tests {
             )
             .await
             .expect("write root");
+    }
 
-        let snapshot_path = CatalogPaths::snapshot_dir(CatalogDomain::Catalog, 1);
-        let mut snapshot = arco_catalog::manifest::SnapshotInfo::new(1, snapshot_path);
+    async fn publish_catalog_reconcile_snapshot(storage: &ScopedStorage, version: u64) {
+        let snapshot_path = CatalogPaths::snapshot_dir(CatalogDomain::Catalog, version);
+        let mut snapshot = arco_catalog::manifest::SnapshotInfo::new(version, snapshot_path);
         snapshot.add_file(arco_catalog::manifest::SnapshotFile {
             path: "current.parquet".to_string(),
             checksum_sha256: "ab".repeat(32),
@@ -2206,19 +2208,24 @@ mod tests {
             position_range: None,
         });
         let manifest = CatalogDomainManifest {
-            manifest_id: arco_catalog::manifest::format_manifest_id(1),
-            epoch: 1,
-            previous_manifest_path: None,
+            manifest_id: arco_catalog::manifest::format_manifest_id(version),
+            epoch: version,
+            previous_manifest_path: (version > 1).then(|| {
+                CatalogPaths::domain_manifest_snapshot(
+                    CatalogDomain::Catalog,
+                    &arco_catalog::manifest::format_manifest_id(version - 1),
+                )
+            }),
             writer_session_id: Some("route-test".to_string()),
-            snapshot_version: 1,
-            snapshot_path: CatalogPaths::snapshot_dir(CatalogDomain::Catalog, 1),
+            snapshot_version: version,
+            snapshot_path: CatalogPaths::snapshot_dir(CatalogDomain::Catalog, version),
             snapshot: Some(snapshot),
             watermark_event_id: None,
             last_commit_id: None,
-            fencing_token: Some(1),
+            fencing_token: Some(version),
             commit_ulid: None,
             parent_hash: None,
-            updated_at: Utc::now(),
+            updated_at: arco_core::test_inputs::now(),
         };
         let manifest_path =
             CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &manifest.manifest_id);
@@ -2235,11 +2242,11 @@ mod tests {
             manifest_path,
             epoch: manifest.fencing_token.unwrap_or(manifest.epoch),
             parent_pointer_hash: None,
-            updated_at: Utc::now(),
+            updated_at: arco_core::test_inputs::now(),
         };
         storage
             .put_raw(
-                &root.catalog_manifest_path,
+                &CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog),
                 Bytes::from(serde_json::to_vec(&pointer).expect("serialize pointer")),
                 WritePrecondition::None,
             )
@@ -2247,12 +2254,17 @@ mod tests {
             .expect("write pointer");
         storage
             .put_raw(
-                &CatalogPaths::snapshot_file(CatalogDomain::Catalog, 1, "current.parquet"),
+                &CatalogPaths::snapshot_file(CatalogDomain::Catalog, version, "current.parquet"),
                 Bytes::from_static(b"current"),
                 WritePrecondition::None,
             )
             .await
             .expect("write current snapshot");
+    }
+
+    async fn seed_catalog_reconcile_state_with_old_snapshot(storage: &ScopedStorage) -> String {
+        initialize_catalog_reconcile_state(storage).await;
+        publish_catalog_reconcile_snapshot(storage, 1).await;
 
         let old_snapshot =
             CatalogPaths::snapshot_file(CatalogDomain::Catalog, 0, "old-route-test.parquet");
@@ -2266,6 +2278,21 @@ mod tests {
             .expect("write old snapshot");
 
         old_snapshot
+    }
+
+    // Both callers use a current-thread test runtime for the thread-bound clock.
+    #[allow(clippy::future_not_send)]
+    async fn seed_recently_replaced_day_old_snapshot(storage: &ScopedStorage) -> String {
+        initialize_catalog_reconcile_state(storage).await;
+        {
+            let _clock =
+                arco_core::test_inputs::FixedInputs::at(Utc::now() - chrono::Duration::days(1));
+            publish_catalog_reconcile_snapshot(storage, 1).await;
+        }
+        for version in 2..=11 {
+            publish_catalog_reconcile_snapshot(storage, version).await;
+        }
+        CatalogPaths::snapshot_file(CatalogDomain::Catalog, 1, "current.parquet")
     }
 
     fn rendered_metric_value(rendered: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
@@ -2576,8 +2603,7 @@ mod tests {
                 .await
                 .expect("head old snapshot")
                 .is_some(),
-            "repair must not delete candidates younger than the minimum age \
-             (recent objects may back unexpired signed URLs, #343)"
+            "default repair scope must retain the old snapshot"
         );
     }
 
@@ -2608,10 +2634,54 @@ mod tests {
                 .await
                 .expect("head old snapshot")
                 .is_some(),
-            "full-scope repair must not delete candidates younger than the \
-             minimum age window (#343): aged cleanup is exercised in the \
-             arco-catalog reconciler suite"
+            "full-scope repair must retain the old snapshot"
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_repair_preserves_recently_replaced_day_old_snapshot() {
+        let state = test_state();
+        let old_snapshot = seed_recently_replaced_day_old_snapshot(&state.storage).await;
+        let router = build_router(state.clone(), None, test_report_only_internal_auth_state());
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/reconcile")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"domain":"catalog","repair":true,"repairScope":"full"}"#,
+                    ))
+                    .expect("request build failed"),
+            )
+            .await
+            .expect("request failed");
+        assert_eq!(response.status(), StatusCode::OK);
+        state
+            .storage
+            .get_raw(&old_snapshot)
+            .await
+            .expect("explicit repair must preserve the recently replaced day-old snapshot");
+    }
+
+    #[tokio::test]
+    async fn automated_repair_preserves_recently_replaced_day_old_snapshot() {
+        let mut state = test_state();
+        let automation = &mut Arc::get_mut(&mut state)
+            .expect("unshared state")
+            .repair_automation;
+        automation.mode = RepairAutomationMode::Enforce;
+        automation.domains = vec![CatalogDomain::Catalog];
+        let old_snapshot = seed_recently_replaced_day_old_snapshot(&state.storage).await;
+
+        run_repair_automation_once(&state).await;
+
+        state
+            .storage
+            .get_raw(&old_snapshot)
+            .await
+            .expect("automated repair must preserve the recently replaced day-old snapshot");
     }
 
     #[tokio::test]

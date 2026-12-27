@@ -2,7 +2,7 @@
 //!
 //! Every case uses real provisioning, a ledger that `bootstrap_metastore`
 //! wrote, signed tokens and the server's own configuration checks. Faults are
-//! injected only at the conditional write of the selected HEAD.
+//! injected at the conditional write of HEAD and its subsequent reads.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
@@ -77,8 +77,12 @@ enum Fault {
     NotLandedAfter(Pause),
     /// Waits for the test, then writes.
     Delay(Pause),
+    /// Writes, waits for the test, then delivers the successful answer.
+    DelayedAnswer(Pause),
     /// Writes, waits for the test, then loses the answer.
     LostAnswerAfter(Pause),
+    /// Writes, loses the answer, then holds the first recovery HEAD snapshot.
+    LostAnswerPauseProof(Pause),
 }
 
 struct Pause {
@@ -131,6 +135,8 @@ struct Backend {
     fault: Mutex<Option<Fault>>,
     /// A pause in the first read after a request pinned HEAD.
     after_pin: Mutex<Option<Pause>>,
+    after_head: Mutex<Option<Pause>>,
+    fail_next_head: AtomicBool,
     steps: Arc<Steps>,
     fail_readiness: AtomicBool,
 }
@@ -169,6 +175,8 @@ impl Backend {
     async fn after_read(&self, path: &str) {
         let pause = if path.ends_with("/manifests/format-capability-marker.json") {
             self.after_pin.lock().unwrap().take()
+        } else if path.ends_with(HEAD) {
+            self.after_head.lock().unwrap().take()
         } else {
             None
         };
@@ -229,6 +237,9 @@ impl StorageBackend for Backend {
         max_bytes: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
         self.count(|counts| counts.get_with_meta += 1);
+        if path.ends_with(HEAD) && self.fail_next_head.swap(false, Ordering::Relaxed) {
+            return Err(arco_core::Error::storage("injected: HEAD unavailable"));
+        }
         let read = self.inner.get_bounded_with_meta(path, max_bytes);
         let result = self.steps.run(read).await;
         self.after_read(path).await;
@@ -272,9 +283,19 @@ impl StorageBackend for Backend {
                 pause.wait().await;
                 lost()
             }
+            Some(Fault::LostAnswerPauseProof(pause)) => {
+                self.inner.put(path, data, precondition).await?;
+                *self.after_head.lock().unwrap() = Some(pause);
+                lost()
+            }
             Some(Fault::Delay(pause)) => {
                 pause.wait().await;
                 self.inner.put(path, data, precondition).await
+            }
+            Some(Fault::DelayedAnswer(pause)) => {
+                let answer = self.inner.put(path, data, precondition).await?;
+                pause.wait().await;
+                Ok(answer)
             }
         }
     }
@@ -879,6 +900,81 @@ async fn a_lost_answer_is_recovered_and_replays_on_a_new_server() {
     assert_eq!((audit.len(), receipts), (1, 1));
 }
 
+/// Storage has already captured the HEAD that proves the write. Only another
+/// HEAD read after that proof can observe a permission-only change here.
+#[tokio::test]
+async fn a_revoke_during_lost_answer_proof_hides_the_committed_result() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    let (reached, resume) = metastore.data.arm_paused(Fault::LostAnswerPauseProof);
+    let request = create(&server, "bob", "k1", "sales");
+    tokio::pin!(request);
+    tokio::select! {
+        reached = reached => reached.unwrap(),
+        answer = &mut request => panic!("skipped outcome proof: {answer:?}"),
+    }
+    let engine = metastore.engine();
+    let saved = engine.capture_current().await.unwrap().token().clone();
+    metastore
+        .create_catalog_grant("bob", LifecycleState::Deleted)
+        .await;
+    assert_eq!(engine.capture_current().await.unwrap().token(), &saved);
+    let after_revoke = metastore.head_version().await;
+    resume.send(()).unwrap();
+    let answer = request.await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.body["code"], "CATALOG_AUTHORITY_UNKNOWN_OUTCOME");
+    assert!(answer.retry_after);
+    assert_eq!(metastore.head_version().await, after_revoke);
+
+    metastore
+        .create_catalog_grant("bob", LifecycleState::Active)
+        .await;
+    let head = metastore.head_version().await;
+    let replay = create(&server, "bob", "k1", "sales").await;
+    assert_eq!(replay.status, StatusCode::CREATED);
+    assert_eq!(get(&server, "bob", "sales").await.raw, replay.raw);
+    assert!(!answer.raw.contains(replay.body["id"].as_str().unwrap()));
+    assert_eq!(metastore.head_version().await, head);
+    let (audit, receipts) = metastore.selected().await;
+    assert_eq!((audit.len(), receipts), (1, 1));
+}
+
+/// Publication settled, but its final disclosure check failed. Later commands
+/// can still proceed and replay must not duplicate the original mutation.
+#[tokio::test]
+async fn a_failed_final_pin_after_recovery_keeps_the_answer_unknown() {
+    let metastore = Metastore::ready().await;
+    let server = metastore.server().await;
+    metastore.data.take_counts();
+    let (reached, resume) = metastore.data.arm_paused(Fault::LostAnswerPauseProof);
+    let request = create(&server, ADMIN, "k1", "sales");
+    tokio::pin!(request);
+    tokio::select! {
+        reached = reached => reached.unwrap(),
+        answer = &mut request => panic!("skipped outcome proof: {answer:?}"),
+    }
+    metastore.data.fail_next_head.store(true, Ordering::Relaxed);
+    resume.send(()).unwrap();
+    let answer = request.await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.body["code"], "CATALOG_AUTHORITY_UNKNOWN_OUTCOME");
+    assert!(answer.retry_after);
+    assert!(!metastore.data.fail_next_head.load(Ordering::Relaxed));
+    assert_eq!(metastore.data.take_counts().put, 1);
+
+    let next = create(&server, ADMIN, "k2", "inventory").await;
+    assert_eq!(next.status, StatusCode::CREATED);
+    let head = metastore.head_version().await;
+    let replay = create(&server, ADMIN, "k1", "sales").await;
+    assert_eq!(replay.status, StatusCode::CREATED);
+    assert_eq!(get(&server, ADMIN, "sales").await.raw, replay.raw);
+    assert_eq!(metastore.head_version().await, head);
+    let (audit, receipts) = metastore.selected().await;
+    assert_eq!((audit.len(), receipts), (2, 2));
+}
+
 #[tokio::test]
 async fn an_unproved_write_is_reported_as_unknown_and_can_be_retried() {
     let metastore = Metastore::ready().await;
@@ -957,10 +1053,38 @@ async fn a_revoked_caller_learns_nothing_from_a_retry_a_replay_or_a_lost_answer(
     assert_eq!(metastore.selected().await.0.len(), 1);
 }
 
-/// A request uses the permissions of the HEAD that it pinned: not an older
-/// position, and not a newer one that the server already has.
+/// A late success is proof of publication. It cannot authorize the response.
 #[tokio::test]
-async fn a_request_uses_exactly_the_permissions_of_its_pinned_head() {
+async fn a_revoke_before_a_successful_reply_hides_the_saved_result() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    let (reached, resume) = metastore.data.arm_paused(Fault::DelayedAnswer);
+    let request = create(&server, "bob", "k1", "sales");
+    tokio::pin!(request);
+    tokio::select! {
+        reached = reached => reached.unwrap(),
+        answer = &mut request => panic!("skipped publication: {answer:?}"),
+    }
+    metastore
+        .create_catalog_grant("bob", LifecycleState::Deleted)
+        .await;
+    let head = metastore.head_version().await;
+    resume.send(()).unwrap();
+    let answer = request.await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.body["code"], "CATALOG_AUTHORITY_UNKNOWN_OUTCOME");
+    let saved = get(&server, ADMIN, "sales").await;
+    assert_eq!(saved.status, StatusCode::OK);
+    assert!(!answer.raw.contains(saved.body["id"].as_str().unwrap()));
+    assert_eq!(metastore.head_version().await, head);
+    let (audit, receipts) = metastore.selected().await;
+    assert_eq!((audit.len(), receipts), (1, 1));
+}
+
+/// Both the original admission and the final disclosure must allow the caller.
+#[tokio::test]
+async fn a_get_and_a_replay_need_permission_at_both_pins() {
     let metastore = Metastore::ready().await;
     metastore.creator("bob").await;
     let server = metastore.server().await;
@@ -985,10 +1109,11 @@ async fn a_request_uses_exactly_the_permissions_of_its_pinned_head() {
         let task = tokio::spawn(request(replay));
         reached.await.unwrap();
         metastore.principal("bob", LifecycleState::Disabled).await;
-        assert_eq!(request(replay).await.status, refused);
+        let denied = request(replay).await;
+        assert_eq!(denied.status, refused);
         resume.send(()).unwrap();
         let answer = task.await.unwrap();
-        assert_eq!((answer.status, &answer.raw), (allowed, &created.raw));
+        assert_eq!(answer, denied);
 
         // Pinned before the grant. The newer position grants it nothing.
         let (reached, resume) = metastore.data.pause_after_pin();
@@ -1296,8 +1421,7 @@ async fn a_running_server_refuses_an_older_head() {
     assert_eq!(get(&warm, ADMIN, "sales").await.raw, created.raw);
 }
 
-/// The allocation check reads HEAD before it authenticates the packed root.
-/// Failure to fetch a root page must not erase that observation.
+/// Failure to fetch a packed page must not erase the observation of HEAD.
 #[tokio::test]
 async fn a_failed_packed_root_read_still_fences_an_older_head() {
     let metastore = Metastore::ready().await;
@@ -1318,7 +1442,9 @@ async fn a_failed_packed_root_read_still_fences_an_older_head() {
     for path in packs {
         metastore.indexed.delete(&path).await.unwrap();
     }
-    assert!(replay().await.status.is_server_error());
+    // A caller denied by the metastore needs no packed data. Use an authorized
+    // read so the missing page is actually required and the request fails.
+    assert!(get(&warm, ADMIN, "sales").await.status.is_server_error());
 
     metastore.data.put_back(&root, &older).await;
     let stale = replay().await;
@@ -1463,9 +1589,7 @@ async fn a_refused_create_does_the_same_work_whatever_is_stored() {
             let answer = create(&server, "bob", label, name).await;
             assert_eq!(answer.status, StatusCode::FORBIDDEN);
             let counts = metastore.data.take_counts();
-            // Once the root page is packed, the check of the allocation reads it
-            // for every request. Nothing else reads a tree.
-            assert_eq!(counts.get_range, u32::from(packed), "a tree was read");
+            assert_eq!(counts.get_range, 0, "refusal read a tree, packed={packed}");
             seen.push((answer, counts, metastore.registry.take_counts()));
         }
         println!(
@@ -1873,17 +1997,32 @@ async fn only_later_entries_are_read_after_a_change() {
 
 #[tokio::test]
 async fn one_key_sent_to_two_servers_at_once_creates_one_catalog() {
+    assert_peer_replay(Fault::Delay).await;
+}
+
+/// The peer consumed the first request's base version. Proving that this
+/// attempt lost must lead to a fresh receipt lookup, never a third PUT.
+#[tokio::test]
+async fn an_ambiguous_loser_replays_the_peer_that_published_the_same_key() {
+    assert_peer_replay(Fault::NotLandedAfter).await;
+}
+
+async fn assert_peer_replay(fault: impl FnOnce(Pause) -> Fault) {
     let metastore = Metastore::ready().await;
     let (first, second) = (metastore.server().await, metastore.server().await);
-    let (reached, resume) = metastore.data.arm_paused(Fault::Delay);
+    metastore.data.take_counts();
+    let (reached, resume) = metastore.data.arm_paused(fault);
     let task = tokio::spawn(async move { create(&first, ADMIN, "k1", "sales").await });
     reached.await.unwrap();
     let winner = create(&second, ADMIN, "k1", "sales").await;
     assert_eq!(winner.status, StatusCode::CREATED);
+    let head = metastore.head_version().await;
     resume.send(()).unwrap();
     let other = task.await.unwrap();
     assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
-    assert_eq!(other.body, winner.body);
+    assert_eq!(other.raw, winner.raw);
+    assert_eq!(metastore.data.take_counts().put, 2);
+    assert_eq!(metastore.head_version().await, head);
     let (audit, receipts) = metastore.selected().await;
     assert_eq!((audit.len(), receipts), (1, 1));
 }
@@ -2071,6 +2210,88 @@ async fn visibility_follows_the_current_guard() {
         metastore.set_guard(id, Some(("bob", "active"))).await;
     }
     assert_eq!(get(&server, "bob", "sales").await.raw, created.raw);
+}
+
+/// The request pinned a packed root with an active guard. Its final check must
+/// compare the selected HEAD with that pin before exposing the catalog.
+#[tokio::test]
+async fn a_packed_get_rechecks_a_guard_released_after_its_pin() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    let created = create(&server, "bob", "k1", "sales").await;
+    let id = created.body["id"].as_str().unwrap();
+    metastore.engine().pack().await.unwrap();
+    let absent = get(&server, "bob", "ghost").await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+    let (pinned, resume) = metastore.data.pause_after_pin();
+    let request = get(&server, "bob", "sales");
+    tokio::pin!(request);
+    tokio::select! {
+        reached = pinned => reached.unwrap(),
+        answer = &mut request => panic!("skipped permission load: {answer:?}"),
+    }
+    metastore.set_guard(id, Some(("bob", "released"))).await;
+    resume.send(()).unwrap();
+    let answer = request.await;
+    assert_eq!(answer.without("sales"), absent.without("ghost"));
+}
+
+#[tokio::test]
+async fn a_replay_without_visibility_returns_only_committed_status() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    let created = create(&server, "bob", "k1", "sales").await;
+    let id = created.body["id"].as_str().unwrap();
+    for guard in [Some(("bob", "released")), None, Some((ADMIN, "active"))] {
+        metastore.set_guard(id, guard).await;
+        let head = metastore.head_version().await;
+        assert_eq!(
+            get(&server, "bob", "sales").await.status,
+            StatusCode::NOT_FOUND
+        );
+        let replay = create(&server, "bob", "k1", "sales").await;
+        assert_eq!(replay.status, StatusCode::CREATED);
+        assert_eq!(
+            replay.body,
+            json!({"status": "committed", "replayed": true})
+        );
+        assert_eq!(metastore.head_version().await, head);
+        metastore.set_guard(id, Some(("bob", "active"))).await;
+        assert_eq!(create(&server, "bob", "k1", "sales").await, created);
+    }
+    let (audit, receipts) = metastore.selected().await;
+    assert_eq!((audit.len(), receipts), (1, 1));
+}
+
+/// Visibility of today's namesake must never authorize the original body.
+#[tokio::test]
+async fn a_reused_name_cannot_restore_visibility_of_the_original_catalog() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let server = metastore.server().await;
+    let first = create(&server, ADMIN, "k0", "first").await;
+    assert_eq!(first.status, StatusCode::CREATED);
+    let engine = metastore.engine();
+    let earlier = engine.capture_current().await.unwrap().token().clone();
+    let original = create(&server, "bob", "k1", "sales").await;
+    let id = original.body["id"].as_str().unwrap();
+    metastore.set_guard(id, Some(("bob", "released"))).await;
+    let restore = engine.begin_restore(&earlier).await.unwrap();
+    restore.publish().await.unwrap();
+    let replacement = create(&server, "bob", "k2", "sales").await;
+    assert_eq!(replacement.status, StatusCode::CREATED);
+    assert_ne!(original.body["id"], replacement.body["id"]);
+    assert_eq!(get(&server, "bob", "sales").await.raw, replacement.raw);
+    let head = metastore.head_version().await;
+    let replay = create(&server, "bob", "k1", "sales").await;
+    assert_eq!(replay.status, StatusCode::CREATED);
+    assert_eq!(
+        replay.body,
+        json!({"status": "committed", "replayed": true})
+    );
+    assert_eq!(metastore.head_version().await, head);
 }
 
 /// A restore puts the catalog tree back. Guards, receipts and audit rows stay.
@@ -2688,13 +2909,15 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
             continue;
         }
         // (get, get_with_meta, head, put), then the registry's get_with_meta.
+        // Disclosure adds one checked HEAD pin (registry, claim, HEAD and
+        // three layout probes) and two reads to reload the permission marker.
         let expected = if case == "warm" {
-            [((1, 3, 7, 1), 2), ((1, 2, 4, 0), 1), ((1, 2, 4, 0), 1)]
+            [((2, 5, 11, 1), 3), ((2, 4, 8, 0), 2), ((2, 4, 8, 0), 2)]
         } else {
             [
-                ((29, 7, 23, 1), 4),
-                ((29, 6, 20, 0), 3),
-                ((29, 6, 20, 0), 3),
+                ((30, 9, 27, 1), 5),
+                ((30, 8, 24, 0), 4),
+                ((30, 8, 24, 0), 4),
             ]
         };
         for ((data, registry), ((get, get_with_meta, head, put), registry_reads)) in

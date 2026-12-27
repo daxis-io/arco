@@ -10,8 +10,8 @@ use arco_core::ControlPlaneScope;
 use arco_indexed_state::{Error, Permissions, PointTxn};
 
 use super::indexed_catalog::IndexedCatalog;
+use super::indexed_commit::begin_points;
 use super::indexed_records::engine_error;
-use super::indexed_schema::begin_points;
 use super::{
     CatalogError, Instant, RETRY_BUDGET, Result, conflict_backoff, conflict_budget_exhausted, sleep,
 };
@@ -82,7 +82,8 @@ impl IndexedCatalog {
         loop {
             attempts = attempts.saturating_add(1);
             // HEAD first: the ledger is then at least as far as the position in it.
-            let txn = begin_points(&self.authority, None).await?;
+            let mut txn = begin_points(&self.authority, Some(&self.immutable_reads)).await?;
+            txn.verify_pinned_roots().await.map_err(engine_error)?;
             let named = position_of(&txn);
             let settled = Box::pin(ledger.recover_slots())
                 .await?

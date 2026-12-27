@@ -314,7 +314,7 @@ withdrawn, free storage that is still in use, or pair old columns with newer fil
 - A **path** row stays until the table's data is released, also after a drop or a
   restore that removes the table's name. Another table cannot take the path.
 
-**Authorization reads one HEAD.** A request takes both trees and `permissions` from
+**Authorization uses one HEAD per decision.** Each decision takes both trees and `permissions` from
 one pinned HEAD. A read of an older revision finds the data by object ID in the trees
 of that revision, including the format state of that time. It is authorized with
 the *current* guard, permissions and tenant identity. A missing guard, or one
@@ -330,6 +330,17 @@ after it. Once the outcome of the write is known, current HEAD is pinned again a
 identity is read after that pin, in this order. A group that saved nothing, and any plain
 read, needs the same check, started after its last command arrived. ADR-049 section 8 has
 the complete rule. It belongs to the HEAD publisher and not to the shared checks.
+
+The experimental create adapter checks the caller binding and enforcing
+permission view again, even when the position stayed the same. It does not yet
+read tenant identity (item 1.5). A catalog create can be denied at metastore
+scope before reading packed root pages. The HEAD witness still checks ancestry.
+The adapter authenticates both root pages before using the trees.
+
+A point read checks the exact storage version and HEAD contents after resolving
+the row and guard. A changed selection invalidates the earlier allow. A reader
+must repeat the decision on the new selection or withhold the answer. A revision
+number alone misses permission advances and maintenance.
 
 **Governed paths.** The path is the canonical URI with a final `/`, as path
 normalization returns it. Normalization runs once, before this encoding, and decides
@@ -486,6 +497,19 @@ it has not failed.
   name, guard, receipt and audit cells. They only read their common parent, so they
   still share a revision.
 
+The shared create loop prepares at most 64 requests at a time, including
+refusals and replays. It stops sooner if the engine cannot open another command.
+A call publishes at most one revision and returns the untouched suffix in order.
+Preparation may read storage but performs no durable write. The publisher
+discards the whole candidate after a failed condition, then reloads permissions
+and checks receipts against a fresh base. Requests retain their generated IDs,
+timestamps and resolved parent identities across retries.
+
+A receipt staged by an earlier command has no committed token yet. It must name
+this attempt, revision, restore generation and an earlier accepted command. The
+duplicate gets the selected token only after publication. A replay or refusal
+uses no command number and writes no audit row.
+
 **Publication.**
 
 1. Collect the pages created by this revision that are reachable from its two trees.
@@ -550,14 +574,21 @@ Each conditional HEAD write is sent once. The client does not repeat it by itsel
 wrote to. The history of any other root leaves it unclear. In its own root, the
 attempt's commit ID decides:
 
-- HEAD still has the pinned version: still unclear, a delayed write can land.
+- A proof pinned at or before the base write sequence, or still at the base
+  version, leaves the attempt unclear. A delayed write can still land.
 - The root at the attempt's revision has the attempt's commit ID: published.
 - That root has another commit ID, or HEAD has another version and its revision is
   still lower: not published, and it never will be.
 - The attempt's revision is older than `history.oldest`: still unclear.
 
-This does not replace ADR-049 section 2. Each command is authorized again and its
-receipt is looked up before anything runs again.
+An ordered publisher keeps the pending attempt across a failed proof. It may
+repeat the proof but may not submit a follower until the attempt settles. An
+unpublished attempt can be prepared again after authorization and receipt
+lookup on a fresh base. A published attempt clears the gate before disclosure.
+Its proof pin cannot serve as the disclosure pin. Read HEAD again after proof,
+then evaluate each caller separately on that selection. If final evidence
+cannot be read, withhold even a refusal and return an unknown outcome. This
+does not reopen a settled publication or prevent the next group from running.
 
 **First HEAD, unclear.** It is reported as unclear, never as a storage error. The owner of
 the allocation settles it under its own fence.
@@ -768,9 +799,12 @@ summary row.
   target, before it learns of the conflict. The scope is bound by the page digests.
 - `target` is the immutable object on which the original request was authorized, as
   type and ID. A replay is authorized on that object, even if its name now belongs to
-  another one.
-- `result` is the complete response, frozen when the command ran. A replay returns it
-  and never builds it again. `type` includes the version of its encoding: `catalog.v1` and
+  another one. Returning the body requires current visibility of the created
+  object by its own immutable ID. If only the target is authorized, return
+  `{"status":"committed","replayed":true}` with no body fields from the object.
+  The same check applies to recovery without a key.
+- `result` is the complete response, frozen when the command ran. An authorized
+  replay returns those bytes without rebuilding them. `type` includes the version of its encoding: `catalog.v1` and
   `schema.v1` are the JSON bodies of the API, byte for byte, and leave out an absent
   `description`. There are three forms:
 
@@ -780,8 +814,10 @@ summary row.
   | It fits without the table columns, and those are a large value | The response without its columns | The same `table-columns.v1` value that the table's format state uses. Nothing is copied |
   | Otherwise | `null` | One large value of type `receipt-result.v1` with the complete response |
 
-- A replay is authorized first. Then the receipt and any durable binding of an earlier
-  attempt are looked up. Only if there is neither can the request be admitted as new.
+- A private receipt lookup may precede authorization to identify the original
+  target. Authorize before disclosing the result, a key conflict or existence.
+  A request can start new work only in the absence of a receipt or another
+  durable binding of an earlier attempt.
 - A key without a receipt is admitted only while its own time is inside the admission
   window of ADR-049 section 7. A receipt is kept until no server can still admit its
   key and every attempt for it has settled.
@@ -946,7 +982,7 @@ Each kind of read has its own budget. HEAD reads are not included.
 | Point: each command of a revision, or one lookup of up to 32 keys | 1,024 reads, 58,720,256 bytes | Cannot be reached by valid trees, see below |
 | Range: one page of a list | 256 reads, 16,777,216 bytes | Returns the rows so far and a cursor. One key costs less than the budget, so each page makes progress |
 | Large values: one command or request | 4 objects, 16,777,216 bytes. A replay needs at most one | Refused before the first read, because the sizes are in the references. A list does not read them |
-| Recovery: one unclear commit | 1 HEAD read, which also serves the receipt, and one read-back for each uploaded object, then a new point budget for each command | Outcome stays unclear |
+| Recovery: one unclear commit | 1 proof pin, then a separate disclosure pin after settlement, with a fresh point budget for each command. A changed selection can require another disclosure check | Outcome stays unclear |
 | Maintenance: one checkpoint | 4 reads, 128,742 bytes. Writes at most 8 pages, 257,484 bytes | - |
 | Maintenance: one consolidation of packs in HEAD | 16 reads, 4,718,592 bytes, to find the first pair whose union meets every pack limit: indexes, or whole small packs. Then 2 reads, 8,388,608 bytes, for the two packs, which can share pages. Writes one pack | Refused as temporary if no pair fits |
 | Maintenance: one consolidation in the checkpoint | 12 reads, 8,714,366 bytes: 2 packs and 10 checkpoint pages. Writes one pack and at most 10 pages, 325,758 bytes, in one checkpoint object | Pairs whose union passes a pack limit are left alone |

@@ -76,6 +76,8 @@ pub mod commit_records;
 #[cfg(feature = "experimental-indexed-capture")]
 mod indexed_catalog;
 #[cfg(feature = "experimental-indexed-capture")]
+mod indexed_commit;
+#[cfg(feature = "experimental-indexed-capture")]
 mod indexed_permissions;
 #[cfg(feature = "experimental-indexed-capture")]
 mod indexed_records;

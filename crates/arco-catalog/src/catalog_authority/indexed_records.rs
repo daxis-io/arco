@@ -300,7 +300,7 @@ impl Request {
         let Some(key) = self.receipt_key() else {
             return Ok(None);
         };
-        let Some((bytes, _)) = txn.get(&key).await.map_err(engine_error)? else {
+        let Some((bytes, generation)) = txn.get(&key).await.map_err(engine_error)? else {
             return Ok(None);
         };
         let receipt: Receipt = decode(&bytes, "receipt")?;
@@ -309,14 +309,20 @@ impl Request {
                 message: "a receipt does not belong to its key".into(),
             });
         }
-        let revision = txn
-            .source_token(&receipt.commit_id, receipt.revision)
-            .await
-            .map_err(engine_error)?;
+        if generation.is_none()
+            && (receipt.commit_id != txn.logical_id()
+                || receipt.revision != txn.revision()
+                || receipt.command >= txn.command()
+                || receipt.restore_generation != txn.restore_generation())
+        {
+            return Err(CatalogError::InvariantViolation {
+                message: "staged receipt has no preceding command".into(),
+            });
+        }
         Ok(Some(Original {
             answers: self.is_answered_by(&receipt),
             receipt,
-            revision,
+            staged: generation.is_none(),
         }))
     }
 
@@ -507,8 +513,8 @@ pub(super) struct Original {
     /// Whether it is the receipt of the same request.
     answers: bool,
     receipt: Receipt,
-    /// The revision that published it.
-    pub(super) revision: Token,
+    /// An earlier command in this group has no selected token yet.
+    staged: bool,
 }
 
 impl Original {
@@ -519,17 +525,33 @@ impl Original {
     }
 
     /// The stored bytes of the first answer. The caller must be authorized.
-    pub(super) fn answer(self, kind: &str) -> Result<Box<RawValue>> {
+    pub(super) async fn answer(
+        self,
+        txn: &mut PointTxn,
+        kind: &str,
+    ) -> Result<(Option<Token>, Box<RawValue>)> {
         if !self.answers {
             return Err(idempotency_conflict());
         }
-        self.receipt
+        // Proving retained history is private work for an authorized replay.
+        let revision = if self.staged {
+            None
+        } else {
+            Some(
+                txn.source_token(&self.receipt.commit_id, self.receipt.revision)
+                    .await
+                    .map_err(engine_error)?,
+            )
+        };
+        let body = self
+            .receipt
             .result
             .body
             .filter(|body| self.receipt.result.kind == kind && body.get().starts_with('{'))
             .ok_or_else(|| CatalogError::UnsupportedAuthorityFormat {
                 message: "this server cannot return the stored result".into(),
-            })
+            })?;
+        Ok((revision, body))
     }
 }
 

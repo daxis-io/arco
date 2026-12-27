@@ -15,6 +15,12 @@ use crate::authz::compiler::{
 use crate::authz::decision::IdentityBinding;
 use crate::authz::enforce::{DecisionMode, PermissionView};
 use crate::authz::formats::{MarkerAttestation, publish_format_marker};
+use crate::authz::{
+    access::CatalogOperation,
+    enforce::AccessRequest,
+    securable::{ChainElement, SecurableChain, SecurableRef},
+    visibility::ResolvedPath,
+};
 use crate::catalog_authority::indexed_records::{Decision, Permissions, new_guard};
 use crate::catalog_authority::schema_point_txn::schema_fixture_rows;
 use crate::catalog_authority::{OBJECT_KEY_TAG, object_key};
@@ -26,6 +32,8 @@ use crate::state_store::indexed_capture::test_support::Backend;
 use crate::storage_allocation::{ALLOCATION_RECORD, CatalogStorageProvisioner, IDENTITY_CLAIM};
 
 mod commit_sizes;
+mod disclosure;
+mod groups;
 mod s3;
 
 const ALLOCATION: Allocation = Allocation::new(OPERATION, arco_indexed_state::FIRST_INCARNATION);
@@ -115,6 +123,14 @@ fn authorizer(allowed: bool) -> CatalogAuthorizer {
 }
 
 fn authorizer_at(position: &MetastoreLedgerWatermark, allowed: bool) -> CatalogAuthorizer {
+    authorizer_with_catalog_grant(position, allowed, false)
+}
+
+fn authorizer_with_catalog_grant(
+    position: &MetastoreLedgerWatermark,
+    allowed: bool,
+    create_catalog: bool,
+) -> CatalogAuthorizer {
     let watermark = position.event_id.as_str();
     let mut metastore = MetastoreState::empty();
     for principal in ["alice", "bob"] {
@@ -130,14 +146,21 @@ fn authorizer_at(position: &MetastoreLedgerWatermark, allowed: bool) -> CatalogA
                 properties: BTreeMap::new(),
             },
         );
-        for privilege in ["USE_CATALOG", "CREATE_SCHEMA"] {
+        let mut grants = vec![
+            ("parent-id", "CATALOG", "USE_CATALOG"),
+            ("parent-id", "CATALOG", "CREATE_SCHEMA"),
+        ];
+        if create_catalog && principal == "alice" {
+            grants.push(("indexed-catalog", "METASTORE", "CREATE_CATALOG"));
+        }
+        for (object_id, object_type, privilege) in grants {
             let grant_id = format!("{principal}-{privilege}");
             metastore.grants.insert(
                 grant_id.clone(),
                 GrantRecord {
                     grant_id,
-                    object_id: "parent-id".into(),
-                    object_type: "CATALOG".into(),
+                    object_id: object_id.into(),
+                    object_type: object_type.into(),
                     principal_id: principal.into(),
                     privilege: privilege.into(),
                     owner: "owner".into(),
@@ -507,16 +530,17 @@ async fn measure_checked_command(
         .await
         .unwrap();
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(result.work.head_reads, 1);
+    // Pin before admission, then pin again after publication for disclosure.
+    assert_eq!(result.work.head_reads, 2);
     assert_eq!(result.work.put_attempts, 1);
     let registry_calls = registry.counts.snapshot();
     let catalog_calls = catalog.counts.snapshot();
     assert!(
-        matches!(registry_calls, [2, 0, 0, 0, 0, _, _]),
+        matches!(registry_calls, [3, 0, 0, 0, 0, _, _]),
         "{registry_calls:?}"
     );
     assert!(
-        matches!(catalog_calls, [3, 0, 0, 6, 1, _, _]),
+        matches!(catalog_calls, [5, 0, 0, 9, 1, _, _]),
         "{catalog_calls:?}"
     );
     save_report(
@@ -757,7 +781,7 @@ async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
                 "cold packed create beside {schemas} schemas: {:?}",
                 created.work
             );
-            assert_eq!(created.work.head_reads, 1);
+            assert_eq!(created.work.head_reads, 2);
             assert_eq!(created.work.put_attempts, 1);
             assert_eq!(data[4], 1);
             // See `each_lookup_of_a_cold_create_reads_only_pages_that_no_other_one_read`.
@@ -920,7 +944,8 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
         "expected the new view to deny retry, got {:?}",
         denied.err()
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Original admission, admission after conflict and final refusal.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(
         backend.counts.snapshot()[4],
         2,
@@ -953,15 +978,27 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
         let calls = backend.counts.snapshot();
         println!("first create beside {count} schemas: {:?}", outcome.work);
         assert_eq!(outcome.work.put_attempts, 1);
-        assert_eq!(outcome.work.head_reads, 1);
+        assert_eq!(outcome.work.head_reads, 2);
         assert_eq!(calls[4], 1);
         assert_eq!(
             outcome.work.range_reads, range_reads,
             "at {count}: {:?}",
             outcome.work
         );
+        // This isolated writer selects one inline HEAD. The final pin reads
+        // exactly the bytes just submitted. Keep the old preparation bound.
+        assert_eq!(
+            outcome.work.put_bytes,
+            writer
+                .storage
+                .get_raw(arco_indexed_state::HEAD)
+                .await
+                .unwrap()
+                .len() as u64
+        );
         assert!(
-            outcome.work.bytes_read <= 375_000 && outcome.work.bytes_hashed <= 60_000,
+            outcome.work.bytes_read <= 375_000 + outcome.work.put_bytes
+                && outcome.work.bytes_hashed <= 60_000,
             "read or hashed too much at {count}: {:?}",
             outcome.work
         );
@@ -1133,6 +1170,21 @@ async fn a_create_writes_exactly_its_own_cells() {
         }
         assert_commit_records(fixture.storage.clone(), &created, label).await;
     }
+}
+
+// Low-level engine fixtures stage their own fixed authorization evidence.
+async fn stage(
+    txn: &mut PointTxn,
+    request: &Request,
+    command: &NewSchema<'_>,
+    id: &str,
+    allow: &Allow,
+) -> Result<Answer> {
+    let answer = stage_create(txn, request, command, id).await?;
+    request
+        .stage_records(txn, &format!("CATALOG:{id}"), &answer, allow)
+        .await?;
+    Ok(answer)
 }
 
 fn allowed() -> Allow {

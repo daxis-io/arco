@@ -4745,6 +4745,12 @@ fn freeze_mutation(
             serde_json::Value::String(format.as_str().to_string()),
         );
     }
+    // Absent when unset, so the digests of other requests stay the same.
+    if matches!(command, FrozenCommand::RegisterTable { .. })
+        && let (Some(digest), Some(fields)) = (&opts.request_digest, request.as_object_mut())
+    {
+        fields.insert("request_digest".to_string(), digest.as_str().into());
+    }
     let canonical = serde_json::to_vec(&request).map_err(|error| serialization_error(&error))?;
     let digest = sha256_hex(&canonical);
     let idempotency_hash = opts

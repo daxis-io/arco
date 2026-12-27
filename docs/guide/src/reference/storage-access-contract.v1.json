@@ -5017,7 +5017,8 @@
           "file": "crates/arco-iceberg/src/routes/tables.rs",
           "item": "fn register_table",
           "shows": [
-            "create"
+            "create",
+            "delete"
           ]
         },
         {

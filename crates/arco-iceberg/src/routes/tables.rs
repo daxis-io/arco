@@ -296,6 +296,18 @@ async fn create_table(
         });
     }
 
+    // The catalog entry does not record these, so the key binds them here,
+    // before any metadata exists to compare a retry with.
+    let body_digest = canonical_request_hash(&serde_json::json!({
+        "schema": &req.schema,
+        "partition-spec": &req.partition_spec,
+        "write-order": &req.write_order,
+    }))
+    .map_err(|e| IcebergError::Internal {
+        message: format!("Failed to hash create request: {e}"),
+    })?;
+    let options = options.with_request_digest(body_digest);
+
     let mut registration = catalog
         .register_native_table_reporting(
             &namespace_name,

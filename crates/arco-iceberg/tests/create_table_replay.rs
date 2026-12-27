@@ -885,3 +885,32 @@ async fn catalog_reports_whether_the_request_created_the_table() {
         assert_eq!(replayed.table.id, created.table.id);
     }
 }
+
+#[tokio::test]
+async fn key_recorded_before_the_body_digest_is_refused_without_damage() {
+    for control_v1 in [false, true] {
+        let fixture = Fixture::new(control_v1).await;
+        // What an older server recorded for the same create.
+        let request = RegisterTableInSchemaRequest {
+            name: "orders".to_string(),
+            description: None,
+            location: Some("tenant=acme/workspace=analytics/warehouse/sales/orders".to_string()),
+            format: Some("iceberg".to_string()),
+            table_type: None,
+            properties: Some([("owner".to_string(), "data-team".to_string())].into()),
+            columns: Vec::new(),
+        };
+        let options = WriteOptions::default().with_idempotency_key(KEY);
+        let recorded = fixture
+            .catalog
+            .register_native_table("sales", request, options)
+            .await
+            .expect("older create");
+
+        let (status, body) = fixture.create(Some(KEY)).await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(fixture.catalog_id().await, Some(recorded.id));
+        assert_eq!(fixture.table_objects().await, Vec::new());
+    }
+}

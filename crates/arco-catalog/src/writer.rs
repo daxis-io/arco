@@ -5932,7 +5932,7 @@ impl CatalogWriter {
         placement: Option<(&ManagedDeltaStorage, &ManagedDeltaAllocation)>,
     ) -> Result<(Table, bool)> {
         opts.reject_legacy_decision()?;
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "catalog": catalog,
             "schema": schema,
             "name": req.name.clone(),
@@ -5950,6 +5950,10 @@ impl CatalogWriter {
             })).collect::<Vec<_>>(),
             "if_match": opts.if_match.map(|version| version.as_u64()),
         });
+        // Absent when unset, so the hashes of other requests stay the same.
+        if let (Some(digest), Some(fields)) = (&opts.request_digest, request.as_object_mut()) {
+            fields.insert("request_digest".to_string(), digest.as_str().into());
+        }
         let request_hash = if let Some((root, intent)) = placement {
             Self::idempotency_request_hash(&serde_json::json!({
                 "registration": request,

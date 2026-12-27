@@ -4442,6 +4442,12 @@ fn gated_families() -> Vec<Family> {
                     Item::Fn("roll_back"),
                     "self.storage.delete(&self.metadata_path).await",
                 ),
+                does(
+                    Delete,
+                    ICEBERG_TABLES,
+                    Item::Fn("register_table"),
+                    "storage.delete(&new_metadata_storage_path).await",
+                ),
             ],
             note: "Iceberg table creation writes the first metadata file create-only and registration writes its copy without a precondition, and each removes its own file on rollback; commits create later metadata files create-only",
         },

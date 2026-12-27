@@ -5,8 +5,9 @@
 //! going. The rules that keep both safe (#902):
 //!
 //! - Every write is conditional, so nothing that exists is overwritten.
-//! - A replay finishes the writes that are missing and removes only a pointer
-//!   that it wrote itself for a table that is already dropped.
+//! - The key is bound to the whole create body when the catalog entry is
+//!   registered, so a replay always asks for the same table.
+//! - A replay finishes the writes that are missing and removes nothing.
 //! - Only the request that created the catalog entry rolls it back, by table
 //!   ID. When its key is recorded, a failed write is left for the retry, which
 //!   may already have finished the table.
@@ -66,7 +67,6 @@ impl TablePublication<'_> {
         if self.registration.replayed {
             match self.existing_pointer().await? {
                 ExistingPointer::Own { pointer, etag } => {
-                    self.ensure_same_request().await?;
                     return self.current(&pointer, etag).await;
                 }
                 ExistingPointer::Foreign => return Err(pointer_exists()),
@@ -152,42 +152,7 @@ impl TablePublication<'_> {
             .map_err(|e| IcebergError::Internal {
                 message: format!("Failed to write metadata: {e}"),
             })?;
-        if matches!(written, WriteResult::Success { .. }) {
-            return Ok(true);
-        }
-        self.ensure_same_request().await?;
-        Ok(false)
-    }
-
-    /// Refuses a reused key whose body asks for a different table.
-    ///
-    /// The catalog compares only what the catalog entry records. The schema,
-    /// partition spec and sort order exist only in the initial metadata file,
-    /// which no commit rewrites.
-    async fn ensure_same_request(&self) -> IcebergResult<()> {
-        let bytes = match self.storage.get_raw(&self.metadata_path).await {
-            Ok(bytes) => bytes,
-            Err(StorageError::NotFound(_)) => {
-                return Err(request_failed(
-                    "the initial metadata of the table created with this Idempotency-Key no \
-                     longer exists, so the request cannot be matched to it; load the table instead",
-                ));
-            }
-            Err(e) => return Err(storage_error(&e)),
-        };
-        let mut initial: TableMetadata =
-            serde_json::from_slice(&bytes).map_err(|e| invalid_initial_metadata(&e))?;
-        initial.last_updated_ms = self.metadata.last_updated_ms;
-        let initial = serde_json::to_value(&initial).map_err(|e| invalid_initial_metadata(&e))?;
-        let requested =
-            serde_json::to_value(&self.metadata).map_err(|e| invalid_initial_metadata(&e))?;
-        if initial == requested {
-            Ok(())
-        } else {
-            Err(request_failed(
-                "Idempotency-Key already used with different request body",
-            ))
-        }
+        Ok(matches!(written, WriteResult::Success { .. }))
     }
 
     async fn existing_pointer(&self) -> IcebergResult<ExistingPointer> {
@@ -235,22 +200,16 @@ impl TablePublication<'_> {
         })
     }
 
-    /// Checks, after a replay wrote a missing pointer, that no drop ran in the
-    /// meantime. Such a drop has already looked for the pointer, and the ID is
-    /// never used again, so the pointer this request wrote is removed.
+    /// Refuses a replay whose table was dropped while it wrote the pointer.
+    ///
+    /// The pointer stays. Storage has no delete bound to a version, so a delete
+    /// here could remove a pointer that another request wrote. The orphan names
+    /// a table ID that is never used again, so no other table can reach it.
     async fn ensure_not_dropped(&self) -> IcebergResult<()> {
-        let table = &self.registration.table;
-        if live_table(self.catalog, self.namespace, table)
+        live_table(self.catalog, self.namespace, &self.registration.table)
             .await?
-            .is_some()
-        {
-            return Ok(());
-        }
-        let path = self.pointer_path();
-        if let Err(e) = self.storage.delete(&path).await {
-            tracing::warn!(error = %e, path = %path, "Failed to delete the pointer of a dropped table");
-        }
-        Err(table_changed())
+            .map(|_| ())
+            .ok_or_else(table_changed)
     }
 
     /// Rolls back after a failed write, unless a retry can finish the table.
@@ -335,11 +294,5 @@ fn pointer_exists() -> IcebergError {
 fn storage_error(error: &StorageError) -> IcebergError {
     IcebergError::Internal {
         message: error.to_string(),
-    }
-}
-
-fn invalid_initial_metadata(error: &serde_json::Error) -> IcebergError {
-    IcebergError::Internal {
-        message: format!("Failed to compare initial table metadata: {error}"),
     }
 }

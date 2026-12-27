@@ -142,6 +142,7 @@ const GC_REACHABILITY: &str = "crates/arco-catalog/src/gc/reachability.rs";
 const ICEBERG_COMMIT: &str = "crates/arco-iceberg/src/commit.rs";
 const ICEBERG_IDEMPOTENCY: &str = "crates/arco-iceberg/src/idempotency.rs";
 const ICEBERG_POINTER: &str = "crates/arco-iceberg/src/pointer.rs";
+const ICEBERG_PUBLISH_TABLE: &str = "crates/arco-iceberg/src/routes/publish_table.rs";
 const ICEBERG_TABLES: &str = "crates/arco-iceberg/src/routes/tables.rs";
 const ICEBERG_TRANSACTIONS: &str = "crates/arco-iceberg/src/transactions.rs";
 const IDENTITY_PROBE: &str = "crates/arco-catalog/src/state_store/identity_probe.rs";
@@ -4415,12 +4416,18 @@ fn gated_families() -> Vec<Family> {
                 key(
                     ICEBERG_TABLES,
                     Item::Fn("create_table"),
-                    r#"format!("{storage_relative_location}/metadata/00000-{table_uuid}.metadata.json");"#,
+                    r#""{storage_relative_location}/metadata/00000-{table_uuid}.metadata.json""#,
+                ),
+                does(
+                    Create,
+                    ICEBERG_PUBLISH_TABLE,
+                    Item::Fn("write_metadata"),
+                    "WritePrecondition::DoesNotExist,",
                 ),
                 does(
                     Create,
                     ICEBERG_TABLES,
-                    Item::Fn("create_table"),
+                    Item::Fn("register_table"),
                     "arco_core::storage::WritePrecondition::None,",
                 ),
                 does(
@@ -4431,12 +4438,12 @@ fn gated_families() -> Vec<Family> {
                 ),
                 does(
                     Delete,
-                    ICEBERG_TABLES,
-                    Item::Fn("create_table"),
-                    "if let Err(rollback_err) = storage.delete(&metadata_storage_path).await {",
+                    ICEBERG_PUBLISH_TABLE,
+                    Item::Fn("roll_back"),
+                    "self.storage.delete(&self.metadata_path).await",
                 ),
             ],
-            note: "Iceberg table creation writes the first metadata file without a precondition and removes it on rollback; commits create later metadata files create-only",
+            note: "Iceberg table creation writes the first metadata file create-only and registration writes its copy without a precondition, and each removes its own file on rollback; commits create later metadata files create-only",
         },
         Family {
             id: "managed-delta-placements",

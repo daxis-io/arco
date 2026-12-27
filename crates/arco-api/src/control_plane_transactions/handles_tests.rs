@@ -408,6 +408,8 @@ fn orchestration_batch(run_id: &str, event_id: &str) -> OrchestrationBatchSpec {
     use std::collections::HashMap;
     use std::sync::OnceLock;
     static IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    // Later batches need later IDs, also within one millisecond.
+    static NEXT: Mutex<Option<ulid::Generator>> = Mutex::new(None);
     let current = ulid::Ulid::from_string(event_id).ok().is_some_and(|id| {
         id.to_string() == event_id
             && (i128::from(id.timestamp_ms()) - i128::from(Utc::now().timestamp_millis())).abs()
@@ -420,7 +422,14 @@ fn orchestration_batch(run_id: &str, event_id: &str) -> OrchestrationBatchSpec {
             .lock()
             .expect("fixture event IDs")
             .entry(event_id.to_string())
-            .or_insert_with(|| ulid::Ulid::new().to_string())
+            .or_insert_with(|| {
+                NEXT.lock()
+                    .expect("fixture ID generator")
+                    .get_or_insert_with(ulid::Generator::new)
+                    .generate()
+                    .expect("fixture event ID")
+                    .to_string()
+            })
             .clone()
     };
     OrchestrationBatchSpec {

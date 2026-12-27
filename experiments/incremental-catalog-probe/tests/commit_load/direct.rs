@@ -99,7 +99,7 @@ fn outcome(error: &Error) -> Outcome {
     match error {
         Error::Conflict => Outcome::Conflict,
         Error::Backpressure(_) => Outcome::Failed("backpressure"),
-        Error::Ambiguous => Outcome::Failed("outcome unknown"),
+        Error::Ambiguous => Outcome::Unknown,
         Error::Storage(_) => Outcome::Failed("storage"),
         _ => Outcome::Failed("other"),
     }

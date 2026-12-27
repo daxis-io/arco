@@ -58,8 +58,10 @@ pub enum Outcome {
     Saved,
     /// Nothing was saved, because another HEAD write came first. Not a failure.
     Conflict,
-    /// Must not be reported as saved.
+    /// Known to be not saved.
     Failed(&'static str),
+    /// The reply to the HEAD write was lost, so it may have been applied.
+    Unknown,
 }
 
 /// What became of the first `taken` of the waiting commands.
@@ -85,6 +87,16 @@ pub enum Fate {
     Unfinished,
     Saved(Duration),
     Failed(Duration, &'static str),
+    Unknown(Duration),
+}
+
+/// One try to commit a group.
+pub struct Turn {
+    pub start: Duration,
+    pub end: Duration,
+    /// Commands that had arrived and were not settled at the start.
+    pub waiting: usize,
+    pub group: Group,
 }
 
 #[derive(Default)]
@@ -99,9 +111,7 @@ pub struct Checkpoints {
 pub struct Run {
     pub commands: Vec<Command>,
     pub fates: Vec<Fate>,
-    pub groups: Vec<Group>,
-    /// Waiting commands at the start of each group.
-    pub queues: Vec<usize>,
+    pub turns: Vec<Turn>,
     pub checkpoints: Checkpoints,
 }
 
@@ -137,7 +147,7 @@ pub async fn serve(publisher: &impl Publisher, commands: Vec<Command>, load: &Lo
     let checkpoints = RefCell::new(Checkpoints::default());
     let (tried, stopped) = (Notify::new(), Cell::new(false));
     let mut fates = vec![Fate::Unfinished; commands.len()];
-    let (mut groups, mut queues) = (Vec::new(), Vec::new());
+    let mut turns = Vec::new();
     let writer = async {
         let mut next = 0;
         while let Some(first) = commands.get(next) {
@@ -148,7 +158,7 @@ pub async fn serve(publisher: &impl Publisher, commands: Vec<Command>, load: &Lo
                 break;
             }
             let arrived = commands.partition_point(|command| command.at <= start.elapsed());
-            queues.push(arrived - next);
+            let (begun, waiting) = (start.elapsed(), arrived - next);
             if !load.outside.is_zero() {
                 sleep(load.outside).await;
             }
@@ -157,13 +167,19 @@ pub async fn serve(publisher: &impl Publisher, commands: Vec<Command>, load: &Lo
             let fate = match group.outcome {
                 Outcome::Saved => Some(Fate::Saved(now)),
                 Outcome::Failed(reason) => Some(Fate::Failed(now, reason)),
+                Outcome::Unknown => Some(Fate::Unknown(now)),
                 Outcome::Conflict => None,
             };
             if let Some(fate) = fate {
                 fates[next..next + group.taken].fill(fate);
                 next += group.taken;
             }
-            groups.push(group);
+            turns.push(Turn {
+                start: begun,
+                end: now,
+                waiting,
+                group,
+            });
             tried.notify_one();
             if !load.beside {
                 checkpoint_if_due(publisher, load.checkpoint_at, &checkpoints).await;
@@ -183,8 +199,7 @@ pub async fn serve(publisher: &impl Publisher, commands: Vec<Command>, load: &Lo
     Run {
         commands,
         fates,
-        groups,
-        queues,
+        turns,
         checkpoints: checkpoints.into_inner(),
     }
 }
@@ -204,74 +219,157 @@ fn each(total: usize, parts: usize) -> Value {
     json!((total as f64 / parts as f64 * 100.0).round() / 100.0)
 }
 
+/// Sums the engine's own counts over some groups and divides by their changes only.
+fn commit_work<'a>(turns: impl Iterator<Item = &'a Turn>) -> Value {
+    let (mut groups, mut changes, mut work) = (0, 0, Work::default());
+    for turn in turns {
+        groups += 1;
+        changes += turn.group.taken;
+        work.add(&turn.group.work);
+    }
+    json!({"groups": groups, "changes": changes, "head_reads": work.head_reads,
+        "immutable_reads": work.range_reads, "puts": work.put_attempts,
+        "immutable_reads_per_change": each(work.range_reads as usize, changes)})
+}
+
+/// The most commands that had arrived and were not settled, at any time in the window.
+fn most_outstanding(run: &Run) -> usize {
+    let (mut most, mut settled) = (0, 0);
+    for turn in &run.turns {
+        // The number only falls when a group settles, so it is highest just before.
+        let arrived = run
+            .commands
+            .partition_point(|command| command.at <= turn.end);
+        most = most.max(arrived - settled);
+        if turn.group.outcome != Outcome::Conflict {
+            settled += turn.group.taken;
+        }
+    }
+    most.max(run.commands.len() - settled)
+}
+
 pub fn report(run: &Run, load: &Load, log: &[Request]) -> Value {
     let (mut finished, mut unfinished) = (Vec::new(), Vec::new());
-    let (mut refused, mut failed) = (Vec::new(), BTreeMap::<_, usize>::new());
+    let (mut refused, mut unknown) = (Vec::new(), Vec::new());
+    let mut failed = BTreeMap::<_, usize>::new();
+    let (mut late_saved, late_unknown, mut never) = (0, 0, 0);
+    let mut late_failed = BTreeMap::<_, usize>::new();
     for (command, fate) in run.commands.iter().zip(&run.fates) {
         let until = |end: Duration| (end - command.at).as_millis() as u64;
         match fate {
             Fate::Saved(at) if *at <= load.window => finished.push(until(*at)),
+            Fate::Unknown(at) if *at <= load.window => unknown.push(until(*at)),
             Fate::Failed(at, reason) if *at <= load.window => {
                 refused.push(until(*at));
                 *failed.entry(*reason).or_default() += 1;
             }
-            _ => unfinished.push(until(load.window)),
+            late => {
+                unfinished.push(until(load.window));
+                match late {
+                    Fate::Saved(_) => late_saved += 1,
+                    Fate::Unknown(_) => late_unknown += 1,
+                    Fate::Failed(_, reason) => *late_failed.entry(*reason).or_default() += 1,
+                    Fate::Unfinished => never += 1,
+                }
+            }
         }
     }
-    let saved = || {
-        let groups = run.groups.iter();
-        groups.filter(|group| group.outcome == Outcome::Saved)
+    let with = |outcome: Outcome| {
+        let turns = run.turns.iter();
+        turns.filter(move |turn| turn.group.outcome == outcome)
     };
-    let commits = saved().count();
-    let changes: usize = saved().map(|group| group.taken).sum();
+    let commits = with(Outcome::Saved).count();
+    let changes: usize = with(Outcome::Saved).map(|turn| turn.group.taken).sum();
     let mut sizes = BTreeMap::<usize, usize>::new();
-    for group in saved() {
-        *sizes.entry(group.taken).or_default() += 1;
+    for turn in with(Outcome::Saved) {
+        *sizes.entry(turn.group.taken).or_default() += 1;
     }
-    let decided = |group: &&Group| group.outcome != Outcome::Conflict;
-    let taken: usize = run.groups.iter().filter(decided).map(|g| g.taken).sum();
-    let left = run.commands.len() - taken;
     let mut requests = BTreeMap::new();
-    for kind in [
-        Kind::Get,
-        Kind::RangeGet,
-        Kind::Head,
-        Kind::CreatePut,
-        Kind::ConditionalPut,
-        Kind::Other,
+    let mut other = log.len();
+    for (name, kind, path) in [
+        ("head_get", Kind::RangeGet, "/indexed/head"),
+        ("pack_get", Kind::RangeGet, "/indexed/packs/"),
+        ("checkpoint_get", Kind::RangeGet, "/indexed/checkpoints/"),
+        ("head_put", Kind::ConditionalPut, "/indexed/head"),
+        ("pack_put", Kind::CreatePut, "/indexed/packs/"),
+        ("checkpoint_put", Kind::CreatePut, "/indexed/checkpoints/"),
     ] {
-        let total = log.iter().filter(|request| request.kind == kind).count();
-        let counts = json!({"total": total, "per_commit": each(total, commits),
-            "per_change": each(total, changes)});
-        requests.insert(format!("{kind:?}"), counts);
+        let matching = || {
+            let log = log.iter();
+            log.filter(move |request| request.kind == kind && request.path.contains(path))
+        };
+        let total = matching().count();
+        let inside = matching().filter(|request| request.start < load.window);
+        other -= total;
+        let counts = json!({"total": total, "started_inside_window": inside.count(),
+            "per_saved_commit": each(total, commits), "per_saved_change": each(total, changes)});
+        requests.insert(name, counts);
     }
     let packs = log.iter().filter(|request| {
         request.path.contains("/packs/")
             && request.kind == Kind::CreatePut
             && request.outcome == Some(Reply::Ok)
     });
+    let ms = |time: Duration| time.as_millis() as u64;
+    let groups: Vec<_> = run
+        .turns
+        .iter()
+        .map(|turn| {
+            let (start, group) = (turn.start, &turn.group);
+            let outcome = match group.outcome {
+                Outcome::Saved => "saved",
+                Outcome::Conflict => "conflict",
+                Outcome::Unknown => "unknown",
+                Outcome::Failed(reason) => reason,
+            };
+            json!([
+                group.taken,
+                ms(start),
+                ms(turn.end - start),
+                group.work.range_reads,
+                outcome
+            ])
+        })
+        .collect();
+    let upkeep = &run.checkpoints;
+    let whole_run = json!({
+        "note": "with the group that was in progress at the end of the window",
+        "saved_commits": commits, "saved_changes": changes,
+        "changes_per_group": each(changes, commits), "count_by_size": sizes,
+        "commit_conflicts": with(Outcome::Conflict).count(), "packs_uploaded": packs.count(),
+        "checkpoints": {"done": upkeep.done, "conflicts": upkeep.conflicts,
+            "failed": upkeep.failed},
+        "work_of_checkpoints_done": {"head_reads": upkeep.work.head_reads,
+            "immutable_reads": upkeep.work.range_reads, "puts": upkeep.work.put_attempts},
+        "requests_with_upkeep_and_retries": requests, "other_requests": other});
     let all = finished.iter().chain(&unfinished).copied().collect();
     json!({
         "load": {"seed": load.seed, "arrivals_per_second": load.per_second,
-            "window_ms": load.window.as_millis() as u64,
+            "window_ms": ms(load.window),
             "checkpoint": if load.beside { "beside the writer" } else { "the writer waits" },
             "checkpoint_at_packs": load.checkpoint_at,
-            "fixed_delay_for_parts_not_modelled_ms": load.outside.as_millis() as u64},
+            "fixed_delay_for_parts_not_modelled_ms": ms(load.outside)},
         "arrived": run.commands.len(),
-        "finished_inside_window": finished.len(),
-        "unfinished_at_end": unfinished.len(),
-        "failed": failed,
+        "at_the_end_of_the_window": {
+            "finished": finished.len(), "failed_and_not_saved": failed,
+            "outcome_unknown": unknown.len(), "unfinished": unfinished.len()},
+        "unfinished_ones_later": {
+            "note": "only a group that was in progress goes on after the window",
+            "saved": late_saved, "failed_and_not_saved": late_failed,
+            "outcome_unknown": late_unknown, "never_settled": never},
+        "most_commands_waiting_or_in_progress": most_outstanding(run),
         "latency_from_arrival_ms": {
-            "note": "failed commands are only in the third row",
+            "note": "as seen at the end of the window; each command is in one of finished, unfinished, failed and unknown",
             "finished": percentiles(finished),
             "finished_and_unfinished_at_their_age": percentiles(all),
-            "failed_until_the_error": percentiles(refused)},
-        "groups": {"saved": commits, "changes": changes, "changes_per_group": each(changes, commits),
-            "count_by_size": sizes, "conflicts": run.groups.len() - run.groups.iter().filter(decided).count()},
-        "longest_queue": run.queues.iter().copied().max().unwrap_or(0).max(left),
-        "packs_uploaded": packs.count(),
-        "checkpoints": {"done": run.checkpoints.done, "conflicts": run.checkpoints.conflicts,
-            "failed": run.checkpoints.failed},
-        "requests_with_upkeep_and_retries": requests,
+            "failed_until_the_error": percentiles(refused),
+            "unknown_until_the_error": percentiles(unknown)},
+        "commit_work": {
+            "note": "counted by the engine; each row divides by its own changes",
+            "saved_inside_window": commit_work(with(Outcome::Saved).filter(|turn| turn.end <= load.window)),
+            "saved_in_whole_run": commit_work(with(Outcome::Saved)),
+            "conflicts_in_whole_run": commit_work(with(Outcome::Conflict))},
+        "whole_run": whole_run,
+        "groups_as_size_start_ms_duration_ms_immutable_reads_outcome": groups,
     })
 }

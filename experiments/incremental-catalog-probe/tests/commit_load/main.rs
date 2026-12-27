@@ -21,9 +21,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arco_core::storage::WritePrecondition;
+use arco_core::storage::{StorageBackend as _, WritePrecondition};
 use arco_core::{ScopedStorage, WriteResult};
-use arco_incremental_catalog_probe::{Authority, FIXTURE_ALLOCATION, HEAD};
+use arco_incremental_catalog_probe::{Authority, FIXTURE_ALLOCATION, HEAD, Work};
 use bytes::Bytes;
 use direct::{Direct, keys, names};
 use faults::{Delay, Faults, Kind};
@@ -117,6 +117,7 @@ impl History {
     }
 
     async fn run(&self, commands: Vec<Command>, load: &Load, faults: &Arc<Faults>) -> (Run, Value) {
+        self.backend.ranges.lock().unwrap().clear();
         let restored = self.backend.storage("workspace");
         let restored = restored.put_raw(HEAD, self.head.clone(), WritePrecondition::None);
         assert!(matches!(restored.await, Ok(WriteResult::Success { .. })));
@@ -127,15 +128,36 @@ impl History {
             schemas: self.schemas,
         };
         let run = serve(&publisher, commands, load).await;
-        let report = report(&run, load, &faults.log());
+        let mut report = report(&run, load, &faults.log());
+        report["whole_run"]["immutable_reads_by_range"] = self.ranges().await;
         (run, report)
+    }
+
+    /// What the immutable reads of the last run asked for. The log of the wrapper has
+    /// no ranges, but the backend below it does.
+    async fn ranges(&self) -> Value {
+        let ranges = std::mem::take(&mut *self.backend.ranges.lock().unwrap());
+        let mut counts = [0; 4];
+        for (path, range) in ranges {
+            let size = self.backend.inner.head(&path).await.unwrap().unwrap().size;
+            let kind = match (range.start, range.end) {
+                _ if path.contains("/checkpoints/") => 3,
+                (0, end) if end == size => 1,
+                (0, _) => 0,
+                _ => 2,
+            };
+            counts[kind] += 1;
+        }
+        let [index, whole, page, checkpoint] = counts;
+        json!({"pack_index": index, "whole_pack": whole, "tree_page": page,
+            "checkpoint_page": checkpoint})
     }
 
     /// Compares the stored state with what the run says. Each saved group is one
     /// revision, and its commands have their places there in the order of arrival.
     async fn check(&self, run: &Run) {
         let (mut places, mut revision) = (Vec::new(), self.revision);
-        for group in &run.groups {
+        for group in run.turns.iter().map(|turn| &turn.group) {
             match group.outcome {
                 Outcome::Saved => {
                     revision += 1;
@@ -143,6 +165,7 @@ impl History {
                 }
                 Outcome::Failed(_) => places.extend(vec![None; group.taken]),
                 Outcome::Conflict => {}
+                Outcome::Unknown => panic!("the stored state can be either"),
             }
         }
         places.resize(run.commands.len(), None);
@@ -232,6 +255,8 @@ async fn latency_counts_from_the_arrival() {
         *latency,
         json!({"count": 4, "median": first, "p95": 98, "p99": 98, "max": 98})
     );
+    // Three from 1,020 to 1,054, while the last two wait for the group of the first.
+    assert_eq!(report["most_commands_waiting_or_in_progress"], 3);
     history.check(&run).await;
 }
 
@@ -243,14 +268,24 @@ async fn a_rate_above_capacity_shows_a_growing_queue_and_unfinished_commands() {
     // revision holds at most 64.
     let faults = history.faults(3, fixed(100.0, 200.0, 1_000.0));
     let (run, report) = history.run(arrivals(&load), &load, &faults).await;
-    let count = |name: &str| report[name].as_u64().unwrap();
-    let arrived = count("arrived");
+    let arrived = report["arrived"].as_u64().unwrap();
+    let count = |name: &str| report["at_the_end_of_the_window"][name].as_u64().unwrap();
     assert!((500..=700).contains(&arrived));
-    let ended = count("finished_inside_window") + count("unfinished_at_end");
-    assert_eq!(ended, arrived);
-    assert!(count("unfinished_at_end") > arrived / 2);
-    assert!(run.queues.len() >= 2 && run.queues.is_sorted_by(|a, b| a < b));
-    assert!(count("longest_queue") > arrived / 2);
+    assert_eq!(count("finished") + count("unfinished"), arrived);
+    assert!(count("unfinished") > arrived / 2);
+    assert!(run.turns.len() >= 2 && run.turns.is_sorted_by(|a, b| a.waiting < b.waiting));
+    let most = report["most_commands_waiting_or_in_progress"].as_u64();
+    assert!(most.unwrap() > arrived / 2);
+    // Each figure per change has the changes of its own scope below it.
+    let late = report["unfinished_ones_later"]["saved"].as_u64().unwrap();
+    assert!(late > 0);
+    let whole = &report["whole_run"];
+    assert_eq!(whole["saved_changes"], count("finished") + late);
+    let inside = &report["commit_work"]["saved_inside_window"];
+    assert_eq!(inside["changes"], count("finished"));
+    let puts = &whole["requests_with_upkeep_and_retries"]["head_put"];
+    let each = puts["total"].as_f64().unwrap() / whole["saved_changes"].as_f64().unwrap();
+    assert!((puts["per_saved_change"].as_f64().unwrap() - each).abs() < 0.006);
     let all = &report["latency_from_arrival_ms"]["finished_and_unfinished_at_their_age"];
     assert_eq!(all["count"], arrived);
     assert!(all["p99"].as_u64().unwrap() > 3_000, "{all}");
@@ -264,8 +299,8 @@ async fn arrival_order_is_kept_when_a_group_is_split() {
     // One revision holds at most 64 commands.
     let (run, report) = history.run(at([0; 70]), &load(1, 0.0, 60), &faults).await;
     history.check(&run).await;
-    assert!(run.groups.len() >= 2);
-    assert_eq!(report["finished_inside_window"], 70);
+    assert!(run.turns.len() >= 2);
+    assert_eq!(report["at_the_end_of_the_window"]["finished"], 70);
 }
 
 #[tokio::test(start_paused = true)]
@@ -277,14 +312,17 @@ async fn refused_commands_are_reported_as_failed_and_are_not_saved() {
     // Twenty creates need a pack. The first group takes the last place in HEAD.
     let bursts = [0, 10_000, 20_000].into_iter().flat_map(|ms| [ms; 20]);
     let (run, report) = history.run(at(bursts), &load, &faults).await;
-    assert_eq!(report["failed"], json!({"backpressure": 40}));
-    assert_eq!(report["finished_inside_window"], 20);
-    assert_eq!(report["packs_uploaded"], 1);
+    assert_eq!(
+        report["at_the_end_of_the_window"],
+        json!({"finished": 20, "failed_and_not_saved": {"backpressure": 40},
+            "outcome_unknown": 0, "unfinished": 0})
+    );
+    assert_eq!(report["whole_run"]["packs_uploaded"], 1);
     history.check(&run).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lost_reply_is_not_counted_as_finished() {
+async fn a_lost_reply_is_neither_finished_nor_a_known_failure() {
     let history = History::load(0, 0).await;
     let faults = history.faults(1, fixed(2.0, 2.0, 2.0));
     faults.lose_reply(HEAD, 1);
@@ -292,8 +330,56 @@ async fn a_lost_reply_is_not_counted_as_finished() {
         .run(at([0, 1_000]), &load(1, 0.0, 10), &faults)
         .await;
     assert_eq!(faults.unfired(), Vec::<String>::new());
-    assert_eq!(report["failed"], json!({"outcome unknown": 1}));
-    assert_eq!(report["finished_inside_window"], 1);
+    assert_eq!(
+        report["at_the_end_of_the_window"],
+        json!({"finished": 1, "failed_and_not_saved": {}, "outcome_unknown": 1, "unfinished": 0})
+    );
+}
+
+/// The second group starts 1 ms before the end of this window, and any takes longer.
+fn cut_short() -> Load {
+    let mut load = load(1, 0.0, 60);
+    load.checkpoint_at = usize::MAX;
+    load.window = Duration::from_millis(1_001);
+    load
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_after_the_window_keeps_its_reason() {
+    let history = History::load(100, 15).await;
+    let faults = history.faults(1, fixed(2.0, 2.0, 2.0));
+    let bursts = [0, 1_000].into_iter().flat_map(|ms| [ms; 20]);
+    let (run, report) = history.run(at(bursts), &cut_short(), &faults).await;
+    assert_eq!(
+        report["at_the_end_of_the_window"],
+        json!({"finished": 20, "failed_and_not_saved": {}, "outcome_unknown": 0, "unfinished": 20})
+    );
+    let later = &report["unfinished_ones_later"];
+    assert_eq!(later["failed_and_not_saved"], json!({"backpressure": 20}));
+    assert_eq!(
+        (&later["saved"], &later["never_settled"]),
+        (&json!(0), &json!(0))
+    );
+    history.check(&run).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_outcome_after_the_window_is_not_a_known_one() {
+    let history = History::load(0, 0).await;
+    for (lost, saved) in [(1, 0), (0, 1)] {
+        let faults = history.faults(1, fixed(2.0, 2.0, 2.0));
+        if lost == 1 {
+            faults.lose_reply(HEAD, 2);
+        }
+        let (_, report) = history.run(at([0, 1_000]), &cut_short(), &faults).await;
+        assert_eq!(faults.unfired(), Vec::<String>::new());
+        assert_eq!(report["at_the_end_of_the_window"]["unfinished"], 1);
+        let later = &report["unfinished_ones_later"];
+        assert_eq!(later["outcome_unknown"], lost);
+        assert_eq!(later["saved"], saved);
+        assert_eq!(later["failed_and_not_saved"], json!({}));
+        assert_eq!(later["never_settled"], 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -307,11 +393,11 @@ async fn a_checkpoint_beside_the_writer_and_a_commit_can_each_lose() {
         let faults = history.faults(1, fixed(10.0, create, 20.0));
         let (run, report) = history.run(at([0, 5_000]), &load, &faults).await;
         assert_eq!(
-            report["checkpoints"],
+            report["whole_run"]["checkpoints"],
             json!({"done": 1, "conflicts": checkpoint_conflicts, "failed": 0})
         );
-        assert_eq!(report["groups"]["conflicts"], commit_conflicts);
-        assert_eq!(report["finished_inside_window"], 2);
+        assert_eq!(report["whole_run"]["commit_conflicts"], commit_conflicts);
+        assert_eq!(report["at_the_end_of_the_window"]["finished"], 2);
         history.check(&run).await;
     }
 }
@@ -322,19 +408,31 @@ async fn requests_agree_with_the_work_that_the_engine_counts() {
     let faults = history.faults(1, fixed(2.0, 2.0, 2.0));
     let commands = at((0..6).map(|number| number * 1_000));
     let (run, report) = history.run(commands, &load(1, 0.0, 10), &faults).await;
-    let mut work = run.checkpoints.work.clone();
-    run.groups.iter().for_each(|group| work.add(&group.work));
-    let requests = &report["requests_with_upkeep_and_retries"];
-    let total = |kind: &str| requests[kind]["total"].as_u64().unwrap();
-    assert_eq!(total("RangeGet"), work.head_reads + work.range_reads);
-    assert_eq!(
-        total("CreatePut") + total("ConditionalPut"),
-        work.put_attempts
-    );
-    // Six commits and one checkpoint.
-    assert_eq!(report["checkpoints"]["done"], 1);
-    assert_eq!(total("ConditionalPut"), 7);
-    assert_eq!(requests["ConditionalPut"]["per_change"], 1.17);
+    let mut commits = Work::default();
+    run.turns
+        .iter()
+        .for_each(|turn| commits.add(&turn.group.work));
+    let upkeep = &run.checkpoints.work;
+    let whole = &report["whole_run"];
+    let requests = &whole["requests_with_upkeep_and_retries"];
+    let total = |name: &str| requests[name]["total"].as_u64().unwrap();
+    // Six commits and one checkpoint, each with one HEAD read and one HEAD write.
+    assert_eq!(whole["checkpoints"]["done"], 1);
+    assert_eq!((commits.head_reads, upkeep.head_reads), (6, 1));
+    assert_eq!((total("head_get"), total("head_put")), (7, 7));
+    let immutable = commits.range_reads + upkeep.range_reads;
+    assert_eq!(total("pack_get") + total("checkpoint_get"), immutable);
+    let puts = total("head_put") + total("pack_put") + total("checkpoint_put");
+    assert_eq!(puts, commits.put_attempts + upkeep.put_attempts);
+    assert_eq!(whole["other_requests"], 0);
+    assert_eq!(requests["head_put"]["per_saved_change"], 1.17);
+    let ranges = &whole["immutable_reads_by_range"];
+    let range = |name: &str| ranges[name].as_u64().unwrap();
+    let packs = range("pack_index") + range("whole_pack") + range("tree_page");
+    assert_eq!(packs, total("pack_get"));
+    assert_eq!(range("checkpoint_page"), total("checkpoint_get"));
+    let counted = &report["commit_work"]["saved_inside_window"];
+    assert_eq!(counted["immutable_reads"], commits.range_reads);
     history.check(&run).await;
 }
 
@@ -347,7 +445,7 @@ fn setting<T: FromStr>(name: &str, default: T) -> T {
 }
 
 /// Prints one line of JSON for each rate and upkeep policy. No figure is judged here.
-/// With these delays `low` is below the capacity of one server, and 25 is above it.
+/// With these delays the server keeps up with `low` in this window, but not with 25.
 async fn measure(schemas: usize, low: f64) {
     let file = std::env::var("ARCO_COMMIT_LOAD_SAMPLES").ok();
     let delays = file.as_ref().map_or_else(synthetic, |path| {

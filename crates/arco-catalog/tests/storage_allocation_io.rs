@@ -1274,9 +1274,16 @@ mod indexed {
             assert!(read.is_err());
             assert!(checked.head_raw("indexed/packs/any").await.is_err());
             assert!(running.get_at(&token, "key").await.is_err());
-            // A stored HEAD of another allocation proves nothing about this write.
-            let unknown = staged.publish().await;
-            assert!(matches!(unknown, Err(arco_indexed_state::Error::Ambiguous)));
+            // The checked backend refused during preflight. The foreign HEAD
+            // cannot settle a submitted write, but none was sent here.
+            let writes = fixture.data.writes.load(Ordering::SeqCst);
+            let (outcome, work) = staged.publish_tracked().await;
+            assert!(matches!(
+                outcome,
+                Err(arco_indexed_state::Error::Storage(_))
+            ));
+            assert_eq!((work.put_attempts, work.put_bytes), (0, 0));
+            assert_eq!(fixture.data.writes.load(Ordering::SeqCst), writes);
             // Someone who knows the other identity gets no access to this root either.
             let stranger = Authority::new(checked.clone(), other);
             assert!(stranger.verify_current_root().await.is_err());

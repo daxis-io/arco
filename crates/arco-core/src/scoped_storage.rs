@@ -34,7 +34,9 @@ use crate::authority_root::AuthorityScope;
 use crate::catalog_paths::{CatalogDomain, CatalogPaths};
 use crate::control_plane_scope::ControlPlaneScope;
 use crate::error::{Error, Result};
-use crate::storage::{ListPage, ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
+use crate::storage::{
+    ListPage, ObjectMeta, PutPreparation, StorageBackend, WritePrecondition, WriteResult,
+};
 use async_trait::async_trait;
 
 /// A scoped storage wrapper.
@@ -898,6 +900,18 @@ impl StorageBackend for ScopedStorage {
         precondition: WritePrecondition,
     ) -> Result<WriteResult> {
         self.put_raw(path, data, precondition).await
+    }
+
+    async fn prepare_put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> Result<PutPreparation<'_>> {
+        Self::validate_path(path)?;
+        self.backend
+            .prepare_put(&self.scoped_path(path), data, precondition)
+            .await
     }
 
     async fn delete(&self, path: &str) -> Result<()> {

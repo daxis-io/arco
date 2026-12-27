@@ -15,6 +15,12 @@ use crate::authz::compiler::{
 use crate::authz::decision::IdentityBinding;
 use crate::authz::enforce::{DecisionMode, PermissionView};
 use crate::authz::formats::{MarkerAttestation, publish_format_marker};
+use crate::authz::{
+    access::CatalogOperation,
+    enforce::AccessRequest,
+    securable::{ChainElement, SecurableChain, SecurableRef},
+    visibility::ResolvedPath,
+};
 use crate::catalog_authority::indexed_records::{Decision, Permissions, new_guard};
 use crate::catalog_authority::schema_point_txn::schema_fixture_rows;
 use crate::catalog_authority::{OBJECT_KEY_TAG, object_key};
@@ -26,6 +32,8 @@ use crate::state_store::indexed_capture::test_support::Backend;
 use crate::storage_allocation::{ALLOCATION_RECORD, CatalogStorageProvisioner, IDENTITY_CLAIM};
 
 mod commit_sizes;
+mod disclosure;
+mod groups;
 mod s3;
 
 const ALLOCATION: Allocation = Allocation::new(OPERATION, arco_indexed_state::FIRST_INCARNATION);
@@ -115,6 +123,14 @@ fn authorizer(allowed: bool) -> CatalogAuthorizer {
 }
 
 fn authorizer_at(position: &MetastoreLedgerWatermark, allowed: bool) -> CatalogAuthorizer {
+    authorizer_with_catalog_grant(position, allowed, false)
+}
+
+fn authorizer_with_catalog_grant(
+    position: &MetastoreLedgerWatermark,
+    allowed: bool,
+    create_catalog: bool,
+) -> CatalogAuthorizer {
     let watermark = position.event_id.as_str();
     let mut metastore = MetastoreState::empty();
     for principal in ["alice", "bob"] {
@@ -130,14 +146,21 @@ fn authorizer_at(position: &MetastoreLedgerWatermark, allowed: bool) -> CatalogA
                 properties: BTreeMap::new(),
             },
         );
-        for privilege in ["USE_CATALOG", "CREATE_SCHEMA"] {
+        let mut grants = vec![
+            ("parent-id", "CATALOG", "USE_CATALOG"),
+            ("parent-id", "CATALOG", "CREATE_SCHEMA"),
+        ];
+        if create_catalog && principal == "alice" {
+            grants.push(("indexed-catalog", "METASTORE", "CREATE_CATALOG"));
+        }
+        for (object_id, object_type, privilege) in grants {
             let grant_id = format!("{principal}-{privilege}");
             metastore.grants.insert(
                 grant_id.clone(),
                 GrantRecord {
                     grant_id,
-                    object_id: "parent-id".into(),
-                    object_type: "CATALOG".into(),
+                    object_id: object_id.into(),
+                    object_type: object_type.into(),
                     principal_id: principal.into(),
                     privilege: privilege.into(),
                     owner: "owner".into(),
@@ -507,7 +530,8 @@ async fn measure_checked_command(
         .await
         .unwrap();
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(result.work.head_reads, 1);
+    // Pin before admission, then pin again after publication for disclosure.
+    assert_eq!(result.work.head_reads, 2);
     assert_eq!(result.work.put_attempts, 1);
     let registry_calls = registry.counts.snapshot();
     let catalog_calls = catalog.counts.snapshot();
@@ -516,7 +540,7 @@ async fn measure_checked_command(
         "{registry_calls:?}"
     );
     assert!(
-        matches!(catalog_calls, [3, 0, 0, 6, 1, _, _]),
+        matches!(catalog_calls, [4, 0, 0, 3, 1, _, _]),
         "{catalog_calls:?}"
     );
     save_report(
@@ -549,6 +573,11 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
         } else {
             fixture.storage.clone()
         };
+        let before = fixture
+            .storage
+            .get_raw(arco_indexed_state::HEAD)
+            .await
+            .unwrap();
         fixture.registry.counts.reset();
         fixture.catalog.counts.reset();
         let result = fixture
@@ -569,7 +598,19 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
                 },
             )
             .await;
-        assert!(result.is_err(), "published after {key} changed");
+        assert!(
+            matches!(result, Err(CatalogError::Storage { .. })),
+            "expected a preflight refusal after {key} changed, got {:?}",
+            result.err()
+        );
+        assert_eq!(
+            fixture
+                .storage
+                .get_raw(arco_indexed_state::HEAD)
+                .await
+                .unwrap(),
+            before
+        );
         assert_eq!(
             fixture.registry.counts.snapshot()[4],
             u64::from(key == ALLOCATION_RECORD)
@@ -579,6 +620,84 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
             u64::from(key != ALLOCATION_RECORD)
         );
     }
+}
+
+#[tokio::test]
+async fn permission_head_cas_distinguishes_preflight_from_an_unclear_submission() {
+    let next = arco_indexed_state::Permissions {
+        sequence: 2,
+        event_id: "revoked".into(),
+    };
+    let fixture = allocated_command().await;
+    let txn = fixture.writer.authority.begin_points().await.unwrap();
+    fixture.storage.delete(IDENTITY_CLAIM).await.unwrap();
+    fixture.catalog.counts.reset();
+    let (outcome, work) = txn.publish_permissions(next.clone()).await;
+    assert!(matches!(outcome, Err(Error::Storage(_))), "{outcome:?}");
+    assert_eq!((work.put_attempts, work.put_bytes), (0, 0));
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
+
+    // After submission both transport failures look the same. Only a fresh
+    // pin can distinguish a lost request from a lost success reply.
+    for lands in [false, true] {
+        let fixture = allocated_command().await;
+        let authority = &fixture.writer.authority;
+        let txn = authority.begin_points().await.unwrap();
+        let previous = txn.permissions().unwrap().clone();
+        let base = txn.base_token().clone();
+        fixture.catalog.counts.reset();
+        fixture.catalog.lose("/indexed/head", lands);
+        let (outcome, work) = txn.publish_permissions(next.clone()).await;
+        assert!(matches!(outcome, Err(Error::Ambiguous)), "{outcome:?}");
+        let counts = fixture.catalog.counts.snapshot();
+        assert_eq!((work.put_attempts, counts[4]), (1, 1));
+        assert!(work.put_bytes > 0);
+        assert_eq!(work.put_bytes, counts[6]);
+        let observed = authority.begin_points().await.unwrap();
+        assert_eq!(observed.base_token(), &base);
+        assert_eq!(
+            observed.permissions(),
+            Some(if lands { &next } else { &previous })
+        );
+    }
+}
+
+#[tokio::test]
+async fn maintenance_rechecks_the_allocation_after_uploading_a_pack() {
+    let fixture = allocated_command().await;
+    let registry = ScopedStorage::new_metastore_scoped(fixture.registry, &scope()).unwrap();
+    let before = fixture
+        .storage
+        .get_raw(arco_indexed_state::HEAD)
+        .await
+        .unwrap();
+    let (uploaded, resume) = fixture.catalog.arm("/indexed/packs/", false);
+    fixture.catalog.counts.reset();
+    let authority = fixture.writer.authority;
+    let packing = tokio::spawn(async move { authority.pack().await });
+    tokio::time::timeout(Duration::from_secs(5), uploaded)
+        .await
+        .unwrap()
+        .unwrap();
+    registry.delete(ALLOCATION_RECORD).await.unwrap();
+    resume.send(()).unwrap();
+
+    let outcome = packing.await.unwrap();
+    assert!(matches!(outcome, Err(Error::Storage(_))), "{outcome:?}");
+    // The uploaded pack remains unselected. No HEAD write was submitted.
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 1);
+    assert_eq!(
+        fixture.storage.list("indexed/packs").await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .get_raw(arco_indexed_state::HEAD)
+            .await
+            .unwrap(),
+        before
+    );
 }
 
 #[tokio::test]
@@ -645,7 +764,10 @@ async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
         for (index, use_pinned_ranges) in [false, true].into_iter().enumerate() {
             let mut fixture = allocated_rows(Some(schemas)).await;
             if !use_pinned_ranges {
-                fixture.writer.immutable_reads = None;
+                // Compare page reads through the checked backend. Keep the same
+                // allocation checks on the two command paths.
+                fixture.writer.immutable_reads.as_mut().unwrap().pages =
+                    arco_core::ScopedAuthorityStore::new(fixture.writer.storage.clone().into());
             }
             fixture.catalog.counts.reset();
             fixture.registry.counts.reset();
@@ -662,7 +784,7 @@ async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
                 "cold packed create beside {schemas} schemas: {:?}",
                 created.work
             );
-            assert_eq!(created.work.head_reads, 1);
+            assert_eq!(created.work.head_reads, 2);
             assert_eq!(created.work.put_attempts, 1);
             assert_eq!(data[4], 1);
             // See `each_lookup_of_a_cold_create_reads_only_pages_that_no_other_one_read`.
@@ -738,6 +860,20 @@ async fn packed_receipt_replay_rechecks_the_registry_before_returning() {
         .unwrap();
     assert_eq!(replay.revision, original.revision);
     assert_eq!(replay.work.put_attempts, 0);
+    // Warm this writer too. Cached page and receipt lookups must not
+    // suppress the post-read allocation check.
+    let warmed = fixture
+        .writer
+        .create_schema(
+            "parent",
+            "sales",
+            None,
+            options("alice", "sales"),
+            permitted(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(warmed.revision, original.revision);
     let registry = ScopedStorage::new_metastore_scoped(fixture.registry, &scope()).unwrap();
     fixture.catalog.counts.reset();
     let result = fixture
@@ -825,7 +961,8 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
         "expected the new view to deny retry, got {:?}",
         denied.err()
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Original admission, admission after conflict and final refusal.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(
         backend.counts.snapshot()[4],
         2,
@@ -858,15 +995,27 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
         let calls = backend.counts.snapshot();
         println!("first create beside {count} schemas: {:?}", outcome.work);
         assert_eq!(outcome.work.put_attempts, 1);
-        assert_eq!(outcome.work.head_reads, 1);
+        assert_eq!(outcome.work.head_reads, 2);
         assert_eq!(calls[4], 1);
         assert_eq!(
             outcome.work.range_reads, range_reads,
             "at {count}: {:?}",
             outcome.work
         );
+        // This isolated writer selects one inline HEAD. The final pin reads
+        // exactly the bytes just submitted. Keep the old preparation bound.
+        assert_eq!(
+            outcome.work.put_bytes,
+            writer
+                .storage
+                .get_raw(arco_indexed_state::HEAD)
+                .await
+                .unwrap()
+                .len() as u64
+        );
         assert!(
-            outcome.work.bytes_read <= 375_000 && outcome.work.bytes_hashed <= 60_000,
+            outcome.work.bytes_read <= 375_000 + outcome.work.put_bytes
+                && outcome.work.bytes_hashed <= 60_000,
             "read or hashed too much at {count}: {:?}",
             outcome.work
         );
@@ -1038,6 +1187,21 @@ async fn a_create_writes_exactly_its_own_cells() {
         }
         assert_commit_records(fixture.storage.clone(), &created, label).await;
     }
+}
+
+// Low-level engine fixtures stage their own fixed authorization evidence.
+async fn stage(
+    txn: &mut PointTxn,
+    request: &Request,
+    command: &NewSchema<'_>,
+    id: &str,
+    allow: &Allow,
+) -> Result<Answer> {
+    let answer = stage_create(txn, request, command, id).await?;
+    request
+        .stage_records(txn, &format!("CATALOG:{id}"), &answer, allow)
+        .await?;
+    Ok(answer)
 }
 
 fn allowed() -> Allow {

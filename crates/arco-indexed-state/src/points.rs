@@ -273,6 +273,47 @@ impl PointTxn {
         &self.base
     }
 
+    /// Compares the physical binding, storage version and complete pinned HEAD.
+    /// A permission advance or maintenance write changes the base even when the
+    /// revision and both tree roots stay the same. Staged changes do not count.
+    pub fn same_base(&self, other: &Self) -> bool {
+        self.authority
+            .matches_storage(&other.authority.context.storage)
+            && self.same_selection(&other.session)
+    }
+
+    fn same_selection(&self, other: &Session) -> bool {
+        self.session.version == other.version && self.session.head == other.head
+    }
+
+    /// Authenticates both pinned roots without consulting cached pages or
+    /// indexes. Uses the bound immutable reader and keeps the checked pages
+    /// for this command. No additional HEAD read is needed.
+    pub async fn verify_pinned_roots(&mut self) -> Result<()> {
+        self.session.forget_reads();
+        let result = self
+            .authority
+            .fresh_reader()
+            .verify_roots(&mut self.session, RootCheck::All)
+            .await;
+        self.failed |= result.is_err();
+        result.map(|_| ())
+    }
+
+    /// Pins HEAD again after reading and authenticates the roots if it still
+    /// selects the exact base. On movement the caller must reconsider the
+    /// decision from a new pin. An error leaves the check unresolved.
+    pub async fn base_is_current(&self) -> Result<(bool, Work)> {
+        let reader = self.authority.fresh_reader();
+        let mut current = reader.pin().await?;
+        let same = self.same_selection(&current);
+        if same {
+            current.immutable_reads = self.session.immutable_reads.clone();
+            reader.verify_roots(&mut current, RootCheck::All).await?;
+        }
+        Ok((same, current.work))
+    }
+
     /// The permission position of the pinned HEAD. Without one nobody may be
     /// admitted.
     pub fn permissions(&self) -> Option<&Permissions> {
@@ -307,6 +348,7 @@ impl PointTxn {
             revision: self.revision,
             commit_id: self.logical_id.clone(),
             base: self.session.version.clone(),
+            base_sequence: self.session.head.metadata.write.sequence,
         }
     }
 
@@ -499,6 +541,12 @@ impl PointTxn {
         self.session.pending = self.accepted.clone();
         self.session.next_command();
         self.failed = false;
+    }
+
+    /// Did the pinned operation depend on a packed page or revision?
+    /// This includes cache hits and earlier commands on the same selection.
+    pub fn used_pack(&self) -> bool {
+        self.session.used_pack
     }
 
     /// Work so far, without fixture setup.

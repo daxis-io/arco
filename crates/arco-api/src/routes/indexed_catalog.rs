@@ -121,11 +121,14 @@ async fn create_catalog(
             .with_request_id(ctx.request_id.clone())
     })?;
     let permissions = &state.catalog_permissions;
+    let marker = &arco_uc::permissions::RequestMarker::default();
     // The stored JSON goes out as it is, also for a replay.
     let stored = binding
         .catalog
         .create_catalog(&request.name, caller, key, |scope, position| async move {
-            permissions.enforcing_authorizer(&scope, &position).await
+            permissions
+                .enforcing_for_request(&scope, &position, marker)
+                .await
         })
         .await
         .map_err(answer)?;
@@ -144,10 +147,13 @@ async fn get_catalog(
         .for_scope(&binding.scope)
         .map_err(|_| answer(catalog_not_found(&name)))?;
     let permissions = &state.catalog_permissions;
+    let marker = &arco_uc::permissions::RequestMarker::default();
     let catalog = binding
         .catalog
         .get_catalog(&name, &caller, |scope, position| async move {
-            permissions.enforcing_authorizer(&scope, &position).await
+            permissions
+                .enforcing_for_request(&scope, &position, marker)
+                .await
         })
         .await
         .map_err(answer)?;

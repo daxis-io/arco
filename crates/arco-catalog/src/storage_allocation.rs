@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, StorageBackend};
+use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, PutPreparation, StorageBackend};
 use arco_core::{
     CatalogPaths, ControlPlaneScope, Error, Result, ScopedStorage, WritePrecondition, WriteResult,
 };
@@ -779,6 +779,8 @@ impl CatalogStorageProvisioner {
             owner: self,
             expected: record,
             verified_inline_head: None,
+            #[cfg(feature = "experimental-indexed-capture")]
+            defer_catalog_roots: false,
         })
     }
 
@@ -794,7 +796,7 @@ impl CatalogStorageProvisioner {
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedSchemaWriter> {
         let allocation = self.indexed_allocation();
-        let (_, storage, reads) = self.open_indexed_root().await?;
+        let (_, storage, reads) = self.open_indexed_root(false).await?;
         Ok(crate::catalog_authority::IndexedSchemaWriter::new(
             storage,
             Some(reads),
@@ -815,7 +817,7 @@ impl CatalogStorageProvisioner {
     ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
         let allocation = self.indexed_allocation();
         let data = Arc::clone(self.catalog.backend());
-        let (scope, storage, reads) = self.open_indexed_root().await?;
+        let (scope, storage, reads) = self.open_indexed_root(true).await?;
         // The only ledger whose position HEAD may name is in the same bucket.
         let workspace = ScopedStorage::new(data, scope.tenant_id(), scope.workspace_id())?;
         let ledger =
@@ -828,11 +830,8 @@ impl CatalogStorageProvisioner {
     #[cfg(feature = "experimental-indexed-capture")]
     async fn open_indexed_root(
         self,
-    ) -> crate::Result<(
-        ControlPlaneScope,
-        ScopedStorage,
-        arco_core::ScopedAuthorityStore,
-    )> {
+        defer_catalog_roots: bool,
+    ) -> crate::Result<(ControlPlaneScope, ScopedStorage, IndexedReads)> {
         let AllocationIdentity::Metastore {
             tenant, metastore, ..
         } = &self.allocation
@@ -845,11 +844,57 @@ impl CatalogStorageProvisioner {
         let scope = ControlPlaneScope::new(tenant, self.catalog.workspace_id(), metastore)?;
         let mut checked = self.open_checked().await?;
         checked.verified_inline_head = Some(Mutex::default());
-        // Both handles use the provisioner's exact catalog root. Only the indexed
-        // page reader uses the inner handle after pinning through the checked one.
-        let reads = arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone().into());
-        let storage = ScopedStorage::new_metastore_scoped(Arc::new(checked), &scope)?;
+        checked.defer_catalog_roots = defer_catalog_roots;
+        // These handles never escape the command adapters. Their HEAD reads
+        // always witness the selection. The adapter checks the external binding
+        // once per attempt and all writes still have independent preflight.
+        let checked = Arc::new(checked);
+        let reads = IndexedReads {
+            pages: arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone().into()),
+            checked: checked.clone(),
+        };
+        let storage = ScopedStorage::new_metastore_scoped(checked, &scope)?;
         Ok((scope, storage, reads))
+    }
+}
+
+/// Private to the two command adapters. No process-wide admission cache.
+#[cfg(feature = "experimental-indexed-capture")]
+#[derive(Clone)]
+pub(crate) struct IndexedReads {
+    pub(crate) pages: arco_core::ScopedAuthorityStore,
+    checked: Arc<CheckedCatalogBackend>,
+}
+
+#[cfg(feature = "experimental-indexed-capture")]
+impl IndexedReads {
+    pub(crate) async fn binding(&self) -> Result<()> {
+        let checked = &self.checked;
+        let (record, claim) = tokio::join!(
+            read(&checked.owner.registry, ALLOCATION_RECORD),
+            read(&checked.owner.catalog, IDENTITY_CLAIM),
+        );
+        let (record, _) = record?;
+        if record != checked.expected
+            || claim?.0
+                != (Record {
+                    ready: false,
+                    ..record
+                })
+        {
+            return Err(refusal());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn layout(&self) -> Result<()> {
+        self.checked.owner.verify_indexed_layout().await
+    }
+
+    pub(crate) async fn validate(&self) -> Result<()> {
+        let (binding, layout) = tokio::join!(self.binding(), self.layout());
+        binding?;
+        layout
     }
 }
 
@@ -864,6 +909,10 @@ struct CheckedCatalogBackend {
     // A bounded optimization for the schema writer. General checked clients
     // retain full HEAD verification before every storage operation.
     verified_inline_head: Option<Mutex<Option<String>>>,
+    // Only the catalog command adapter authenticates packed roots after
+    // metastore-level authorization. All mutation checks remain eager.
+    #[cfg(feature = "experimental-indexed-capture")]
+    defer_catalog_roots: bool,
 }
 
 impl CheckedCatalogBackend {
@@ -932,6 +981,27 @@ impl CheckedCatalogBackend {
     ) -> Result<Option<(Bytes, ObjectMeta)>> {
         if mutation && matches!(relative, IDENTITY_CLAIM | CatalogPaths::BOOTSTRAP) {
             return Err(refusal());
+        }
+        // Only the private command handles split external checks from a
+        // physical pin. General clients, maintenance uploads and conditional
+        // writes always take the full path below.
+        #[cfg(feature = "experimental-indexed-capture")]
+        if let Some(cache) = &self.verified_inline_head
+            && relative == INDEXED_HEAD
+            && !mutation
+            && let Some(limit) = max_bytes
+        {
+            let owner = self.owner.indexed_authority();
+            let head = if self.defer_catalog_roots {
+                owner.witnessed_head_with_root_location(limit).await
+            } else {
+                owner.verified_head_with_root_location(limit).await
+            }
+            .map_err(|e| Error::storage(e.to_string()))?;
+            if let Ok(mut latest) = cache.lock() {
+                *latest = head.root_inline.then(|| head.meta.version.clone());
+            }
+            return Ok(Some((head.bytes, head.meta)));
         }
         let (current, _) = read(&self.owner.registry, ALLOCATION_RECORD).await?;
         if current != self.expected {
@@ -1066,6 +1136,18 @@ impl StorageBackend for CheckedCatalogBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> Result<WriteResult> {
+        self.prepare_put(path, data, precondition)
+            .await?
+            .submit()
+            .await
+    }
+
+    async fn prepare_put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> Result<PutPreparation<'_>> {
         let relative = self.object(path)?;
         let verified = self
             .check_with_head_snapshot(relative, true, Some(usize::MAX), Some(&precondition))
@@ -1078,7 +1160,7 @@ impl StorageBackend for CheckedCatalogBackend {
                 WritePrecondition::MatchesVersion(version) if *version == meta.version => {}
                 WritePrecondition::None => return Err(refusal()),
                 _ => {
-                    return Ok(WriteResult::PreconditionFailed {
+                    return Ok(PutPreparation::PreconditionFailed {
                         current_version: meta.version,
                     });
                 }
@@ -1087,7 +1169,7 @@ impl StorageBackend for CheckedCatalogBackend {
         self.owner
             .catalog
             .backend()
-            .put(path, data, precondition)
+            .prepare_put(path, data, precondition)
             .await
     }
     async fn delete(&self, path: &str) -> Result<()> {

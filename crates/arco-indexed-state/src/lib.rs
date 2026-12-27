@@ -290,10 +290,18 @@ enum Need {
     Pages,
 }
 
+#[derive(Clone, Copy)]
+enum RootCheck {
+    All,
+    InlineOnly,
+}
+
 /// One pinned HEAD with everything an operation reads or stages below it.
 struct Session {
     read_paths: Option<BTreeSet<String>>,
     immutable_reads: Option<ScopedAuthorityStore>,
+    // Logical dependency, independent of immutable cache hits and per-command resets.
+    used_pack: bool,
     head: Head,
     version: String,
     /// Revision being staged, whose pages are in `pending`.
@@ -316,6 +324,7 @@ impl Session {
         Self {
             read_paths: None,
             immutable_reads: None,
+            used_pack: false,
             head,
             version,
             staging: None,
@@ -338,11 +347,24 @@ impl Session {
     /// Gives the next command its own budget and forgets what the last one read.
     fn next_command(&mut self) {
         self.budget = POINT_BUDGET;
+        self.forget_reads();
+    }
+
+    fn forget_reads(&mut self) {
         self.indexes.clear();
         self.forget_packs();
         if let Some(kept) = &mut self.kept {
             kept.clear();
         }
+    }
+
+    /// A repeated digest in HEAD does not relocate a packed page.
+    fn inline(&self, page: &Ref) -> bool {
+        self.head
+            .metadata
+            .recent
+            .first()
+            .is_some_and(|first| page.revision >= first.revision)
     }
 
     fn forget_packs(&mut self) {
@@ -428,7 +450,7 @@ impl Authority {
     /// Reads a fresh selection and authenticates its root pages.
     /// This does not check every descendant or retained revision.
     pub async fn verify_current_root(&self) -> Result<Work> {
-        self.verify_head_snapshot(MAX_HEAD)
+        self.verify_head_snapshot(MAX_HEAD, RootCheck::All)
             .await
             .map(|(_, work)| work)
     }
@@ -448,24 +470,43 @@ impl Authority {
         &self,
         max_bytes: usize,
     ) -> Result<VerifiedHeadSnapshot> {
+        self.fresh_reader()
+            .verify_head_snapshot(max_bytes, RootCheck::All)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Witnesses HEAD and authenticates the root pages carried inline. This
+    /// lets a metastore-level refusal precede access to packed tree data.
+    /// History proofs required by the rollback witness still run. If
+    /// `root_inline` is false the caller must authenticate the packed roots
+    /// before using the trees, for example via [`PointTxn::verify_pinned_roots`].
+    pub async fn witnessed_head_with_root_location(
+        &self,
+        max_bytes: usize,
+    ) -> Result<VerifiedHeadSnapshot> {
+        self.fresh_reader()
+            .verify_head_snapshot(max_bytes, RootCheck::InlineOnly)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Discard cache evidence but preserve rollback evidence.
+    fn fresh_reader(&self) -> Self {
         Self::bind(
             self.context.storage.clone(),
             self.context.allocation,
             Arc::clone(&self.context.witness),
         )
-        .verify_head_snapshot(max_bytes)
-        .await
-        .map(|(snapshot, _)| snapshot)
     }
 
-    async fn verify_head_snapshot(&self, max_bytes: usize) -> Result<(VerifiedHeadSnapshot, Work)> {
+    async fn verify_head_snapshot(
+        &self,
+        max_bytes: usize,
+        check: RootCheck,
+    ) -> Result<(VerifiedHeadSnapshot, Work)> {
         let (bytes, meta, mut session) = self.pin_snapshot(max_bytes).await?;
-        let root = session.head.metadata.current.clone();
-        let mut root_inline = true;
-        for tree in root.trees() {
-            root_inline &= session.head.pages().contains_key(&tree.digest);
-            self.page(tree, &mut session).await?;
-        }
+        let root_inline = self.verify_roots(&mut session, check).await?;
         Ok((
             VerifiedHeadSnapshot {
                 bytes,
@@ -474,6 +515,22 @@ impl Authority {
             },
             session.work,
         ))
+    }
+
+    /// Authenticates the requested roots at this selection and reports their location.
+    async fn verify_roots(&self, session: &mut Session, check: RootCheck) -> Result<bool> {
+        let root = session.head.metadata.current.clone();
+        let mut root_inline = true;
+        for tree in root.trees() {
+            if !session.inline(tree) {
+                root_inline = false;
+                if matches!(check, RootCheck::InlineOnly) {
+                    continue;
+                }
+            }
+            self.page_with_location(tree, session, true).await?;
+        }
+        Ok(root_inline)
     }
 
     /// Checks the format, scope and allocation of HEAD bytes that are not stored yet.
@@ -723,6 +780,7 @@ impl Authority {
 
     /// The only pack that covers a revision older than the recent roots.
     async fn pack_for(&self, revision: u64, session: &mut Session) -> Result<PackRef> {
+        session.used_pack = true;
         let covers = |first: u64, last: u64| (first..=last).contains(&revision);
         if let Some(pack) = session
             .head
@@ -756,6 +814,16 @@ impl Authority {
 
     /// Finds a page by its creating revision first and its digest second.
     async fn page(&self, page: &Ref, session: &mut Session) -> Result<Arc<Node>> {
+        let inventory = session.read_paths.is_some();
+        self.page_with_location(page, session, inventory).await
+    }
+
+    async fn page_with_location(
+        &self,
+        page: &Ref,
+        session: &mut Session,
+        exact_location: bool,
+    ) -> Result<Arc<Node>> {
         if session.staging == Some(page.revision) {
             let bytes = session
                 .pending
@@ -763,21 +831,23 @@ impl Authority {
                 .ok_or_else(|| invalid("staged page is missing"))?;
             return Ok(Arc::new(format::decode_page(self.scope(), page, bytes)?));
         }
+        let inline = session.inline(page);
+        session.used_pack |= !inline;
         if let Some(item) = self.known(&page.digest, session)?
             && let Item::Page(owner, node) = &item
         {
             if !format::same_page(owner, node, page) {
                 return Err(invalid("page differs from its reference"));
             }
-            // An inventory needs the place of this page, not of an equal older one.
-            if session.read_paths.is_none() || owner.revision == page.revision {
+            // Inventories and root checks need the selected copy, even if
+            // another revision stored an equal page somewhere else.
+            if !exact_location || owner.revision == page.revision {
                 session.work.cache_hits += 1;
                 session.keep(&page.digest, &item);
                 return Ok(node.clone());
             }
         }
-        let recent = session.head.metadata.recent.first();
-        let bytes = if recent.is_some_and(|first| page.revision >= first.revision) {
+        let bytes = if inline {
             session
                 .head
                 .pages()

@@ -401,6 +401,10 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- Automated and explicit legacy catalog repair retain superseded snapshots,
+  including versions outside the former ten-version window (#925). A signed
+  URL can still be live when an old file's snapshot was replaced recently.
+  Full repair continues to clean up eligible unversioned orphans.
 - A catalog transaction whose reply was lost is no longer reported as
   `ABORTED`, and a retry with the same idempotency key no longer runs it again
   (#889). The transaction record now stores the exact event before it is
@@ -419,17 +423,6 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - Flow backfill planning checks the published compaction epoch in place of the
   30-second watermark limit. A time-granularity change fails a pinned backfill
   before accepting a run under the new partitioning.
-- The Python worker reports `CANCELLED` once its task code has stopped after a run
-  cancel, so the run can finish (#900). Previously it sent nothing and the task
-  stayed `RUNNING` until its lease expired, which is off by default. After a
-  cancel the worker heartbeats for at most 30 more seconds, so code that never
-  stops still loses its lease. After a lost lease it still reports nothing. That
-  case, a crashed worker and an undelivered report still need lease expiry
-  (#338). An input read, output upload or log upload refused because the attempt
-  is over, such as `409 task_already_terminal`, now counts as a lost lease, so no
-  completion follows. Other refusals stay ordinary failures. An async asset that ends in
-  `asyncio.CancelledError` without a run cancel is reported as `FAILED`; before,
-  nothing was reported.
 - The Flow sweeper retries verification of a successful attempt’s uploaded output
   after storage recovers, so waiting dependents can run without a worker replay.
 - The Python worker no longer sends its task token to the user-authenticated log endpoint, which returned 401. It uploads before completion, keeps the tail of oversized logs, and makes at most three attempts on busy log uploads with at most 15 seconds of retry waiting. Log upload failures remain non-fatal. Deploy the API before upgrading workers to enable log delivery.

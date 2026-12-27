@@ -2624,6 +2624,21 @@ impl KeyedTableReplay {
     }
 }
 
+/// The result of a table registration, with what the caller may undo.
+#[derive(Debug, Clone)]
+pub struct TableRegistration {
+    /// The registered table. For a replay this is the result the authority
+    /// recorded, which may since have been changed or dropped.
+    pub table: Table,
+    /// An earlier request with the same idempotency key created the table, so
+    /// this request must not remove it.
+    pub replayed: bool,
+    /// The authority recorded the idempotency key, so another request with the
+    /// same key can receive this table. False for a request without a key, and
+    /// for a legacy scope that has no `default` catalog, which ignores the key.
+    pub key_recorded: bool,
+}
+
 /// The table ID a stored table-mutation response names, if it names one.
 fn response_table_id(response: &MutationResponseV1) -> Option<&str> {
     match response {
@@ -4228,8 +4243,27 @@ impl CatalogAuthority {
         request: RegisterTableInSchemaRequest,
         opts: WriteOptions,
     ) -> Result<Table> {
+        self.register_native_table_reporting(namespace, request, opts)
+            .await
+            .map(|registration| registration.table)
+    }
+
+    /// Registers a table like [`Self::register_native_table`] and reports
+    /// whether this request created it, for callers that write further state
+    /// for the table and must know what they may undo.
+    ///
+    /// # Errors
+    ///
+    /// Returns selected-authority mutation errors.
+    pub async fn register_native_table_reporting(
+        &self,
+        namespace: &str,
+        request: RegisterTableInSchemaRequest,
+        opts: WriteOptions,
+    ) -> Result<TableRegistration> {
         validate_write_options_idempotency(&opts)?;
-        match self {
+        let keyed = opts.idempotency_key.is_some();
+        let ((table, replayed), key_recorded) = match self {
             Self::Legacy { writer, reader } => {
                 if request.table_type.is_some() {
                     return Err(CatalogError::Validation {
@@ -4238,30 +4272,40 @@ impl CatalogAuthority {
                     });
                 }
                 if reader.get_catalog("default").await?.is_some() {
-                    return writer
-                        .register_table_in_schema("default", namespace, request, opts)
-                        .await;
+                    let registered = writer
+                        .register_table_in_schema_reporting("default", namespace, request, opts)
+                        .await?;
+                    (registered, keyed)
+                } else {
+                    // This path predates idempotency records and ignores the key.
+                    let table = writer
+                        .register_table(
+                            crate::writer::RegisterTableRequest {
+                                namespace: namespace.to_string(),
+                                name: request.name,
+                                description: request.description,
+                                location: request.location,
+                                format: request.format,
+                                columns: request.columns,
+                            },
+                            opts,
+                        )
+                        .await?;
+                    ((table, false), false)
                 }
-                writer
-                    .register_table(
-                        crate::writer::RegisterTableRequest {
-                            namespace: namespace.to_string(),
-                            name: request.name,
-                            description: request.description,
-                            location: request.location,
-                            format: request.format,
-                            columns: request.columns,
-                        },
-                        opts,
-                    )
-                    .await
             }
             Self::ControlV1(authority) => {
-                authority
-                    .register_table_in_schema("default", namespace, request, opts)
-                    .await
+                let registered = authority
+                    .register_table_in_schema_reporting("default", namespace, request, opts)
+                    .await?;
+                (registered, keyed)
             }
-        }
+        };
+        Ok(TableRegistration {
+            table,
+            replayed,
+            key_recorded,
+        })
     }
 
     /// Updates table metadata.
@@ -6521,13 +6565,28 @@ impl ControlCatalogAuthority {
         request: RegisterTableInSchemaRequest,
         opts: WriteOptions,
     ) -> Result<Table> {
+        self.register_table_in_schema_reporting(catalog, schema, request, opts)
+            .await
+            .map(|(table, _)| table)
+    }
+
+    /// Registers a table like [`Self::register_table_in_schema`] and reports
+    /// whether an earlier request with the same key had already created it.
+    async fn register_table_in_schema_reporting(
+        &self,
+        catalog: &str,
+        schema: &str,
+        request: RegisterTableInSchemaRequest,
+        opts: WriteOptions,
+    ) -> Result<(Table, bool)> {
+        let id = Uuid::now_v7().to_string();
         let column_ids = request
             .columns
             .iter()
             .map(|_| Uuid::now_v7().to_string())
             .collect();
         let command = FrozenCommand::RegisterTable {
-            id: Uuid::now_v7().to_string(),
+            id: id.clone(),
             column_ids,
             catalog: catalog.to_string(),
             schema: schema.to_string(),
@@ -6536,7 +6595,11 @@ impl ControlCatalogAuthority {
         let response = self
             .execute(freeze_mutation("register_table", &command, opts)?)
             .await?;
-        response_table(response)
+        let table = response_table(response)?;
+        // A receipt keeps the ID its own request generated, so any other ID
+        // here belongs to an earlier request.
+        let replayed = table.id != id;
+        Ok((table, replayed))
     }
 
     /// Applies a table metadata patch while retaining its stable ID and columns.

@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{
-    CatalogAuthority, CatalogAuthorityBinding, CatalogAuthorityBindings, StateScope, Tier1Compactor,
+    CatalogAuthority, CatalogAuthorityBinding, CatalogAuthorityBindings,
+    RegisterTableInSchemaRequest, StateScope, Tier1Compactor,
 };
 use arco_core::ScopedStorage;
 use arco_core::error::{Error as CoreError, Result as CoreResult};
@@ -644,5 +645,38 @@ async fn unkeyed_create_of_an_existing_table_is_refused_without_damage() {
 
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_same_table(&fixture.load_ok().await, &first);
+    }
+}
+
+#[tokio::test]
+async fn catalog_reports_whether_the_request_created_the_table() {
+    for control_v1 in [false, true] {
+        let fixture = Fixture::new(control_v1).await;
+        let register = |name: &str, key: Option<&str>| {
+            let mut options = WriteOptions::default();
+            if let Some(key) = key {
+                options = options.with_idempotency_key(key);
+            }
+            let request = RegisterTableInSchemaRequest {
+                name: name.to_string(),
+                description: None,
+                location: None,
+                format: Some("iceberg".to_string()),
+                table_type: None,
+                properties: None,
+                columns: Vec::new(),
+            };
+            fixture
+                .catalog
+                .register_native_table_reporting("sales", request, options)
+        };
+
+        let unkeyed = register("unkeyed", None).await.expect("unkeyed");
+        assert!(!unkeyed.replayed && !unkeyed.key_recorded);
+        let created = register("keyed", Some(KEY)).await.expect("created");
+        assert!(!created.replayed && created.key_recorded);
+        let replayed = register("keyed", Some(KEY)).await.expect("replayed");
+        assert!(replayed.replayed && replayed.key_recorded);
+        assert_eq!(replayed.table.id, created.table.id);
     }
 }

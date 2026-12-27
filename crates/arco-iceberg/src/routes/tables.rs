@@ -41,6 +41,7 @@ use crate::idempotency::canonical_request_hash;
 use crate::paths::resolve_metadata_path;
 use crate::pointer::{IcebergTablePointer, UpdateSource, resolve_effective_metadata_location};
 use crate::pointer_store::IcebergPointerStore;
+use crate::routes::publish_table::{TablePublication, live_replayed_table};
 use crate::routes::utils::{
     catalog_list_request, commit_idempotency_key, ensure_prefix, is_iceberg_table, join_namespace,
     paginate, parse_namespace,
@@ -295,8 +296,8 @@ async fn create_table(
         });
     }
 
-    let table = catalog
-        .register_native_table(
+    let mut registration = catalog
+        .register_native_table_reporting(
             &namespace_name,
             RegisterTableInSchemaRequest {
                 name: req.name.clone(),
@@ -311,9 +312,14 @@ async fn create_table(
         )
         .await
         .map_err(IcebergError::from)?;
+    if registration.replayed {
+        registration.table =
+            live_replayed_table(&catalog, &namespace_name, &registration.table).await?;
+    }
+    let table_id = registration.table.id.clone();
 
-    let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
-        message: format!("Invalid table UUID from catalog: {}", table.id),
+    let table_uuid = uuid::Uuid::parse_str(&table_id).map_err(|_| IcebergError::Internal {
+        message: format!("Invalid table UUID from catalog: {table_id}"),
     })?;
 
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -352,81 +358,21 @@ async fn create_table(
         })],
     };
 
-    let metadata_bytes = serde_json::to_vec(&metadata).map_err(|e| IcebergError::Internal {
-        message: format!("Failed to serialize metadata: {e}"),
-    })?;
-    let metadata_storage_path =
-        format!("{storage_relative_location}/metadata/00000-{table_uuid}.metadata.json");
-    let metadata_location = format!("{table_location}/metadata/00000-{table_uuid}.metadata.json");
-
-    if let Err(e) = storage
-        .put_raw(
-            &metadata_storage_path,
-            bytes::Bytes::from(metadata_bytes),
-            arco_core::storage::WritePrecondition::None,
-        )
-        .await
-    {
-        if let Err(rollback_err) = catalog
-            .drop_native_table(&namespace_name, &req.name, WriteOptions::default())
-            .await
-        {
-            tracing::warn!(error = %rollback_err, "Failed to rollback catalog entry after metadata write failure");
-        }
-        return Err(IcebergError::Internal {
-            message: format!("Failed to write metadata: {e}"),
-        });
+    let published = TablePublication {
+        ctx: &ctx,
+        storage: &storage,
+        catalog: &catalog,
+        namespace: &namespace_name,
+        registration: &registration,
+        table_uuid,
+        metadata,
+        metadata_path: format!(
+            "{storage_relative_location}/metadata/00000-{table_uuid}.metadata.json"
+        ),
+        metadata_location: format!("{table_location}/metadata/00000-{table_uuid}.metadata.json"),
     }
-
-    let pointer = IcebergTablePointer::new(table_uuid, metadata_location.clone());
-    let pointer_path = IcebergTablePointer::storage_path(&table_uuid);
-    let pointer_bytes = serde_json::to_vec(&pointer).map_err(|e| IcebergError::Internal {
-        message: format!("Failed to serialize pointer: {e}"),
-    })?;
-
-    let pointer_write_result = match storage
-        .put_raw(
-            &pointer_path,
-            bytes::Bytes::from(pointer_bytes),
-            arco_core::storage::WritePrecondition::DoesNotExist,
-        )
-        .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            if let Err(rollback_err) = storage.delete(&metadata_storage_path).await {
-                tracing::warn!(error = %rollback_err, path = %metadata_storage_path, "Failed to rollback metadata file after pointer write failure");
-            }
-            if let Err(rollback_err) = catalog
-                .drop_native_table(&namespace_name, &req.name, WriteOptions::default())
-                .await
-            {
-                tracing::warn!(error = %rollback_err, "Failed to rollback catalog entry after pointer write failure");
-            }
-            return Err(IcebergError::Internal {
-                message: format!("Failed to write pointer: {e}"),
-            });
-        }
-    };
-
-    let pointer_version = match pointer_write_result {
-        arco_core::storage::WriteResult::Success { version } => version,
-        arco_core::storage::WriteResult::PreconditionFailed { .. } => {
-            if let Err(rollback_err) = storage.delete(&metadata_storage_path).await {
-                tracing::warn!(error = %rollback_err, path = %metadata_storage_path, "Failed to rollback metadata file after pointer conflict");
-            }
-            if let Err(rollback_err) = catalog
-                .drop_native_table(&namespace_name, &req.name, WriteOptions::default())
-                .await
-            {
-                tracing::warn!(error = %rollback_err, "Failed to rollback catalog entry after pointer conflict");
-            }
-            return Err(IcebergError::Conflict {
-                message: "Table pointer already exists".to_string(),
-                error_type: "AlreadyExistsException",
-            });
-        }
-    };
+    .publish()
+    .await?;
 
     let storage_credentials = maybe_vended_credentials(
         &state,
@@ -435,21 +381,21 @@ async fn create_table(
         None,
         TableInfo {
             ident: TableIdent::new(namespace_ident, req.name),
-            table_id: table.id,
+            table_id,
             location: Some(table_location),
         },
     )
     .await?;
 
     let response = LoadTableResponse {
-        metadata_location,
-        metadata,
+        metadata_location: published.metadata_location,
+        metadata: published.metadata,
         config: HashMap::new(),
         storage_credentials,
     };
 
     let mut resp = Json(response).into_response();
-    if let Ok(value) = HeaderValue::from_str(&pointer_version) {
+    if let Ok(value) = HeaderValue::from_str(&published.etag) {
         resp.headers_mut().insert("ETag", value);
     }
     Ok(resp)

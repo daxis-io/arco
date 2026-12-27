@@ -98,9 +98,12 @@ A root without a catalog operation is held to this too when its key was used by 
 root with one. A key used without a catalog operation needs no catalog grant.
 
 A claim from an earlier version does not record this. The same request is then
-authorized on the table its event names, or with `MANAGE` on the schema if no
-event is recorded. A different request needs metastore `MANAGE` to be told of the
-conflict, unless the claim is for a completed root without a catalog operation.
+authorized on the table its event names, or with `MANAGE` on the schema if the
+attempt stopped before it recorded an event. A completed attempt always has one:
+if its event cannot be read, only metastore `MANAGE` covers the claim, also for a
+caller who may manage the table. A different request needs metastore `MANAGE` to
+be told of the conflict, unless the claim is for a completed root without a
+catalog operation.
 
 These rules are enforced completely only once every older server replica is
 drained. An older replica does not check these grants, and does not record or

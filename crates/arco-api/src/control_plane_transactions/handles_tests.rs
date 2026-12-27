@@ -100,6 +100,7 @@ struct NoListFaultBackend {
     put_gate: Mutex<Option<PutGate>>,
     /// Every path read, for tests that prove an object is not read.
     reads: Mutex<Vec<String>>,
+    get_failure: Mutex<Option<String>>,
     list_calls: AtomicUsize,
 }
 
@@ -119,6 +120,7 @@ impl NoListFaultBackend {
             put_corruption: Mutex::new(None),
             put_gate: Mutex::new(None),
             reads: Mutex::new(Vec::new()),
+            get_failure: Mutex::new(None),
             list_calls: AtomicUsize::new(0),
         }
     }
@@ -213,6 +215,16 @@ impl StorageBackend for NoListFaultBackend {
             .lock()
             .expect("read log mutex")
             .push(path.to_string());
+        let failed = self
+            .get_failure
+            .lock()
+            .expect("get failure mutex")
+            .take_if(|suffix| path.ends_with(suffix.as_str()));
+        if failed.is_some() {
+            return Err(arco_core::Error::storage(
+                "injected handle test get failure",
+            ));
+        }
         self.inner.get(path).await
     }
 
@@ -5954,10 +5966,32 @@ async fn legacy_callers_cannot_use_root_child_keys_for_unstaged_handle_domains()
         created.handle.handle_id, 1
     );
     let marker_path = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &identity);
+    let operation = create_catalog("legacy_absent_root_child");
+    let old_tx_id = ulid::Ulid::new().to_string();
     put_json(
         backend.clone(),
         &marker_path,
-        &serde_json::json!({ "seeded": true }),
+        &ControlPlaneIdempotencyRecord {
+            tx_id: old_tx_id.clone(),
+            kind: ControlPlaneTxKind::CatalogDdl,
+            request_id: identity.clone(),
+            idempotency_key: identity.clone(),
+            request_hash: super::CatalogMutation::from_proto(&operation)
+                .expect("catalog mutation")
+                .request_hash()
+                .expect("catalog hash"),
+            created_at: now,
+            visible_at: None,
+            tx_record: None,
+            binding: None,
+            catalog_scope: None,
+        },
+    )
+    .await;
+    put_json(
+        backend.clone(),
+        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &old_tx_id),
+        &serde_json::json!({ "status": "ABORTED" }),
     )
     .await;
     let seeded_marker = raw_object_snapshot(backend.clone(), &marker_path)
@@ -5969,7 +6003,7 @@ async fn legacy_callers_cannot_use_root_child_keys_for_unstaged_handle_domains()
     let error = ControlPlaneTransactionService::new(&state, context)
         .expect("construct absent-child legacy service")
         .apply_catalog_ddl(ApplyCatalogDdlRequest {
-            ddl: Some(create_catalog("legacy_absent_root_child")),
+            ddl: Some(operation),
         })
         .await
         .expect_err("a caller cannot use a derived root child key");
@@ -5980,6 +6014,9 @@ async fn legacy_callers_cannot_use_root_child_keys_for_unstaged_handle_domains()
         .await
         .expect("seeded aborted claim marker survives");
     assert_eq!(marker_after, seeded_marker);
+    let marker: ControlPlaneIdempotencyRecord =
+        serde_json::from_slice(&marker_after.0).expect("decode seeded marker");
+    assert_eq!(marker.tx_id, old_tx_id);
 }
 
 #[tokio::test]
@@ -9311,4 +9348,36 @@ async fn every_step_refuses_a_stored_catalog_operation_and_changes_nothing() {
             );
         }
     }
+}
+
+/// A staged root that cannot be read is not taken for one without a catalog
+/// operation: the step fails before it writes.
+#[tokio::test]
+async fn an_unreadable_staged_root_stops_prepare_before_it_writes() {
+    let backend = Arc::new(NoListFaultBackend::new());
+    let (state, ctx) = service(backend.clone());
+    let handles = ControlPlaneTransactionHandleService::new(&state, ctx).expect("handle service");
+    let now = instant(1_784_002_200);
+    let created = handles
+        .create_handle(Duration::from_mins(10), now)
+        .await
+        .expect("create handle");
+    let (id, token) = (&created.handle.handle_id, created.review_token.expose());
+    handles
+        .stage_root(id, token, 1, vec![root_mutation("unreadable")], now)
+        .await
+        .expect("stage root");
+    let before = stored_objects(&backend).await;
+
+    let path = ControlPlaneTxPaths::handle_mutation(id, 1).expect("mutation path");
+    *backend.get_failure.lock().expect("get failure mutex") = Some(path);
+    handles
+        .prepare_handle(id, token, now)
+        .await
+        .expect_err("the staged root cannot be read");
+    assert_eq!(stored_objects(&backend).await, before);
+    handles
+        .prepare_handle(id, token, now)
+        .await
+        .expect("prepare once the root can be read");
 }

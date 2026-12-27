@@ -8,21 +8,28 @@
 #![allow(clippy::expect_used)]
 #![allow(missing_docs)]
 
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use axum::body::to_bytes;
 use axum::http::StatusCode;
+use bytes::Bytes;
 use prost::Message;
 use serde_json::Value;
 use tower::ServiceExt;
 
 use arco_catalog::CatalogReader;
 use arco_core::ScopedStorage;
+use arco_core::catalog_paths::{CatalogDomain, CatalogPaths};
 use arco_core::control_plane_transactions::{
     ControlPlaneTxDomain, ControlPlaneTxPaths, ControlPlaneTxRecord, ControlPlaneTxStatus,
 };
-use arco_core::storage::{MemoryBackend, StorageBackend};
+use arco_core::storage::{
+    MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+};
 use arco_proto::arco::controlplane::v1::{
     ApplyCatalogDdlRequest, ApplyCatalogDdlResponse, CommitRootTransactionRequest, DomainMutation,
     domain_mutation,
@@ -124,8 +131,68 @@ async fn send(
     }
 }
 
+/// The storage of the service under test. Each fault names a workspace path.
+#[derive(Debug, Default)]
+struct FaultBackend {
+    inner: Arc<MemoryBackend>,
+    /// Reads of this path fail.
+    unreadable: Mutex<Option<String>>,
+    /// Another request writes this object just before the service first does.
+    late: Mutex<Option<(String, Bytes)>>,
+}
+
+#[async_trait]
+impl StorageBackend for FaultBackend {
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        let unreadable = self.unreadable.lock().expect("unreadable").clone();
+        if unreadable.is_some_and(|suffix| path.ends_with(&suffix)) {
+            return Err(arco_core::Error::storage("injected read failure"));
+        }
+        self.inner.get(path).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        let late = self
+            .late
+            .lock()
+            .expect("late")
+            .take_if(|(suffix, _)| path.ends_with(suffix.as_str()));
+        if let Some((_, bytes)) = late {
+            self.inner.put(path, bytes, WritePrecondition::None).await?;
+        }
+        self.inner.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
 struct Fixture {
+    /// The stored objects, without the faults the service meets.
     backend: Arc<dyn StorageBackend>,
+    faults: Arc<FaultBackend>,
     storage: ScopedStorage,
     router: axum::Router,
     table_id: String,
@@ -135,14 +202,16 @@ impl Fixture {
     /// `default.fixture.orders`; [`USER`] may use the schema and `SELECT` from
     /// the table, and [`ADMIN`] administers the metastore.
     async fn new() -> Result<Self> {
-        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let faults = Arc::new(FaultBackend::default());
+        let backend: Arc<dyn StorageBackend> = faults.inner.clone();
         let storage = scoped_storage(backend.clone());
         seed_table_fixture(&storage, SCHEMA, USER).await?;
         seed_metastore_admin(&storage, ADMIN).await?;
         let table_id = register_table(&storage, SCHEMA, TABLE, USER).await?;
-        let router = test_router_with_backend(backend.clone());
+        let router = test_router_with_backend(faults.clone());
         Ok(Self {
             backend,
+            faults,
             storage,
             router,
             table_id,
@@ -511,11 +580,7 @@ enum ClaimState {
 impl Fixture {
     async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
         self.storage
-            .put_raw(
-                path,
-                bytes::Bytes::from(bytes),
-                arco_core::storage::WritePrecondition::None,
-            )
+            .put_raw(path, Bytes::from(bytes), WritePrecondition::None)
             .await?;
         Ok(())
     }
@@ -999,6 +1064,345 @@ async fn a_root_claim_without_a_catalog_claim_discloses_no_state() -> Result<()>
     Ok(())
 }
 
+const SCHEMA_MANAGER: &str = "schema-manager";
+
+/// What is left of a completed drop whose claims do not record its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    Intact,
+    EventMissing,
+    EventMalformed,
+    EventReadFails,
+    /// Roots only. The root's receipt still names the child.
+    ChildClaimMissing,
+    ChildMissing,
+}
+
+impl Evidence {
+    const DIRECT: [Self; 4] = [
+        Self::Intact,
+        Self::EventMissing,
+        Self::EventMalformed,
+        Self::EventReadFails,
+    ];
+    const ROOT: [Self; 6] = [
+        Self::Intact,
+        Self::EventMissing,
+        Self::EventMalformed,
+        Self::EventReadFails,
+        Self::ChildClaimMissing,
+        Self::ChildMissing,
+    ];
+
+    const fn names_the_table(self) -> bool {
+        matches!(self, Self::Intact | Self::ChildClaimMissing)
+    }
+}
+
+impl Fixture {
+    /// A fixture where [`USER`] may manage the table and [`SCHEMA_MANAGER`]
+    /// only its schema.
+    async fn with_managers() -> Result<Self> {
+        let fixture = Self::new().await?;
+        let storage = &fixture.storage;
+        let schema = format!("default.{SCHEMA}");
+        grant(storage, USER, "MANAGE", ("TABLE", &fixture.table_id)).await?;
+        seed_principal(storage, SCHEMA_MANAGER).await?;
+        for (privilege, object) in [
+            ("USE_CATALOG", ("CATALOG", "default")),
+            ("USE_SCHEMA", ("SCHEMA", schema.as_str())),
+            ("MANAGE", ("SCHEMA", schema.as_str())),
+        ] {
+            grant(storage, SCHEMA_MANAGER, privilege, object).await?;
+        }
+        Ok(fixture)
+    }
+
+    /// Removes the recorded scopes of a completed drop, as an earlier version
+    /// would have left its claims, and damages its evidence.
+    async fn damage(&self, surface: Surface, key: &str, evidence: Evidence) -> Result<()> {
+        let child_key = catalog_key(surface, key);
+        let mut claims = vec![(ControlPlaneTxDomain::Catalog, child_key.as_str())];
+        if surface == Surface::Root {
+            claims.push((ControlPlaneTxDomain::Root, key));
+        }
+        let mut child = None;
+        for (domain, key) in claims {
+            let mut claim = load_idempotency_record(self.backend.clone(), domain, key).await?;
+            assert!(claim.catalog_scope.take().is_some());
+            assert!(claim.visible_at.is_some());
+            let path = ControlPlaneTxPaths::idempotency(domain, key);
+            self.put(&path, serde_json::to_vec(&claim)?).await?;
+            child.get_or_insert((path, claim.tx_id));
+        }
+        let (child_path, child_tx) = child.context("catalog claim")?;
+        let record_path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &child_tx);
+        let record: ControlPlaneTxRecord<Value> =
+            serde_json::from_slice(&self.storage.get_raw(&record_path).await?)?;
+        let receipt = record.result.context("catalog receipt")?;
+        let event_id = receipt
+            .get("eventId")
+            .and_then(Value::as_str)
+            .context("event ID")?;
+        let event_path = CatalogPaths::ledger_event(CatalogDomain::Catalog, event_id);
+        self.storage.get_raw(&event_path).await?;
+        match evidence {
+            Evidence::Intact => {}
+            Evidence::EventMissing => self.storage.delete(&event_path).await?,
+            Evidence::EventMalformed => self.put(&event_path, b"not json".to_vec()).await?,
+            Evidence::EventReadFails => {
+                *self.faults.unreadable.lock().expect("unreadable") = Some(event_path);
+            }
+            Evidence::ChildClaimMissing => self.storage.delete(&child_path).await?,
+            Evidence::ChildMissing => {
+                self.storage.delete(&child_path).await?;
+                self.storage.delete(&record_path).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_claims(&self, surface: Surface, key: &str) -> Result<()> {
+        let child = ControlPlaneTxPaths::idempotency(
+            ControlPlaneTxDomain::Catalog,
+            &catalog_key(surface, key),
+        );
+        self.storage.delete(&child).await?;
+        if surface == Surface::Root {
+            let root = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Root, key);
+            self.storage.delete(&root).await?;
+        }
+        Ok(())
+    }
+
+    /// How a reply to a used key differs from the uniform refusal, or what it
+    /// wrote. `kept` is the store the refusal must leave.
+    async fn not_refused(
+        &self,
+        reply: &Reply,
+        kept: &std::collections::BTreeMap<String, Bytes>,
+    ) -> Result<Option<String>> {
+        if reply.status != StatusCode::FORBIDDEN || reply.message() != CLAIM_DENIED {
+            return Ok(Some(format!("{} {}", reply.status, reply.message())));
+        }
+        let changed = store_cut(&self.backend).await? != *kept;
+        Ok(changed.then(|| "refused after a write".to_string()))
+    }
+}
+
+/// A completed drop always has an event. When a claim without a recorded scope
+/// has lost it, or its table cannot be told, `MANAGE` on the schema does not
+/// stand in for `MANAGE` on the table: only a metastore administrator is told
+/// the outcome.
+#[tokio::test]
+async fn unresolvable_evidence_is_not_an_attempt_without_a_table() -> Result<()> {
+    let mut wrong = Vec::new();
+    for surface in SURFACES {
+        let evidence: &[Evidence] = match surface {
+            Surface::Apply => &Evidence::DIRECT,
+            Surface::Root => &Evidence::ROOT,
+        };
+        for &evidence in evidence {
+            let what = format!("{surface:?} {evidence:?}");
+            let fixture = Fixture::with_managers().await?;
+            let first = send(&fixture.router, surface, &drop_table(), "drop", Some(ADMIN)).await?;
+            first.assert_ok(&what);
+            fixture.damage(surface, "drop", evidence).await?;
+
+            let before = store_cut(&fixture.backend).await?;
+            for user in [SCHEMA_MANAGER, USER] {
+                let reply =
+                    send(&fixture.router, surface, &drop_table(), "drop", Some(user)).await?;
+                if user == USER && evidence.names_the_table() {
+                    if reply.status != StatusCode::OK || reply.body != first.body {
+                        wrong.push(format!("{what} as {user}: {}", reply.message()));
+                    }
+                } else if let Some(problem) = fixture.not_refused(&reply, &before).await? {
+                    wrong.push(format!("{what} as {user}: {problem}"));
+                }
+            }
+            let reply = send(&fixture.router, surface, &drop_table(), "drop", Some(ADMIN)).await?;
+            reply.assert_ok(&what);
+            assert_eq!(reply.body, first.body, "{what}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// An attempt that stopped before it recorded an event changed no table, so
+/// `MANAGE` on the schema still covers its claim. One that may have appended an
+/// event does not count as such.
+#[tokio::test]
+async fn an_attempt_without_an_event_is_covered_by_the_schema() -> Result<()> {
+    let mut disclosed = Vec::new();
+    for surface in SURFACES {
+        for appended in [false, true] {
+            let what = format!("{surface:?} appended={appended}");
+            let fixture = Fixture::with_managers().await?;
+            send(&fixture.router, surface, &drop_table(), "drop", Some(ADMIN))
+                .await?
+                .assert_ok(&what);
+            let domain = match surface {
+                Surface::Apply => ControlPlaneTxDomain::Catalog,
+                Surface::Root => {
+                    let child = catalog_key(surface, "drop");
+                    let path =
+                        ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &child);
+                    fixture.storage.delete(&path).await?;
+                    ControlPlaneTxDomain::Root
+                }
+            };
+            let tx_id = fixture
+                .rewrite_claim(domain, "drop", ClaimState::Unrecorded)
+                .await?;
+            if appended {
+                let path = ControlPlaneTxPaths::record(domain, &tx_id);
+                let mut record: Value =
+                    serde_json::from_slice(&fixture.storage.get_raw(&path).await?)?;
+                record["repairPending"] = Value::Bool(true);
+                fixture.put(&path, serde_json::to_vec(&record)?).await?;
+            }
+
+            let before = store_cut(&fixture.backend).await?;
+            let reply = send(
+                &fixture.router,
+                surface,
+                &drop_table(),
+                "drop",
+                Some(SCHEMA_MANAGER),
+            )
+            .await?;
+            if appended {
+                if let Some(problem) = fixture.not_refused(&reply, &before).await? {
+                    disclosed.push(format!("{what}: {problem}"));
+                }
+            } else {
+                assert_eq!(reply.status, StatusCode::CONFLICT, "{what}");
+                assert!(reply.message().contains(&tx_id), "{what}");
+            }
+        }
+    }
+    assert!(disclosed.is_empty(), "{disclosed:#?}");
+    Ok(())
+}
+
+/// A claim that another request writes between the authorization and the claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LateClaim {
+    Malformed,
+    /// Its transaction record cannot be decoded.
+    MalformedRecord,
+    /// Old enough to be fenced and replaced.
+    Stale,
+    /// Completed, from a version that did not record its table.
+    Unrecorded,
+}
+
+/// A claim on the table dropped before appears after a manager of only its
+/// replacement was authorized. It is refused before it is decoded, fenced,
+/// replaced or returned: for a direct request, a root's own key, and the key of
+/// its catalog participant.
+#[tokio::test]
+async fn a_late_claim_is_covered_before_it_is_decoded_or_fenced() -> Result<()> {
+    let mut disclosed = Vec::new();
+    for state in [
+        LateClaim::Malformed,
+        LateClaim::MalformedRecord,
+        LateClaim::Stale,
+        LateClaim::Unrecorded,
+    ] {
+        for (surface, domain) in [
+            (Surface::Apply, ControlPlaneTxDomain::Catalog),
+            (Surface::Root, ControlPlaneTxDomain::Root),
+            (Surface::Root, ControlPlaneTxDomain::Catalog),
+        ] {
+            let what = format!("{state:?} {surface:?} {domain:?}");
+            let fixture = Fixture::new().await?;
+            send(&fixture.router, surface, &drop_table(), "late", Some(ADMIN))
+                .await?
+                .assert_ok(&what);
+            let key = if domain == ControlPlaneTxDomain::Root {
+                "late".to_string()
+            } else {
+                catalog_key(surface, "late")
+            };
+            let rewritten = match state {
+                LateClaim::Malformed => ClaimState::Malformed,
+                LateClaim::Unrecorded => ClaimState::Visible,
+                LateClaim::MalformedRecord | LateClaim::Stale => ClaimState::InProgress,
+            };
+            let tx_id = fixture.rewrite_claim(domain, &key, rewritten).await?;
+            let claim_path = ControlPlaneTxPaths::idempotency(domain, &key);
+            let record_path = ControlPlaneTxPaths::record(domain, &tx_id);
+            let mut claim = fixture.storage.get_raw(&claim_path).await?;
+            if state != LateClaim::Malformed {
+                let mut value: Value = serde_json::from_slice(&claim)?;
+                let fields = value.as_object_mut().context("claim")?;
+                match state {
+                    LateClaim::Unrecorded => {
+                        assert!(fields.remove("catalogScope").is_some());
+                    }
+                    LateClaim::Stale => {
+                        let long_ago = Value::from("2020-01-01T00:00:00Z");
+                        fields.insert("createdAt".to_string(), long_ago.clone());
+                        let mut record: Value =
+                            serde_json::from_slice(&fixture.storage.get_raw(&record_path).await?)?;
+                        record["preparedAt"] = long_ago;
+                        fixture
+                            .put(&record_path, serde_json::to_vec(&record)?)
+                            .await?;
+                    }
+                    _ => {
+                        let malformed = b"{\"status\": 7}".to_vec();
+                        fixture.put(&record_path, malformed).await?;
+                    }
+                }
+                claim = Bytes::from(serde_json::to_vec(&value)?);
+            }
+            fixture.delete_claims(surface, "late").await?;
+            let replacement = register_table(&fixture.storage, SCHEMA, TABLE, USER).await?;
+            seed_newcomer(&fixture.storage, &replacement).await?;
+
+            // The store as it is once the late claim is written.
+            fixture.put(&claim_path, claim.to_vec()).await?;
+            let kept = store_cut(&fixture.backend).await?;
+            fixture.storage.delete(&claim_path).await?;
+            let record = fixture.storage.get_raw(&record_path).await?;
+            *fixture.faults.late.lock().expect("late") = Some((claim_path.clone(), claim.clone()));
+
+            let reply = send(
+                &fixture.router,
+                surface,
+                &drop_table(),
+                "late",
+                Some(NEWCOMER),
+            )
+            .await?;
+            assert!(
+                fixture.faults.late.lock().expect("late").is_none(),
+                "{what}: the claim did not appear"
+            );
+            // A root has claimed its own key when its participant's appears.
+            let kept = if surface == Surface::Root && domain == ControlPlaneTxDomain::Catalog {
+                store_cut(&fixture.backend).await?
+            } else {
+                kept
+            };
+            let unchanged = fixture.storage.get_raw(&claim_path).await? == claim
+                && fixture.storage.get_raw(&record_path).await? == record
+                && fixture.table(TABLE).await?.map(|table| table.id) == Some(replacement);
+            if let Some(problem) = fixture.not_refused(&reply, &kept).await? {
+                disclosed.push(format!("{what}: {problem}"));
+            } else if !unchanged {
+                disclosed.push(format!("{what}: the claim or table changed"));
+            }
+        }
+    }
+    assert!(disclosed.is_empty(), "{disclosed:#?}");
+    Ok(())
+}
+
 /// An administrator is refused too when the permission view cannot be read.
 #[tokio::test]
 async fn an_unreadable_permission_ledger_refuses_every_table_operation() -> Result<()> {
@@ -1010,8 +1414,8 @@ async fn an_unreadable_permission_ledger_refuses_every_table_operation() -> Resu
             .backend
             .put(
                 path,
-                bytes::Bytes::from_static(b"not json"),
-                arco_core::storage::WritePrecondition::None,
+                Bytes::from_static(b"not json"),
+                WritePrecondition::None,
             )
             .await?;
         damaged += 1;

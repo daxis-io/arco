@@ -2196,7 +2196,7 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         for reference in &stored.record.mutation_refs {
             let catalog = match reference.kind {
                 ControlPlaneTxKind::CatalogDdl => true,
-                ControlPlaneTxKind::RootCommit => self.root_holds_catalog(reference).await,
+                ControlPlaneTxKind::RootCommit => self.root_holds_catalog(reference).await?,
                 ControlPlaneTxKind::OrchestrationBatch => false,
             };
             if catalog {
@@ -2208,27 +2208,32 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
 
     /// Whether a staged root nests a catalog operation. Every step that uses a
     /// staged root loads it through [`Self::load_all_staged`], which reports one
-    /// that cannot be read or decoded.
-    async fn root_holds_catalog(&self, reference: &ControlPlaneHandleMutationRef) -> bool {
-        let Ok(bytes) = self
-            .transaction_service
-            .storage
-            .get_raw(&reference.path)
-            .await
-        else {
-            return false;
+    /// that is missing or cannot be decoded.
+    async fn root_holds_catalog(
+        &self,
+        reference: &ControlPlaneHandleMutationRef,
+    ) -> Result<bool, ApiError> {
+        let storage = &self.transaction_service.storage;
+        let bytes = match storage.get_raw(&reference.path).await {
+            Ok(bytes) => bytes,
+            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(ApiError::from(error)),
         };
-        serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|staged| {
-            staged
-                .pointer("/mutation/mutations")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|mutations| {
-                    mutations.iter().any(|mutation| {
-                        mutation.get("domain").and_then(serde_json::Value::as_str)
-                            == Some("catalog")
+        Ok(
+            serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|staged| {
+                staged
+                    .pointer("/mutation/mutations")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|mutations| {
+                        mutations.iter().any(|mutation| {
+                            mutation.get("domain").and_then(serde_json::Value::as_str)
+                                == Some("catalog")
+                        })
                     })
-                })
-        })
+            }),
+        )
     }
 
     async fn load_handle_required(&self, handle_id: &str) -> Result<VersionedHandle, ApiError> {

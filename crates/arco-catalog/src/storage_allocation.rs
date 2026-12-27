@@ -870,6 +870,20 @@ impl CheckedCatalogBackend {
             .map(|_| ())
     }
 
+    /// Whether `path` is the indexed HEAD of the metastore whose permission ledger
+    /// this workspace root has. It is the only key outside the root that a client may
+    /// ask about, and only with `head`: before each change the ledger must know whether
+    /// that metastore has an indexed root (`MetastoreLedger::require_publication`).
+    fn is_paired_indexed_head(&self, path: &str) -> Result<bool> {
+        let AllocationIdentity::Workspace(allocation) = &self.owner.allocation else {
+            return Ok(false);
+        };
+        let scope = ControlPlaneScope::workspace_alias(&allocation.tenant, &allocation.workspace)?;
+        let metastore =
+            ScopedStorage::new_metastore_scoped(Arc::clone(self.owner.catalog.backend()), &scope)?;
+        Ok(path == format!("{}/{INDEXED_HEAD}", metastore.scope().prefix()))
+    }
+
     fn is_indexed_head(&self, relative: &str) -> bool {
         self.owner.layout.is_some() && relative == INDEXED_HEAD
     }
@@ -1063,7 +1077,13 @@ impl StorageBackend for CheckedCatalogBackend {
             .await
     }
     async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
-        self.check(path, false).await?;
+        if self.is_paired_indexed_head(path)? {
+            // The allocation and this root are verified as for every other operation.
+            self.check_with_head_snapshot(INDEXED_HEAD, false, None, None)
+                .await?;
+        } else {
+            self.check(path, false).await?;
+        }
         self.owner.catalog.backend().head(path).await
     }
     async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {

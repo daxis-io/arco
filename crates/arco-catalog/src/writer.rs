@@ -5843,8 +5843,8 @@ impl CatalogWriter {
         opts: WriteOptions,
     ) -> Result<(Table, bool)> {
         opts.reject_legacy_decision()?;
-        self.register_table_in_schema_impl(catalog, schema, req, opts, None)
-            .await
+        // Keep the registration state out of every caller's async stack frame.
+        Box::pin(self.register_table_in_schema_impl(catalog, schema, req, opts, None)).await
     }
 
     /// Allocates the owner verification fixture under a governed analytical root.

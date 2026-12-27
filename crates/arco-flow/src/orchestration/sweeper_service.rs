@@ -2978,4 +2978,165 @@ mod tests {
         assert_eq!(settlement_count(&state).await, 0);
         guard.release().await.expect("release lock");
     }
+
+    const OTHER_RUN_ID: &str = "run_unrelated";
+
+    fn in_other_run(mut event: OrchestrationEvent) -> OrchestrationEvent {
+        match &mut event.data {
+            OrchestrationEventData::RunTriggered { run_id, .. }
+            | OrchestrationEventData::PlanCreated { run_id, .. }
+            | OrchestrationEventData::TaskFinished { run_id, .. } => {
+                *run_id = OTHER_RUN_ID.to_string();
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        OrchestrationEvent::new(TENANT, WORKSPACE, event.data)
+    }
+
+    fn other_task(fold_state: &FoldState) -> TaskRow {
+        fold_state
+            .tasks
+            .get(&(OTHER_RUN_ID.to_string(), TASK_KEY.to_string()))
+            .cloned()
+            .expect("task row of the other run")
+    }
+
+    async fn plan_other_run(state: &SweeperServiceState, heartbeat_timeout_sec: u32) {
+        let mut plan = plan_created(heartbeat_timeout_sec);
+        if let OrchestrationEventData::PlanCreated { tasks, .. } = &mut plan.data {
+            tasks[0].max_attempts = 1;
+        }
+        append_and_compact(state, vec![in_other_run(run_triggered())]).await;
+        append_and_compact(state, vec![in_other_run(plan)]).await;
+    }
+
+    /// Runs the last attempt of a task in an unrelated run, started 400 seconds
+    /// ago. Returns the completion its worker has yet to report.
+    async fn start_other_run(
+        state: &SweeperServiceState,
+        heartbeat_timeout_sec: u32,
+    ) -> OrchestrationEvent {
+        plan_other_run(state, heartbeat_timeout_sec).await;
+        let (_, attempt, attempt_id) = dispatch_ready_attempts(state)
+            .await
+            .pop()
+            .expect("dispatched attempt");
+        let started = OrchestrationEvent::new_with_timestamp(
+            TENANT,
+            WORKSPACE,
+            OrchestrationEventData::TaskStarted {
+                run_id: OTHER_RUN_ID.to_string(),
+                task_key: TASK_KEY.to_string(),
+                attempt,
+                attempt_id: attempt_id.clone(),
+                worker_id: "worker-1".to_string(),
+            },
+            Utc::now() - chrono::Duration::seconds(400),
+        );
+        append_and_compact(state, vec![started]).await;
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(other_task(&fold_state).state, TaskState::Running);
+        in_other_run(completed(TASK_KEY, attempt, attempt_id))
+    }
+
+    /// Takes the compaction lock, appends, and releases it without publishing.
+    async fn append_unpublished(state: &SweeperServiceState, events: Vec<OrchestrationEvent>) {
+        let guard = DistributedLock::new(
+            state.storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        )
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await
+        .expect("acquire lock");
+        state.ledger.append_all(events).await.expect("append");
+        guard.release().await.expect("release lock");
+    }
+
+    /// The unpublished append may be the completion of a task that still looks
+    /// RUNNING. Without checked expiry, publishing anything would let this sweep
+    /// or a later one fail that task for good. The settlement waits until the
+    /// completion is retried or folded, and then both runs end correctly.
+    #[tokio::test]
+    async fn cancel_settlement_never_exposes_an_unpublished_completion_to_lease_expiry() {
+        for retried in [true, false] {
+            let state = test_state(memory_storage(), SweeperClock::system());
+            seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+            let completion = start_other_run(&state, 300).await;
+            append_unpublished(&state, vec![completion.clone()]).await;
+            let lagging = lagging_clock(&state).await;
+
+            // Two sweeps with a recent watermark, then two with an old one.
+            let recent = Utc::now() + chrono::Duration::seconds(30);
+            for now in [recent, recent, lagging, lagging] {
+                let (status, summary) = post_run_summary(at(&state, now)).await;
+                assert_eq!(status, StatusCode::OK, "{summary}");
+                let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+                assert_eq!(
+                    other_task(&fold_state).state,
+                    TaskState::Running,
+                    "the unrelated task may already have finished: {summary}"
+                );
+                assert_eq!(summary["skipped_due_to_lag"], 2, "{summary}");
+                assert_eq!(settlement_count(&state).await, 0);
+            }
+
+            if retried {
+                let retry = OrchestrationEvent::new(TENANT, WORKSPACE, completion.data);
+                append_and_compact(&state, vec![retry]).await;
+            } else {
+                compact_all_ledger_events(&state).await;
+            }
+            for _ in 0..2 {
+                let (status, summary) = post_run_summary(at(&state, lagging)).await;
+                assert_eq!(status, StatusCode::OK, "{summary}");
+            }
+            compact_all_ledger_events(&state).await;
+            assert_cancelled_for_good(&state, 2).await;
+            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+            assert_eq!(other_task(&fold_state).state, TaskState::Succeeded);
+            assert_eq!(fold_state.runs[OTHER_RUN_ID].state, RunState::Succeeded);
+        }
+    }
+
+    /// Checked expiry already acts on a stale projection, so closing the epoch
+    /// exposes nothing new and a running task does not hold up the settlement.
+    #[tokio::test]
+    async fn sweeper_route_settles_beside_a_running_task_with_checked_expiry() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+        start_other_run(&state, 3_600).await;
+        enable_lease_expiry(&state).await;
+        append_unpublished(&state, Vec::new()).await;
+
+        let clock = lagging_clock(&state).await;
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(run_row(&fold_state).state, RunState::Cancelled);
+        assert_eq!(other_task(&fold_state).state, TaskState::Running);
+    }
+
+    /// Closing the epoch enables the settlement only. Other runs keep the
+    /// freshness seen before it and resume on the next sweep.
+    #[tokio::test]
+    async fn closing_an_epoch_for_a_settlement_repairs_no_other_run_in_that_sweep() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+        plan_other_run(&state, 300).await;
+        append_unpublished(&state, Vec::new()).await;
+
+        let clock = lagging_clock(&state).await;
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["repairs_created"], 1, "{summary}");
+        assert_eq!(summary["skipped_due_to_lag"], 1, "{summary}");
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(run_row(&fold_state).state, RunState::Cancelled);
+        assert_eq!(other_task(&fold_state).state, TaskState::Ready);
+
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(other_task(&fold_state).state, TaskState::Dispatched);
+    }
 }

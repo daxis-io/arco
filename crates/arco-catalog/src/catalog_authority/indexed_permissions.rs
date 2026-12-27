@@ -58,18 +58,15 @@ impl IndexedCatalog {
     /// later attempt succeeds without it. Call it after adding an entry, and again
     /// after a crash or a lost reply: it adds no entry and is safe to repeat.
     ///
-    /// The first position needs a finished bootstrap and the proof of the whole
-    /// prefix. A later one needs only the proof that the position in HEAD is still
-    /// in the ledger, and of the entries after it, because HEAD never names an
-    /// unproven prefix. HEAD never moves back: a ledger that ends before the
-    /// position in HEAD, or has another entry there, is refused.
+    /// First publication and backfill of a long, uncheckpointed prefix can
+    /// stream its entire history. Ordinary advances recheck the selected entry
+    /// and its successors. Rollover starts from the last certified checkpoint.
+    /// The checkpoint and position are selected by the same conditional write.
     ///
-    /// So a later publication does not notice that an entry before the one in HEAD
-    /// was lost or damaged since it was proven. That fails closed: a new server
-    /// proves the whole prefix, cannot, and refuses every request, as it already did
-    /// for the position before. A running server keeps the prefix that it proved.
-    /// Proving everything each time would make the cost of a publication grow with
-    /// the history. The planned ledger checkpoint is to bound that proof.
+    /// Cold readers verify bootstrap evidence, the selected checkpoint and its
+    /// anchor (or the first entry), and up to eight later entries. They rely on
+    /// the certification for earlier events. Publication and subsequent reads
+    /// do not guarantee detection of damage to every historical object.
     ///
     /// # Errors
     /// Refuses a ledger that cannot be settled or proven. If the outcome of the

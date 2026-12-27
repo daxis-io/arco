@@ -334,8 +334,9 @@ key. It does not start in debug mode, with a wrong binding, or together with
 another catalog, operator or worker surface. A value that is set but empty or
 malformed also stops the server; it does not select the default catalog.
 
-An indexed root that an earlier build wrote must be created again. There is no
-migration.
+Recreate roots with incompatible formats. For a compatible HEAD that names a
+long permission prefix without a checkpoint, run the permission publisher to
+certify that prefix before serving. Backfill can keep the same ledger position.
 
 The server compares the operation ID with the indexed HEAD on every request. A
 HEAD of another allocation is refused, also when it was replaced under a running
@@ -399,13 +400,13 @@ Know these limits:
   is refused only by the permission ledger.
 - Who may see a catalog depends on its current owner in a separate guard record.
   A catalog without an active guard answers like an absent one.
-- A running server does not notice that the format marker of the indexed root,
-  or a ledger event it already checked, was removed or replaced in storage.
-  After a permission change it reads only the later entries. A restart makes it
-  check everything again.
-- **Never restore permission ledger objects under a live root.** HEAD names the
-  last permission entry, so older ledger objects do not bring revoked access
-  back. Instead every new server refuses every caller until the entries are back.
+- A running server can reuse the indexed format marker and a proven permission
+  projection. A cold server checks bootstrap evidence, the selected checkpoint
+  and its anchor (or the first entry), and at most eight subsequent entries.
+  Neither path verifies the continued presence of every earlier ledger object.
+- **Never restore permission ledger objects under a live root.** Missing or
+  inconsistent evidence needed for a cold read stops that read. A cached
+  projection may continue to serve the state selected by HEAD.
 - **Never put an older indexed HEAD back.** A running server refuses every request
   until the newest HEAD is back. A server that starts afterwards cannot notice, and
   the older HEAD names the older permissions.

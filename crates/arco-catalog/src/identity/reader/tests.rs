@@ -426,6 +426,52 @@ async fn cancelling_a_newer_head_fences_an_older_in_flight_point_read() {
 }
 
 #[tokio::test]
+async fn a_cancelled_identity_proof_cannot_let_a_fork_undo_a_disable() {
+    let f = Fixture::new().await;
+    let base = f.backend.inner.get(&f.head).await.unwrap();
+    // Publish the real revision two through the checked binding. The separate
+    // writer still has no witness and can model another history from setup.
+    let mut tx = f.reader.shared.authority.begin_points().await.unwrap();
+    let disabled = Principal {
+        status: LifecycleState::Disabled,
+        ..f.alice()
+    };
+    tx.put(&principal_key("alice"), disabled.encode().unwrap())
+        .await
+        .unwrap();
+    tx.publish().await.unwrap();
+    let known = f.read().await.unwrap();
+    assert_eq!(known.revision(), 2);
+    assert!(known.principal(0).is_none());
+    let good = f.backend.inner.get(&f.head).await.unwrap();
+
+    // The fork instead registers a metastore at revision two. Hide that
+    // root in a pack and move past the revision and sequence already seen.
+    f.replace_head(base).await;
+    f.pack_new_revision().await;
+    let key = principal_key("alice");
+    let active = f.alice().encode().unwrap();
+    f.put(&key, active.clone()).await;
+    let fork = f.backend.inner.get(&f.head).await.unwrap();
+
+    let (held, _release) = f.backend.arm("read:indexed/packs/", false);
+    tokio::select! {
+        _ = f.read() => panic!("expected a packed ancestry proof"),
+        response = held => response.unwrap(),
+    }
+    assert_eq!(f.reader.known_revision(), 2);
+    // Cancellation preserves the observed high-water mark as well as the
+    // obligation to prove the genuine revision two against every later pin.
+    f.replace_head(good).await;
+    assert!(f.read().await.is_err());
+    f.replace_head(fork).await;
+    assert!(f.read().await.is_err());
+    f.put(&key, active).await;
+    assert!(f.read().await.is_err());
+    assert_eq!(f.reader.known_revision(), 2);
+}
+
+#[tokio::test]
 async fn a_newer_head_followed_by_a_lost_or_cancelled_pack_read_fences_old_bytes() {
     for cancel in [false, true] {
         let f = Fixture::new().await;

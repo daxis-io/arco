@@ -28,6 +28,7 @@ use crate::metastore::publish::{load_published_storage_governance, publish_gover
 use crate::metastore::replay::MetastoreState;
 use crate::state_store::principal_authority::{IdentityState, PrincipalIdentityStore};
 
+use super::permission_state::MAX_CHECKPOINT_BYTES;
 use super::protocol::{LedgerLegacyBoundary, LedgerProtocolActivationV1, require_ledger_protocol};
 use super::slots::{ExactPut, OwnedFailure};
 use super::{EVENT_READ_CONCURRENCY, MetastoreLedger, MetastoreLedgerWatermark, event_path};
@@ -392,6 +393,20 @@ impl MetastoreLedger {
     /// identity-free bootstrap receipt, and a prefix that cannot be proven.
     /// Only a failed storage request returns [`CatalogError::Storage`].
     pub async fn enforcing_state(&self, head: &MetastoreLedgerWatermark) -> Result<MetastoreState> {
+        let activation = self.enforcing_bootstrap(head, usize::MAX).await?;
+        let scope = MetastoreEventScope::from_control_plane_scope(&self.exact_scope()?);
+        let exact = ExactPrefix {
+            scope: &scope,
+            boundary: activation.legacy_boundary.as_ref(),
+        };
+        self.verified_prefix(Some(head), Some(exact)).await
+    }
+
+    async fn enforcing_bootstrap(
+        &self,
+        head: &MetastoreLedgerWatermark,
+        max_events: usize,
+    ) -> Result<LedgerProtocolActivationV1> {
         let activation = require_ledger_protocol(&self.storage).await?;
         let receipt = self
             .read_record::<Receipt>(BOOTSTRAP_RECEIPT_PATH)
@@ -400,6 +415,9 @@ impl MetastoreLedger {
             .record;
         if receipt.version != 1 || !receipt.scope.is(self.storage.scope()) {
             return Err(refusal("bootstrap_receipt_mismatch"));
+        }
+        if receipt.batch.events.len() > max_events {
+            return Err(refusal("bootstrap_batch_exceeds_indexed_limit"));
         }
         receipt.require_identity()?;
         if receipt.phase != Phase::Committed || self.orphan_recovery_pending().await? {
@@ -414,12 +432,63 @@ impl MetastoreLedger {
         {
             return Err(refusal("ledger_watermark_mismatch"));
         }
+        Ok(activation)
+    }
+
+    /// Fold exact slots in order with bounded read-ahead. The first slot of
+    /// a checkpointed interval is re-proven but already reflected in the state.
+    /// Only administrative publication can request a long interval.
+    pub(super) async fn fold_permissions(
+        &self,
+        base: Option<(&MetastoreLedgerWatermark, MetastoreState)>,
+        head: &MetastoreLedgerWatermark,
+        previous: Option<&MetastoreLedgerWatermark>,
+    ) -> Result<MetastoreState> {
+        use super::permission_state::{check_size, compact};
+        const MAX_BOOTSTRAP_EVENTS: usize = 64;
+
+        let (anchor, mut state) = match base {
+            Some((position, state)) => (Some(position), state),
+            None => (None, MetastoreState::empty()),
+        };
+        let first = anchor.map_or(1, |position| position.sequence);
+        if first > head.sequence
+            || previous.is_some_and(|p| !(first..=head.sequence).contains(&p.sequence))
+        {
+            return Err(refusal("ledger_position_moved_back"));
+        }
+        let activation = self
+            .enforcing_bootstrap(anchor.unwrap_or(head), MAX_BOOTSTRAP_EVENTS)
+            .await?;
         let scope = MetastoreEventScope::from_control_plane_scope(&self.exact_scope()?);
         let exact = ExactPrefix {
             scope: &scope,
             boundary: activation.legacy_boundary.as_ref(),
         };
-        self.verified_prefix(Some(head), Some(exact)).await
+        let mut events = stream::iter(first..=head.sequence)
+            .map(|slot| self.verified_slot(slot, Some(exact)))
+            .buffered(EVENT_READ_CONCURRENCY);
+        while let Some(event) = events.try_next().await? {
+            if [anchor, previous, Some(head)]
+                .into_iter()
+                .flatten()
+                .any(|p| p.sequence == event.sequence && p.event_id != event.event_id)
+            {
+                return Err(refusal("ledger_position_mismatch"));
+            }
+            if anchor.is_none() || event.sequence != first {
+                state.apply_event(&event);
+                // Bound transient history (including event_scopes) even during
+                // the initial administrative backfill.
+                if (event.sequence - first + 1).is_multiple_of(64) {
+                    compact(&mut state);
+                    super::permission_state::check_backfill_size(&state)?;
+                }
+            }
+        }
+        compact(&mut state);
+        check_size(&state)?;
+        Ok(state)
     }
 
     /// Proves the prefix up to `head` from an earlier prefix that was proven,
@@ -713,7 +782,10 @@ impl MetastoreLedger {
             .read_reservation(slot)
             .await?
             .ok_or_else(|| refusal("ledger_reservation_missing"))?;
-        let bytes = match self.storage.get_raw(&event_path(&id)).await {
+        let bytes = match self
+            .evidence_bytes(&event_path(&id), MAX_CHECKPOINT_BYTES)
+            .await
+        {
             Ok(bytes) => bytes,
             Err(Error::NotFound(_)) => return Err(refusal("ledger_event_missing")),
             Err(error) => return Err(error.into()),
@@ -981,7 +1053,16 @@ impl MetastoreLedger {
     }
 
     async fn exact_event(&self, event: &MetastoreEvent, json: &str) -> Result<bool> {
-        let Some(bytes) = self.read_event_object(&event_path(&event.event_id)).await? else {
+        let path = event_path(&event.event_id);
+        let bytes = if self.bounded_evidence {
+            match self.evidence_bytes(&path, MAX_CHECKPOINT_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(Error::NotFound(_)) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+        } else if let Some(bytes) = self.read_event_object(&path).await? {
+            bytes
+        } else {
             return Ok(false);
         };
         if bytes.as_ref() != json.as_bytes()
@@ -1155,6 +1236,27 @@ impl MetastoreLedger {
     }
 
     async fn read_record<T: DeserializeOwned>(&self, path: &str) -> Result<Option<Stored<T>>> {
+        if self.bounded_evidence {
+            // The version and body are from the same snapshot, so neither a
+            // separate size probe nor a post-read version probe is needed.
+            return match self
+                .storage
+                .get_bounded_with_meta(path, MAX_CHECKPOINT_BYTES)
+                .await
+            {
+                Ok((bytes, meta))
+                    if bytes.len() <= MAX_CHECKPOINT_BYTES && bytes.len() as u64 == meta.size =>
+                {
+                    Ok(Some(Stored {
+                        record: decode(&bytes)?,
+                        version: meta.version,
+                    }))
+                }
+                Ok(_) => Err(refusal("bootstrap_receipt_size_mismatch")),
+                Err(Error::NotFound(_)) => Ok(None),
+                Err(error) => Err(unreadable_record(path, error)),
+            };
+        }
         let before = match self.storage.head_raw(path).await {
             Ok(Some(before)) => before,
             Ok(None) => return Ok(None),

@@ -32,6 +32,7 @@ use crate::authz::access::CatalogOperation;
 use crate::authz::enforce::{AccessRequest, CatalogAuthorizer, CatalogCaller, DecisionMode};
 use crate::authz::securable::{ChainElement, SecurableChain, SecurableRef, SecurableType};
 use crate::authz::visibility::ResolvedPath;
+use crate::metastore::ledger::permission_checkpoint::PermissionPin;
 use crate::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
 use crate::storage_allocation::IndexedReads;
 
@@ -69,7 +70,7 @@ impl IndexedCatalog {
             storage,
             immutable_reads,
             active_marker: OnceLock::new(),
-            permission_ledger,
+            permission_ledger: permission_ledger.with_bounded_evidence(),
         }
     }
 
@@ -101,6 +102,27 @@ impl IndexedCatalog {
     ) -> Result<Box<RawValue>>
     where
         Load: Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> LoadFuture + Send + Sync,
+        LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
+    {
+        self.create_catalog_pinned(name, caller, idempotency_key, |scope, pin| {
+            load(scope, pin.into_position())
+        })
+        .await
+    }
+
+    /// Like [`Self::create_catalog`], with the immutable proof from the same pinned HEAD.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::create_catalog`], including an uncovered permission prefix.
+    pub async fn create_catalog_pinned<Load, LoadFuture>(
+        &self,
+        name: &str,
+        caller: CatalogCaller,
+        idempotency_key: &str,
+        load: Load,
+    ) -> Result<Box<RawValue>>
+    where
+        Load: Fn(ControlPlaneScope, PermissionPin) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
         validate_name(name, "catalog")?;
@@ -141,6 +163,24 @@ impl IndexedCatalog {
     ) -> Result<CatalogBody>
     where
         Load: Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> LoadFuture + Send + Sync,
+        LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
+    {
+        self.get_catalog_pinned(name, caller, |scope, pin| load(scope, pin.into_position()))
+            .await
+    }
+
+    /// Like [`Self::get_catalog`], with the immutable proof from the same pinned HEAD.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::get_catalog`], including an uncovered permission prefix.
+    pub async fn get_catalog_pinned<Load, LoadFuture>(
+        &self,
+        name: &str,
+        caller: &CatalogCaller,
+        load: Load,
+    ) -> Result<CatalogBody>
+    where
+        Load: Fn(ControlPlaneScope, PermissionPin) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
         let not_found = || catalog_not_found(name);
@@ -294,7 +334,7 @@ async fn admitted_permissions<Load, LoadFuture>(
     load: &Load,
 ) -> Result<Option<CatalogAuthorizer>>
 where
-    Load: Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> LoadFuture + Send + Sync,
+    Load: Fn(ControlPlaneScope, PermissionPin) -> LoadFuture + Send + Sync,
     LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
 {
     match pinned_permissions(txn, caller, load).await {

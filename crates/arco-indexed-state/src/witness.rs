@@ -56,15 +56,6 @@ fn shows(head: &HeadMetadata, root: &Root) -> Option<bool> {
     (first.revision <= root.revision).then(|| head.recent.contains(root))
 }
 
-/// A permission position never goes back, changes its entry or disappears.
-fn keeps_permissions(old: Option<&Permissions>, new: Option<&Permissions>) -> bool {
-    match (old, new) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(old), Some(new)) => new.sequence > old.sequence || new == old,
-    }
-}
-
 impl Seen {
     fn require_root(&mut self, root: &Root) -> Result<()> {
         if self.proven.as_ref() != Some(root) && !self.unproven.contains(root) {
@@ -92,7 +83,7 @@ impl Seen {
             if (head.write.sequence == latest.write.sequence && snapshot != previous)
                 || head.current.revision < latest.current.revision
                 || (same_revision && head.current != latest.current)
-                || !keeps_permissions(latest.permissions.as_ref(), head.permissions.as_ref())
+                || !head.keeps_permissions(latest)
             {
                 return Err(forked());
             }
@@ -177,9 +168,7 @@ impl Seen {
         let newer = &newer.metadata;
         // A successful write is evidence even if another reply arrived first.
         // Contradictory histories cannot both be trusted on subsequent pins.
-        if newer.write.sequence == head.write.sequence
-            || !keeps_permissions(head.permissions.as_ref(), newer.permissions.as_ref())
-        {
+        if newer.write.sequence == head.write.sequence || !newer.keeps_permissions(head) {
             self.lost = true;
             return Err(forked());
         }

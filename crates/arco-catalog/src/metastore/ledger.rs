@@ -24,6 +24,8 @@ mod checkpoint;
 mod filler;
 mod head;
 pub(crate) mod migration;
+pub mod permission_checkpoint;
+pub mod permission_state;
 pub mod protocol;
 pub mod slots;
 
@@ -132,6 +134,8 @@ pub struct MetastoreLedger {
     abandon: AbandonBounds,
     /// See [`MetastoreLedger::published_by_caller`].
     published_by_caller: bool,
+    /// Indexed proof readers use one bounded response per ledger object.
+    bounded_evidence: bool,
 }
 
 impl MetastoreLedger {
@@ -157,6 +161,7 @@ impl MetastoreLedger {
             storage,
             abandon: AbandonBounds::default(),
             published_by_caller: false,
+            bounded_evidence: false,
         })
     }
 

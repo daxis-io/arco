@@ -460,7 +460,7 @@ async fn measure_case(fixture: &Fixture, packed: &Bytes, case: &str, names: Name
     let started = Instant::now();
     let fixture = &fixture.restored(packed).await;
     let window = measure_window(fixture, packed, case, names).await;
-    let (one_put, group) = measure_groups(fixture, packed, case, names).await;
+    let (one_put, group) = Box::pin(measure_groups(fixture, packed, case, names)).await;
     report(&format!("capacity {case} {window} {one_put} {group}"));
     let seconds = started.elapsed().as_secs_f64();
     println!("{case} took {seconds:.2}s");

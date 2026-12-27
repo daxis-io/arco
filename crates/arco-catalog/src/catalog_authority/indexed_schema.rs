@@ -18,6 +18,7 @@ use super::{
 };
 use crate::authz::enforce::CatalogAuthorizer;
 use crate::metastore::ledger::MetastoreLedgerWatermark;
+use crate::metastore::ledger::permission_checkpoint::PermissionPin;
 use crate::state_store::VersionedValue;
 use crate::storage_allocation::IndexedReads;
 use crate::write_options::IdempotencyKey;
@@ -127,6 +128,28 @@ impl IndexedSchemaWriter {
     ) -> Result<IndexedSchemaCommit>
     where
         Load: Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> LoadFuture + Send + Sync,
+        LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
+    {
+        self.create_schema_pinned(catalog, name, description, opts, |scope, pin| {
+            load(scope, pin.into_position())
+        })
+        .await
+    }
+
+    /// Like [`Self::create_schema`], with the immutable proof from the same pinned HEAD.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::create_schema`], including an uncovered permission prefix.
+    pub async fn create_schema_pinned<Load, LoadFuture>(
+        &self,
+        catalog: &str,
+        name: &str,
+        description: Option<&str>,
+        opts: WriteOptions,
+        load: Load,
+    ) -> Result<IndexedSchemaCommit>
+    where
+        Load: Fn(ControlPlaneScope, PermissionPin) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
         validate_name(name, "schema")?;

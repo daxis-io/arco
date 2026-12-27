@@ -320,6 +320,16 @@ impl PointTxn {
         self.session.head.metadata.permissions.as_ref()
     }
 
+    /// The immutable permission checkpoint selected by this pin, if any.
+    pub fn permission_checkpoint(&self) -> Option<&PermissionCheckpoint> {
+        self.session.head.metadata.permission_checkpoint.as_ref()
+    }
+
+    /// The allocation that the pinned HEAD belongs to.
+    pub fn allocation(&self) -> Allocation {
+        self.session.head.metadata.allocation
+    }
+
     /// Stable identity that receipts and audit rows store before the state is hashed.
     pub fn logical_id(&self) -> &str {
         &self.logical_id

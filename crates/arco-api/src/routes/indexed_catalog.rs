@@ -125,9 +125,9 @@ async fn create_catalog(
     // The stored JSON goes out as it is, also for a replay.
     let stored = binding
         .catalog
-        .create_catalog(&request.name, caller, key, |scope, position| async move {
+        .create_catalog_pinned(&request.name, caller, key, |scope, pin| async move {
             permissions
-                .enforcing_for_request(&scope, &position, marker)
+                .enforcing_for_request(&scope, &pin, marker)
                 .await
         })
         .await
@@ -150,9 +150,9 @@ async fn get_catalog(
     let marker = &arco_uc::permissions::RequestMarker::default();
     let catalog = binding
         .catalog
-        .get_catalog(&name, &caller, |scope, position| async move {
+        .get_catalog_pinned(&name, &caller, |scope, pin| async move {
             permissions
-                .enforcing_for_request(&scope, &position, marker)
+                .enforcing_for_request(&scope, &pin, marker)
                 .await
         })
         .await

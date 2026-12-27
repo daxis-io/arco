@@ -17,18 +17,12 @@ use super::{
 };
 use crate::authz::enforce::{CatalogAuthorizer, CatalogCaller};
 use crate::metastore::ledger::MetastoreLedgerWatermark;
+use crate::metastore::ledger::permission_checkpoint::{MAX_PERMISSION_TAIL, PermissionPin};
 
 fn unavailable(message: &str) -> CatalogError {
     CatalogError::PreconditionFailed {
         message: format!("permissions are unavailable: {message}"),
     }
-}
-
-fn position_of(txn: &PointTxn) -> Option<MetastoreLedgerWatermark> {
-    txn.permissions().map(|named| MetastoreLedgerWatermark {
-        event_id: named.event_id.clone(),
-        sequence: named.sequence,
-    })
 }
 
 /// Loads the permissions that the pinned HEAD names. Any other result of `load`
@@ -39,11 +33,13 @@ pub(super) async fn pinned_permissions<Load, LoadFuture>(
     load: &Load,
 ) -> Result<CatalogAuthorizer>
 where
-    Load: Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> LoadFuture + Send + Sync,
+    Load: Fn(ControlPlaneScope, PermissionPin) -> LoadFuture + Send + Sync,
     LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
 {
-    let position = position_of(txn).ok_or_else(|| unavailable("HEAD names no position"))?;
-    let authorizer = load(caller.scope().clone(), position.clone()).await?;
+    let pin = PermissionPin::from_txn(txn).ok_or_else(|| unavailable("HEAD names no position"))?;
+    pin.validate_read()?;
+    let position = pin.position().clone();
+    let authorizer = load(caller.scope().clone(), pin).await?;
     let view = authorizer.view();
     if view.sequence() != Some(position.sequence) || view.watermark() != position.event_id {
         return Err(unavailable("another position was loaded than HEAD names"));
@@ -84,28 +80,51 @@ impl IndexedCatalog {
             // HEAD first: the ledger is then at least as far as the position in it.
             let mut txn = begin_points(&self.authority, Some(&self.immutable_reads)).await?;
             txn.verify_pinned_roots().await.map_err(engine_error)?;
-            let named = position_of(&txn);
+            let prior = PermissionPin::from_txn(&txn);
+            let named = prior.as_ref().map(PermissionPin::position);
             let settled = Box::pin(ledger.recover_slots())
                 .await?
                 .ok_or_else(|| unavailable("the ledger is empty"))?;
-            if let Some(named) = &named {
-                Box::pin(ledger.enforcing_successor(named, &settled)).await?;
-            } else {
-                Box::pin(ledger.enforcing_state(&settled)).await?;
-            }
-            // The ledger may have lost or replaced the entry since the last attempt.
+            // Retrying a lost reply must still cover the first settled entry.
+            // Check the point directly, never materialize an arbitrary suffix.
             let target = target.get_or_insert_with(|| settled.clone());
-            if *target != settled {
-                Box::pin(ledger.enforcing_successor(target, &settled)).await?;
+            if target.sequence > settled.sequence
+                || (target.sequence == settled.sequence && *target != settled)
+            {
+                return Err(unavailable(
+                    "the ledger no longer covers the requested position",
+                ));
             }
-            if named.as_ref() == Some(&settled) {
-                return Ok(settled);
+            if *target != settled && Some(&*target) != named {
+                Box::pin(ledger.enforcing_successor(target, target)).await?;
             }
+            let checkpoint = txn.permission_checkpoint();
+            let anchor = checkpoint.map_or(1, |c| c.position.sequence);
+            let covered = matches!(
+                settled.sequence.checked_sub(anchor),
+                Some(0..=MAX_PERMISSION_TAIL)
+            );
+            let next = if let Some(previous) = named.filter(|_| covered) {
+                // Unchanged publication and ordinary tail advances require no
+                // checkpoint I/O. Re-prove the previous slot even on a retry.
+                Box::pin(ledger.enforcing_successor(previous, &settled)).await?;
+                if previous == &settled {
+                    return Ok(settled);
+                }
+                checkpoint.cloned()
+            } else {
+                // Includes explicit same-position upgrade of a long legacy HEAD.
+                Box::pin(ledger.certify_permissions(txn.allocation(), prior.as_ref(), &settled))
+                    .await?
+            };
             let position = Permissions {
                 sequence: settled.sequence,
                 event_id: settled.event_id.clone(),
             };
-            let (mut outcome, _) = txn.publish_permissions(position).await;
+            let (mut outcome, _) = match next {
+                Some(proof) => txn.publish_checkpointed_permissions(position, proof).await,
+                None => txn.publish_permissions(position).await,
+            };
             if matches!(outcome, Err(Error::Backpressure(_))) {
                 // Only packing makes room in a full HEAD. Then pin again.
                 let packed = self.authority.pack_with_checkpoint().await;

@@ -732,8 +732,10 @@ impl MetastoreLedger {
         sequence: u64,
     ) -> Result<std::result::Result<Option<MetastoreSlotIntentV1>, BlockedSlot>> {
         let bytes = match self
-            .storage
-            .get_raw(&metastore_slot_intent_path(sequence))
+            .evidence_bytes(
+                &metastore_slot_intent_path(sequence),
+                2 * super::permission_state::MAX_CHECKPOINT_BYTES,
+            )
             .await
         {
             Ok(bytes) => bytes,

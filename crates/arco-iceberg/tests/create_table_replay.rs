@@ -799,12 +799,11 @@ async fn reused_key_with_a_different_body_is_refused_without_damage() {
 
                 assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
                 assert_eq!(fixture.table_objects().await, objects, "{case}");
-                let (status, body) = match finished {
-                    Some(reply) => reply,
-                    None => {
-                        fixture.backend.resume.notify_one();
-                        first.await
-                    }
+                let (status, body) = if let Some(reply) = finished {
+                    reply
+                } else {
+                    fixture.backend.resume.notify_one();
+                    first.await
                 };
                 assert_eq!(status, StatusCode::OK, "{case}: {body}");
                 assert_same_table(&fixture.load_ok().await, &body);

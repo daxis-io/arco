@@ -25,7 +25,8 @@ use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
 use arco_iceberg::iceberg_router;
-use arco_iceberg::pointer::IcebergTablePointer;
+use arco_iceberg::pointer::{IcebergTablePointer, PointerStoreImpl};
+use arco_iceberg::reconciler::{IcebergReconciler, Reconciler};
 use arco_iceberg::state::{IcebergConfig, IcebergState, Tier1CompactorFactory};
 use async_trait::async_trait;
 use axum::Router;
@@ -39,7 +40,7 @@ use uuid::Uuid;
 
 const KEY: &str = "01924a7c-8d9f-7000-8000-0000000000a1";
 const OTHER_KEY: &str = "01924a7c-8d9f-7000-8000-0000000000a2";
-const METADATA: &str = "/warehouse/sales/orders/metadata/";
+const METADATA: &str = "/orders/metadata/";
 const POINTER: &str = "/_catalog/iceberg_pointers/";
 const TABLES: &str = "/v1/arco/namespaces/sales/tables";
 const ORDERS: &str = "/v1/arco/namespaces/sales/tables/orders";
@@ -246,7 +247,7 @@ impl Fixture {
         method: &str,
         uri: &str,
         key: Option<&str>,
-        body: Option<&Value>,
+        body: Option<String>,
     ) -> PendingReply {
         let mut request = Request::builder()
             .method(method)
@@ -257,7 +258,7 @@ impl Fixture {
         if let Some(key) = key {
             request = request.header("Idempotency-Key", key);
         }
-        let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+        let body = body.map_or_else(Body::empty, Body::from);
         let request = request.body(body).expect("request");
         let router = self.router.clone();
         Box::pin(async move {
@@ -276,7 +277,11 @@ impl Fixture {
     }
 
     fn create(&self, key: Option<&str>) -> PendingReply {
-        self.send("POST", TABLES, key, Some(&orders()))
+        self.create_with(key, orders().to_string())
+    }
+
+    fn create_with(&self, key: Option<&str>, body: String) -> PendingReply {
+        self.send("POST", TABLES, key, Some(body))
     }
 
     async fn create_ok(&self, key: Option<&str>) -> Value {
@@ -343,6 +348,79 @@ fn orders() -> Value {
     })
 }
 
+/// A create body with every optional part, and its properties in both orders.
+fn detailed_orders() -> [String; 2] {
+    [
+        r#""owner": "data-team", "stage": "raw", "tier": "gold""#,
+        r#""tier": "gold", "stage": "raw", "owner": "data-team""#,
+    ]
+    .map(|properties| {
+        format!(
+            r#"{{
+                "name": "orders",
+                "location": "tenant=acme/workspace=analytics/warehouse/custom/orders",
+                "schema": {{
+                    "schema-id": 3,
+                    "type": "struct",
+                    "identifier-field-ids": [1],
+                    "fields": [
+                        {{"id": 1, "name": "id", "required": true, "type": "long",
+                          "initial-default": 9007199254740993}},
+                        {{"id": 2, "name": "day", "required": false, "type": "date"}}
+                    ]
+                }},
+                "partition-spec": {{
+                    "spec-id": 4,
+                    "fields": [{{"source-id": 2, "field-id": 1000, "name": "day",
+                                 "transform": "identity"}}]
+                }},
+                "write-order": {{
+                    "order-id": 5,
+                    "fields": [{{"source-id": 1, "transform": "identity",
+                                 "direction": "desc", "null-order": "nulls-last"}}]
+                }},
+                "properties": {{{properties}}}
+            }}"#
+        )
+    })
+}
+
+/// Bodies that differ from [`orders`] in one part each.
+fn changed_orders() -> Vec<(&'static str, String)> {
+    let mut properties = orders();
+    set_field(&mut properties, "/properties/owner", "someone-else");
+    let mut schema = orders();
+    set_field(&mut schema, "/schema/fields/0/type", "string");
+    let with = |name: &str, value: Value| {
+        let mut body = orders();
+        body.as_object_mut()
+            .expect("object body")
+            .insert(name.to_string(), value);
+        body
+    };
+    let spec = with(
+        "partition-spec",
+        json!({"spec-id": 0, "fields": [
+            {"source-id": 1, "field-id": 1000, "name": "id", "transform": "identity"}
+        ]}),
+    );
+    let order = with(
+        "write-order",
+        json!({"order-id": 1, "fields": [
+            {"source-id": 1, "transform": "identity", "direction": "asc",
+             "null-order": "nulls-first"}
+        ]}),
+    );
+    [
+        ("properties", properties),
+        ("schema", schema),
+        ("partition spec", spec),
+        ("sort order", order),
+    ]
+    .map(|(part, body)| (part, body.to_string()))
+    .into()
+}
+
 fn field<'a>(body: &'a Value, pointer: &str) -> &'a Value {
     body.pointer(pointer).expect("JSON field")
 }
@@ -389,7 +467,7 @@ async fn retried_create_after_a_commit_returns_current_metadata() {
         "updates": [{"action": "set-properties", "updates": {"stage": "committed"}}]
     });
     let (status, body) = fixture
-        .send("POST", ORDERS, Some(OTHER_KEY), Some(&commit))
+        .send("POST", ORDERS, Some(OTHER_KEY), Some(commit.to_string()))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let objects = fixture.table_objects().await;
@@ -447,6 +525,10 @@ async fn keyed_create_that_fails_a_write_is_repaired_by_its_retry() {
                 fixture.backend.arm(path, Pause::No, effect);
                 let (status, body) = fixture.create(Some(KEY)).await;
                 assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+                if (path, effect) == (POINTER, Effect::WriteThenFail) {
+                    // The pointer landed, so the table loads despite the 500.
+                    fixture.load_ok().await;
+                }
 
                 let retried = fixture.create_ok(Some(KEY)).await;
                 assert_same_table(&fixture.load_ok().await, &retried);
@@ -581,15 +663,20 @@ async fn retried_create_leaves_a_dropped_or_recreated_table_alone() {
     }
 }
 
+/// A create that stopped after its catalog entry. Returns the table ID.
+async fn stop_after_catalog_entry(fixture: &Fixture) -> String {
+    fixture.backend.arm(METADATA, Pause::Before, Effect::Write);
+    let mut stopped = fixture.create(Some(KEY));
+    fixture.run_to_pause(&mut stopped).await;
+    drop(stopped);
+    fixture.catalog_id().await.expect("catalog entry")
+}
+
 #[tokio::test]
-async fn repair_that_races_a_drop_does_not_leave_a_pointer() {
+async fn repair_that_races_a_drop_is_refused_and_its_orphan_is_harmless() {
     for control_v1 in [false, true] {
         let fixture = Fixture::new(control_v1).await;
-        fixture.backend.arm(METADATA, Pause::Before, Effect::Write);
-        let mut stopped = fixture.create(Some(KEY));
-        fixture.run_to_pause(&mut stopped).await;
-        drop(stopped);
-        let id = fixture.catalog_id().await.expect("catalog entry");
+        let id = stop_after_catalog_entry(&fixture).await;
 
         fixture.backend.arm(POINTER, Pause::Before, Effect::Write);
         let mut retry = fixture.create(Some(KEY));
@@ -600,12 +687,72 @@ async fn repair_that_races_a_drop_does_not_leave_a_pointer() {
 
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(fixture.catalog_id().await, None);
-        let pointer = fixture
+        let orphan = fixture
             .storage
-            .head_raw(&Fixture::pointer_path(&id))
+            .get_raw(&Fixture::pointer_path(&id))
             .await
-            .expect("pointer HEAD");
-        assert!(pointer.is_none(), "the dropped table has no pointer");
+            .expect("the late pointer stays");
+
+        // A replacement table does not see the orphan, and neither does the
+        // reconciler fail on it.
+        let newer = fixture.create_ok(Some(OTHER_KEY)).await;
+        assert_ne!(table_uuid(&newer), id);
+        let objects = fixture.table_objects().await;
+        let storage = Arc::new(fixture.storage.clone());
+        let pointers = Arc::new(PointerStoreImpl::new(Arc::clone(&storage)));
+        let report = IcebergReconciler::new(storage, pointers)
+            .reconcile_all("acme", "analytics")
+            .await
+            .expect("reconcile");
+        assert_eq!(report.tables_processed, 2);
+        assert!(!report.has_errors());
+        assert_eq!(fixture.table_objects().await, objects);
+        assert!(objects.contains(&(Fixture::pointer_path(&id), orphan)));
+        assert_same_table(&fixture.load_ok().await, &newer);
+    }
+}
+
+#[tokio::test]
+async fn repair_that_races_a_drop_keeps_a_pointer_it_did_not_write() {
+    for control_v1 in [false, true] {
+        let fixture = Fixture::new(control_v1).await;
+        let id = stop_after_catalog_entry(&fixture).await;
+
+        fixture.backend.arm(POINTER, Pause::After, Effect::Write);
+        let mut retry = fixture.create(Some(KEY));
+        fixture.run_to_pause(&mut retry).await;
+        fixture.drop_ok().await;
+        // Another retry, which saw the table before the drop, writes late too.
+        let path = Fixture::pointer_path(&id);
+        fixture
+            .storage
+            .put_raw(&path, foreign_pointer(), WritePrecondition::DoesNotExist)
+            .await
+            .expect("other pointer");
+        fixture.backend.resume.notify_one();
+        let (status, body) = retry.await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let pointer = fixture.storage.get_raw(&path).await.expect("other pointer");
+        assert_eq!(pointer, foreign_pointer());
+    }
+}
+
+#[tokio::test]
+async fn abandoned_create_is_cleared_by_a_drop_and_a_new_key() {
+    for control_v1 in [false, true] {
+        let fixture = Fixture::new(control_v1).await;
+        let id = stop_after_catalog_entry(&fixture).await;
+        let (status, body) = fixture.create(Some(OTHER_KEY)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        fixture.drop_ok().await;
+
+        let created = fixture
+            .create_ok(Some("01924a7c-8d9f-7000-8000-0000000000a3"))
+            .await;
+        assert_ne!(table_uuid(&created), id);
+        assert_same_table(&fixture.load_ok().await, &created);
     }
 }
 
@@ -629,24 +776,66 @@ async fn failed_create_does_not_roll_back_a_table_that_replaced_its_own() {
 
 #[tokio::test]
 async fn reused_key_with_a_different_body_is_refused_without_damage() {
-    let mut other_properties = orders();
-    set_field(&mut other_properties, "/properties/owner", "someone-else");
-    // The catalog entry does not record the schema, so the catalog step alone
-    // cannot tell this body from the first one.
-    let mut other_schema = orders();
-    set_field(&mut other_schema, "/schema/fields/0/type", "string");
-
     for control_v1 in [false, true] {
-        for body in [&other_properties, &other_schema] {
+        for (part, changed) in changed_orders() {
+            for (stage, pause) in [
+                ("before the metadata file", Some((METADATA, Pause::Before))),
+                ("after the metadata file", Some((METADATA, Pause::After))),
+                ("after the create", None),
+            ] {
+                let case = format!("control_v1={control_v1}, {part}, {stage}");
+                let fixture = Fixture::new(control_v1).await;
+                let mut first = fixture.create(Some(KEY));
+                let mut finished = None;
+                if let Some((path, pause)) = pause {
+                    fixture.backend.arm(path, pause, Effect::Write);
+                    fixture.run_to_pause(&mut first).await;
+                } else {
+                    finished = Some((&mut first).await);
+                }
+                let objects = fixture.table_objects().await;
+
+                let (status, body) = fixture.create_with(Some(KEY), changed.clone()).await;
+
+                assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+                assert_eq!(fixture.table_objects().await, objects, "{case}");
+                let (status, body) = match finished {
+                    Some(reply) => reply,
+                    None => {
+                        fixture.backend.resume.notify_one();
+                        first.await
+                    }
+                };
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                assert_same_table(&fixture.load_ok().await, &body);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn identical_detailed_retry_matches_in_any_property_order() {
+    let [body, reordered] = detailed_orders();
+    for control_v1 in [false, true] {
+        for interrupted in [true, false] {
             let fixture = Fixture::new(control_v1).await;
-            let first = fixture.create_ok(Some(KEY)).await;
-            let objects = fixture.table_objects().await;
+            if interrupted {
+                fixture.backend.arm(METADATA, Pause::Before, Effect::Write);
+                let mut stopped = fixture.create_with(Some(KEY), body.clone());
+                fixture.run_to_pause(&mut stopped).await;
+                drop(stopped);
+            } else {
+                let (status, reply) = fixture.create_with(Some(KEY), body.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{reply}");
+            }
 
-            let (status, reply) = fixture.send("POST", TABLES, Some(KEY), Some(body)).await;
-
-            assert_eq!(status, StatusCode::CONFLICT, "{reply}");
-            assert_same_table(&fixture.load_ok().await, &first);
-            assert_eq!(fixture.table_objects().await, objects);
+            for retry in [&reordered, &body] {
+                let (status, reply) = fixture.create_with(Some(KEY), retry.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{reply}");
+                assert_eq!(field(&reply, "/metadata/default-spec-id"), 4);
+                assert_eq!(field(&reply, "/metadata/default-sort-order-id"), 5);
+                assert_same_table(&fixture.load_ok().await, &reply);
+            }
         }
     }
 }

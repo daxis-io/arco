@@ -583,7 +583,7 @@ impl Gate {
             Self::Usage => "ARCO_USAGE_TABLE_BINDINGS is set on the API",
             Self::ManagedDelta => "ARCO_MANAGED_DELTA_ROOT is set on the API",
             Self::CatalogRepair => {
-                "ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the compactor's internal reconcile endpoint"
+                "Full-scope repair via ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce or the compactor's internal reconcile endpoint"
             }
             Self::OrchestrationRepair => {
                 "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the flow compactor's internal reconcile endpoint"
@@ -1280,8 +1280,14 @@ fn ledger_families() -> Vec<Family> {
                 does(
                     Create,
                     TIER1_WRITER,
-                    Item::Fn("append_ledger_event_after"),
+                    Item::Fn("append_ledger_event_recorded"),
                     ".put_ledger(&key, Bytes::from(json.clone()))",
+                ),
+                does(
+                    Create,
+                    TIER1_WRITER,
+                    Item::Fn("put_exact_catalog_event"),
+                    ".put_raw(path, payload.clone(), WritePrecondition::DoesNotExist)",
                 ),
                 does(
                     Read,
@@ -1845,7 +1851,7 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     FLOW_SERVICE,
-                    Item::Fn("load_backfill_cut"),
+                    Item::Fn("load_repaired_cut"),
                     "let guard = orchestration_compaction_lock(&storage)",
                 ),
                 caller(
@@ -1875,7 +1881,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work and takes a fresh lease for a fenced empty repair after an unpublished acquisition",
+            note: "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits",
         },
         Family {
             id: "control-plane-root-lock",
@@ -3837,12 +3843,6 @@ fn compactor_families() -> Vec<Family> {
                 does(
                     List,
                     CATALOG_RECONCILER,
-                    Item::Fn("retained_versions"),
-                    ".list_page_meta(snapshot_prefix, cursor.as_deref(), RETENTION_SCAN_PAGE_SIZE)",
-                ),
-                does(
-                    List,
-                    CATALOG_RECONCILER,
                     Item::Fn("list_files"),
                     "let paths = self.storage.list(prefix).await?;",
                 ),
@@ -3868,7 +3868,7 @@ fn compactor_families() -> Vec<Family> {
                     "CatalogAuthority::legacy(storage.clone(), Arc::new(Tier1Compactor::new(storage)))",
                 ),
             ],
-            note: "Tier-1 compaction writes snapshot Parquet create-only; the compactor's repair checks (dry run by default) list it and enforce-mode repair deletes orphans; the API compacts in-process without a remote compactor URL and under the Unity Catalog facade",
+            note: "Tier-1 compaction writes snapshot Parquet create-only. Repair checks list snapshots, and full repair retains versioned files and deletes eligible unversioned orphans. The API compacts in-process without a remote compactor URL and under the Unity Catalog facade.",
         },
         Family {
             id: "catalog-tier2-state",
@@ -3923,7 +3923,7 @@ fn compactor_families() -> Vec<Family> {
                     "epoch.delete(&issue.path)",
                 ),
             ],
-            note: "the executions compactor writes Tier-2 Parquet create-only; a repair check that names the executions domain lists it",
+            note: "The executions compactor writes Tier-2 Parquet create-only. Repair checks list it for the executions domain. Full repair retains versioned snapshots. A selected snapshot protects the entire state/executions/ prefix. Full repair can delete eligible unversioned orphans while the executions manifest selects no snapshot.",
         },
         Family {
             id: "catalog-quarantine",

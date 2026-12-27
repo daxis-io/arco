@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use arco_catalog::CatalogAuthorityKind;
+use arco_catalog::reader::MAX_SNAPSHOT_URL_TTL_SECONDS;
 use arco_core::CatalogDomain;
 
 use crate::context::RequestContext;
@@ -54,8 +55,6 @@ use crate::error::ApiErrorBody;
 use crate::rate_limit::RateLimitResult;
 use crate::server::AppState;
 
-/// Maximum TTL for signed URLs (1 hour).
-const MAX_TTL_SECONDS: u64 = 3600;
 /// Default TTL for signed URLs (15 minutes).
 const DEFAULT_TTL_SECONDS: u64 = 900;
 /// Maximum number of paths accepted in one request.
@@ -160,7 +159,7 @@ pub(crate) async fn mint_urls(
     let ttl_seconds = req
         .ttl_seconds
         .unwrap_or(DEFAULT_TTL_SECONDS)
-        .min(MAX_TTL_SECONDS);
+        .min(u64::from(MAX_SNAPSHOT_URL_TTL_SECONDS));
     let ttl = Duration::from_secs(ttl_seconds);
 
     let paths = prepare_mint_paths(&req, state.as_ref(), &ctx)?;

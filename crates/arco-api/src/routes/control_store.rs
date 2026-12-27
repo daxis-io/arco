@@ -67,6 +67,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use arco_catalog::manifest::SnapshotInfo;
+use arco_catalog::reader::MAX_SNAPSHOT_URL_TTL_SECONDS;
 use arco_catalog::state_store::projection_outbox_acks::{
     AckOnlyProjectionHandler, ProjectionOutboxWorker,
 };
@@ -109,7 +110,8 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 const CATALOG_READ_DESCRIPTOR_VERSION: u32 = 1;
-const CATALOG_READ_URL_TTL_SECONDS: u64 = 900;
+const CATALOG_READ_URL_TTL_SECONDS: u32 = 900;
+const _: () = assert!(CATALOG_READ_URL_TTL_SECONDS <= MAX_SNAPSHOT_URL_TTL_SECONDS);
 const CATALOG_READ_FILES: [&str; 4] = [
     "catalogs.parquet",
     "namespaces.parquet",
@@ -227,6 +229,7 @@ async fn catalog_projection_urls_handler(
         checked_files.push((file, path, meta));
     }
 
+    let ttl_seconds = u64::from(CATALOG_READ_URL_TTL_SECONDS);
     let mut files = Vec::with_capacity(CATALOG_READ_FILES.len());
     for (file, path, meta) in &checked_files {
         files.push(CatalogProjectionReadFile {
@@ -238,7 +241,7 @@ async fn catalog_projection_urls_handler(
             storage_version: meta.version.clone(),
             etag: meta.etag.clone(),
             url: storage
-                .signed_url_raw(path, Duration::from_secs(CATALOG_READ_URL_TTL_SECONDS))
+                .signed_url_raw(path, Duration::from_secs(ttl_seconds))
                 .await?,
         });
     }
@@ -265,7 +268,7 @@ async fn catalog_projection_urls_handler(
             manifest_etag: manifest_meta.etag,
             published_at: source.snapshot.published_at,
         },
-        ttl_seconds: CATALOG_READ_URL_TTL_SECONDS,
+        ttl_seconds,
         files,
     }))
 }

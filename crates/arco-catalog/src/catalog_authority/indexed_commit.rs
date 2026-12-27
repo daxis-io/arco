@@ -324,9 +324,7 @@ impl<'a> Publisher<'a> {
     where
         F: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
-        // Keep the full group state machine out of each direct caller's
-        // future. Allocate once per request, outside the CAS retry loop.
-        let mut group = Box::pin(self.commit(vec![command], load)).await?;
+        let mut group = self.commit(vec![command], load).await?;
         if !group.not_taken.is_empty() || group.outcomes.len() != 1 {
             return Err(invalid(
                 "a single create did not produce exactly one outcome",
@@ -450,6 +448,19 @@ impl<'a> Publisher<'a> {
     /// IDs, so the next group can place it before new arrivals. Bound the number
     /// of held results even when every request is a refusal or replay.
     pub(super) async fn commit<'c, F>(
+        &mut self,
+        commands: Vec<Command<'c>>,
+        load: &(impl Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> F + Send + Sync),
+    ) -> Result<Group<'c>>
+    where
+        F: Future<Output = Result<CatalogAuthorizer>> + Send,
+    {
+        // Keep concurrent admission and retry state off the caller's stack.
+        // One allocation per group, including direct calls, outside all retries.
+        Box::pin(self.commit_group(commands, load)).await
+    }
+
+    async fn commit_group<'c, F>(
         &mut self,
         mut commands: Vec<Command<'c>>,
         load: &(impl Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> F + Send + Sync),

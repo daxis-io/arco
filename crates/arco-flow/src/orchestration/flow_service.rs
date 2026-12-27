@@ -340,11 +340,41 @@ pub async fn load_backfill_cut(
     compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
 ) -> Result<(OrchestrationManifest, FoldState, LedgerFreshness)> {
+    let (manifest, state, freshness, repaired) =
+        load_repaired_cut(ledger, compactor, orch_compactor_url, |state| {
+            state.backfills.values().any(|backfill| {
+                backfill.state == crate::orchestration::events::BackfillState::Running
+            })
+        })
+        .await?;
+    if repaired {
+        metrics::counter!(crate::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "stale_repaired")
+            .increment(1);
+    }
+    Ok((manifest, state, freshness))
+}
+
+/// The repair behind [`load_backfill_cut`], for any work that `needs_cut`.
+/// Also returns whether it closed an epoch.
+///
+/// It closes the open append epoch without folding what that epoch appended:
+/// the caller cannot list the ledger to find it. No push writer reports success
+/// before its batch is visible, but it may still be waiting, may have crashed,
+/// or may retry the same paths later. Like any other publish here, this makes
+/// later sweeps read the workspace as current, so a legacy lease expiry can beat
+/// a completion in the lost batch. The sweeper's `needs_cut` rules that out;
+/// backfill planning accepts it.
+pub(super) async fn load_repaired_cut(
+    ledger: &LedgerWriter,
+    compactor: &MicroCompactor,
+    orch_compactor_url: Option<&str>,
+    needs_cut: impl Fn(&FoldState) -> bool,
+) -> Result<(OrchestrationManifest, FoldState, LedgerFreshness, bool)> {
     let storage = ledger.storage();
     let (mut manifest, mut state) = compactor.load_state_for_legacy_effects().await?;
     let mut witness = ledger_freshness_witness(&storage, &manifest).await;
-    if !repairable_unpublished_backfill_cut(&manifest, &state, &witness) {
-        return Ok((manifest, state, freshness_from_witness(witness)));
+    if !repairable_unpublished_cut(&manifest, &state, &witness, &needs_cut) {
+        return Ok((manifest, state, freshness_from_witness(witness), false));
     }
     let observed_epoch = manifest.epoch;
 
@@ -353,9 +383,9 @@ pub async fn load_backfill_cut(
     (manifest, state) = compactor.load_state_for_legacy_effects().await?;
     witness = ledger_freshness_witness(&storage, &manifest).await;
     if manifest.epoch != observed_epoch
-        || !repairable_unpublished_backfill_cut(&manifest, &state, &witness)
+        || !repairable_unpublished_cut(&manifest, &state, &witness, &needs_cut)
     {
-        return Ok((manifest, state, freshness_from_witness(witness)));
+        return Ok((manifest, state, freshness_from_witness(witness), false));
     }
 
     let guard = orchestration_compaction_lock(&storage)
@@ -364,24 +394,19 @@ pub async fn load_backfill_cut(
     append_with_guard(ledger, orch_compactor_url, Vec::new(), guard, compactor).await?;
     (manifest, state) = compactor.load_state_for_legacy_effects().await?;
     witness = ledger_freshness_witness(&storage, &manifest).await;
-    if witness.is_ok() {
-        metrics::counter!(crate::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "stale_repaired")
-            .increment(1);
-    }
-    Ok((manifest, state, freshness_from_witness(witness)))
+    let repaired = witness.is_ok();
+    Ok((manifest, state, freshness_from_witness(witness), repaired))
 }
 
-fn repairable_unpublished_backfill_cut(
+fn repairable_unpublished_cut(
     manifest: &OrchestrationManifest,
     state: &FoldState,
     witness: &std::result::Result<(), WitnessGap>,
+    needs_cut: impl Fn(&FoldState) -> bool,
 ) -> bool {
     !manifest.uses_worker_pull()
         && matches!(witness, Err(WitnessGap::UnpublishedAcquisition { .. }))
-        && state
-            .backfills
-            .values()
-            .any(|backfill| backfill.state == crate::orchestration::events::BackfillState::Running)
+        && needs_cut(state)
 }
 
 async fn append_with_guard(

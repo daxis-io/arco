@@ -76,9 +76,15 @@ pub mod commit_records;
 #[cfg(feature = "experimental-indexed-capture")]
 mod indexed_catalog;
 #[cfg(feature = "experimental-indexed-capture")]
+mod indexed_permissions;
+#[cfg(feature = "experimental-indexed-capture")]
+mod indexed_records;
+#[cfg(feature = "experimental-indexed-capture")]
 mod indexed_schema;
 #[cfg(feature = "experimental-indexed-capture")]
 pub use indexed_catalog::{IndexedCatalog, catalog_create_forbidden, catalog_not_found};
+#[cfg(feature = "experimental-indexed-capture")]
+pub use indexed_records::{CatalogBody, SchemaBody};
 #[cfg(feature = "experimental-indexed-capture")]
 pub use indexed_schema::{IndexedSchemaCommit, IndexedSchemaWriter};
 
@@ -155,7 +161,7 @@ fn conflict_budget_exhausted(
     record_conflict_exhausted(path, attempts, started, budget);
     let label = match path {
         "bounded_v2" => "bounded",
-        "indexed_schema" | "indexed_catalog" => "indexed",
+        "indexed_schema" | "indexed_catalog" | "indexed_permissions" => "indexed",
         _ => "control",
     };
     let mut message = format!(

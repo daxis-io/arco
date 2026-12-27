@@ -14,11 +14,12 @@ mod publish;
 mod read_token;
 mod retention;
 mod tree;
+mod witness;
 
 pub use cache::CacheStats;
 pub use capture::{CapturedRevision, DependencyInventory, ObservedRead};
 pub use fixture::{FIXTURE_ALLOCATION, Outcome, Prepared, Schema};
-pub use format::Allocation;
+pub use format::{Allocation, Permissions};
 pub use points::{PointTxn, Successor};
 pub use publish::{Attempt, Resolution};
 pub use read_token::{ClockEvidence, ReadClaims, TokenKeys};
@@ -38,13 +39,14 @@ use format::{
     CheckpointPage, Head, MAX_HEAD, MAX_WHOLE_BYTES, Node, PackIndex, PackRef, Pages, Pointer, Ref,
     Root, SMALL_PACK,
 };
+use witness::Witness;
 
 /// Scope-relative path of the selection object.
 pub const HEAD: &str = format::HEAD_PATH;
-/// Default time for which a superseded revision stays readable: 30 days.
 /// Incarnation that the first HEAD of every allocation has.
 pub const FIRST_INCARNATION: u64 = 1;
 
+/// Default time for which a superseded revision stays readable: 30 days.
 const RETENTION_MS: u64 = 2_592_000_000;
 const READ_BUDGET: &str = "selected read budget";
 
@@ -121,6 +123,17 @@ fn now_ms() -> Result<i64> {
         .ok()
         .and_then(|time| i64::try_from(time.as_millis()).ok())
         .ok_or_else(|| invalid("system clock"))
+}
+
+/// What a digest stored in a row covers. The engine never reads such a digest.
+#[derive(Clone, Copy, Debug)]
+pub enum RecordDigest {
+    /// The bytes of a principal, for the key of a receipt.
+    Principal,
+    /// One request without its idempotency key.
+    Request,
+    /// The identity of one keyed operation.
+    Operation,
 }
 
 const CATALOG: usize = 0;
@@ -229,6 +242,7 @@ struct Context {
     scope: String,
     allocation: Allocation,
     cache: Mutex<Cache>,
+    witness: Arc<Witness>,
 }
 
 /// One indexed root with its own bounded cache of immutable data.
@@ -359,6 +373,10 @@ impl Authority {
     /// `allocation` is the identity that the caller expects. A HEAD, capture or
     /// token of another one is refused with [`Error::OtherAllocation`].
     pub fn new(storage: ScopedStorage, allocation: Allocation) -> Self {
+        Self::bind(storage, allocation, Arc::default())
+    }
+
+    fn bind(storage: ScopedStorage, allocation: Allocation, witness: Arc<Witness>) -> Self {
         let scope = storage.scope().prefix();
         Self {
             context: Arc::new(Context {
@@ -367,6 +385,7 @@ impl Authority {
                 scope,
                 allocation,
                 cache: Mutex::default(),
+                witness,
             }),
             token_keys: None,
         }
@@ -378,7 +397,7 @@ impl Authority {
         self
     }
 
-    /// The same root with an empty cache.
+    /// The same root as a new server sees it: nothing cached and no HEAD seen.
     fn cold(&self) -> Self {
         Self {
             token_keys: self.token_keys.clone(),
@@ -388,6 +407,17 @@ impl Authority {
 
     fn scope(&self) -> &str {
         &self.context.scope
+    }
+
+    /// The digest of a value that a row stores, bound to this root's scope.
+    #[must_use]
+    pub fn record_digest(&self, kind: RecordDigest, bytes: &[u8]) -> String {
+        let domain = match kind {
+            RecordDigest::Principal => "principal",
+            RecordDigest::Request => "request",
+            RecordDigest::Operation => "operation",
+        };
+        format::digest(self.scope(), domain, bytes)
     }
 
     /// Checks backend identity, prefix and scope before sharing gate evidence.
@@ -411,19 +441,25 @@ impl Authority {
     }
 
     /// Verifies HEAD and reports whether its root pages are inside the snapshot.
-    /// Call on a fresh authority to verify without reusing cached immutable pages.
+    /// Use an empty page cache on every check so a missing pack is visible.
+    /// Keep this binding's witness even if the new physical read fails or is
+    /// cancelled before the caller receives the snapshot.
     pub async fn verified_head_with_root_location(
         &self,
         max_bytes: usize,
     ) -> Result<VerifiedHeadSnapshot> {
-        self.verify_head_snapshot(max_bytes)
-            .await
-            .map(|(snapshot, _)| snapshot)
+        Self::bind(
+            self.context.storage.clone(),
+            self.context.allocation,
+            Arc::clone(&self.context.witness),
+        )
+        .verify_head_snapshot(max_bytes)
+        .await
+        .map(|(snapshot, _)| snapshot)
     }
 
     async fn verify_head_snapshot(&self, max_bytes: usize) -> Result<(VerifiedHeadSnapshot, Work)> {
-        let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
-        let mut session = self.head_session(&bytes, meta.version.clone())?;
+        let (bytes, meta, mut session) = self.pin_snapshot(max_bytes).await?;
         let root = session.head.metadata.current.clone();
         let mut root_inline = true;
         for tree in root.trees() {
@@ -464,8 +500,27 @@ impl Authority {
 
     /// Every reader, writer and maintenance step opens HEAD here.
     async fn pin(&self) -> Result<Session> {
-        let (bytes, meta) = self.read_head_snapshot(MAX_HEAD).await?;
-        self.head_session(&bytes, meta.version)
+        let (_, _, session) = self.pin_snapshot(MAX_HEAD).await?;
+        Ok(session)
+    }
+
+    /// Reads HEAD and refuses one that goes back behind anything this process saw.
+    /// A reply that a newer one overtook is read once more.
+    async fn pin_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta, Session)> {
+        let mut overtaken = None;
+        loop {
+            let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
+            let mut session = self.head_session(&bytes, meta.version.clone())?;
+            if let Some(work) = &overtaken {
+                session.work.add(work);
+            }
+            if self.witnessed(&mut session).await? {
+                return Ok((bytes, meta, session));
+            }
+            if overtaken.replace(session.work).is_some() {
+                return Err(invalid("HEAD is older than one seen before"));
+            }
+        }
     }
 
     async fn read_head_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {

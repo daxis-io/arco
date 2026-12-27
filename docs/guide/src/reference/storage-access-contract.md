@@ -291,6 +291,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `bootstrap-scope-evidence` | `workspace` | `admin/metastore-bootstrap-scope.json` | - | - | the deployment authority owns the exact current identity and closure evidence; the offline bootstrap role never writes it |
 | `metastore-bootstrap-scope-evidence` | `metastore` | `admin/metastore-bootstrap-scope.json` | - | - | the deployment authority owns the exact current identity and closure evidence; the offline bootstrap role never writes it |
 | `bootstrap-tenant-principals` | `tenant-identity` | `control/v1/domains/principals/{head,manifests,transactions,checkpoints,segments,indexes}/...` | - | - | named cuts are authenticated using the tenant principal authority reader; bootstrap never writes tenant identity |
+| `indexed-head` | `metastore` | `indexed/head` | - | - | before the metastore ledger or its projection is changed, and before a reader settles an unfinished append, the ledger checks whether the metastore has an indexed root and then refuses, because the change would have no effect there; the check must be able to tell a missing key from a denied one, which on S3 also needs s3:ListBucket for this prefix; the off-by-default indexed server, which writes this key, is not part of this contract |
 
 <!-- generated:storage-access-contract:families:end -->
 
@@ -376,6 +377,7 @@ empty prefix covers the whole root.
 | `managed-delta-table-logs` | `managed-delta` | `tables/` | read, create, list | `managed-delta` |
 | `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/initial.json` | read | always |
 | `bootstrap-orphan-receipts` | `workspace` | `admin/metastore-bootstrap/orphan-recovery.json` | read | always |
+| `indexed-head` | `metastore` | `indexed/head` | read | always |
 
 ### `metastore-bootstrap` (`arco-api bootstrap-metastore`)
 
@@ -414,6 +416,7 @@ empty prefix covers the whole root.
 | `bootstrap-scope-evidence` | `workspace` | `admin/metastore-bootstrap-scope.json` | read | always |
 | `metastore-bootstrap-scope-evidence` | `metastore` | `admin/metastore-bootstrap-scope.json` | read | always |
 | `bootstrap-tenant-principals` | `tenant-identity` | `control/v1/domains/principals/` | read | always |
+| `indexed-head` | `metastore` | `indexed/head` | read | always |
 
 ### `catalog-provisioner` (`arco-api provision-catalog / advance-catalog-authorization`)
 

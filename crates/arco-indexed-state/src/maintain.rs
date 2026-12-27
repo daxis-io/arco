@@ -232,6 +232,7 @@ impl Authority {
             .await
         {
             HeadWrite::Selected(version) => {
+                self.wrote(&head, &mut session.work).await?;
                 let successor = (!version.is_empty()).then(|| Successor {
                     owner: self.context.clone(),
                     head,

@@ -142,6 +142,7 @@ pub struct PermissionView {
     scope: ControlPlaneScope,
     legacy: Arc<CompiledPermissionSet>,
     typed: Arc<TypedPermissionIndex>,
+    sequence: Option<u64>,
 }
 
 /// The two halves of a [`PermissionView`] come from different cuts.
@@ -183,7 +184,21 @@ impl PermissionView {
             scope,
             legacy,
             typed,
+            sequence: None,
         })
+    }
+
+    /// Records the ledger sequence of the watermark's event.
+    #[must_use]
+    pub const fn with_sequence(mut self, sequence: u64) -> Self {
+        self.sequence = Some(sequence);
+        self
+    }
+
+    /// The ledger sequence of the watermark's event, if the source stated it.
+    #[must_use]
+    pub const fn sequence(&self) -> Option<u64> {
+        self.sequence
     }
 
     /// The tenant, workspace and metastore this view decides for.

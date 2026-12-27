@@ -273,6 +273,12 @@ impl PointTxn {
         &self.base
     }
 
+    /// The permission position of the pinned HEAD. Without one nobody may be
+    /// admitted.
+    pub fn permissions(&self) -> Option<&Permissions> {
+        self.session.head.metadata.permissions.as_ref()
+    }
+
     /// Stable identity that receipts and audit rows store before the state is hashed.
     pub fn logical_id(&self) -> &str {
         &self.logical_id
@@ -500,15 +506,19 @@ impl PointTxn {
         &self.session.work
     }
 
+    /// Whether a publication would select the pinned trees again.
+    pub(super) fn unchanged(&self) -> bool {
+        let current = &self.session.head.metadata.current;
+        self.trees[CATALOG] == current.catalog
+            && self.trees[RECORDS] == current.records
+            && !self.restored
+    }
+
     /// Whether the open command may be published.
     pub(super) fn ready(&self) -> Result<()> {
-        let current = &self.session.head.metadata.current;
-        let unchanged = self.trees[CATALOG] == current.catalog
-            && self.trees[RECORDS] == current.records
-            && !self.restored;
         if self.failed {
             Err(invalid("poisoned transaction"))
-        } else if unchanged {
+        } else if self.unchanged() {
             Err(invalid("empty point transaction"))
         } else {
             Ok(())

@@ -78,7 +78,14 @@ The bucket must exactly match the configured allocation. Missing/malformed confi
 missing or pending registry state, a mismatched claim, and missing required catalog
 state prevent startup. Every backend operation rechecks allocation evidence, so a
 running server also refuses after prefix loss. A request for another scope fails;
-this command does not provide a multi-scope registry resolver. Existing authentication
+this command does not provide a multi-scope registry resolver. There is one exception:
+before a change of the permission ledger the server requests the metadata of
+`tenant=T/metastore=W/indexed/head` in the catalog bucket, where `W` is the workspace
+ID. If the key exists, the change is refused with 409. If the request fails, the change
+fails too. The runtime role needs
+[read access to that key](catalog-authorization-operations.md). An indexed root in
+another bucket is not seen, and does not need to be: it uses only the permission ledger
+in its own bucket. Existing authentication
 and authorization configuration still applies.
 
 Pin this command and file in deployment configuration. Starting plain `arco-api`
@@ -262,7 +269,11 @@ Version-1 and version-2 records retain their encoding.
 Only unused roots qualify. Existing Tier-1 bootstrap/root state, the catalog
 control-v1 HEAD, or an indexed HEAD prevent reservation. Under the provisioning
 fence, an empty authenticated root is published inline in one create-only framed
-journal HEAD write. Retries keep that original HEAD. A ready allocation with a
+journal HEAD write. The fence must also cover the permission ledger of the
+workspace, including repairs and appends in flight, until this HEAD exists. The
+ledger checks before each write whether there is an indexed root. A writer that
+is between the check and its write would still add its entry and report it,
+although HEAD does not name it. Retries keep that original HEAD. A ready allocation with a
 missing or invalid HEAD requires recovery; it cannot recreate empty state.
 
 The checked backend verifies allocation, claim and selected indexed state before

@@ -259,6 +259,8 @@ pub struct CatalogStorageProvisioner {
     catalog: ScopedStorage,
     allocation: AllocationIdentity,
     layout: Option<AllocationLayout>,
+    #[cfg(feature = "experimental-indexed-capture")]
+    verifier: std::sync::OnceLock<arco_indexed_state::Authority>,
 }
 
 impl CatalogStorageProvisioner {
@@ -284,6 +286,8 @@ impl CatalogStorageProvisioner {
             catalog,
             allocation: AllocationIdentity::Workspace(allocation),
             layout: None,
+            #[cfg(feature = "experimental-indexed-capture")]
+            verifier: std::sync::OnceLock::new(),
         })
     }
 
@@ -321,6 +325,8 @@ impl CatalogStorageProvisioner {
                 operation_id,
             },
             layout: None,
+            #[cfg(feature = "experimental-indexed-capture")]
+            verifier: std::sync::OnceLock::new(),
         })
     }
 
@@ -355,8 +361,37 @@ impl CatalogStorageProvisioner {
     }
 
     #[cfg(feature = "experimental-indexed-capture")]
-    fn indexed_authority(&self) -> arco_indexed_state::Authority {
-        arco_indexed_state::Authority::new(self.catalog.clone(), self.indexed_allocation())
+    fn indexed_authority(&self) -> &arco_indexed_state::Authority {
+        self.verifier.get_or_init(|| {
+            arco_indexed_state::Authority::new(self.catalog.clone(), self.indexed_allocation())
+        })
+    }
+
+    /// Records every permission advance at the physical HEAD read, before
+    /// checking any packed history. The callback only records a position and
+    /// must not read storage or reenter the provisioner.
+    ///
+    /// # Errors
+    /// Refuses a non-indexed allocation or an already used verifier.
+    #[cfg(feature = "experimental-indexed-capture")]
+    pub fn observe_indexed_permissions(
+        &self,
+        observe: impl Fn(&crate::metastore::ledger::MetastoreLedgerWatermark) -> bool
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<()> {
+        if self.layout != Some(AllocationLayout::IndexedFramedV3) {
+            return Err(refusal());
+        }
+        self.indexed_authority()
+            .observe_permission_reads(move |position| {
+                observe(&crate::metastore::ledger::MetastoreLedgerWatermark {
+                    sequence: position.sequence,
+                    event_id: position.event_id.clone(),
+                })
+            })
+            .map_err(|error| Error::storage(error.to_string()))
     }
 
     async fn verify_indexed_layout(&self) -> Result<()> {
@@ -380,7 +415,7 @@ impl CatalogStorageProvisioner {
 
     #[cfg(feature = "experimental-indexed-capture")]
     async fn read_verified_indexed_head(&self, max_bytes: usize) -> Result<IndexedHeadSnapshot> {
-        // Verify against the physical object using a fresh authority with no cached pages.
+        // The physical check bypasses cached pages but remembers every observed HEAD.
         let verified = self
             .indexed_authority()
             .verified_head_with_root_location(max_bytes)
@@ -759,8 +794,12 @@ impl CatalogStorageProvisioner {
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedSchemaWriter> {
         let allocation = self.indexed_allocation();
-        let (storage, reads) = self.open_indexed_root().await?;
-        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads), allocation)
+        let (_, storage, reads) = self.open_indexed_root().await?;
+        Ok(crate::catalog_authority::IndexedSchemaWriter::new(
+            storage,
+            Some(reads),
+            allocation,
+        ))
     }
 
     /// Opens the experimental catalog commands on a ready indexed allocation.
@@ -775,14 +814,25 @@ impl CatalogStorageProvisioner {
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
         let allocation = self.indexed_allocation();
-        let (storage, reads) = self.open_indexed_root().await?;
-        crate::catalog_authority::IndexedCatalog::new(storage, reads, allocation)
+        let data = Arc::clone(self.catalog.backend());
+        let (scope, storage, reads) = self.open_indexed_root().await?;
+        // The only ledger whose position HEAD may name is in the same bucket.
+        let workspace = ScopedStorage::new(data, scope.tenant_id(), scope.workspace_id())?;
+        let ledger =
+            crate::metastore::ledger::MetastoreLedger::new(workspace)?.published_by_caller();
+        Ok(crate::catalog_authority::IndexedCatalog::new(
+            scope, storage, reads, allocation, ledger,
+        ))
     }
 
     #[cfg(feature = "experimental-indexed-capture")]
     async fn open_indexed_root(
         self,
-    ) -> crate::Result<(ScopedStorage, arco_core::ScopedAuthorityStore)> {
+    ) -> crate::Result<(
+        ControlPlaneScope,
+        ScopedStorage,
+        arco_core::ScopedAuthorityStore,
+    )> {
         let AllocationIdentity::Metastore {
             tenant, metastore, ..
         } = &self.allocation
@@ -799,7 +849,7 @@ impl CatalogStorageProvisioner {
         // page reader uses the inner handle after pinning through the checked one.
         let reads = arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone().into());
         let storage = ScopedStorage::new_metastore_scoped(Arc::new(checked), &scope)?;
-        Ok((storage, reads))
+        Ok((scope, storage, reads))
     }
 }
 
@@ -853,6 +903,20 @@ impl CheckedCatalogBackend {
         self.check_with_head_snapshot(self.relative(prefix)?, false, None, None)
             .await
             .map(|_| ())
+    }
+
+    /// Whether `path` is the indexed HEAD of the metastore whose permission ledger
+    /// this workspace root has. It is the only key outside the root that a client may
+    /// ask about, and only with `head`: before each change the ledger must know whether
+    /// that metastore has an indexed root (`MetastoreLedger::require_publication`).
+    fn is_paired_indexed_head(&self, path: &str) -> Result<bool> {
+        let AllocationIdentity::Workspace(allocation) = &self.owner.allocation else {
+            return Ok(false);
+        };
+        let scope = ControlPlaneScope::workspace_alias(&allocation.tenant, &allocation.workspace)?;
+        let metastore =
+            ScopedStorage::new_metastore_scoped(Arc::clone(self.owner.catalog.backend()), &scope)?;
+        Ok(path == format!("{}/{INDEXED_HEAD}", metastore.scope().prefix()))
     }
 
     fn is_indexed_head(&self, relative: &str) -> bool {
@@ -1048,7 +1112,13 @@ impl StorageBackend for CheckedCatalogBackend {
             .await
     }
     async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
-        self.check(path, false).await?;
+        if self.is_paired_indexed_head(path)? {
+            // The allocation and this root are verified as for every other operation.
+            self.check_with_head_snapshot(INDEXED_HEAD, false, None, None)
+                .await?;
+        } else {
+            self.check(path, false).await?;
+        }
         self.owner.catalog.backend().head(path).await
     }
     async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {

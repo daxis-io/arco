@@ -1069,6 +1069,9 @@ impl Server {
         #[cfg(feature = "experimental-indexed-catalog")]
         {
             state.indexed_catalog.clone_from(&self.indexed_catalog);
+            if let Some(binding) = &self.indexed_catalog {
+                state.catalog_permissions = binding.permissions.clone();
+            }
         }
         #[cfg(feature = "aws")]
         if let Some(binding) = &self.config.unity_catalog.s3_table_read {

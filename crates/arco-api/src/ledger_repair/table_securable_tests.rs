@@ -121,6 +121,7 @@ async fn repair(storage: &ScopedStorage, max_events: usize) -> Result<serde_json
         &CatalogAuthorityBindings::default(),
         operator,
         mode,
+        None,
     )
     .await?;
     assert_eq!(exit, ExitCode::SUCCESS);
@@ -244,6 +245,7 @@ async fn maintenance_rejects_control_and_metastore_roots() -> Result<()> {
             &config.catalog_authority_bindings()?,
             "operator",
             mode,
+            None,
         )
         .await;
         assert!(matches!(

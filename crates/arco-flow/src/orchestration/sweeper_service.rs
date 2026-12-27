@@ -3324,6 +3324,7 @@ mod tests {
 
             // The dispatch is now past its ten-minute timeout.
             let clock = Utc::now() + chrono::Duration::minutes(11);
+            let mut skipped = Vec::new();
             for _ in 0..2 {
                 let (status, summary) = post_run_summary(at(&state, clock)).await;
                 assert_eq!(status, StatusCode::OK, "{summary}");
@@ -3331,9 +3332,10 @@ mod tests {
                     summary["redispatch_attempted"], 0,
                     "the unrelated attempt already started: {summary}"
                 );
-                assert_eq!(summary["skipped_due_to_lag"], 2, "{summary}");
-                assert_eq!(settlement_count(&state).await, 0);
+                skipped.push(summary["skipped_due_to_lag"].clone());
             }
+            assert_eq!(skipped, [2, 2]);
+            assert_eq!(settlement_count(&state).await, 0);
 
             for event in lost {
                 let retry = OrchestrationEvent::new(TENANT, WORKSPACE, event.data);

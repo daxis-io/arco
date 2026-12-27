@@ -80,6 +80,9 @@ async fn main() -> Result<ExitCode> {
         Some("advance-catalog-authorization") => {
             return catalog_storage::advance_authorization(args).await;
         }
+        Some("managed-delta-retirement-evidence") => {
+            return arco_api::managed_delta_retirement::run(args).await;
+        }
         Some(command @ ("provision-catalog" | "serve-enrolled")) => {
             let path = args
                 .next()

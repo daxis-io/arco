@@ -17,6 +17,9 @@ use arco_indexed_state::{Authority, PointTxn};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+mod admission;
+pub(super) use admission::Admission;
+
 fn closed() -> CatalogError {
     CatalogError::RequestFailed {
         http_status: 503,
@@ -33,6 +36,8 @@ pub struct TenantGate {
     configuration: IdentityBinding,
     allocation: Uuid,
     ready: Mutex<Option<(u64, ViewId)>>,
+    read_checks: admission::Batch,
+    command_checks: admission::Batch,
 }
 
 impl IndexedCatalog {
@@ -93,6 +98,8 @@ impl IndexedCatalog {
                 configuration,
                 allocation,
                 ready: Mutex::default(),
+                read_checks: admission::Batch::default(),
+                command_checks: admission::Batch::default(),
             };
             candidate.require_ready(&cut, &policy).await?;
             gate = Some(Arc::new(candidate));
@@ -164,17 +171,9 @@ impl TenantGate {
         Ok(())
     }
 
-    // None means that the catalog changed during an identity advance. Restart
-    // at the caller's existing retry boundary. Never reuse an earlier ticket.
-    pub(super) async fn observe(
-        &self,
-        before: u64,
-        txn: &PointTxn,
-        authority: &Authority,
-        reads: &IndexedReads,
-        policy: &CatalogAuthorizer,
-        subjects: &[&str],
-    ) -> Result<Option<IdentityCut>> {
+    // Both this ticket and the permission load start after the catalog
+    // pin. They can run together. Neither alone can authorize a caller.
+    pub(super) async fn resolve(&self, subjects: &[&str]) -> Result<IdentityCut> {
         let ticket = self.reader.ticket();
         let credentials = subjects
             .iter()
@@ -184,11 +183,23 @@ impl TenantGate {
                 subject: value,
             })
             .collect::<Vec<_>>();
-        let cut = self
-            .reader
+        self.reader
             .read(ticket, &credentials)
             .await
-            .map_err(|_| closed())?;
+            .map_err(|_| closed())
+    }
+
+    // None means that the catalog changed during an identity advance. Restart
+    // at the caller's existing retry boundary. Never reuse an earlier ticket.
+    pub(super) async fn confirm(
+        &self,
+        before: u64,
+        txn: &PointTxn,
+        authority: &Authority,
+        reads: &IndexedReads,
+        policy: &CatalogAuthorizer,
+        cut: IdentityCut,
+    ) -> Result<Option<IdentityCut>> {
         if cut.revision() != before && !txn.same_base(&pin(authority, Some(reads)).await?) {
             return Ok(None);
         }

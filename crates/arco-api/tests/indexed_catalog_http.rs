@@ -160,6 +160,7 @@ struct Backend {
     after_pin: Mutex<Option<Pause>>,
     after_head: Mutex<Option<Pause>>,
     after_identity_head: Mutex<Option<Pause>>,
+    after_identity_binding: Mutex<Option<Pause>>,
     identity_heads: AtomicU32,
     after_checkpoint: Mutex<Option<Pause>>,
     fail_next_head: AtomicBool,
@@ -214,6 +215,10 @@ impl Backend {
             self.after_pin.lock().unwrap().take()
         } else if path.contains(PERMISSION_CHECKPOINTS) {
             self.after_checkpoint.lock().unwrap().take()
+        } else if path.contains("/identity/")
+            && (path.ends_with(IDENTITY_CLAIM) || path.ends_with(ALLOCATION_RECORD))
+        {
+            self.after_identity_binding.lock().unwrap().take()
         } else if path.ends_with("/identity/indexed/head") {
             self.identity_heads.fetch_add(1, Ordering::Relaxed);
             self.after_identity_head.lock().unwrap().take()
@@ -3621,7 +3626,7 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         // Upper bounds include both backends. Never trade a physical GET
         // for a hidden probe, or hide serial work by counting only requests.
         let budgets = match case {
-            "warm" => [(11, 6), (8, 3), (8, 4)],
+            "warm" => [(11, 5), (8, 3), (8, 4)],
             "cold" => [(48, 31), (45, 28), (45, 29)],
             "packed" => [(53, 36), (53, 32), (57, 35)],
             _ => unreachable!(),

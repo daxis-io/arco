@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::indexed_catalog::{self, IndexedCatalog, NewCatalog, catalog_create_forbidden};
+use super::indexed_identity::Admission;
 use super::indexed_permissions::pinned_permissions;
 use super::indexed_records::{
     Allow, CatalogBody, Request, SchemaBody, Source, check_caller, current_owner, engine_error,
@@ -521,10 +522,7 @@ impl<'a> Publisher<'a> {
                 .reads
                 .and_then(|r| r.tenant.as_deref().map(|g| (r, g, g.known())));
             let txn = if let Some(reads) = self.root.reads {
-                let (checked, txn) =
-                    tokio::join!(reads.binding(), pin(self.root.authority, self.root.reads));
-                checked?;
-                txn?
+                Admission::Command.start(self.root.authority, reads).await?
             } else {
                 pin(self.root.authority, None).await?
             };
@@ -534,7 +532,19 @@ impl<'a> Publisher<'a> {
             if gate.is_none() && matches!(first.create, Create::Schema(_)) {
                 check_caller(self.storage, self.marker, &first.caller).await?;
             }
-            let policy = match pinned_permissions(&txn, &first.caller, load).await {
+            let permissions = pinned_permissions(&txn, &first.caller, load);
+            let (policy, identity) = if let Some((reads, gate, before)) = gate {
+                let subjects = subjects(
+                    commands
+                        .get(..limit)
+                        .ok_or_else(|| invalid("indexed prefix exceeds input"))?,
+                )?;
+                let (policy, cut) = tokio::join!(permissions, Box::pin(gate.resolve(&subjects)));
+                (policy, Some((reads, gate, before, cut)))
+            } else {
+                (permissions.await, None)
+            };
+            let policy = match policy {
                 Ok(policy) => policy,
                 Err(error @ CatalogError::Storage { .. }) => return Err(error),
                 Err(error) if matches!(first.create, Create::Catalog(_)) => {
@@ -546,17 +556,10 @@ impl<'a> Publisher<'a> {
             let prefix = commands
                 .get_mut(..limit)
                 .ok_or_else(|| invalid("indexed prefix exceeds input"))?;
-            if let Some((reads, gate, before)) = gate {
-                let subjects = subjects(prefix)?;
-                let Some(cut) = Box::pin(gate.observe(
-                    before,
-                    &txn,
-                    self.root.authority,
-                    reads,
-                    &policy,
-                    &subjects,
-                ))
-                .await?
+            if let Some((reads, gate, before, cut)) = identity {
+                let Some(cut) =
+                    Box::pin(gate.confirm(before, &txn, self.root.authority, reads, &policy, cut?))
+                        .await?
                 else {
                     wait_for_retry("indexed_catalog", started, attempts).await?;
                     continue;
@@ -649,13 +652,13 @@ impl Publisher<'_> {
             let policy = pinned_permissions(&txn, &first.caller, load).await?;
             let observed = if let Some((reads, gate, before)) = gate {
                 let subjects = subjects(commands)?;
-                let Some(cut) = Box::pin(gate.observe(
+                let Some(cut) = Box::pin(gate.confirm(
                     before,
                     &txn,
                     self.root.authority,
                     reads,
                     &policy,
-                    &subjects,
+                    Box::pin(gate.resolve(&subjects)).await?,
                 ))
                 .await?
                 else {

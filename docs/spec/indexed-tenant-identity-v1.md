@@ -117,8 +117,9 @@ A definite conflict restarts validation on a fresh base. A lost acknowledgement
 requires proof of the attempted commit on the same authority before any
 retry. An inconclusive proof stops the command. Even on replay, the caller
 receives the selected revision only after a separate pin confirms the receipt.
-Ordinary receipts expire after 24 hours. A UUIDv7 without an available
-receipt may start new work only from five minutes before its timestamp
+Ordinary receipts become eligible for cleanup after 24 hours. A retained
+receipt remains replayable. Without a receipt, a UUIDv7 may start new work
+only from five minutes before its timestamp
 through 23 hours after it. A matching setup reservation may resume at any age.
 
 ## Reader bounds and costs
@@ -173,8 +174,35 @@ replay remains subject to current authorization. The audit field records the
 decimal identity revision used at admission. A retry cannot change the
 principal ID that owns the operation.
 
-The inline steady-state budget for the opt-in path adds two binding reads
-and two fresh tenant observations per request. These are separate costs from
-loading a permission checkpoint. Packed pages, an identity change, a lost
-reply or a conflict can require additional reads. No background polling is
-required.
+### Request bounds
+
+An isolated warm request on an inline root checks two additional binding
+objects and makes two fresh tenant HEAD observations. The counts below
+include the registry, workspace marker, legacy layout probes and data store.
+Rounds count sequential storage dependencies in the mounted HTTP fixture.
+
+| Operation | Pilot requests | Pilot rounds | Tenant-bound requests | Tenant-bound rounds |
+|---|---:|---:|---:|---:|
+| Create | 11 | 5 | 15 | 6 |
+| Get | 8 | 3 | 12 | 4 |
+| Replay | 8 | 4 | 12 | 5 |
+
+Admission starts permission loading and tenant resolution together after the
+catalog pin. A failed check prevents admission even when the other succeeds.
+Inline CAS preflight reads both metastore binding objects and all three
+layout markers in parallel, then still requires an exact version match.
+
+On the same server binding, concurrent reads may share their initial four
+binding checks and three layout probes. Commands may share the four binding
+checks in a separate batch. The first caller yields once to runnable peers,
+then closes enrollment before starting any shared probe. A caller arriving
+during I/O must start or join a newer batch. No result carries forward to
+the next batch. Each batch holds at most 256 participants. Followers wait at
+most two seconds for the shared checks and fail closed on cancellation of
+the leader before it reports success. No lock spans a storage request.
+
+Each participant still pins the catalog independently and obtains tenant
+HEAD observations under the ticket rule. Publication preflight, packed
+revalidation, settlement and disclosure never reuse the admission checks.
+Packed pages, an identity change, a lost reply or a conflict can require
+additional reads. No background polling is required.

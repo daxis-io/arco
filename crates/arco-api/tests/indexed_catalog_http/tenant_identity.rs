@@ -161,13 +161,13 @@ async fn warm_create_get_and_replay_use_the_stable_id_and_two_fresh_identity_pin
     store.data.identity_heads.store(0, Ordering::Relaxed);
     let created = create(&server, SUBJECT, "k1", "sales").await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-    println!("{}", store.assert_warm_calls("create", 15, 8, 1));
+    println!("{}", store.assert_warm_calls("create", 15, 6, 1));
     let read = get(&server, SUBJECT, "sales").await;
     assert_eq!(read.status, StatusCode::OK);
     assert_eq!(read.raw, created.raw);
-    println!("{}", store.assert_warm_calls("get", 12, 5, 0));
+    println!("{}", store.assert_warm_calls("get", 12, 4, 0));
     assert_eq!(create(&server, SUBJECT, "k1", "sales").await, created);
-    println!("{}", store.assert_warm_calls("replay", 12, 6, 0));
+    println!("{}", store.assert_warm_calls("replay", 12, 5, 0));
 
     let cells = store.cells().await;
     let id = created.body["id"].as_str().unwrap();
@@ -626,4 +626,147 @@ async fn a_bound_schema_resolves_the_owner_and_rechecks_identity_on_replay() {
     }
     store.assert_read_only();
     assert_eq!(store.head_version().await, head);
+}
+
+#[tokio::test]
+async fn concurrent_warm_requests_share_only_fresh_admission_checks() {
+    let store = Metastore::registered(true).await;
+    let server = store.tenant_server().await;
+    let created = create(&server, SUBJECT, "k1", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    for replay in [false, true] {
+        store.take_calls();
+        store.data.identity_heads.store(0, Ordering::Relaxed);
+        // Poll the eight arrivals together on one runtime turn. Independent
+        // catalog pins and the per-request workspace marker are still required.
+        let answers = futures::future::join_all((0..8).map(|_| async {
+            if replay {
+                create(&server, SUBJECT, "k1", "sales").await
+            } else {
+                get(&server, SUBJECT, "sales").await
+            }
+        }))
+        .await;
+        for answer in answers {
+            assert_eq!(answer.raw, created.raw);
+            assert_eq!(
+                answer.status,
+                if replay {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                }
+            );
+        }
+        let (data, registry) = store.take_calls();
+        let heads = store.data.identity_heads.swap(0, Ordering::Relaxed);
+        let total = data.total() + registry.total();
+        println!(
+            "tenant burst replay={replay}: {total} calls, {heads} identity observations, {data:?} {registry:?}"
+        );
+        assert_eq!(
+            registry,
+            Counts {
+                get_with_meta: 2,
+                ..Counts::default()
+            }
+        );
+        assert!((2..=16).contains(&heads));
+        assert_eq!(
+            data,
+            Counts {
+                get_with_meta: 2 + 8 * 3 + heads,
+                head: if replay { 8 * 3 } else { 3 },
+                ..Counts::default()
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn later_requests_never_share_an_in_flight_binding_snapshot() {
+    let store = Metastore::registered(true).await;
+    let server = store.tenant_server().await;
+    let created = create(&server, SUBJECT, "k1", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    for (backend, key) in [
+        (&store.registry, ALLOCATION_RECORD),
+        (&store.data, IDENTITY_CLAIM),
+    ] {
+        let path = format!("tenant={TENANT}/identity/{key}");
+        let original = backend.inner.get(&path).await.unwrap();
+        let (arrived, reached) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        *backend.after_identity_binding.lock().unwrap() = Some(Pause { arrived, release });
+        let early = get(&server, SUBJECT, "sales");
+        tokio::pin!(early);
+        tokio::select! {
+            reached = reached => reached.unwrap(),
+            answer = &mut early => panic!("missed allocation read: {answer:?}"),
+        }
+        backend.inner.delete(&path).await.unwrap();
+        store.take_calls();
+        let denied = tokio::time::timeout(
+            Duration::from_secs(3),
+            futures::future::join_all((0..4).map(|_| get(&server, SUBJECT, "sales"))),
+        )
+        .await
+        .expect("new arrivals must not wait on an older batch");
+        for answer in denied {
+            assert!(answer.status.is_server_error(), "{}", answer.body);
+            assert!(!answer.raw.contains(created.body["id"].as_str().unwrap()));
+        }
+        let (data, registry) = store.take_calls();
+        assert_eq!(registry.get_with_meta, 2);
+        assert_eq!(data.put + registry.put, 0);
+        resume.send(()).unwrap();
+        let _ = early.await;
+        backend
+            .inner
+            .put(&path, original, WritePrecondition::DoesNotExist)
+            .await
+            .unwrap();
+        assert_eq!(get(&server, SUBJECT, "sales").await.raw, created.raw);
+    }
+}
+
+#[tokio::test]
+async fn failed_refresh_fences_an_admission_still_loading_permissions() {
+    let store = Metastore::registered(true).await;
+    let server = store.tenant_server().await;
+    let created = create(&server, SUBJECT, "k1", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let version = store.head_version().await;
+    let (marker, finish_marker) = store.data.pause_after_pin();
+    let (arrived, identity) = oneshot::channel();
+    let (finish_identity, release) = oneshot::channel();
+    *store.data.after_identity_head.lock().unwrap() = Some(Pause { arrived, release });
+    let mut earlier = Box::pin(create(&server, SUBJECT, "k2", "new"));
+    tokio::select! {
+        pair = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::try_join!(marker, identity)
+        }) => { pair.unwrap().unwrap(); }
+        answer = &mut earlier => panic!("missed concurrent permission and identity reads: {answer:?}"),
+    }
+    finish_identity.send(()).unwrap();
+    // The identity capture is inline. Its refresh lock must be released even
+    // though the independent permission read is still paused.
+    assert!(futures::poll!(&mut earlier).is_pending());
+    let path = format!("tenant={TENANT}/identity{HEAD}");
+    let saved = store.data.inner.get(&path).await.unwrap();
+    store.data.inner.delete(&path).await.unwrap();
+    store.take_calls();
+    let failed = get(&server, SUBJECT, "sales").await;
+    assert_eq!(failed.status, StatusCode::SERVICE_UNAVAILABLE);
+    store
+        .data
+        .inner
+        .put(&path, saved, WritePrecondition::DoesNotExist)
+        .await
+        .unwrap();
+    finish_marker.send(()).unwrap();
+    assert_eq!(earlier.await.status, StatusCode::SERVICE_UNAVAILABLE);
+    store.assert_read_only();
+    assert_eq!(store.head_version().await, version);
+    assert_eq!(get(&server, SUBJECT, "sales").await.raw, created.raw);
 }

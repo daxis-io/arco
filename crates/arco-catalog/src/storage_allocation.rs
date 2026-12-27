@@ -1167,31 +1167,13 @@ impl IndexedReads {
 
     pub(crate) async fn binding(&self) -> Result<()> {
         if let Some(tenant) = &self.tenant {
-            let (catalog, identity) = tokio::join!(self.catalog_binding(), tenant.binding());
+            let (catalog, identity) =
+                tokio::join!(self.checked.catalog_binding(), tenant.binding());
             identity?;
             catalog
         } else {
-            self.catalog_binding().await
+            self.checked.catalog_binding().await
         }
-    }
-
-    async fn catalog_binding(&self) -> Result<()> {
-        let checked = &self.checked;
-        let (record, claim) = tokio::join!(
-            read(&checked.owner.registry, ALLOCATION_RECORD),
-            read(&checked.owner.catalog, IDENTITY_CLAIM),
-        );
-        let (record, _) = record?;
-        if record != checked.expected
-            || claim?.0
-                != (Record {
-                    ready: false,
-                    ..record
-                })
-        {
-            return Err(refusal());
-        }
-        Ok(())
     }
 
     pub(crate) async fn layout(&self) -> Result<()> {
@@ -1289,6 +1271,24 @@ impl CheckedCatalogBackend {
         self.owner.layout.is_some() && relative == INDEXED_HEAD
     }
 
+    async fn catalog_binding(&self) -> Result<()> {
+        let (record, claim) = tokio::join!(
+            read(&self.owner.registry, ALLOCATION_RECORD),
+            read(&self.owner.catalog, IDENTITY_CLAIM),
+        );
+        let (record, _) = record?;
+        if record != self.expected
+            || claim?.0
+                != (Record {
+                    ready: false,
+                    ..record
+                })
+        {
+            return Err(refusal());
+        }
+        Ok(())
+    }
+
     async fn check_with_head_snapshot(
         &self,
         relative: &str,
@@ -1323,6 +1323,25 @@ impl CheckedCatalogBackend {
             .map_err(|e| Error::storage(e.to_string()))?;
             return Ok(Some(self.remember_head(head.into())));
         }
+        // A private inline CAS already pinned the exact metastore version.
+        // Recheck both binding objects and all legacy markers in one round.
+        // If another pin displaced it meanwhile, fall back to full verification.
+        if mutation
+            && self.is_indexed_head(relative)
+            && self.matches_inline_head(precondition)
+            && let Some(limit) = max_bytes
+        {
+            let (binding, layout) =
+                tokio::join!(self.catalog_binding(), self.owner.verify_indexed_layout());
+            binding?;
+            layout?;
+            if self.matches_inline_head(precondition) {
+                // The backend must still apply the exact version precondition.
+                return Ok(None);
+            }
+            let verified = self.owner.read_verified_indexed_head(limit).await?;
+            return Ok(Some(self.remember_head(verified)));
+        }
         let (current, _) = read(&self.owner.registry, ALLOCATION_RECORD).await?;
         if current != self.expected {
             return Err(refusal());
@@ -1349,13 +1368,6 @@ impl CheckedCatalogBackend {
                 None
             };
             layout?;
-            let inline_head_cas =
-                relative == INDEXED_HEAD && self.matches_inline_head(precondition);
-            if inline_head_cas {
-                // The backend still applies the exact version precondition. A
-                // changed or missing HEAD therefore cannot select this candidate.
-                return Ok(None);
-            }
             let verified = self
                 .owner
                 .read_verified_indexed_head(requested_head.unwrap_or(usize::MAX))

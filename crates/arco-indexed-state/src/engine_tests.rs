@@ -9,6 +9,7 @@ use super::test_support::Backend;
 use super::*;
 use crate::format::{MAX_PACKS, MAX_VALUE};
 
+mod identity;
 mod permission_checkpoints;
 
 /// Another operation, and the same operation in a later incarnation.
@@ -2628,7 +2629,11 @@ async fn an_older_head_is_refused_also_after_a_failed_or_cancelled_read() {
 
 /// Goes back to `base` and writes another history with `commits` revisions.
 async fn fork(authority: &Authority, base: &[u8], commits: usize, packed: bool) {
-    replace_head(&authority.context.storage, base.to_vec()).await;
+    replace_head(
+        authority.context.storage.as_legacy_scoped().unwrap(),
+        base.to_vec(),
+    )
+    .await;
     let forger = authority.cold();
     for _ in 0..commits {
         put(&forger, "kv/a", "forged").await;

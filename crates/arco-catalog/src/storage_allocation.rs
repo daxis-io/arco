@@ -10,9 +10,12 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "experimental-indexed-capture")]
+use arco_core::IdentityStorage;
 use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, PutPreparation, StorageBackend};
 use arco_core::{
-    CatalogPaths, ControlPlaneScope, Error, Result, ScopedStorage, WritePrecondition, WriteResult,
+    CatalogPaths, ControlPlaneScope, Error, Result, RootStorage, ScopedStorage, WritePrecondition,
+    WriteResult,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -30,6 +33,8 @@ pub const MAX_RECORD_BYTES: usize = 4096;
 // Inspect this authority even when the optional indexed reader is disabled.
 const INDEXED_HEAD: &str = "indexed/head";
 const RESTORED_WORKSPACE_VERSION: u32 = 4;
+#[cfg(feature = "experimental-indexed-capture")]
+const TENANT_IDENTITY_VERSION: u32 = 5;
 const ADVANCE_CAS_ATTEMPTS: usize = 3;
 
 /// One explicit operation, retained unchanged across retries.
@@ -60,13 +65,23 @@ enum AllocationIdentity {
         storage_bucket: String,
         operation_id: Uuid,
     },
+    #[cfg(feature = "experimental-indexed-capture")]
+    TenantIdentity {
+        tenant: String,
+        storage_bucket: String,
+        operation_id: Uuid,
+        setup_digest: String,
+    },
 }
 
 impl AllocationIdentity {
-    const fn version(&self) -> u32 {
+    const fn claim_version(&self, layout: Option<AllocationLayout>) -> u32 {
         match self {
             Self::Workspace(_) => 1,
+            Self::Metastore { .. } if layout.is_some() => 3,
             Self::Metastore { .. } => 2,
+            #[cfg(feature = "experimental-indexed-capture")]
+            Self::TenantIdentity { .. } => TENANT_IDENTITY_VERSION,
         }
     }
 
@@ -74,7 +89,9 @@ impl AllocationIdentity {
     const fn operation_id(&self) -> Uuid {
         match self {
             Self::Workspace(allocation) => allocation.operation_id,
-            Self::Metastore { operation_id, .. } => *operation_id,
+            Self::Metastore { operation_id, .. } | Self::TenantIdentity { operation_id, .. } => {
+                *operation_id
+            }
         }
     }
 
@@ -122,11 +139,7 @@ struct Record {
 
 impl Record {
     fn claim_version(&self) -> u32 {
-        if self.layout.is_some() {
-            3
-        } else {
-            self.allocation.version()
-        }
+        self.allocation.claim_version(self.layout)
     }
 }
 
@@ -156,20 +169,38 @@ fn decode(bytes: &[u8]) -> Result<Record> {
         return Err(refusal());
     }
     let record: Record = serde_json::from_slice(bytes).map_err(|_| refusal())?;
-    match record.authorization {
-        Some(stamp)
+    match (record.authorization, &record.allocation) {
+        (Some(stamp), AllocationIdentity::Workspace(_))
             if record.version == RESTORED_WORKSPACE_VERSION
                 && record.ready
                 && record.layout.is_none()
-                && matches!(record.allocation, AllocationIdentity::Workspace(_))
                 && !stamp.restore_operation_id.is_nil() =>
         {
             verify_wire(bytes, &record)?;
         }
-        None if record.version == record.claim_version()
-            && (record.layout.is_none()
-                || (cfg!(feature = "experimental-indexed-capture")
-                    && matches!(record.allocation, AllocationIdentity::Metastore { .. }))) => {}
+        #[cfg(feature = "experimental-indexed-capture")]
+        (
+            None,
+            AllocationIdentity::TenantIdentity {
+                storage_bucket,
+                operation_id,
+                setup_digest,
+                ..
+            },
+        ) => {
+            if record.version != TENANT_IDENTITY_VERSION
+                || record.layout != Some(AllocationLayout::IndexedFramedV3)
+                || !valid_setup(storage_bucket, *operation_id, setup_digest)
+            {
+                return Err(refusal());
+            }
+            verify_wire(bytes, &record)?;
+        }
+        (None, _)
+            if record.version == record.claim_version()
+                && (record.layout.is_none()
+                    || (cfg!(feature = "experimental-indexed-capture")
+                        && matches!(record.allocation, AllocationIdentity::Metastore { .. }))) => {}
         _ => return Err(refusal()),
     }
     Ok(record)
@@ -218,7 +249,7 @@ fn matches_claim(ready: &Record, claim: &Record) -> bool {
         && claim.authorization.is_none()
 }
 
-async fn read(storage: &ScopedStorage, path: &str) -> Result<(Record, String)> {
+async fn read(storage: &RootStorage, path: &str) -> Result<(Record, String)> {
     // Snapshot-capable adapters (including S3) bind bytes and version in one
     // response. Keep every check fresh without three serial requests per record.
     let (bytes, meta) = match storage.get_bounded_with_meta(path, MAX_RECORD_BYTES).await {
@@ -249,14 +280,179 @@ async fn read(storage: &ScopedStorage, path: &str) -> Result<(Record, String)> {
     Ok((decode(&bytes)?, meta.version))
 }
 
+#[cfg(feature = "experimental-indexed-capture")]
+fn valid_setup(bucket: &str, operation: Uuid, digest: &str) -> bool {
+    !bucket.trim().is_empty()
+        && operation.get_variant() == uuid::Variant::RFC4122
+        && operation.get_version_num() == 7
+        && digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Offline owner of one tenant's immutable setup reservation.
+///
+/// The caller must obtain an acknowledged audit attempt before provisioning
+/// and hold the deployment writer fence. The setup UUID and digest remain
+/// bound to this allocation even before the first identity command commits.
+#[cfg(feature = "experimental-indexed-capture")]
+pub struct TenantIdentityProvisioner(CatalogStorageProvisioner);
+
+/// A checked, allocated identity root. Revision zero is valid for finishing
+/// setup. Serving also requires verification of the permanent setup receipt.
+#[cfg(feature = "experimental-indexed-capture")]
+pub struct AllocatedTenantIdentity {
+    tenant: String,
+    operation_id: Uuid,
+    setup_digest: String,
+    authority: arco_indexed_state::Authority,
+}
+
+#[cfg(feature = "experimental-indexed-capture")]
+impl AllocatedTenantIdentity {
+    /// Tenant bound to both the registry and local claim.
+    #[must_use]
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant
+    }
+
+    /// Permanent setup receipt key and allocation operation.
+    #[must_use]
+    pub const fn operation_id(&self) -> Uuid {
+        self.operation_id
+    }
+
+    /// Digest that the setup command and permanent receipt must match.
+    #[must_use]
+    pub fn setup_digest(&self) -> &str {
+        &self.setup_digest
+    }
+
+    pub(crate) const fn authority(&self) -> &arco_indexed_state::Authority {
+        &self.authority
+    }
+}
+
+#[cfg(feature = "experimental-indexed-capture")]
+impl TenantIdentityProvisioner {
+    /// Binds an explicit setup request to a tenant and its independent registry.
+    /// The setup UUID has no retry window.
+    ///
+    /// # Errors
+    /// Rejects an invalid tenant, bucket, `UUIDv7`, lowercase hex digest or identical handles.
+    pub fn new(
+        registry: Arc<dyn StorageBackend>,
+        identity: Arc<dyn StorageBackend>,
+        tenant: &str,
+        storage_bucket: impl Into<String>,
+        operation_id: Uuid,
+        setup_digest: impl Into<String>,
+    ) -> Result<Self> {
+        let storage_bucket = storage_bucket.into();
+        let setup_digest = setup_digest.into();
+        if Arc::ptr_eq(&registry, &identity)
+            || !valid_setup(&storage_bucket, operation_id, &setup_digest)
+        {
+            return Err(refusal());
+        }
+        Ok(Self(CatalogStorageProvisioner {
+            registry: IdentityStorage::new(registry, tenant)?.into(),
+            catalog: IdentityStorage::new(Arc::clone(&identity), tenant)?.into(),
+            data_backend: identity,
+            allocation: AllocationIdentity::TenantIdentity {
+                tenant: tenant.to_owned(),
+                storage_bucket,
+                operation_id,
+                setup_digest,
+            },
+            layout: Some(AllocationLayout::IndexedFramedV3),
+            verifier: std::sync::OnceLock::new(),
+        }))
+    }
+
+    /// Resumes only the reserved setup. A ready root can never be recreated.
+    ///
+    /// # Errors
+    /// Refuses conflicting, missing or damaged evidence and existing authorities.
+    pub async fn provision(&self) -> Result<()> {
+        self.0.verify_indexed_layout().await?;
+        self.0.provision().await
+    }
+
+    /// Opens the allocation identified by this exact setup request.
+    ///
+    /// # Errors
+    /// Refuses incomplete provisioning, altered evidence or a different setup.
+    pub async fn open(self) -> Result<AllocatedTenantIdentity> {
+        Self::bind(self.0.open_checked().await?)
+    }
+
+    /// Discovers the setup UUID from the independent ready record. This never
+    /// reserves or initializes a root. The metastore's own setup receipt must
+    /// still name this UUID before it can use the tenant's identity state.
+    ///
+    /// # Errors
+    /// Refuses missing or inconsistent registry, claim or indexed state.
+    pub async fn open_ready(
+        registry: Arc<dyn StorageBackend>,
+        identity: Arc<dyn StorageBackend>,
+        tenant: &str,
+        storage_bucket: impl Into<String>,
+    ) -> Result<AllocatedTenantIdentity> {
+        let scope = IdentityStorage::new(Arc::clone(&registry), tenant)?;
+        let (record, _) = read(&scope.into(), ALLOCATION_RECORD).await?;
+        let AllocationIdentity::TenantIdentity {
+            operation_id,
+            setup_digest,
+            ..
+        } = &record.allocation
+        else {
+            return Err(refusal());
+        };
+        let owner = Self::new(
+            registry,
+            identity,
+            tenant,
+            storage_bucket,
+            *operation_id,
+            setup_digest,
+        )?;
+        Self::bind(owner.0.bind_checked(record).await?)
+    }
+
+    fn bind(mut checked: CheckedCatalogBackend) -> Result<AllocatedTenantIdentity> {
+        let AllocationIdentity::TenantIdentity {
+            tenant,
+            operation_id,
+            setup_digest,
+            ..
+        } = checked.expected.allocation.clone()
+        else {
+            return Err(refusal());
+        };
+        let allocation = checked.owner.indexed_allocation();
+        checked.verified_inline_head = Some(Mutex::default());
+        let storage = IdentityStorage::new(Arc::new(checked), &tenant)?;
+        Ok(AllocatedTenantIdentity {
+            tenant,
+            operation_id,
+            setup_digest,
+            authority: arco_indexed_state::Authority::new(storage, allocation),
+        })
+    }
+}
+
 /// A provisioner bound to separate registry and catalog clients for one scope.
 ///
 /// Separate handles cannot prove independent physical storage. The deployment
 /// must retain the registry outside the catalog's failure boundary and restrict
 /// registry writes to this offline owner. This type never replaces an allocation.
 pub struct CatalogStorageProvisioner {
-    registry: ScopedStorage,
-    catalog: ScopedStorage,
+    registry: RootStorage,
+    catalog: RootStorage,
+    // Only the checked adapter forwards already scoped paths to this handle.
+    data_backend: Arc<dyn StorageBackend>,
     allocation: AllocationIdentity,
     layout: Option<AllocationLayout>,
     #[cfg(feature = "experimental-indexed-capture")]
@@ -280,10 +476,15 @@ impl CatalogStorageProvisioner {
             return Err(refusal());
         }
         let registry = ScopedStorage::new(registry, &allocation.tenant, &allocation.workspace)?;
-        let catalog = ScopedStorage::new(catalog, &allocation.tenant, &allocation.workspace)?;
+        let root = ScopedStorage::new(
+            Arc::clone(&catalog),
+            &allocation.tenant,
+            &allocation.workspace,
+        )?;
         Ok(Self {
-            registry,
-            catalog,
+            registry: registry.into(),
+            catalog: root.into(),
+            data_backend: catalog,
             allocation: AllocationIdentity::Workspace(allocation),
             layout: None,
             #[cfg(feature = "experimental-indexed-capture")]
@@ -316,8 +517,9 @@ impl CatalogStorageProvisioner {
             return Err(refusal());
         }
         Ok(Self {
-            registry: ScopedStorage::new_metastore_scoped(registry, scope)?,
-            catalog: ScopedStorage::new_metastore_scoped(catalog, scope)?,
+            registry: ScopedStorage::new_metastore_scoped(registry, scope)?.into(),
+            catalog: ScopedStorage::new_metastore_scoped(Arc::clone(&catalog), scope)?.into(),
+            data_backend: catalog,
             allocation: AllocationIdentity::Metastore {
                 tenant: scope.tenant_id().into(),
                 metastore: scope.metastore_id().into(),
@@ -367,6 +569,10 @@ impl CatalogStorageProvisioner {
         })
     }
 
+    fn legacy_root(&self) -> Result<&ScopedStorage> {
+        self.catalog.as_legacy_scoped().ok_or_else(refusal)
+    }
+
     /// Records every permission advance at the physical HEAD read, before
     /// checking any packed history. The callback only records a position and
     /// must not read storage or reenter the provisioner.
@@ -395,6 +601,17 @@ impl CatalogStorageProvisioner {
     }
 
     async fn verify_indexed_layout(&self) -> Result<()> {
+        // A tenant may already have a control-plane principal authority.
+        // Exclude it and the synthetic probe while the operator fence is held.
+        if matches!(self.catalog, RootStorage::Identity(_)) {
+            for domain in ["principals", "identity"] {
+                let pointer =
+                    crate::state_store::control_mvp::ControlMvpPaths::new(domain).current_pointer();
+                if self.catalog.head_raw(&pointer).await?.is_some() {
+                    return Err(refusal());
+                }
+            }
+        }
         let control_head =
             crate::state_store::control_mvp::ControlMvpPaths::new("catalog").current_pointer();
         let (root, bootstrap, control) = tokio::join!(
@@ -421,10 +638,7 @@ impl CatalogStorageProvisioner {
             .verified_head_with_root_location(max_bytes)
             .await
             .map_err(|e| Error::storage(e.to_string()))?;
-        Ok(IndexedHeadSnapshot {
-            snapshot: (verified.bytes, verified.meta),
-            inline_root: verified.root_inline,
-        })
+        Ok(verified.into())
     }
 
     #[cfg(not(feature = "experimental-indexed-capture"))]
@@ -462,11 +676,7 @@ impl CatalogStorageProvisioner {
     #[allow(clippy::too_many_lines)]
     pub async fn provision(&self) -> Result<()> {
         let pending = Record {
-            version: if self.layout.is_some() {
-                3
-            } else {
-                self.allocation.version()
-            },
+            version: self.allocation.claim_version(self.layout),
             allocation: self.allocation.clone(),
             ready: false,
             layout: self.layout,
@@ -492,7 +702,7 @@ impl CatalogStorageProvisioner {
                 ));
             }
             if self.allocation.adopt_existing() {
-                Tier1Writer::new(self.catalog.clone())
+                Tier1Writer::new(self.legacy_root()?.clone())
                     .read_manifest()
                     .await
                     .map_err(|error| failure("validate_existing_catalog", error))?;
@@ -550,9 +760,27 @@ impl CatalogStorageProvisioner {
         if record.ready {
             return self.validate_ready(&record).await;
         }
+        // Only a successfully written claim can precede a pending identity
+        // HEAD. Setup cannot have advanced it until the registry is ready.
+        #[cfg(feature = "experimental-indexed-capture")]
+        if matches!(self.catalog, RootStorage::Identity(_))
+            && self.catalog.head_raw(INDEXED_HEAD).await?.is_some()
+        {
+            if read(&self.catalog, IDENTITY_CLAIM).await?.0 != pending {
+                return Err(refusal());
+            }
+            let snapshot = self
+                .indexed_authority()
+                .capture_current()
+                .await
+                .map_err(|error| failure("validate_pending_identity_head", error))?;
+            if snapshot.token().revision() != 0 {
+                return Err(refusal());
+            }
+        }
         // A pending adoption never grants permission to recreate the original history.
         if self.allocation.adopt_existing() {
-            Tier1Writer::new(self.catalog.clone())
+            Tier1Writer::new(self.legacy_root()?.clone())
                 .read_manifest()
                 .await
                 .map_err(|error| failure("validate_pending_adoption", error))?;
@@ -596,7 +824,7 @@ impl CatalogStorageProvisioner {
                 .await
                 .map_err(|error| failure("validate_pending_indexed_head", error))?;
         } else {
-            Tier1Writer::new(self.catalog.clone())
+            Tier1Writer::new(self.legacy_root()?.clone())
                 .initialize()
                 .await
                 .map_err(|error| failure("initialize_catalog", error))?;
@@ -751,7 +979,7 @@ impl CatalogStorageProvisioner {
                 Error::storage("catalog bootstrap is not initialized"),
             ));
         }
-        Tier1Writer::new(self.catalog.clone())
+        Tier1Writer::new(self.legacy_root()?.clone())
             .read_manifest()
             .await
             .map_err(|error| failure("validate_ready_catalog", error))?;
@@ -774,6 +1002,10 @@ impl CatalogStorageProvisioner {
         let (record, _) = read(&self.registry, ALLOCATION_RECORD)
             .await
             .map_err(|error| failure("read_ready_allocation", error))?;
+        self.bind_checked(record).await
+    }
+
+    async fn bind_checked(self, record: Record) -> Result<CheckedCatalogBackend> {
         self.validate_ready(&record).await?;
         Ok(CheckedCatalogBackend {
             owner: self,
@@ -816,7 +1048,7 @@ impl CatalogStorageProvisioner {
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
         let allocation = self.indexed_allocation();
-        let data = Arc::clone(self.catalog.backend());
+        let data = Arc::clone(&self.data_backend);
         let (scope, storage, reads) = self.open_indexed_root(true).await?;
         // The only ledger whose position HEAD may name is in the same bucket.
         let workspace = ScopedStorage::new(data, scope.tenant_id(), scope.workspace_id())?;
@@ -841,7 +1073,7 @@ impl CatalogStorageProvisioner {
         if self.layout != Some(AllocationLayout::IndexedFramedV3) {
             return Err(refusal().into());
         }
-        let scope = ControlPlaneScope::new(tenant, self.catalog.workspace_id(), metastore)?;
+        let scope = ControlPlaneScope::new(tenant, self.legacy_root()?.workspace_id(), metastore)?;
         let mut checked = self.open_checked().await?;
         checked.verified_inline_head = Some(Mutex::default());
         checked.defer_catalog_roots = defer_catalog_roots;
@@ -850,7 +1082,7 @@ impl CatalogStorageProvisioner {
         // once per attempt and all writes still have independent preflight.
         let checked = Arc::new(checked);
         let reads = IndexedReads {
-            pages: arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone().into()),
+            pages: arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone()),
             checked: checked.clone(),
         };
         let storage = ScopedStorage::new_metastore_scoped(checked, &scope)?;
@@ -901,6 +1133,16 @@ impl IndexedReads {
 struct IndexedHeadSnapshot {
     snapshot: (Bytes, ObjectMeta),
     inline_root: bool,
+}
+
+#[cfg(feature = "experimental-indexed-capture")]
+impl From<arco_indexed_state::VerifiedHeadSnapshot> for IndexedHeadSnapshot {
+    fn from(head: arco_indexed_state::VerifiedHeadSnapshot) -> Self {
+        Self {
+            snapshot: (head.bytes, head.meta),
+            inline_root: head.root_inline,
+        }
+    }
 }
 
 struct CheckedCatalogBackend {
@@ -964,7 +1206,7 @@ impl CheckedCatalogBackend {
         };
         let scope = ControlPlaneScope::workspace_alias(&allocation.tenant, &allocation.workspace)?;
         let metastore =
-            ScopedStorage::new_metastore_scoped(Arc::clone(self.owner.catalog.backend()), &scope)?;
+            ScopedStorage::new_metastore_scoped(Arc::clone(&self.owner.data_backend), &scope)?;
         Ok(path == format!("{}/{INDEXED_HEAD}", metastore.scope().prefix()))
     }
 
@@ -982,11 +1224,17 @@ impl CheckedCatalogBackend {
         if mutation && matches!(relative, IDENTITY_CLAIM | CatalogPaths::BOOTSTRAP) {
             return Err(refusal());
         }
+        #[cfg(feature = "experimental-indexed-capture")]
+        if matches!(self.owner.catalog, RootStorage::Identity(_)) {
+            return self
+                .check_identity_access(relative, mutation, max_bytes, precondition)
+                .await;
+        }
         // Only the private command handles split external checks from a
         // physical pin. General clients, maintenance uploads and conditional
         // writes always take the full path below.
         #[cfg(feature = "experimental-indexed-capture")]
-        if let Some(cache) = &self.verified_inline_head
+        if self.verified_inline_head.is_some()
             && relative == INDEXED_HEAD
             && !mutation
             && let Some(limit) = max_bytes
@@ -998,10 +1246,7 @@ impl CheckedCatalogBackend {
                 owner.verified_head_with_root_location(limit).await
             }
             .map_err(|e| Error::storage(e.to_string()))?;
-            if let Ok(mut latest) = cache.lock() {
-                *latest = head.root_inline.then(|| head.meta.version.clone());
-            }
-            return Ok(Some((head.bytes, head.meta)));
+            return Ok(Some(self.remember_head(head.into())));
         }
         let (current, _) = read(&self.owner.registry, ALLOCATION_RECORD).await?;
         if current != self.expected {
@@ -1050,14 +1295,7 @@ impl CheckedCatalogBackend {
             if requested_head.is_none() {
                 return Ok(None);
             }
-            if let Some(cache) = &self.verified_inline_head
-                && let Ok(mut latest) = cache.lock()
-            {
-                *latest = verified
-                    .inline_root
-                    .then(|| verified.snapshot.1.version.clone());
-            }
-            return Ok(Some(verified.snapshot));
+            return Ok(Some(self.remember_head(verified)));
         }
         // Keep registry validation first, then overlap independent local reads.
         // Joining (rather than spawning or short-circuiting) keeps cancellation
@@ -1077,6 +1315,85 @@ impl CheckedCatalogBackend {
         Ok(None)
     }
 
+    fn remember_head(&self, verified: IndexedHeadSnapshot) -> (Bytes, ObjectMeta) {
+        if let Some(cache) = &self.verified_inline_head
+            && let Ok(mut latest) = cache.lock()
+        {
+            *latest = verified
+                .inline_root
+                .then(|| verified.snapshot.1.version.clone());
+        }
+        verified.snapshot
+    }
+
+    // This adapter is private to the identity engine. Each pin obtains all
+    // three snapshots together. Only immutable objects authenticated by that
+    // pin may be read subsequently without repeating the admission checks.
+    #[cfg(feature = "experimental-indexed-capture")]
+    async fn check_identity_access(
+        &self,
+        relative: &str,
+        mutation: bool,
+        max_bytes: Option<usize>,
+        precondition: Option<&WritePrecondition>,
+    ) -> Result<Option<(Bytes, ObjectMeta)>> {
+        let is_head = relative == INDEXED_HEAD;
+        // An allocated authority can advance a present HEAD or create a new
+        // immutable object. Only the offline provisioner can create HEAD.
+        if is_head
+            && mutation
+            && !matches!(precondition,
+            Some(WritePrecondition::MatchesVersion(version)) if !version.is_empty())
+        {
+            return Err(refusal());
+        }
+        if !is_head {
+            if !relative.starts_with("indexed/packs/")
+                && !relative.starts_with("indexed/checkpoints/")
+            {
+                return Err(refusal());
+            }
+            if !mutation {
+                return Ok(None);
+            }
+            if !matches!(precondition, Some(WritePrecondition::DoesNotExist)) {
+                return Err(refusal());
+            }
+        }
+        // Before an inline HEAD CAS, the provider applies the exact version
+        // condition. Keep both allocation checks fresh even on that fast path.
+        let inline_cas = is_head && mutation && self.matches_inline_head(precondition);
+        let (registry, claim, head) = tokio::join!(
+            read(&self.owner.registry, ALLOCATION_RECORD),
+            read(&self.owner.catalog, IDENTITY_CLAIM),
+            async {
+                if inline_cas {
+                    return Ok(None);
+                }
+                let limit = max_bytes.unwrap_or(usize::MAX);
+                if mutation {
+                    return self.owner.read_verified_indexed_head(limit).await.map(Some);
+                }
+                // Reuse authenticated immutable roots on read pins only.
+                self.owner
+                    .indexed_authority()
+                    .verified_identity_head_with_root_location(limit)
+                    .await
+                    .map(|head| Some(head.into()))
+                    .map_err(|error| Error::storage(error.to_string()))
+            },
+        );
+        let (current, _) = registry?;
+        if current != self.expected || !matches_claim(&current, &claim?.0) {
+            return Err(refusal());
+        }
+        let verified = head?;
+        if is_head {
+            return Ok(verified.map(|snapshot| self.remember_head(snapshot)));
+        }
+        Ok(None)
+    }
+
     fn matches_inline_head(&self, precondition: Option<&WritePrecondition>) -> bool {
         let Some(WritePrecondition::MatchesVersion(version)) = precondition else {
             return false;
@@ -1091,11 +1408,11 @@ impl CheckedCatalogBackend {
 #[async_trait]
 impl StorageBackend for CheckedCatalogBackend {
     fn verifies_put_body(&self) -> bool {
-        self.owner.catalog.backend().verifies_put_body()
+        self.owner.data_backend.verifies_put_body()
     }
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.check(path, false).await?;
-        self.owner.catalog.backend().get(path).await
+        self.owner.data_backend.get(path).await
     }
     async fn get_bounded_with_meta(
         &self,
@@ -1109,14 +1426,13 @@ impl StorageBackend for CheckedCatalogBackend {
             return Ok(snapshot);
         }
         self.owner
-            .catalog
-            .backend()
+            .data_backend
             .get_bounded_with_meta(path, max_bytes)
             .await
     }
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
         self.check(path, false).await?;
-        self.owner.catalog.backend().get_range(path, range).await
+        self.owner.data_backend.get_range(path, range).await
     }
     async fn get_range_with_ownership(
         &self,
@@ -1125,8 +1441,7 @@ impl StorageBackend for CheckedCatalogBackend {
     ) -> Result<ClassifiedBytes> {
         self.check(path, false).await?;
         self.owner
-            .catalog
-            .backend()
+            .data_backend
             .get_range_with_ownership(path, range)
             .await
     }
@@ -1167,18 +1482,17 @@ impl StorageBackend for CheckedCatalogBackend {
             }
         }
         self.owner
-            .catalog
-            .backend()
+            .data_backend
             .prepare_put(path, data, precondition)
             .await
     }
     async fn delete(&self, path: &str) -> Result<()> {
         self.check(path, true).await?;
-        self.owner.catalog.backend().delete(path).await
+        self.owner.data_backend.delete(path).await
     }
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
         self.check_listing(prefix).await?;
-        self.owner.catalog.backend().list(prefix).await
+        self.owner.data_backend.list(prefix).await
     }
     async fn list_page(
         &self,
@@ -1188,8 +1502,7 @@ impl StorageBackend for CheckedCatalogBackend {
     ) -> Result<ListPage> {
         self.check_listing(prefix).await?;
         self.owner
-            .catalog
-            .backend()
+            .data_backend
             .list_page(prefix, start_after, limit)
             .await
     }
@@ -1201,10 +1514,13 @@ impl StorageBackend for CheckedCatalogBackend {
         } else {
             self.check(path, false).await?;
         }
-        self.owner.catalog.backend().head(path).await
+        self.owner.data_backend.head(path).await
     }
     async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
         self.check(path, false).await?;
-        self.owner.catalog.backend().signed_url(path, expiry).await
+        self.owner.data_backend.signed_url(path, expiry).await
     }
 }
+
+#[cfg(all(test, feature = "experimental-indexed-capture"))]
+mod identity_tests;

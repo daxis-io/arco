@@ -1,0 +1,136 @@
+# Indexed tenant identity, version 1
+
+This supplement to the [indexed catalog format](indexed-catalog-format-v1.md)
+covers the engine, allocation, record codecs and reader under
+`experimental-indexed-capture`. The library can reserve an empty root and
+verify an existing setup. The setup writer in `identity/setup.rs` is a test
+fixture. Operator commands, metastore bootstrap and tenant identity checks
+at catalog admission and disclosure are outside this implementation.
+
+## Allocation and HEAD
+
+Both backends use the scope `tenant=<tenant>/identity`. The independent
+registry holds `admin/catalog-storage-allocation.json`. The identity backend
+holds `manifests/storage-identity.json` (the claim) and `indexed/head`.
+The registry record and claim each fit in 4,096 bytes and have this shape.
+
+```text
+{"version":5,"allocation":{"tenant":string,"storage_bucket":string,
+ "operation_id":uuid,"setup_digest":digest},"ready":bool,"layout":"indexed_framed_v3"}
+```
+
+The caller supplies the exact bucket, an RFC UUIDv7 setup key and 64 lowercase
+hex digits for the setup request digest. It must hold the deployment writer
+fence and obtain an acknowledged audit attempt before provisioning.
+Provisioning reserves the registry record with `ready=false`, creates the
+matching claim, initializes revision zero and conditionally sets only the
+registry record to `ready=true`. Only the same reservation can resume.
+Missing evidence for a ready allocation is never recreated.
+
+Only the provisioner can create HEAD. The checked backend requires the
+observed HEAD version for replacement and create-only writes for immutable
+packs and checkpoints. Even an inline HEAD replacement rechecks the registry
+and claim. Neither check is atomic with the conditional HEAD write.
+
+HEAD binds the setup key and incarnation 1. Each identity commit advances the
+revision once and contains one command. Packing and pack checkpoints preserve
+the revision. Only the records tree is writable. The catalog tree remains empty
+at revision zero. Restore generation and oldest retained revision stay zero.
+Every pack keeps the full sequence of roots in its range. HEAD has
+`permissions:null` and omits `permission_checkpoint`. Both permission publication
+methods refuse identity transactions before submitting a write.
+
+The shared engine witness checks write sequence, revision, identical content
+at equal sequence, identical root at equal revision and ancestry across packs.
+It retains obligations from interrupted proofs. Exceeding eight unproven roots
+fences that witness. A new process has no durable observation of an earlier
+HEAD against which to detect a complete storage rollback.
+
+## Records
+
+The following inline values are compact UTF-8 JSON. Each starts with
+`{"version":1,` followed by the fields in the order shown. Decoding must
+reproduce the original bytes on re-encoding. Limits include the entire value.
+
+| Key | Fields after version | Maximum bytes |
+|---|---|---:|
+| `principal/<id>` | `id`, `kind`, `status`, `subject` (digest) | 216 |
+| `subject/<digest>` | `issuer`, `claim`, `subject`, `principal` | 1,216 |
+| `administrators` | `principals` (1–8 distinct IDs) | 564 |
+| `metastore/<id>` | `id`, `operation_id` (non-nil allocation UUID) | 203 |
+| `change/<revision>/<command>` | `change` (`disable`), `principal`, `state` (`pending`), `cursor` (metastore ID or `null`) | 270 |
+
+Principal IDs match `[A-Za-z0-9._-]{1,64}`. Allowed kinds are `user`,
+`service_principal` and `workload`. Status is `active` or `disabled`.
+Metastore IDs match `[a-z0-9_-]{1,128}`. Change keys use zero-padded decimal
+revision and command numbers of widths 20 and 3, respectively.
+
+Issuer, claim and subject are nonempty. Their escaped JSON payloads, excluding
+quotes, fit in 512, 64 and 512 bytes respectively. Use the scoped digest of
+section 2 of the catalog format with the additional domain `subject`. Its input
+is the concatenation of the three **unescaped** UTF-8 strings in that order,
+each prefixed by its own four-byte big-endian byte length.
+
+| Tenant | Input as JSON strings | Subject digest |
+|---|---|---|
+| `tenant` | `["issuer","sub","alice"]` | `306e5041b9f81e025ce55a32f2256ea216db2b9c71c0d4c805e1eb85fec4bfa5` |
+| `acme` | `["issuer","sub","José\"\n"]` | `fbb4da5334a06bf6733ccb3e411202477c11797a1a522958bd19ba6a0599d1a9` |
+
+The executable vectors are
+[subject_digest_has_its_own_domain_and_scope](../../crates/arco-indexed-state/src/engine_tests/identity.rs)
+and [subject_vector_uses_scoped_domain_and_raw_utf8_lengths](../../crates/arco-catalog/src/identity/records/tests.rs).
+
+## Setup evidence
+
+`IdentityReader::open` requires a nonzero revision and reads two canonical
+rows of at most 2,048 bytes each on the same capture. Their field order follows
+section 11 of the catalog format with these identity-specific rules.
+
+1. `audit/00000000000000000001/00` names the setup UUID in `receipt`.
+   The actor is `operator:<id>`. Its audit operation ID is the scoped UUIDv8
+   derived from the setup key and actor under the `operation` domain.
+   `identity` is `"0"`, `permissions` is `null` and the sole decision
+   names `TENANT:<tenant>`.
+2. `receipt/<setup UUID without hyphens>/<principal digest>` uses the scoped
+   `principal` digest of the full actor string. The receipt targets that tenant,
+   has `replayable_until_ms:null` and stores a `setup.v1` result whose body
+   contains `tenant` and `administrator` (a valid principal ID).
+
+Both rows must agree on setup key, actor, family `setup`, allocation request
+digest, commit ID, revision 1, command 0 and restore generation 0. The verifier
+compares the commit ID to the exact revision-one root under the captured HEAD.
+Both cells must have generation one, no expiry and identical contents at the
+selected revision. This open-time proof charges two keys at revision one or
+four keys later. Reading packed history may require additional range reads.
+
+## Reader bounds and costs
+
+A ticket belongs to one shared reader and accepts only a HEAD request started
+after the ticket. One refresh runs at a time. Eligible calls can share its
+capture. A failed or cancelled refresh fences older lookups still resolving
+pages. Each read has a two-second deadline including queueing and reserves one
+of 256 shared permits per caller, at least one even for an empty read. Excess
+demand fails immediately.
+
+Each session resolves up to 16 callers on the same capture, spending at most
+32 keys across both lookup rounds. Failures and cancellation do not refund
+keys. The reader compares the exact credential triple, the principal ID and
+the reverse subject digest. Unknown or disabled subjects yield no principal.
+Inconsistent reservations make the read unavailable. Registration and active
+administrator checks use the same capture. Each check acquires one permit from
+the shared budget. An administrator check takes at most 4,096 candidate IDs
+(the permission projection row limit) and yields between 16-ID sessions.
+It stops at the first active match or fails if its deadline expires.
+
+The reader API expects callers to sample the known identity revision before
+pinning catalog HEAD and to take a ticket after the pin. If the identity
+revision changed, the caller must recheck the exact catalog HEAD version and
+restart on a mismatch. Disclosure requires another fresh ticket. The identity
+reader alone cannot enforce this ordering across the two roots.
+
+On a snapshot-capable backend a warm checked pin issues **three parallel
+reads** for registry, claim and HEAD. Cold packed pages and ancestry proofs
+can add range reads. The [allocation tests](../../crates/arco-catalog/src/storage_allocation/identity_tests.rs)
+count both stores. The [reader tests](../../crates/arco-catalog/src/identity/reader/tests.rs)
+cover sharing, cancellation and rollback. These costs apply to the library
+reader alone. The catalog HTTP path does not yet call it.

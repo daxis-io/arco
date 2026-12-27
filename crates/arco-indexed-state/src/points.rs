@@ -96,6 +96,9 @@ impl Authority {
     /// adds the records of the restore itself. It must have fenced the owners of
     /// affected tables before, which this engine cannot check.
     pub async fn begin_restore(&self, source: &Token) -> Result<PointTxn> {
+        if self.is_identity() {
+            return Err(Error::Unsupported("tenant identity restore"));
+        }
         let mut session = self.pin().await?;
         self.check_token(source, &mut session).await?;
         let mut txn = self.points_session(session)?;
@@ -278,7 +281,7 @@ impl PointTxn {
     /// revision and both tree roots stay the same. Staged changes do not count.
     pub fn same_base(&self, other: &Self) -> bool {
         self.authority
-            .matches_storage(&other.authority.context.storage)
+            .matches_root(&other.authority.context.storage)
             && self.same_selection(&other.session)
     }
 
@@ -386,6 +389,9 @@ impl PointTxn {
         }
         if !format::is_key(key) {
             return Err(Error::Limit("key"));
+        }
+        if self.authority.is_identity() && tree_of(key) == CATALOG {
+            return Err(Error::Unsupported("catalog key in tenant identity"));
         }
         if units > 0 && self.written.contains(key) {
             return Err(Error::NextRevision);
@@ -510,6 +516,7 @@ impl PointTxn {
     /// Closes the open command and opens another one in the same revision.
     ///
     /// `NextRevision` means that the revision has no room for a largest command.
+    /// Tenant identity always takes one command per revision.
     /// The closed commands can still be published.
     pub fn next_command(&mut self) -> Result<u8> {
         if self.failed {
@@ -517,6 +524,9 @@ impl PointTxn {
         }
         if self.trees == self.start && !(self.restored && self.commands == 0) {
             return Err(invalid("empty command"));
+        }
+        if self.authority.is_identity() {
+            return Err(Error::NextRevision);
         }
         let staged = self.authority.staged_pages(&self.trees, &self.session)?;
         let recent = self.session.head.pages();

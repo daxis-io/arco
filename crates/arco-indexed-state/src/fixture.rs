@@ -267,6 +267,10 @@ impl Authority {
         rows: BTreeMap<String, (Vec<u8>, Option<i64>)>,
         fill: usize,
     ) -> Result<Token> {
+        // This loader bypasses commands and trims history. Identity allows neither.
+        if self.is_identity() {
+            return Err(Error::Unsupported("tenant identity history fixture"));
+        }
         if !(8..=WIDTH).contains(&fill) || rows.len() > 1_000_000 {
             return Err(Error::Limit("fixture rows"));
         }

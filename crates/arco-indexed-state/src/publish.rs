@@ -15,6 +15,8 @@ pub struct Attempt {
     pub(super) commit_id: String,
     /// Version of the HEAD that the attempt had pinned.
     pub(super) base: String,
+    /// Reject a proof pinned before the base, even if its version differs.
+    pub(super) base_sequence: u64,
 }
 
 /// What current history proves about one attempt.
@@ -175,8 +177,9 @@ impl Authority {
 
     /// Answers from current history whether an attempt was published.
     ///
-    /// This does not authorize the caller. A command may run again only after
-    /// authorization and a receipt lookup.
+    /// Retain the attempt on error or [`Resolution::Unclear`] and repeat this
+    /// read without resubmitting the write. This does not authorize the caller.
+    /// Pin again after proof for disclosure or before considering a retry.
     pub async fn resolve(&self, attempt: &Attempt) -> Result<(Resolution, Work)> {
         let mut session = self.pin().await?;
         let resolution = self.resolve_in(attempt, &mut session).await?;
@@ -189,7 +192,11 @@ impl Authority {
             return Ok(Resolution::Unclear);
         }
         let head = &session.head.metadata;
-        if session.version == attempt.base || attempt.revision < head.history.oldest {
+        if session.version == attempt.base
+            || head.write.sequence <= attempt.base_sequence
+            || head.current.revision < attempt.revision.saturating_sub(1)
+            || attempt.revision < head.history.oldest
+        {
             return Ok(Resolution::Unclear);
         }
         if attempt.revision > head.current.revision {
@@ -206,8 +213,9 @@ impl Authority {
 }
 
 impl PointTxn {
-    /// [`Authority::resolve`] on the HEAD that this transaction pinned, so that the
-    /// receipt lookup after a lost reply needs no other HEAD read.
+    /// [`Authority::resolve`] on the HEAD that this transaction pinned. A pin
+    /// that predates the attempt proves nothing. A receipt can be consulted
+    /// privately here, but permission to disclose it needs a pin after proof.
     pub async fn resolve(&mut self, attempt: &Attempt) -> Result<Resolution> {
         self.authority.resolve_in(attempt, &mut self.session).await
     }

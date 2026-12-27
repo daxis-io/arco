@@ -78,6 +78,12 @@ mod indexed_catalog;
 #[cfg(feature = "experimental-indexed-capture")]
 mod indexed_commit;
 #[cfg(feature = "experimental-indexed-capture")]
+pub(crate) use indexed_commit::identity_commit;
+#[cfg(feature = "experimental-indexed-capture")]
+pub(crate) use indexed_records::{
+    engine_error as identity_engine_error, key_starts_new_work, operation_id,
+};
+#[cfg(feature = "experimental-indexed-capture")]
 mod indexed_permissions;
 #[cfg(feature = "experimental-indexed-capture")]
 mod indexed_records;
@@ -163,7 +169,9 @@ fn conflict_budget_exhausted(
     record_conflict_exhausted(path, attempts, started, budget);
     let label = match path {
         "bounded_v2" => "bounded",
-        "indexed_schema" | "indexed_catalog" | "indexed_permissions" => "indexed",
+        "indexed_schema" | "indexed_catalog" | "indexed_permissions" | "indexed_identity" => {
+            "indexed"
+        }
         _ => "control",
     };
     let mut message = format!(

@@ -101,12 +101,10 @@ pub(super) struct Group<'a> {
 /// A direct request owns one publisher. An ordered queue keeps the publisher
 /// between groups. There is no lock between independent direct writers.
 pub(super) struct Publisher<'a> {
-    authority: &'a Authority,
+    root: Publication<'a>,
     storage: &'a ScopedStorage,
-    reads: Option<&'a IndexedReads>,
     marker: &'a OnceLock<Box<FormatCapabilityMarkerV1>>,
     deferred_roots: bool,
-    pending: Option<Attempt>,
 }
 
 fn unknown() -> CatalogError {
@@ -307,12 +305,14 @@ impl<'a> Publisher<'a> {
         deferred_roots: bool,
     ) -> Self {
         Self {
-            authority,
+            root: Publication {
+                authority,
+                reads,
+                pending: None,
+            },
             storage,
-            reads,
             marker,
             deferred_roots,
-            pending: None,
         }
     }
 
@@ -396,52 +396,9 @@ impl<'a> Publisher<'a> {
         })
     }
 
-    /// A failed proof keeps the gate closed. A definite answer clears it
-    /// before any caller-specific disclosure, even if that later check fails.
+    #[cfg(test)]
     pub(super) async fn settle(&mut self, work: &mut Work) -> Result<Resolution> {
-        let attempt = self
-            .pending
-            .as_ref()
-            .ok_or_else(|| invalid("no pending publication"))?;
-        let mut proof = begin_points(self.authority, self.reads).await?;
-        let resolution = proof.resolve(attempt).await;
-        work.add(proof.work());
-        let resolution = resolution.map_err(engine_error)?;
-        if !matches!(resolution, Resolution::Unclear) {
-            self.pending = None;
-        }
-        Ok(resolution)
-    }
-
-    async fn publish(
-        &mut self,
-        txn: PointTxn,
-        source: &Source,
-        work: &mut Work,
-    ) -> Result<Option<Token>> {
-        // Install the gate before awaiting submission, including cancellation.
-        self.pending = Some(txn.attempt());
-        let (outcome, spent) = txn.publish_tracked_at(Utc::now().timestamp_millis()).await;
-        work.add(&spent);
-        let token = match outcome {
-            Err(Error::Ambiguous) => match self.settle(work).await {
-                Ok(Resolution::Published(token)) => *token,
-                Ok(Resolution::NotPublished) => return Ok(None),
-                Ok(Resolution::Unclear) | Err(_) => return Err(unknown()),
-            },
-            definite => {
-                self.pending = None;
-                match definite {
-                    Ok(token) => token,
-                    Err(Error::Conflict) => return Ok(None),
-                    Err(error) => return Err(engine_error(error)),
-                }
-            }
-        };
-        if token.logical_id() != source.commit_id || token.revision() != source.revision {
-            return Err(unknown());
-        }
-        Ok(Some(token))
+        self.root.settle(work).await
     }
 
     /// Select at most one revision. Preserve the suffix, including the generated
@@ -469,7 +426,7 @@ impl<'a> Publisher<'a> {
         F: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
         const MAX_RESULTS: usize = 64;
-        if self.pending.is_some() {
+        if self.root.pending.is_some() {
             return Err(unknown());
         }
         let started = Instant::now();
@@ -483,12 +440,13 @@ impl<'a> Publisher<'a> {
                 .ok_or_else(|| invalid("empty indexed group"))?;
             // Independent reads. No authorization, result or write can
             // proceed until both the physical pin and its binding succeeded.
-            let txn = if let Some(reads) = self.reads {
-                let (checked, txn) = tokio::join!(reads.binding(), pin(self.authority, self.reads));
+            let txn = if let Some(reads) = self.root.reads {
+                let (checked, txn) =
+                    tokio::join!(reads.binding(), pin(self.root.authority, self.root.reads));
                 checked?;
                 txn?
             } else {
-                pin(self.authority, None).await?
+                pin(self.root.authority, None).await?
             };
             // Check the schema adapter's marker before invoking the external
             // loader. A subsequent root replacement must fail PUT preflight
@@ -514,19 +472,10 @@ impl<'a> Publisher<'a> {
                 source,
             } = self.prepare(txn, prefix, &policy).await?;
             let selected = if let Some(source) = source {
-                if let Some(token) = self.publish(txn, &source, &mut work).await? {
+                if let Some(token) = self.root.publish(txn, &source, &mut work).await? {
                     Some(token)
                 } else {
-                    if started.elapsed() >= RETRY_BUDGET {
-                        return Err(conflict_budget_exhausted(
-                            "indexed_catalog",
-                            attempts,
-                            started,
-                            RETRY_BUDGET,
-                            None,
-                        ));
-                    }
-                    sleep(conflict_backoff(attempts)).await;
+                    wait_for_retry("indexed_catalog", started, attempts).await?;
                     continue;
                 }
             } else {
@@ -534,7 +483,7 @@ impl<'a> Publisher<'a> {
                 // With no submission there is no preflight. Check the layout
                 // here, including for a refusal. Revalidate the allocation if
                 // private preparation crossed into immutable storage.
-                if let Some(reads) = self.reads {
+                if let Some(reads) = self.root.reads {
                     if txn.used_pack() {
                         reads.validate().await?;
                     } else {
@@ -580,7 +529,7 @@ impl Publisher<'_> {
         // This pin must start *after* publication is settled. In particular a
         // revoke may have landed while an earlier pin was proving the outcome.
         for _ in 0..3 {
-            let mut txn = pin(self.authority, self.reads).await?;
+            let mut txn = pin(self.root.authority, self.root.reads).await?;
             let policy = pinned_permissions(&txn, &first.caller, load).await?;
             let mut checked = Vec::with_capacity(commands.len());
             let mut roots_checked = !self.deferred_roots;
@@ -624,7 +573,7 @@ impl Publisher<'_> {
                 txn.exclude_command();
             }
             work.add(txn.work());
-            if let Some(reads) = self.reads
+            if let Some(reads) = self.root.reads
                 && txn.used_pack()
             {
                 reads.validate().await?;
@@ -683,5 +632,121 @@ impl Publisher<'_> {
                 Ok(Completed { response, revision })
             })
             .collect()
+    }
+}
+
+/// A single conditional publication gate, independent of the command domain.
+/// Every attempt uses a fresh base. Only a definite conflict may be retried.
+struct Publication<'a> {
+    authority: &'a Authority,
+    reads: Option<&'a IndexedReads>,
+    pending: Option<Attempt>,
+}
+
+impl Publication<'_> {
+    /// A failed proof keeps the gate closed. A definite answer clears it
+    /// before any caller-specific disclosure, even if that later check fails.
+    pub(super) async fn settle(&mut self, work: &mut Work) -> Result<Resolution> {
+        let attempt = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| invalid("no pending publication"))?;
+        let mut proof = begin_points(self.authority, self.reads).await?;
+        let resolution = proof.resolve(attempt).await;
+        work.add(proof.work());
+        let resolution = resolution.map_err(engine_error)?;
+        if !matches!(resolution, Resolution::Unclear) {
+            self.pending = None;
+        }
+        Ok(resolution)
+    }
+
+    async fn publish(
+        &mut self,
+        txn: PointTxn,
+        source: &Source,
+        work: &mut Work,
+    ) -> Result<Option<Token>> {
+        // Install the gate before awaiting submission, including cancellation.
+        self.pending = Some(txn.attempt());
+        let (outcome, spent) = txn.publish_tracked_at(Utc::now().timestamp_millis()).await;
+        work.add(&spent);
+        let token = match outcome {
+            Err(Error::Ambiguous) => match self.settle(work).await {
+                Ok(Resolution::Published(token)) => *token,
+                Ok(Resolution::NotPublished) => return Ok(None),
+                Ok(Resolution::Unclear) | Err(_) => return Err(unknown()),
+            },
+            definite => {
+                self.pending = None;
+                match definite {
+                    Ok(token) => token,
+                    Err(Error::Conflict) => return Ok(None),
+                    Err(error) => return Err(engine_error(error)),
+                }
+            }
+        };
+        if token.logical_id() != source.commit_id || token.revision() != source.revision {
+            return Err(unknown());
+        }
+        Ok(Some(token))
+    }
+}
+
+async fn wait_for_retry(path: &'static str, started: Instant, attempts: u32) -> Result<()> {
+    if started.elapsed() >= RETRY_BUDGET {
+        return Err(conflict_budget_exhausted(
+            path,
+            attempts,
+            started,
+            RETRY_BUDGET,
+            None,
+        ));
+    }
+    sleep(conflict_backoff(attempts)).await;
+    Ok(())
+}
+
+/// The offline operator owns a single-command gate. Preparation on every new
+/// base must check both the receipt and all command predicates. A replay skips
+/// submission. After publication or proof return only a new disclosure pin.
+pub(crate) async fn identity_commit<T>(
+    authority: &Authority,
+    mut prepare: impl AsyncFnMut(&mut PointTxn) -> Result<(T, bool)>,
+) -> Result<(T, PointTxn)> {
+    let mut root = Publication {
+        authority,
+        reads: None,
+        pending: None,
+    };
+    let started = Instant::now();
+    let mut attempts = 0_u32;
+    let mut packed = false;
+    loop {
+        attempts = attempts.saturating_add(1);
+        let mut txn = pin(authority, None).await?;
+        let (value, staged) = prepare(&mut txn).await?;
+        if staged {
+            let source = Source::open(&txn);
+            match root.publish(txn, &source, &mut Work::default()).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    wait_for_retry("indexed_identity", started, attempts).await?;
+                    continue;
+                }
+                Err(CatalogError::MaintenanceBackpressure { .. }) if !packed => {
+                    packed = true;
+                    // No command was submitted. Even an unclear maintenance
+                    // result requires a new pin and admission on that pin.
+                    match authority.pack_with_checkpoint().await {
+                        Ok(_) | Err(Error::Conflict | Error::Ambiguous) => continue,
+                        Err(error) => return Err(engine_error(error)),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let fresh = pin(authority, None).await.map_err(|_| unknown())?;
+        return Ok((value, fresh));
     }
 }

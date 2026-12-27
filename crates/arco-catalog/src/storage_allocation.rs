@@ -376,8 +376,14 @@ impl TenantIdentityProvisioner {
     /// # Errors
     /// Refuses conflicting, missing or damaged evidence and existing authorities.
     pub async fn provision(&self) -> Result<()> {
+        self.provision_request(true).await
+    }
+
+    // Outside the key window, only a reservation for this exact request
+    // permits setup to continue. Decide at the existing allocation probe.
+    pub(crate) async fn provision_request(&self, allow_new: bool) -> Result<()> {
         self.0.verify_indexed_layout().await?;
-        self.0.provision().await
+        self.0.provision_inner(allow_new).await
     }
 
     /// Opens the allocation identified by this exact setup request.
@@ -671,10 +677,14 @@ impl CatalogStorageProvisioner {
     ///
     /// # Errors
     /// Refuses conflicting operations, incomplete enrollment, or missing ready state.
+    pub async fn provision(&self) -> Result<()> {
+        self.provision_inner(true).await
+    }
+
     // Keep the ordered, resumable enrollment protocol together; stage context
     // accounts for much of the length without adding storage operations.
     #[allow(clippy::too_many_lines)]
-    pub async fn provision(&self) -> Result<()> {
+    async fn provision_inner(&self, allow_new: bool) -> Result<()> {
         let pending = Record {
             version: self.allocation.claim_version(self.layout),
             allocation: self.allocation.clone(),
@@ -689,6 +699,9 @@ impl CatalogStorageProvisioner {
             .map_err(|error| failure("inspect_allocation", error))?
             .is_none()
         {
+            if !allow_new {
+                return Err(failure("missing_setup_reservation", refusal()));
+            }
             if self
                 .catalog
                 .head_raw(IDENTITY_CLAIM)

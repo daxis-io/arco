@@ -9,12 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The experimental direct Delta reader has an explicit `run-r2` mode. It reads
-  an operator-selected version from Cloudflare R2 with the session returned by
-  the UC temporary table credentials READ route. Only offline fixtures have
-  exercised it. See the
-  [experiment README](experiments/governed-delta-datafusion/README.md#cloudflare-r2).
-
 - A build with the default-off `experimental-indexed-catalog` feature can serve
   catalog create and get from one indexed metastore. See
   [configuration](docs/guide/src/reference/configuration.md#experimental-indexed-catalog-server).
@@ -407,6 +401,18 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- Automated and explicit legacy catalog repair retain superseded snapshots,
+  including versions outside the former ten-version window (#925). A signed
+  URL can still be live when an old file's snapshot was replaced recently.
+  Full repair continues to clean up eligible unversioned orphans.
+- A catalog transaction whose reply was lost is no longer reported as
+  `ABORTED`, and a retry with the same idempotency key no longer runs it again
+  (#889). The transaction record now stores the exact event before it is
+  appended. If the outcome is unknown, the record stays `PREPARED` with
+  `repair_pending`, and a retry settles that same event: it returns the original
+  receipt, publishes the event if it is still pending, or runs the change again
+  only if the event can no longer be applied. If the catalog changed under a
+  pending event, the retry returns `412` and the transaction stays `PREPARED`.
 - Native table update and drop and UC table delete commit only against the table
   ID they authorized. A table dropped and recreated under the same name during
   the request is refused (412 native, 409 UC) and keeps its catalog state and

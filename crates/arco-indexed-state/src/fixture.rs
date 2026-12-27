@@ -4,11 +4,15 @@
 
 use super::*;
 use crate::format::{
-    Allocation, Cell, CheckpointWriter, MAX_CHECKPOINT_ENTRIES, MAX_PACK, MAX_PACK_INDEX,
-    MAX_PACK_PAGES, MAX_PACKS, WIDTH, WRITE_PAGE,
+    Cell, CheckpointWriter, MAX_CHECKPOINT_ENTRIES, MAX_PACK, MAX_PACK_INDEX, MAX_PACK_PAGES,
+    MAX_PACKS, WIDTH, WRITE_PAGE,
 };
 
-const ALLOCATION: &str = "018f0000-0000-7000-8000-000000000001";
+/// Allocation of synthetic roots in tests and measurements. No server uses it.
+pub const FIXTURE_ALLOCATION: Allocation = Allocation::new(
+    uuid::Uuid::from_u128(0x018f0000_0000_7000_8000_000000000001),
+    FIRST_INCARNATION,
+);
 const FIRST_TIME_MS: i64 = 1_600_000_000_000;
 
 /// Small schema result, which is not a production catalog record.
@@ -219,7 +223,7 @@ impl Authority {
 
     /// Returns the pages that a stored HEAD holds itself, to measure their sizes.
     pub fn inline_pages_fixture(&self, head: &Bytes) -> Result<BTreeMap<String, Bytes>> {
-        Ok(Head::decode(self.scope(), head)?.pages().clone())
+        Ok(self.open_head(head)?.pages().clone())
     }
 
     /// Loads one catalog with up to 100,000 schemas into packs before a measurement.
@@ -387,10 +391,7 @@ impl Loader<'_> {
     async fn finish(mut self, catalog: Ref, records: Ref) -> Result<Token> {
         let authority = self.authority;
         let scope = authority.scope();
-        let allocation = Allocation {
-            id: ALLOCATION.into(),
-            incarnation: 1,
-        };
+        let allocation = authority.context.allocation;
         let attempt = new_id();
         let revision = self.revision();
         let root = Root {

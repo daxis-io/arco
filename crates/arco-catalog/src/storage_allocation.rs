@@ -70,6 +70,7 @@ impl AllocationIdentity {
         }
     }
 
+    #[cfg(feature = "experimental-indexed-capture")]
     const fn operation_id(&self) -> Uuid {
         match self {
             Self::Workspace(allocation) => allocation.operation_id,
@@ -343,6 +344,21 @@ impl CatalogStorageProvisioner {
         Ok(owner)
     }
 
+    /// Identity that every indexed HEAD of this allocation must name. The record has
+    /// no incarnation, because storage replacement is not supported yet.
+    #[cfg(feature = "experimental-indexed-capture")]
+    const fn indexed_allocation(&self) -> arco_indexed_state::Allocation {
+        arco_indexed_state::Allocation::new(
+            self.allocation.operation_id(),
+            arco_indexed_state::FIRST_INCARNATION,
+        )
+    }
+
+    #[cfg(feature = "experimental-indexed-capture")]
+    fn indexed_authority(&self) -> arco_indexed_state::Authority {
+        arco_indexed_state::Authority::new(self.catalog.clone(), self.indexed_allocation())
+    }
+
     async fn verify_indexed_layout(&self) -> Result<()> {
         let control_head =
             crate::state_store::control_mvp::ControlMvpPaths::new("catalog").current_pointer();
@@ -365,15 +381,13 @@ impl CatalogStorageProvisioner {
     #[cfg(feature = "experimental-indexed-capture")]
     async fn read_verified_indexed_head(&self, max_bytes: usize) -> Result<IndexedHeadSnapshot> {
         // Verify against the physical object using a fresh authority with no cached pages.
-        let authority = arco_indexed_state::Authority::new(self.catalog.clone());
-        let verified = authority
+        let verified = self
+            .indexed_authority()
             .verified_head_with_root_location(max_bytes)
             .await
             .map_err(|e| Error::storage(e.to_string()))?;
         Ok(IndexedHeadSnapshot {
             snapshot: (verified.bytes, verified.meta),
-            first_allocation: (verified.allocation.1 == arco_indexed_state::FIRST_INCARNATION)
-                .then_some(verified.allocation.0),
             inline_root: verified.root_inline,
         })
     }
@@ -385,6 +399,19 @@ impl CatalogStorageProvisioner {
         _max_bytes: usize,
     ) -> std::future::Ready<Result<IndexedHeadSnapshot>> {
         std::future::ready(Err(refusal()))
+    }
+
+    #[cfg(feature = "experimental-indexed-capture")]
+    fn check_proposed_indexed_head(&self, bytes: &Bytes) -> Result<()> {
+        self.indexed_authority()
+            .check_proposed_head(bytes)
+            .map_err(|e| Error::storage(e.to_string()))
+    }
+
+    #[cfg(not(feature = "experimental-indexed-capture"))]
+    #[allow(clippy::unused_self)]
+    fn check_proposed_indexed_head(&self, _bytes: &Bytes) -> Result<()> {
+        Err(refusal())
     }
 
     /// Provisions or enrolls one root under the deployment's exclusive fence.
@@ -521,23 +548,18 @@ impl CatalogStorageProvisioner {
                 .await?
                 .is_none()
             {
-                arco_indexed_state::Authority::new(self.catalog.clone())
-                    .initialize_empty(&self.allocation.operation_id().to_string())
+                self.indexed_authority()
+                    .initialize_empty()
                     .await
                     .map_err(|e| {
                         failure("initialize_indexed_catalog", Error::storage(e.to_string()))
                     })?;
             }
-            let head = self.verify_indexed_head(usize::MAX).await?;
             // A HEAD that was already here belongs to this claim only if it names
             // this allocation. Another one in the same scope is left untouched.
-            let own = self.allocation.operation_id().to_string();
-            if head.first_allocation != Some(own) {
-                return Err(failure(
-                    "validate_pending_indexed_head",
-                    Error::storage("the indexed HEAD belongs to another allocation"),
-                ));
-            }
+            self.verify_indexed_head(usize::MAX)
+                .await
+                .map_err(|error| failure("validate_pending_indexed_head", error))?;
         } else {
             Tier1Writer::new(self.catalog.clone())
                 .initialize()
@@ -736,8 +758,9 @@ impl CatalogStorageProvisioner {
     pub async fn open_indexed_schema_writer(
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedSchemaWriter> {
+        let allocation = self.indexed_allocation();
         let (storage, reads) = self.open_indexed_root().await?;
-        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads))
+        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads), allocation)
     }
 
     /// Opens the experimental catalog commands on a ready indexed allocation.
@@ -751,8 +774,9 @@ impl CatalogStorageProvisioner {
     pub async fn open_indexed_catalog(
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
+        let allocation = self.indexed_allocation();
         let (storage, reads) = self.open_indexed_root().await?;
-        crate::catalog_authority::IndexedCatalog::new(storage, reads)
+        crate::catalog_authority::IndexedCatalog::new(storage, reads, allocation)
     }
 
     #[cfg(feature = "experimental-indexed-capture")]
@@ -781,8 +805,6 @@ impl CatalogStorageProvisioner {
 
 struct IndexedHeadSnapshot {
     snapshot: (Bytes, ObjectMeta),
-    /// Allocation ID that this HEAD names, if it is in its first incarnation.
-    first_allocation: Option<String>,
     inline_root: bool,
 }
 
@@ -795,24 +817,56 @@ struct CheckedCatalogBackend {
 }
 
 impl CheckedCatalogBackend {
+    /// Path inside the root. A listing prefix may end with a separator.
+    fn relative<'a>(&self, path: &'a str) -> Result<&'a str> {
+        path.strip_prefix(self.owner.catalog.scope().prefix().as_str())
+            .and_then(|path| path.strip_prefix('/'))
+            .filter(|path| !path.split('/').any(|part| part == "." || part == ".."))
+            .ok_or_else(refusal)
+    }
+
+    /// Path of one object inside the root. Object stores drop empty segments, so a
+    /// path with one would name an object that the rules below do not recognize.
+    fn object<'a>(&self, path: &'a str) -> Result<&'a str> {
+        self.relative(path)
+            .ok()
+            .filter(|path| !path.split('/').any(str::is_empty))
+            .ok_or_else(refusal)
+    }
+
+    /// Admits an operation that does not return what the check verified.
+    ///
+    /// The indexed HEAD is refused here, because it could be another one by the time
+    /// of the operation. It is read as a verified snapshot with
+    /// `get_bounded_with_meta` and changed only from an exact verified version.
     async fn check(&self, path: &str, mutation: bool) -> Result<()> {
-        self.check_with_head_snapshot(path, mutation, None, None)
+        let relative = self.object(path)?;
+        if self.is_indexed_head(relative) {
+            return Err(refusal());
+        }
+        self.check_with_head_snapshot(relative, mutation, None, None)
             .await
             .map(|_| ())
     }
 
+    async fn check_listing(&self, prefix: &str) -> Result<()> {
+        self.check_with_head_snapshot(self.relative(prefix)?, false, None, None)
+            .await
+            .map(|_| ())
+    }
+
+    fn is_indexed_head(&self, relative: &str) -> bool {
+        self.owner.layout.is_some() && relative == INDEXED_HEAD
+    }
+
     async fn check_with_head_snapshot(
         &self,
-        path: &str,
+        relative: &str,
         mutation: bool,
         max_bytes: Option<usize>,
         precondition: Option<&WritePrecondition>,
     ) -> Result<Option<(Bytes, ObjectMeta)>> {
-        let prefix = format!("{}/", self.owner.catalog.scope().prefix());
-        let relative = path.strip_prefix(&prefix).ok_or_else(refusal)?;
-        if relative.split('/').any(|part| part == "." || part == "..")
-            || (mutation && matches!(relative, IDENTITY_CLAIM | CatalogPaths::BOOTSTRAP))
-        {
+        if mutation && matches!(relative, IDENTITY_CLAIM | CatalogPaths::BOOTSTRAP) {
             return Err(refusal());
         }
         let (current, _) = read(&self.owner.registry, ALLOCATION_RECORD).await?;
@@ -915,7 +969,7 @@ impl StorageBackend for CheckedCatalogBackend {
         max_bytes: usize,
     ) -> Result<(Bytes, ObjectMeta)> {
         if let Some(snapshot) = self
-            .check_with_head_snapshot(path, false, Some(max_bytes), None)
+            .check_with_head_snapshot(self.object(path)?, false, Some(max_bytes), None)
             .await?
         {
             return Ok(snapshot);
@@ -948,8 +1002,24 @@ impl StorageBackend for CheckedCatalogBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> Result<WriteResult> {
-        self.check_with_head_snapshot(path, true, None, Some(&precondition))
+        let relative = self.object(path)?;
+        let verified = self
+            .check_with_head_snapshot(relative, true, Some(usize::MAX), Some(&precondition))
             .await?;
+        if self.is_indexed_head(relative) {
+            self.owner.check_proposed_indexed_head(&data)?;
+        }
+        if let Some((_, meta)) = verified {
+            match &precondition {
+                WritePrecondition::MatchesVersion(version) if *version == meta.version => {}
+                WritePrecondition::None => return Err(refusal()),
+                _ => {
+                    return Ok(WriteResult::PreconditionFailed {
+                        current_version: meta.version,
+                    });
+                }
+            }
+        }
         self.owner
             .catalog
             .backend()
@@ -961,7 +1031,7 @@ impl StorageBackend for CheckedCatalogBackend {
         self.owner.catalog.backend().delete(path).await
     }
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
-        self.check(prefix, false).await?;
+        self.check_listing(prefix).await?;
         self.owner.catalog.backend().list(prefix).await
     }
     async fn list_page(
@@ -970,7 +1040,7 @@ impl StorageBackend for CheckedCatalogBackend {
         start_after: Option<&str>,
         limit: usize,
     ) -> Result<ListPage> {
-        self.check(prefix, false).await?;
+        self.check_listing(prefix).await?;
         self.owner
             .catalog
             .backend()

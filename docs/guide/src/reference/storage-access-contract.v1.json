@@ -197,7 +197,7 @@
     },
     {
       "id": "catalog-repair",
-      "enabled_when": "ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the compactor's internal reconcile endpoint"
+      "enabled_when": "Full-scope repair via ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce or the compactor's internal reconcile endpoint"
     },
     {
       "id": "orchestration-repair",
@@ -4078,7 +4078,7 @@
       "root": "workspace",
       "prefix": "snapshots/",
       "key_template": "snapshots/{domain}/v{version}/{file}.parquet",
-      "description": "Tier-1 compaction writes snapshot Parquet create-only; the compactor's repair checks (dry run by default) list it and enforce-mode repair deletes orphans; the API compacts in-process without a remote compactor URL and under the Unity Catalog facade",
+      "description": "Tier-1 compaction writes snapshot Parquet create-only. Repair checks list snapshots, and full repair retains versioned files and deletes eligible unversioned orphans. The API compacts in-process without a remote compactor URL and under the Unity Catalog facade.",
       "conditions": {
         "create": [
           "if-absent"
@@ -4141,13 +4141,6 @@
         },
         {
           "file": "crates/arco-catalog/src/reconciler.rs",
-          "item": "fn retained_versions",
-          "shows": [
-            "list"
-          ]
-        },
-        {
-          "file": "crates/arco-catalog/src/reconciler.rs",
           "item": "fn list_files",
           "shows": [
             "list"
@@ -4188,7 +4181,7 @@
       "root": "workspace",
       "prefix": "state/executions/",
       "key_template": "state/executions/snapshot_v{version}_{ulid}.parquet",
-      "description": "the executions compactor writes Tier-2 Parquet create-only; a repair check that names the executions domain lists it",
+      "description": "The executions compactor writes Tier-2 Parquet create-only. Repair checks list it for the executions domain. Full repair retains versioned snapshots. A selected snapshot protects the entire state/executions/ prefix. Full repair can delete eligible unversioned orphans while the executions manifest selects no snapshot.",
       "conditions": {
         "create": [
           "if-absent"

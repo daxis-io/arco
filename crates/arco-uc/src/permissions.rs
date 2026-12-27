@@ -91,9 +91,10 @@ use tokio::sync::watch;
 /// Securable object type of the metastore root.
 const METASTORE_OBJECT_TYPE: &str = "METASTORE";
 
-/// A single indexed API operation may reuse its successful, immutable
-/// workspace marker check. Never share this across requests. The permission
-/// source and authorization decisions are still evaluated at every pin.
+/// An immutable workspace marker check for one indexed request.
+///
+/// Never share this across requests. The permission source and
+/// authorization decisions are still evaluated at every pin.
 #[derive(Default)]
 pub struct RequestMarker(std::sync::OnceLock<MarkerCheck>);
 

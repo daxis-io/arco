@@ -667,6 +667,14 @@
           "file": "crates/arco-catalog/src/metastore/ledger/slots.rs",
           "item": "fn read_intent",
           "shows": [
+            "key",
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/permission_checkpoint.rs",
+          "item": "fn evidence_bytes",
+          "shows": [
             "read"
           ]
         },
@@ -5569,6 +5577,14 @@
           "file": "crates/arco-catalog/src/metastore/ledger/slots.rs",
           "item": "fn read_intent",
           "shows": [
+            "key",
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/permission_checkpoint.rs",
+          "item": "fn evidence_bytes",
+          "shows": [
             "read"
           ]
         },
@@ -6041,6 +6057,13 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn enforcing_bootstrap",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
           "item": "fn bootstrap_unfinished",
           "shows": [
             "caller"
@@ -6438,6 +6461,13 @@
         {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
           "item": "fn enforcing_state",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn enforcing_bootstrap",
           "shows": [
             "caller"
           ]

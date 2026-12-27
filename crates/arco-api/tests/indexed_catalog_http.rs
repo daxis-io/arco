@@ -175,6 +175,7 @@ impl Backend {
         let mut reads = self.checkpoint_reads.lock().unwrap();
         assert_eq!(reads.len(), 1, "expected one bounded readback: {reads:?}");
         let (path, limit) = reads.pop().unwrap();
+        drop(reads);
         assert!((1..=1_048_576).contains(&limit));
         path
     }

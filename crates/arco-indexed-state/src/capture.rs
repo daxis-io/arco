@@ -158,6 +158,23 @@ impl Authority {
     }
 }
 
+impl PointTxn {
+    /// Freeze just the pinned tenant identity base for permanent setup proof.
+    /// This opens a separate bounded read session on the same HEAD. It does
+    /// not sample a newer selection or expose any changes staged by the caller.
+    pub fn capture_base(&self) -> Result<CapturedRevision> {
+        if !self.authority.is_identity() {
+            return Err(Error::Unsupported("tenant identity proof on catalog root"));
+        }
+        let session = Session::new(
+            self.session.head.clone(),
+            self.session.version.clone(),
+            Work::default(),
+        );
+        self.authority.freeze(session, self.base_token().clone())
+    }
+}
+
 impl CapturedRevision {
     fn new(authority: &Authority, mut session: Session, encoded: Bytes, selected: Token) -> Self {
         let remaining_keys = authority.is_identity().then_some(MAX_LOOKUP_KEYS);

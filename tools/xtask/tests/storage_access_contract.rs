@@ -2361,13 +2361,13 @@ fn manifest_families() -> Vec<Family> {
                 does(
                     Create,
                     "crates/arco-catalog/src/storage_allocation.rs",
-                    Item::Fn("provision"),
+                    Item::Fn("provision_inner"),
                     "WritePrecondition::DoesNotExist",
                 ),
                 does(
                     Overwrite,
                     "crates/arco-catalog/src/storage_allocation.rs",
-                    Item::Fn("provision"),
+                    Item::Fn("provision_inner"),
                     "WritePrecondition::MatchesVersion(version)",
                 ),
                 does(
@@ -2402,7 +2402,7 @@ fn manifest_families() -> Vec<Family> {
                 does(
                     Create,
                     "crates/arco-catalog/src/storage_allocation.rs",
-                    Item::Fn("provision"),
+                    Item::Fn("provision_inner"),
                     "IDENTITY_CLAIM,",
                 ),
             ],

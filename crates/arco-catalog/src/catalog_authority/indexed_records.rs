@@ -41,7 +41,7 @@ const KEY_WINDOW_MS: i64 = CATALOG_RECEIPT_RETENTION_MS - 60 * 60 * 1000;
 /// How far ahead of the server clock a key's timestamp may be.
 const KEY_FUTURE_MS: i64 = 5 * 60 * 1000;
 
-pub(super) fn engine_error(error: Error) -> CatalogError {
+pub fn engine_error(error: Error) -> CatalogError {
     match error {
         Error::Storage(source) => source.into(),
         Error::Conflict => CatalogError::CasFailed {
@@ -443,7 +443,7 @@ impl Request {
 
 /// All attempts of one caller with one key have the same operation ID. Another
 /// caller with that key has another one.
-fn operation_id(authority: &Authority, key: Uuid, principal: &str) -> Result<Uuid> {
+pub fn operation_id(authority: &Authority, key: Uuid, principal: &str) -> Result<Uuid> {
     let identity = encode_json(&(key, principal), "operation identity")?;
     let digest = authority.record_digest(RecordDigest::Operation, &identity);
     let mut bytes = [0; 16];
@@ -456,7 +456,7 @@ fn operation_id(authority: &Authority, key: Uuid, principal: &str) -> Result<Uui
 }
 
 /// Whether a `UUIDv7` key without a receipt may still start new work.
-fn key_starts_new_work(key: Uuid, now_ms: i64) -> bool {
+pub fn key_starts_new_work(key: Uuid, now_ms: i64) -> bool {
     let created_ms = key
         .get_timestamp()
         .map(|time| time.to_unix())

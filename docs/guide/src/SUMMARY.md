@@ -40,6 +40,7 @@
 - [Credential Vending Security](./reference/credential-vending-security.md)
 - [Storage Access Contract](./reference/storage-access-contract.md)
   - [Catalog Storage Enrollment](./reference/catalog-storage-enrollment.md)
+- [Indexed Tenant Identity](./reference/tenant-identity.md)
 - [Offline Metastore Bootstrap](./reference/catalog-authorization-operations.md)
 - [Metastore Scope Architecture](./reference/metastore-scope-architecture.md)
 - [Object-Native Catalog Architecture](./reference/object-native-catalog-architecture.md)

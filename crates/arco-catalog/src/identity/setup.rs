@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use super::records::valid_principal;
+use crate::catalog_authority::operation_id;
 use crate::storage_allocation::AllocatedTenantIdentity;
 use crate::{CatalogError, Result};
 
@@ -17,66 +18,66 @@ const SETUP_AUDIT: &str = "audit/00000000000000000001/00";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Audit {
-    version: u32,
-    commit_id: String,
-    revision: u64,
-    command: u8,
-    restore_generation: u64,
-    receipt: Uuid,
-    operation_id: Uuid,
-    principal: String,
-    family: String,
-    request_id: String,
-    request_digest: String,
-    occurred_at_ms: i64,
-    identity: String,
-    permissions: (),
-    decisions: [Decision; 1],
+pub(super) struct Audit {
+    pub(super) version: u32,
+    pub(super) commit_id: String,
+    pub(super) revision: u64,
+    pub(super) command: u8,
+    pub(super) restore_generation: u64,
+    pub(super) receipt: Uuid,
+    pub(super) operation_id: Uuid,
+    pub(super) principal: String,
+    pub(super) family: String,
+    pub(super) request_id: String,
+    pub(super) request_digest: String,
+    pub(super) occurred_at_ms: i64,
+    pub(super) identity: String,
+    pub(super) permissions: (),
+    pub(super) decisions: [Decision; 1],
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Decision {
-    id: String,
-    at_ms: i64,
-    securable: String,
-    privilege: String,
-    allow_via: String,
-    reason: String,
+pub(super) struct Decision {
+    pub(super) id: String,
+    pub(super) at_ms: i64,
+    pub(super) securable: String,
+    pub(super) privilege: String,
+    pub(super) allow_via: String,
+    pub(super) reason: String,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Receipt {
-    version: u32,
-    key: Uuid,
-    principal: String,
-    family: String,
-    request_digest: String,
-    commit_id: String,
-    revision: u64,
-    command: u8,
-    restore_generation: u64,
-    target: String,
+pub(super) struct Receipt<T = Body> {
+    pub(super) version: u32,
+    pub(super) key: Uuid,
+    pub(super) principal: String,
+    pub(super) family: String,
+    pub(super) request_digest: String,
+    pub(super) commit_id: String,
+    pub(super) revision: u64,
+    pub(super) command: u8,
+    pub(super) restore_generation: u64,
+    pub(super) target: String,
     // Permanent setup receipts have no replay deadline.
-    replayable_until_ms: (),
-    result: Stored,
+    pub(super) replayable_until_ms: Option<i64>,
+    pub(super) result: Stored<T>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Stored {
+pub(super) struct Stored<T> {
     #[serde(rename = "type")]
-    kind: String,
-    body: Body,
+    pub(super) kind: String,
+    pub(super) body: T,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Body {
-    tenant: String,
-    administrator: String,
+pub(super) struct Body {
+    pub(super) tenant: String,
+    pub(super) administrator: String,
 }
 
 fn unavailable() -> CatalogError {
@@ -93,15 +94,7 @@ fn receipt_key(root: &AllocatedTenantIdentity, principal: &str) -> String {
 }
 
 fn audit_operation(root: &AllocatedTenantIdentity, principal: &str) -> Result<Uuid> {
-    let identity =
-        serde_json::to_vec(&(root.operation_id(), principal)).map_err(|_| unavailable())?;
-    let digest = root
-        .authority()
-        .record_digest(RecordDigest::Operation, &identity);
-    let mut bytes = [0; 16];
-    hex::decode_to_slice(digest.get(..32).ok_or_else(unavailable)?, &mut bytes)
-        .map_err(|_| unavailable())?;
-    Ok(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+    operation_id(root.authority(), root.operation_id(), principal)
 }
 
 async fn read<T: DeserializeOwned + Serialize>(
@@ -122,10 +115,10 @@ async fn read<T: DeserializeOwned + Serialize>(
     Ok((row, commit_id))
 }
 
-pub(crate) async fn verify_setup(
+pub(super) async fn verify_setup(
     root: &AllocatedTenantIdentity,
     pin: &mut CapturedRevision,
-) -> Result<()> {
+) -> Result<Receipt> {
     if pin.token().revision() == 0 {
         return Err(unavailable());
     }
@@ -140,6 +133,11 @@ pub(crate) async fn verify_setup(
         || audit.request_digest != root.setup_digest()
         || audit.identity != "0"
         || audit.decisions[0].securable != target
+        || audit.decisions[0].privilege != "SETUP"
+        || audit.decisions[0].id != audit.request_id
+        || audit.decisions[0].at_ms != audit.occurred_at_ms
+        || audit.decisions[0].allow_via != "operator"
+        || audit.decisions[0].reason != "offline"
         || !audit
             .principal
             .strip_prefix("operator:")
@@ -160,13 +158,14 @@ pub(crate) async fn verify_setup(
         || receipt.command != audit.command
         || receipt.restore_generation != audit.restore_generation
         || receipt.target != target
+        || receipt.replayable_until_ms.is_some()
         || receipt.result.kind != "setup.v1"
         || receipt.result.body.tenant != root.tenant_id()
         || !valid_principal(&receipt.result.body.administrator)
     {
         return Err(unavailable());
     }
-    Ok(())
+    Ok(receipt)
 }
 
 #[cfg(test)]
@@ -228,7 +227,7 @@ async fn setup_with(
         operation_id: audit_operation(&root, actor).unwrap(),
         principal: actor.into(),
         family: "setup".into(),
-        request_id: "setup".into(),
+        request_id: "initial".into(),
         request_digest: root.setup_digest().into(),
         occurred_at_ms: 1,
         identity: "0".into(),
@@ -253,7 +252,7 @@ async fn setup_with(
         command: 0,
         restore_generation: 0,
         target: "TENANT:acme".into(),
-        replayable_until_ms: (),
+        replayable_until_ms: None,
         result: Stored {
             kind: "setup.v1".into(),
             body: Body {
@@ -303,6 +302,15 @@ mod tests {
             .await
             .unwrap();
         tx.publish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn setup_requires_the_decision_to_name_the_acknowledged_attempt() {
+        let root = setup_with(Arc::new(MemoryBackend::default()), |audit, _| {
+            audit.decisions[0].id = "another".into();
+        })
+        .await;
+        assert!(IdentityReader::open(&root).await.is_err());
     }
 
     #[tokio::test]

@@ -408,14 +408,23 @@ impl DurableAuditSink {
         self
     }
 
+    // Identity commands write only acknowledged attempts. Their outcomes are
+    // part of the indexed commit, never a separately mutable outcome object.
+    fn attempt_storage(&self, scope: &DecisionAuditScope) -> crate::Result<crate::ScopedStorage> {
+        crate::ScopedStorage::from_authority_scope(
+            self.storage.clone(),
+            &scope.authority_scope()?,
+            "",
+        )
+    }
+
     fn scoped_storage(&self, scope: &DecisionAuditScope) -> crate::Result<crate::ScopedStorage> {
-        let authority = scope.authority_scope()?;
-        if matches!(authority.root(), crate::AuthorityRoot::TenantIdentity) {
+        if matches!(scope.root, DecisionAuditRoot::TenantIdentity) {
             return Err(crate::Error::InvalidInput(
-                "decision audit requires a workspace or metastore root".into(),
+                "tenant identity only supports class A attempts".into(),
             ));
         }
-        crate::ScopedStorage::from_authority_scope(self.storage.clone(), &authority, "")
+        self.attempt_storage(scope)
     }
 
     /// Number of malformed audit objects encountered in this process.
@@ -628,7 +637,8 @@ impl DurableAuditSink {
         metrics::counter!("arco_decision_audit_dropped_total", "class" => class).increment(1);
     }
 
-    /// Submits a record according to its class; class B is not enabled in release 1.
+    /// Submits a record according to its class. Only class A attempts can use
+    /// tenant identity scope. Class B is disabled in release 1.
     ///
     /// # Errors
     /// Returns an error for a disabled or mismatched class, or an unacknowledged class A write.
@@ -639,7 +649,11 @@ impl DurableAuditSink {
     ) -> crate::Result<DecisionAuditSubmission> {
         use DecisionAuditClass::{A, B, C, D};
         use DecisionAuditKind::{Allow, Attempt, Deny, Replayed, WouldAllow, WouldDeny};
-        self.scoped_storage(&record.fields.scope)?;
+        if class == A && record.kind == Attempt {
+            record.fields.scope.authority_scope()?;
+        } else {
+            self.scoped_storage(&record.fields.scope)?;
+        }
         match (class, &record.kind) {
             (A, Attempt) => {
                 self.record(record)
@@ -960,7 +974,11 @@ impl DurableAuditSink {
             "records"
         };
         let path = format!("decision-audit/v1/{category}/{}.json", record.id);
-        let storage = self.scoped_storage(&record.fields.scope)?;
+        let storage = if matches!(record.kind, DecisionAuditKind::Attempt) {
+            self.attempt_storage(&record.fields.scope)?
+        } else {
+            self.scoped_storage(&record.fields.scope)?
+        };
         match tokio::time::timeout(
             self.acknowledgement_deadline,
             storage.put(
@@ -985,7 +1003,9 @@ impl DurableAuditSink {
         }
     }
 
-    /// Reads stored decision records for one authority scope.
+    /// Reads stored decision records for one authority scope. For tenant
+    /// identity this returns only the acknowledged-attempt log, including
+    /// durable writes whose response was lost.
     ///
     /// # Errors
     /// Returns an error if a stored record cannot be read or decoded.
@@ -994,13 +1014,19 @@ impl DurableAuditSink {
         scope: &crate::AuthorityScope,
     ) -> crate::Result<Vec<DecisionAuditRecord>> {
         let expected = DecisionAuditScope::new(scope);
-        let storage = self.scoped_storage(&expected)?;
+        let storage = self.attempt_storage(&expected)?;
         let mut records = std::collections::BTreeMap::new();
-        for prefix in [
-            "decision-audit/v1/attempts/",
-            "decision-audit/v1/records/",
-            "decision-audit/v1/outcomes/",
-        ] {
+        let attempts_only = matches!(scope.root(), crate::AuthorityRoot::TenantIdentity);
+        let prefixes: &[&str] = if attempts_only {
+            &["decision-audit/v1/attempts/"]
+        } else {
+            &[
+                "decision-audit/v1/attempts/",
+                "decision-audit/v1/records/",
+                "decision-audit/v1/outcomes/",
+            ]
+        };
+        for &prefix in prefixes {
             let mut cursor = None;
             loop {
                 let page = storage.list_page(prefix, cursor.as_deref(), 128).await?;
@@ -1019,7 +1045,12 @@ impl DurableAuditSink {
                     } else {
                         decode_audit_batch(&bytes).ok()
                     };
-                    let Some(batch) = batch else {
+                    let Some(batch) = batch.filter(|rows| {
+                        !attempts_only
+                            || matches!(rows.as_slice(), [row]
+                            if row.kind == DecisionAuditKind::Attempt
+                                && object.path == format!("{prefix}{}.json", row.id))
+                    }) else {
                         self.malformed
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         continue;
@@ -1062,7 +1093,7 @@ impl DurableAuditSink {
                 "invalid audit attempt ID".into(),
             ));
         }
-        let storage = self.scoped_storage(scope)?;
+        let storage = self.attempt_storage(scope)?;
         let bytes = storage
             .get(&format!("decision-audit/v1/attempts/{id}.json"))
             .await?;
@@ -2553,6 +2584,104 @@ mod durable_tests {
         ) -> crate::Result<String> {
             self.0.signed_url(path, expiry).await
         }
+    }
+
+    fn identity_attempt() -> DecisionAuditRecord {
+        DecisionAuditRecord::new(
+            DecisionAuditKind::Attempt,
+            DecisionAuditFields {
+                scope: super::DecisionAuditScope::new(
+                    &crate::AuthorityScope::tenant_identity("tenant").unwrap(),
+                ),
+                request_id: "setup".into(),
+                principal: "operator:bootstrap".into(),
+                securable: "TENANT:tenant".into(),
+                privilege: "SETUP".into(),
+                reason: "offline".into(),
+                allow_via: Some("operator".into()),
+                watermark: "0".into(),
+                identity_cut: None,
+                operation: "setup".into(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn tenant_attempt_requires_acknowledgement_and_replays_on_its_exact_scope() {
+        use super::{DecisionAuditClass, DecisionAuditScope, DecisionAuditSubmission};
+        let storage = Arc::new(LostAcknowledgement(
+            MemoryBackend::new(),
+            false,
+            std::sync::atomic::AtomicUsize::new(0),
+        ));
+        let sink = DurableAuditSink::new(storage.clone());
+        let record = identity_attempt();
+        assert!(matches!(
+            sink.submit(DecisionAuditClass::A, &record).await,
+            Err(crate::Error::AuditUnavailable)
+        ));
+        let fresh = DurableAuditSink::new(storage.clone());
+        assert_eq!(
+            fresh.submit(DecisionAuditClass::A, &record).await.unwrap(),
+            DecisionAuditSubmission::Accepted,
+        );
+        assert_eq!(
+            storage
+                .list("tenant=tenant/identity/decision-audit/v1/attempts/")
+                .await
+                .unwrap()
+                .len(),
+            1,
+        );
+        let scope = record.fields.scope.authority_scope().unwrap();
+        assert_eq!(
+            fresh
+                .load_attempt(&record.fields.scope, record.id())
+                .await
+                .unwrap(),
+            record,
+        );
+        for other in [
+            crate::AuthorityScope::tenant_identity("another").unwrap(),
+            test_scope(),
+            crate::AuthorityScope::metastore("tenant", "tenant").unwrap(),
+        ] {
+            assert!(
+                fresh
+                    .load_attempt(&DecisionAuditScope::new(&other), record.id())
+                    .await
+                    .is_err()
+            );
+            assert!(fresh.read_records(&other).await.unwrap().is_empty());
+        }
+        assert_eq!(fresh.read_records(&scope).await.unwrap(), vec![record]);
+    }
+
+    #[tokio::test]
+    async fn identity_never_accepts_other_audit_classes_or_separate_outcomes() {
+        use super::{DecisionAuditClass, DecisionAuditOutcome};
+        let storage = Arc::new(MemoryBackend::new());
+        let sink = DurableAuditSink::new(storage.clone()).enable_class_b_for_release2();
+        let record = identity_attempt();
+        sink.submit(DecisionAuditClass::A, &record).await.unwrap();
+        for (class, kind) in [
+            (DecisionAuditClass::A, DecisionAuditKind::Allow),
+            (DecisionAuditClass::B, DecisionAuditKind::Deny),
+            (DecisionAuditClass::C, DecisionAuditKind::Allow),
+            (DecisionAuditClass::D, DecisionAuditKind::Replayed),
+        ] {
+            let other = DecisionAuditRecord::new(kind, record.fields.clone());
+            assert!(sink.submit(class, &other).await.is_err());
+            assert!(sink.deliver_accepted(&other).await.is_err());
+        }
+        assert!(
+            sink.record_outcome(&record, DecisionAuditOutcome::Committed)
+                .await
+                .is_err()
+        );
+        assert!(sink.expire(&record.fields.scope).await.is_err());
+        assert!(sink.probe(&record.fields.scope).await.is_err());
+        assert_eq!(storage.list("").await.unwrap().len(), 1);
     }
 
     #[tokio::test]

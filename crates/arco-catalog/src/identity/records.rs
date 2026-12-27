@@ -217,8 +217,12 @@ fn fits(value: &str, limit: usize) -> bool {
         && serde_json::to_vec(value).is_ok_and(|json| json.len() <= limit + 2)
 }
 
-fn valid_binding(issuer: &str, claim: &str, subject: &str) -> bool {
-    fits(issuer, 512) && fits(claim, 64) && fits(subject, 512)
+pub(super) fn valid_provider(issuer: &str, claim: &str) -> bool {
+    fits(issuer, 512) && fits(claim, 64)
+}
+
+pub(super) fn valid_binding(issuer: &str, claim: &str, subject: &str) -> bool {
+    valid_provider(issuer, claim) && fits(subject, 512)
 }
 
 impl Subject {

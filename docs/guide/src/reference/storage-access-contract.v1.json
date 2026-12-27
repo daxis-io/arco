@@ -1906,7 +1906,7 @@
         },
         {
           "file": "crates/arco-catalog/src/storage_allocation.rs",
-          "item": "fn provision",
+          "item": "fn provision_inner",
           "shows": [
             "create",
             "overwrite"
@@ -1964,7 +1964,7 @@
         },
         {
           "file": "crates/arco-catalog/src/storage_allocation.rs",
-          "item": "fn provision",
+          "item": "fn provision_inner",
           "shows": [
             "create"
           ]

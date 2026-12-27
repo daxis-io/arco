@@ -1,11 +1,10 @@
 # Indexed tenant identity, version 1
 
 This supplement to the [indexed catalog format](indexed-catalog-format-v1.md)
-covers the engine, allocation, record codecs and reader under
-`experimental-indexed-capture`. The library can reserve an empty root and
-verify an existing setup. The setup writer in `identity/setup.rs` is a test
-fixture. Operator commands, metastore bootstrap and tenant identity checks
-at catalog admission and disclosure are outside this implementation.
+covers the engine, allocation, record codecs, operator commands and reader
+under `experimental-indexed-capture`. See the
+[offline administration guide](../guide/src/reference/tenant-identity.md).
+Metastore bootstrap and catalog serving still use their existing paths.
 
 ## Allocation and HEAD
 
@@ -102,6 +101,24 @@ compares the commit ID to the exact revision-one root under the captured HEAD.
 Both cells must have generation one, no expiry and identical contents at the
 selected revision. This open-time proof charges two keys at revision one or
 four keys later. Reading packed history may require additional range reads.
+
+## Command publication and recovery
+
+An offline command requires an acknowledged audit attempt before it can
+reserve a root or publish a change. A single conditional HEAD write selects
+all changed records, the receipt and the outcome audit together. The receipt
+key uses the request UUID and the scoped digest of `operator:<id>`. The
+request digest covers the command, issuer and claim. Setup also includes
+the operator and key in the digest to bind the reservation before any
+receipt exists.
+
+A definite conflict restarts validation on a fresh base. A lost acknowledgement
+requires proof of the attempted commit on the same authority before any
+retry. An inconclusive proof stops the command. Even on replay, the caller
+receives the selected revision only after a separate pin confirms the receipt.
+Ordinary receipts expire after 24 hours. A UUIDv7 without an available
+receipt may start new work only from five minutes before its timestamp
+through 23 hours after it. A matching setup reservation may resume at any age.
 
 ## Reader bounds and costs
 

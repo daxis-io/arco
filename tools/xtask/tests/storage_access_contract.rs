@@ -2776,7 +2776,7 @@ fn manifest_families() -> Vec<Family> {
                     "ApiPaths::manifest_latest_index_path()",
                 ),
             ],
-            note: "every deploy creates the latest-manifest index if absent or replaces it by version match; a deploy with an Idempotency-Key matches the version it started from, and a deploy without one matches the version it read under the orchestration compaction lock",
+            note: "a deploy creates the latest-manifest index if absent or replaces it by version match; a deploy with an Idempotency-Key replaces only the version it started from and creates the index only if there was none then, and a deploy without one matches what it read under the orchestration compaction lock",
         },
     ]
 }

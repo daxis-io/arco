@@ -286,12 +286,21 @@ struct ManifestIdempotencyRecord {
     fingerprint: String,
     asset_count: u32,
     deployed_at: DateTime<Utc>,
-    /// Version of the latest-manifest index read before this deploy stored
-    /// anything. While the index still has it, no other deploy has replaced the
-    /// index since. `None` when there was no index, and in records written
-    /// before this field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    index_version_before: Option<String>,
+    #[serde(default)]
+    starting_index: StartingIndex,
+}
+
+/// The latest-manifest index as read before a keyed deploy stored anything.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum StartingIndex {
+    /// The record was written before this was recorded.
+    #[default]
+    Unknown,
+    /// There was no index.
+    Missing,
+    /// While the index still has this version, no other deploy has replaced it.
+    Version(String),
 }
 
 impl From<ManifestIdempotencyRecord> for DeployManifestResponse {
@@ -506,8 +515,8 @@ fn ensure_same_manifest(
 /// Which index a deploy may replace.
 #[derive(Clone, Copy)]
 enum Replaces<'a> {
-    /// Only the version the deploy started from, or a missing index.
-    Starting(Option<&'a str>),
+    /// Only the one the deploy started from.
+    Starting(&'a StartingIndex),
     /// Whatever is there: a deploy without a key replaces the latest one.
     Any,
 }
@@ -526,7 +535,7 @@ impl<'a> From<&'a ManifestIdempotencyRecord> for Publication<'a> {
             manifest_id: &record.manifest_id,
             code_version_id: &record.code_version_id,
             deployed_at: record.deployed_at,
-            replaces: Replaces::Starting(record.index_version_before.as_deref()),
+            replaces: Replaces::Starting(&record.starting_index),
         }
     }
 }
@@ -553,10 +562,23 @@ async fn decide_manifest_index(
         .await
         .map_err(|e| ApiError::internal(format!("failed to read manifest index: {e}")))?
     else {
-        return Ok(IndexDecision::Write(WritePrecondition::DoesNotExist));
+        return match publication.replaces {
+            Replaces::Any | Replaces::Starting(StartingIndex::Missing) => {
+                Ok(IndexDecision::Write(WritePrecondition::DoesNotExist))
+            }
+            // An index was lost, or may have been. It could have named a newer
+            // manifest, so this deploy must not take its place.
+            Replaces::Starting(StartingIndex::Version(_) | StartingIndex::Unknown) => {
+                Err(ApiError::conflict(format!(
+                    "manifest {} cannot be made live: the latest-manifest index is missing, and it may have named a newer manifest; deploy again with a new idempotency key to replace it",
+                    publication.manifest_id
+                )))
+            }
+        };
     };
     let replaceable = match publication.replaces {
-        Replaces::Starting(version) => version == Some(meta.version.as_str()),
+        Replaces::Starting(StartingIndex::Version(version)) => *version == meta.version,
+        Replaces::Starting(StartingIndex::Missing | StartingIndex::Unknown) => false,
         Replaces::Any => true,
     };
     if replaceable {
@@ -813,7 +835,8 @@ fn schedule_definition_events(
         (status = 201, description = "Manifest deployed", body = DeployManifestResponse),
         (status = 400, description = "Invalid manifest", body = ApiErrorBody),
         (status = 404, description = "Workspace not found", body = ApiErrorBody),
-        (status = 409, description = "Idempotency key used for a different manifest, another manifest deployed since this keyed deploy began, orchestration state that is missing for a manifest with schedules, or an orchestration lock that stayed held or was lost during the deploy. The manifest can already be live; the API guide says how to retry", body = ApiErrorBody),
+        (status = 409, description = "Idempotency key used for a different manifest, another manifest deployed since this keyed deploy began, a latest-manifest index that has gone missing since then, orchestration state that is missing for a manifest with schedules, or an orchestration lock that stayed held or was lost during the deploy. The manifest can already be live; the API guide says how to retry", body = ApiErrorBody),
+        (status = 500, description = "Internal error, such as a storage or compactor failure. The manifest can already be live without its schedule changes; the API guide says how to retry", body = ApiErrorBody),
     ),
     tag = "Manifests",
     security(
@@ -894,14 +917,16 @@ pub(crate) async fn deploy_manifest(
     }
 
     // A keyed deploy may only replace the index it started from.
-    let index_version_before = if idempotency_key.is_some() {
+    let starting_index = if idempotency_key.is_some() {
         storage
             .head_raw(MANIFEST_LATEST_INDEX_PATH)
             .await
             .map_err(|e| ApiError::internal(format!("failed to read manifest index: {e}")))?
-            .map(|meta| meta.version)
+            .map_or(StartingIndex::Missing, |meta| {
+                StartingIndex::Version(meta.version)
+            })
     } else {
-        None
+        StartingIndex::Unknown
     };
 
     // Generate IDs
@@ -955,7 +980,7 @@ pub(crate) async fn deploy_manifest(
             fingerprint: fingerprint.clone(),
             asset_count: u32::try_from(request.assets.len()).unwrap_or(u32::MAX),
             deployed_at: now,
-            index_version_before,
+            starting_index,
         };
 
         let record_json = serde_json::to_string(&record).map_err(|e| {

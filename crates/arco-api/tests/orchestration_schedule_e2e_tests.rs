@@ -1310,6 +1310,26 @@ mod deploy_replay {
             Ok(fold.runs.get(run_id).context("run")?.code_version.clone())
         }
 
+        /// Rewrites a key's record as one from before the starting index was
+        /// recorded.
+        async fn forget_starting_index(&self, key: &str) -> Result<()> {
+            let path = ApiPaths::manifest_idempotency_path(key);
+            let mut record: Value = serde_json::from_slice(&self.storage.get_raw(&path).await?)?;
+            record
+                .as_object_mut()
+                .context("record object")?
+                .remove("startingIndex")
+                .context("startingIndex")?;
+            self.storage
+                .put_raw(
+                    &path,
+                    Bytes::from(serde_json::to_vec(&record)?),
+                    WritePrecondition::None,
+                )
+                .await?;
+            Ok(())
+        }
+
         /// Submits a run and dispatches its task.
         async fn dispatched_attempt(&self) -> Result<Attempt> {
             self.next_run_code_version().await?;
@@ -1585,6 +1605,43 @@ mod deploy_replay {
     }
 
     #[tokio::test]
+    async fn retry_never_recreates_an_index_that_was_lost() -> Result<()> {
+        // The lost index named v3. `retry_finishes_a_deploy_whose_index_write_failed`
+        // covers a first deploy, which must still create the index.
+        for old_record in [false, true] {
+            let ws = Workspace::new()?;
+            ws.deployed("v1", CRON_A, None).await?;
+            FaultBackend::arm(&ws.backend.fail_next, INDEX);
+            let (status, body) = ws.deploy("v2", CRON_C, Some("k2")).await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            if old_record {
+                ws.forget_starting_index("k2").await?;
+            }
+            ws.deployed("v3", CRON_B, Some("k3")).await?;
+            ws.storage.delete(INDEX).await?;
+            let before = ws.versions().await?;
+
+            let (status, body) = ws.deploy("v2", CRON_C, Some("k2")).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(
+                body.get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| message.contains("index is missing")
+                        && message.contains("new idempotency key")),
+                "{body}"
+            );
+            assert_eq!(ws.versions().await?, before);
+            assert_eq!(ws.live_cron().await?, CRON_B);
+
+            // The way out that the message names.
+            let v2 = ws.deployed("v2", CRON_C, Some("k2-again")).await?;
+            assert_eq!(ws.live_manifest().await?, v2);
+            assert_eq!(ws.live_cron().await?, CRON_C);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn immediate_retry_and_key_reuse_change_nothing() -> Result<()> {
         let ws = Workspace::new()?;
         ws.deployed("v1", CRON_A, None).await?;
@@ -1672,19 +1729,7 @@ mod deploy_replay {
         let ws = Workspace::new()?;
         ws.deployed("v1", CRON_A, None).await?;
         ws.deployed("v2", CRON_A, Some("k2")).await?;
-        let path = ApiPaths::manifest_idempotency_path("k2");
-        let mut record: Value = serde_json::from_slice(&ws.storage.get_raw(&path).await?)?;
-        record
-            .as_object_mut()
-            .context("record object")?
-            .remove("indexVersionBefore");
-        ws.storage
-            .put_raw(
-                &path,
-                Bytes::from(serde_json::to_vec(&record)?),
-                WritePrecondition::None,
-            )
-            .await?;
+        ws.forget_starting_index("k2").await?;
 
         let (status, body) = ws.deploy("v2", CRON_A, Some("k2")).await?;
         assert_eq!(status, StatusCode::OK, "{body}");

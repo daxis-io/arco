@@ -3,15 +3,19 @@
 
 use arco_api::config::Config;
 use arco_api::server::Server;
+use arco_catalog::metastore::events::LifecycleState;
+use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::reader::CatalogReader;
 use arco_catalog::storage_allocation::{
     ALLOCATION_RECORD, CatalogAllocation, CatalogStorageProvisioner, IDENTITY_CLAIM,
     MAX_RECORD_BYTES,
 };
+use arco_catalog::{CatalogWriter, RegisterTableRequest, Tier1Compactor, WriteOptions};
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
-use arco_core::{Error, Result, ScopedStorage};
+use arco_core::{ControlPlaneScope, Error, Result, ScopedStorage};
+use arco_indexed_state::{Allocation, Authority, FIRST_INCARNATION};
 use async_trait::async_trait;
 use axum::http::{Method, StatusCode};
 use bytes::Bytes;
@@ -28,18 +32,24 @@ mod support;
 
 type Calls = BTreeMap<(String, String), usize>;
 
+/// The indexed HEAD of the metastore whose permission ledger the enrolled workspace has.
+const INDEXED_HEAD: &str = "tenant=test-tenant/metastore=test-workspace/indexed/head";
+
 #[derive(Default)]
 struct ObservedBackend {
     inner: tokio::sync::Mutex<MemoryBackend>,
     calls: Mutex<Calls>,
     audit_records_written: AtomicUsize,
     audit_written: tokio::sync::Notify,
+    /// The answer to a metadata request for [`INDEXED_HEAD`] in place of the real one.
+    indexed_head_error: Mutex<Option<&'static str>>,
 }
 
 impl ObservedBackend {
     fn record(&self, operation: &str, path: &str) {
         let relative = path
             .strip_prefix("tenant=test-tenant/workspace=test-workspace/")
+            .or_else(|| path.strip_prefix("tenant=test-tenant/"))
             .unwrap();
         // Keep fixed manifest paths distinct; generated object names vary between arms.
         let category = if relative.starts_with("manifests/") || relative.starts_with("admin/") {
@@ -57,6 +67,16 @@ impl ObservedBackend {
 
     fn take_calls(&self) -> Calls {
         std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+
+    /// Every object and its version, without the audit records of requests.
+    async fn unaudited_objects(&self) -> BTreeMap<String, String> {
+        let objects = self.inner.lock().await.list("").await.unwrap();
+        objects
+            .into_iter()
+            .map(|meta| (meta.path, meta.version))
+            .filter(|(path, _)| !path.contains("/decision-audit/"))
+            .collect()
     }
 }
 #[async_trait]
@@ -125,6 +145,11 @@ impl StorageBackend for ObservedBackend {
 
     async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
         self.record("head", path);
+        if path == INDEXED_HEAD
+            && let Some(message) = *self.indexed_head_error.lock().unwrap()
+        {
+            return Err(Error::storage(message));
+        }
         self.inner.lock().await.head(path).await
     }
 
@@ -480,4 +505,150 @@ async fn namespace_request(
         );
     }
     Ok(body)
+}
+
+/// An enrolled server with one table. `ADMIN_PRINCIPAL` may grant on it, `bob` exists.
+struct EnrolledGrants {
+    data: Arc<ObservedBackend>,
+    router: axum::Router,
+    path: String,
+}
+
+impl EnrolledGrants {
+    async fn new() -> anyhow::Result<Self> {
+        let data = Arc::new(ObservedBackend::default());
+        let owner = CatalogStorageProvisioner::new(
+            Arc::new(ObservedBackend::default()),
+            data.clone(),
+            CatalogAllocation {
+                tenant: "test-tenant".into(),
+                workspace: "test-workspace".into(),
+                storage_bucket: "s3://catalog".into(),
+                operation_id: uuid::Uuid::new_v4(),
+                adopt_existing: false,
+            },
+        )?;
+        owner.provision().await?;
+        let raw = ScopedStorage::new(data.clone(), "test-tenant", "test-workspace")?;
+        let writer = CatalogWriter::new(raw.clone())
+            .with_sync_compactor(Arc::new(Tier1Compactor::new(raw.clone())));
+        writer.initialize().await?;
+        writer
+            .create_namespace("analytics", None, WriteOptions::default())
+            .await?;
+        let request = RegisterTableRequest {
+            namespace: "analytics".into(),
+            name: "orders".into(),
+            description: None,
+            location: None,
+            format: None,
+            columns: Vec::new(),
+        };
+        let table = writer
+            .register_table(request, WriteOptions::default())
+            .await?
+            .id;
+        let admin = support::ADMIN_PRINCIPAL;
+        arco_test_utils::seed_principal(&raw, admin).await;
+        arco_test_utils::seed_principal(&raw, "bob").await;
+        arco_test_utils::seed_securable_owner(&raw, &table, "TABLE", admin).await;
+        arco_test_utils::seed_grant(&raw, &table, "TABLE", admin, "MANAGE").await;
+
+        let mut config = Config {
+            debug: true,
+            ..Config::default()
+        };
+        config.storage.bucket = Some("s3://catalog".into());
+        config.unity_catalog.enabled = true;
+        let router = Server::with_storage_backend(config, owner.open().await?).test_router();
+        Ok(Self {
+            data,
+            router,
+            path: format!("/api/2.1/unity-catalog/extensions/table-select-grants/{table}/bob"),
+        })
+    }
+
+    async fn send(&self, method: Method) -> anyhow::Result<(StatusCode, String)> {
+        let request = support::helpers::make_request(method, &self.path, None)?;
+        let response = self.router.clone().oneshot(request).await?;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65_536).await?;
+        Ok((status, String::from_utf8(bytes.to_vec())?))
+    }
+
+    /// The last ledger entry, and whether bob has an active SELECT grant.
+    async fn ledger(&self) -> anyhow::Result<(u64, bool)> {
+        let raw = ScopedStorage::new(self.data.clone(), "test-tenant", "test-workspace")?;
+        let ledger = MetastoreLedger::new(raw)?;
+        let latest = ledger.latest_watermark().await?.unwrap();
+        let granted = ledger.replay().await?.grants.values().any(|grant| {
+            grant.principal_id == "bob"
+                && grant.privilege == "SELECT"
+                && grant.lifecycle_state == LifecycleState::Active
+        });
+        Ok((latest.sequence, granted))
+    }
+}
+
+/// Every change of the ledger asks for an indexed root, which is outside the
+/// enrolled workspace root.
+#[tokio::test]
+async fn an_enrolled_server_grants_and_revokes() -> anyhow::Result<()> {
+    let enrolled = EnrolledGrants::new().await?;
+    let (first, granted) = enrolled.ledger().await?;
+    assert!(!granted);
+    for (method, sequence, granted) in [
+        (Method::PUT, first + 1, true),
+        (Method::DELETE, first + 2, false),
+    ] {
+        let (status, body) = enrolled.send(method.clone()).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{method}: {body}");
+        assert_eq!(enrolled.ledger().await?, (sequence, granted), "{method}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_enrolled_server_changes_no_grant_if_an_indexed_root_exists_or_may_exist()
+-> anyhow::Result<()> {
+    let enrolled = EnrolledGrants::new().await?;
+    let (status, body) = enrolled.send(Method::PUT).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let probe = ("head".to_string(), "metastore=test-workspace".to_string());
+
+    // The answer is an error, so it is not known whether an indexed root exists.
+    let before = enrolled.data.unaudited_objects().await;
+    for error in ["permission denied", "connection reset"] {
+        *enrolled.data.indexed_head_error.lock().unwrap() = Some(error);
+        enrolled.data.take_calls();
+        let (status, body) = enrolled.send(Method::DELETE).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}: {body}");
+        assert_eq!(enrolled.data.take_calls().get(&probe), Some(&1), "{error}");
+        assert_eq!(enrolled.data.unaudited_objects().await, before, "{error}");
+    }
+    *enrolled.data.indexed_head_error.lock().unwrap() = None;
+
+    let scope = ControlPlaneScope::workspace_alias("test-tenant", "test-workspace")?;
+    let indexed = ScopedStorage::new_metastore_scoped(enrolled.data.clone(), &scope)?;
+    Authority::new(
+        indexed.clone(),
+        Allocation::new(uuid::Uuid::new_v4(), FIRST_INCARNATION),
+    )
+    .initialize_empty()
+    .await?;
+    let before = enrolled.data.unaudited_objects().await;
+    assert!(before.contains_key(INDEXED_HEAD));
+    // The grant exists, so the PUT would have nothing to write.
+    for method in [Method::DELETE, Method::PUT] {
+        let (status, body) = enrolled.send(method.clone()).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{method}: {body}");
+        assert!(body.contains("indexed root"), "{method}: {body}");
+        assert_eq!(enrolled.data.unaudited_objects().await, before, "{method}");
+    }
+
+    indexed.delete(arco_indexed_state::HEAD).await?;
+    let (status, body) = enrolled.send(Method::DELETE).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!enrolled.ledger().await?.1);
+    Ok(())
 }

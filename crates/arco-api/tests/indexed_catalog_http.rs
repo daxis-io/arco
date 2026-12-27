@@ -139,6 +139,8 @@ struct Backend {
     fail_next_head: AtomicBool,
     steps: Arc<Steps>,
     fail_readiness: AtomicBool,
+    /// The answer to every metadata request for HEAD in place of the real one.
+    probe_error: Mutex<Option<&'static str>>,
 }
 
 impl Backend {
@@ -313,6 +315,11 @@ impl StorageBackend for Backend {
         self.count(|counts| counts.head += 1);
         if path.ends_with("ready-check") && self.fail_readiness.load(Ordering::Relaxed) {
             return Err(arco_core::Error::storage("denied for s3://catalog"));
+        }
+        if path.ends_with(HEAD)
+            && let Some(message) = *self.probe_error.lock().unwrap()
+        {
+            return Err(arco_core::Error::storage(message));
         }
         self.steps.run(self.inner.head(path)).await
     }
@@ -1672,6 +1679,50 @@ async fn other_writers_cannot_change_a_ledger_that_head_does_not_cover() {
         assert_eq!(published.sequence, sequence);
         let answer = create(&metastore.server().await, "bob", "k1", "sales").await;
         assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    }
+}
+
+/// A failed request does not tell whether an indexed root exists. This metastore
+/// has one, so a change that goes through took the failure for its absence.
+#[tokio::test]
+async fn a_failed_check_for_an_indexed_root_refuses_the_change() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    let sequence = metastore.latest().await.0 + 1;
+    let revoke = grant("bob", LifecycleState::Deleted);
+    // There is something to settle, to append and to publish.
+    metastore.interrupted_append(revoke.clone(), false).await;
+    let before = metastore.data.contents("").await;
+    let workspace = ScopedStorage::new(metastore.data.clone(), TENANT, WORKSPACE).unwrap();
+    let ledger = || ledger_without_publisher(&metastore.data);
+    let event = MetastoreEvent::new_scoped(&scope(), Uuid::new_v4().to_string(), sequence, revoke);
+    for (answer, expected) in [
+        (Some("permission denied"), "permission denied"),
+        (Some("connection reset"), "connection reset"),
+        (None, "indexed root"),
+    ] {
+        *metastore.data.probe_error.lock().unwrap() = answer;
+        let refused = [
+            ledger().append_event(&event).await.unwrap_err(),
+            ledger().append_owned(&event).await.unwrap_err(),
+            ledger().governance_mutation_view().await.unwrap_err(),
+            ledger().recover_slots().await.unwrap_err(),
+            ledger().repair_head().await.unwrap_err(),
+            ledger().repair_slots("operator").await.unwrap_err(),
+            publish_storage_governance_projection(&workspace)
+                .await
+                .unwrap_err(),
+            publish_metastore_projection_set(&workspace, &ProjectionSet { files: vec![] }, 0)
+                .await
+                .unwrap_err(),
+        ];
+        for (number, error) in refused.iter().enumerate() {
+            assert!(
+                error.to_string().contains(expected),
+                "{expected} {number}: {error}"
+            );
+        }
+        assert_eq!(metastore.data.contents("").await, before, "{expected}");
     }
 }
 

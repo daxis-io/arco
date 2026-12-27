@@ -190,15 +190,17 @@ async fn get_catalog(
         .map_err(|_| answer(catalog_not_found(&name)))?;
     let permissions = &state.catalog_permissions;
     let marker = &arco_uc::permissions::RequestMarker::default();
-    let catalog = binding
-        .catalog
-        .get_catalog_pinned(&name, &caller, |scope, pin| async move {
+    let catalog = Box::pin(binding.catalog.get_catalog_pinned(
+        &name,
+        &caller,
+        |scope, pin| async move {
             permissions
                 .enforcing_for_request(&scope, &pin, marker)
                 .await
-        })
-        .await
-        .map_err(answer)?;
+        },
+    ))
+    .await
+    .map_err(answer)?;
     Ok(Json(catalog))
 }
 

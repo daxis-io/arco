@@ -89,9 +89,9 @@ async fn legacy_fixture(retain_candidate: bool) -> (Fixture, String, Bytes) {
         )
         .await
         .unwrap();
-    let candidate = CatalogPaths::snapshot_file(CatalogDomain::Catalog, 1, "compatibility.bin");
+    let candidate = "snapshots/catalog/compatibility.bin".to_owned();
     let bytes = Bytes::from_static(b"historical compatibility bytes");
-    // Use the backend clock to make this old-v1 file genuinely clear age guards.
+    // Use the backend clock to make this orphan genuinely clear age guards.
     *f.backend.now.lock().unwrap() = f.start - chrono::Duration::days(8);
     f.storage
         .put_raw(&candidate, bytes.clone(), WritePrecondition::DoesNotExist)
@@ -144,7 +144,7 @@ fn require_compatibility_object(f: &mut Fixture, candidate: &str, bytes: &Bytes)
 }
 
 async fn repair_legacy_snapshots(storage: ScopedStorage) -> Result<()> {
-    // Keep the current version. The old candidate is eight days old.
+    // The unversioned candidate is eight days old.
     let policy = RetentionPolicy {
         keep_snapshots: 1,
         delay_hours: 24,

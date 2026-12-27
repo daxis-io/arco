@@ -144,7 +144,7 @@ fn commit_ids_bind_allocation_revision_and_attempt() {
     assert_eq!(id, vectors["root1"]["commit_id"].as_str().unwrap());
     let other = Allocation {
         incarnation: 2,
-        ..allocation.clone()
+        ..allocation
     };
     assert_ne!(commit_id(scope(&vectors), &other, 1, &attempt).unwrap(), id);
     assert_ne!(
@@ -203,6 +203,8 @@ fn head_refuses_every_other_encoding_and_broken_structure() {
         ("tenant=acme", "tenant=other"),
         ("\"sequence\":6", "\"sequence\":0"),
         ("\"incarnation\":1", "\"incarnation\":0"),
+        ("018f0000-", "018F0000-"),
+        ("018f0000-", "018f0000"),
         ("\"oldest\":0", "\"oldest\":3"),
         ("\"event_id\":\"event-9\"", "\"event_id\":\"\""),
         // The checkpoint covers revision 0 and the pack revision 1.

@@ -1,9 +1,12 @@
 # GC Failure
 
 The legacy catalog collector and its manual dry run have been removed. Old
-execution ledger events and snapshots above the visible head have no collector
-and accumulate in storage. The catalog reconciler still loads current manifest
-heads and retention pins before repair. See
+execution ledger events and versioned snapshots accumulate without a retention
+bound. This includes superseded snapshots below the visible head and abandoned
+attempts at or above it. Manual deletion and age-based bucket expiration can
+remove a current snapshot or one that still backs a valid signed URL (#925).
+The catalog reconciler still loads current manifest heads and retention pins
+before deleting eligible unversioned orphans. See
 [Control-plane repair](control-plane-repair-and-dark-launch.md) for reconciliation
 and [Control-store worker](control-store-worker.md) for control-store GC.
 

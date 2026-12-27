@@ -3,11 +3,13 @@
 use arco_core::{AuthorityWritePrecondition, WriteResult};
 
 use super::*;
-use crate::format::{Allocation, MAX_CHECKPOINT_PACKS, MAX_PACKS};
+use crate::format::{MAX_CHECKPOINT_PACKS, MAX_PACKS};
 
 /// Identity of one commit attempt, for resolving a lost reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attempt {
+    pub(super) scope: String,
+    pub(super) allocation: Allocation,
     pub(super) revision: u64,
     pub(super) commit_id: String,
     /// Version of the HEAD that the attempt had pinned.
@@ -21,7 +23,8 @@ pub enum Resolution {
     Published(Box<Token>),
     /// The attempt was not published and never will be.
     NotPublished,
-    /// Nothing is proved. A delayed write may still land.
+    /// Nothing is proved. A delayed write may still land, or the attempt belongs
+    /// to another root.
     Unclear,
 }
 
@@ -32,19 +35,15 @@ pub(super) enum HeadWrite {
 }
 
 impl Authority {
-    /// Publishes the first HEAD of an allocation, with two empty trees.
+    /// Publishes the first HEAD of the expected allocation, with two empty trees.
     ///
-    /// `allocation` is the lowercase UUID that the allocation record gives this
-    /// root. Existing state is never adopted or overwritten. After a lost reply the
+    /// Existing state is never adopted or overwritten. After a lost reply the
     /// result is `Ambiguous`, and the owner of the allocation resolves it under its
     /// own fence.
-    pub async fn initialize_empty(&self, allocation: &str) -> Result<Token> {
+    pub async fn initialize_empty(&self) -> Result<Token> {
         let head = Head::genesis(
             self.scope(),
-            Allocation {
-                id: allocation.to_owned(),
-                incarnation: FIRST_INCARNATION,
-            },
+            self.context.allocation,
             &new_id(),
             RETENTION_MS,
             now_ms()?,
@@ -184,6 +183,10 @@ impl Authority {
     }
 
     async fn resolve_in(&self, attempt: &Attempt, session: &mut Session) -> Result<Resolution> {
+        if attempt.scope != self.scope() || attempt.allocation != self.context.allocation {
+            // The history of one root proves nothing about a write to another.
+            return Ok(Resolution::Unclear);
+        }
         let head = &session.head.metadata;
         if session.version == attempt.base || attempt.revision < head.history.oldest {
             return Ok(Resolution::Unclear);

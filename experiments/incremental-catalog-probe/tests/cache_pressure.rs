@@ -14,7 +14,7 @@ use arco_catalog::authz::formats::{
 use arco_catalog::catalog_authority::commit_records::{SchemaCommitContext, freeze_schema_commit};
 use arco_catalog::catalog_authority::schema_point_txn::schema_fixture_rows;
 use arco_core::{ControlPlaneScope, ScopedStorage, WritePrecondition};
-use arco_incremental_catalog_probe::Authority;
+use arco_incremental_catalog_probe::{Authority, FIXTURE_ALLOCATION};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -38,7 +38,7 @@ async fn exercise(combined: bool, reuse: bool) -> Vec<serde_json::Value> {
         )
         .await
         .unwrap();
-    let authority = Authority::new(storage.clone());
+    let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     authority
         .initialize_rows_fixture(production::rows(&schema_fixture_rows(100).unwrap()))
         .await

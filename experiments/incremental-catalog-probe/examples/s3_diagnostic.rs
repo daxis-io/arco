@@ -7,7 +7,7 @@ use arco_catalog::authz::formats::{
 use arco_catalog::catalog_authority::commit_records::{SchemaCommitContext, freeze_schema_commit};
 use arco_catalog::catalog_authority::schema_point_txn::schema_fixture_rows;
 use arco_core::{ControlPlaneScope, ScopedStorage, WritePrecondition, WriteResult};
-use arco_incremental_catalog_probe::{Authority, Token};
+use arco_incremental_catalog_probe::{Authority, FIXTURE_ALLOCATION, Token};
 use arco_storage_s3::S3StorageBackend;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -289,7 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    let authority = Authority::new(storage.clone());
+    let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     if matches!(
         mode.as_str(),
         "maintenance-lost" | "checkpoint-lost" | "combined-lost"

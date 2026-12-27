@@ -32,6 +32,44 @@ impl std::fmt::Debug for DecisionSink {
     }
 }
 
+/// The one ledger event a catalog transaction is about to append.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogTransactionAppend {
+    /// Ledger event identifier.
+    pub event_id: String,
+    /// Scope-relative path of the event object.
+    pub event_path: String,
+    /// Exact bytes of the event object.
+    pub event_json: String,
+    /// Catalog lock path held for the append.
+    pub lock_path: String,
+    /// Fencing token held for the append.
+    pub fencing_token: u64,
+}
+
+/// Records a catalog transaction's event before the event is appended.
+///
+/// Once the append is attempted, the change can become visible even if the
+/// request fails: the compactor can publish it and lose the reply, and
+/// anti-entropy can publish it later. A durable record made first is what lets
+/// a retry settle that outcome instead of running the mutation again.
+#[async_trait::async_trait]
+pub trait CatalogAppendRecorder: Send + Sync {
+    /// Durably records `append`. An error stops the append, so nothing is
+    /// written to the ledger.
+    async fn record(&self, append: &CatalogTransactionAppend) -> crate::Result<()>;
+}
+
+/// The recorder handle carried by [`WriteOptions`].
+#[derive(Clone)]
+pub(crate) struct AppendRecorder(pub(crate) Arc<dyn CatalogAppendRecorder>);
+
+impl std::fmt::Debug for AppendRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AppendRecorder")
+    }
+}
+
 /// Strongly-typed idempotency key for write operations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IdempotencyKey(String);
@@ -130,6 +168,8 @@ pub struct WriteOptions {
     pub(crate) caller: Option<CatalogCaller>,
     /// Sink for the write's best-effort shadow decision records.
     pub(crate) decision_sink: Option<DecisionSink>,
+    /// Records the transaction's event before it is appended.
+    pub(crate) append_recorder: Option<AppendRecorder>,
 }
 
 impl WriteOptions {
@@ -208,6 +248,16 @@ impl WriteOptions {
     #[must_use]
     pub fn with_decision_sink(mut self, sink: DecisionSink) -> Self {
         self.decision_sink = Some(sink);
+        self
+    }
+
+    /// Records the transaction's own event with `recorder` before appending it.
+    ///
+    /// The implicit `default` catalog event that some mutations append first is
+    /// not recorded: it is not the requested change.
+    #[must_use]
+    pub fn with_append_recorder(mut self, recorder: Arc<dyn CatalogAppendRecorder>) -> Self {
+        self.append_recorder = Some(AppendRecorder(recorder));
         self
     }
 

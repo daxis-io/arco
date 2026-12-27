@@ -334,6 +334,10 @@ key. It does not start in debug mode, with a wrong binding, or together with
 another catalog, operator or worker surface. A value that is set but empty or
 malformed also stops the server; it does not select the default catalog.
 
+The server compares the operation ID with the indexed HEAD on every request. A
+HEAD of another allocation is refused, also when it was replaced under a running
+server.
+
 This server mounts only `POST /api/v1/catalogs`, `GET /api/v1/catalogs/{name}`
 and the health checks. Every other path returns 501, and no gRPC listener
 starts. The create body accepts only `name`. A caller who may not create

@@ -33,7 +33,7 @@ use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
 use arco_core::{ControlPlaneScope, ScopedStorage};
-use arco_indexed_state::Authority;
+use arco_indexed_state::{Allocation, Authority, FIRST_INCARNATION};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -299,6 +299,37 @@ struct Metastore {
 }
 
 impl Metastore {
+    fn allocation(&self) -> Allocation {
+        Allocation::new(self.operation_id, FIRST_INCARNATION)
+    }
+
+    /// Puts an empty root of `other` in the place of HEAD and returns the old bytes.
+    /// The allocation record and the claim stay as they are.
+    async fn replace_root(&self, other: Allocation) -> Bytes {
+        let head = self.indexed.get_raw(arco_indexed_state::HEAD).await;
+        self.indexed.delete(arco_indexed_state::HEAD).await.unwrap();
+        Authority::new(self.indexed.clone(), other)
+            .initialize_empty()
+            .await
+            .unwrap();
+        head.unwrap()
+    }
+
+    async fn restore_root(&self, head: Bytes) {
+        self.indexed
+            .put_raw(arco_indexed_state::HEAD, head, WritePrecondition::None)
+            .await
+            .unwrap();
+    }
+
+    /// Another operation, and this one in a later incarnation.
+    fn other_allocations(&self) -> [Allocation; 2] {
+        [
+            Allocation::new(Uuid::new_v4(), FIRST_INCARNATION),
+            Allocation::new(self.operation_id, FIRST_INCARNATION + 1),
+        ]
+    }
+
     /// A provisioned indexed root without a marker or permissions.
     async fn provisioned() -> Self {
         let data = Arc::new(Backend::default());
@@ -461,7 +492,7 @@ impl Metastore {
 
     /// Selected audit intents, and the number of selected receipts.
     async fn selected(&self) -> (Vec<Value>, usize) {
-        let authority = Authority::new(self.indexed.clone());
+        let authority = Authority::new(self.indexed.clone(), self.allocation());
         let current = authority.capture_current().await.unwrap();
         let intents = authority
             .scan_at(current.token(), "outbox/", "outbox0", 32)
@@ -761,7 +792,7 @@ async fn a_revoke_after_the_last_indexed_read_hides_the_result() {
         let created = create(&metastore.server().await, "bob", "k1", "sales").await;
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
         // A new server must read packed records from immutable objects.
-        Authority::new(metastore.indexed.clone())
+        Authority::new(metastore.indexed.clone(), metastore.allocation())
             .pack()
             .await
             .unwrap();
@@ -835,7 +866,7 @@ async fn a_refused_create_does_the_same_work_whatever_is_stored() {
     let mut seen = Vec::new();
     for packed in [false, true] {
         if packed {
-            Authority::new(metastore.indexed.clone())
+            Authority::new(metastore.indexed.clone(), metastore.allocation())
                 .pack()
                 .await
                 .unwrap();
@@ -921,6 +952,60 @@ async fn a_running_server_refuses_a_replaced_or_removed_claim() {
         let put = backend.inner.put(&path, original, WritePrecondition::None);
         put.await.unwrap();
         assert_eq!(get(&server, ADMIN, "sales").await.body, created.body);
+    }
+}
+
+#[tokio::test]
+async fn a_running_server_refuses_a_root_of_another_allocation() {
+    let metastore = Metastore::ready().await;
+    let server = metastore.server().await;
+    let created = create(&server, ADMIN, "k1", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    for other in metastore.other_allocations() {
+        let original = metastore.replace_root(other).await;
+        let head = metastore.head_version().await;
+        for answer in [
+            get(&server, ADMIN, "sales").await,
+            create(&server, ADMIN, "k1", "sales").await,
+            create(&server, ADMIN, "k2", "new").await,
+        ] {
+            assert!(
+                answer.status.is_server_error(),
+                "{other:?}: {} {}",
+                answer.status,
+                answer.body
+            );
+        }
+        assert!(metastore.open(metastore.config()).await.is_err());
+        assert_eq!(metastore.head_version().await, head);
+        metastore.restore_root(original).await;
+        assert_eq!(get(&server, ADMIN, "sales").await.body, created.body);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_answer_is_not_settled_by_a_root_of_another_allocation() {
+    let metastore = Metastore::ready().await;
+    let server = metastore.server().await;
+    for (number, other) in metastore.other_allocations().into_iter().enumerate() {
+        let (label, name) = (format!("k{number}"), format!("c{number}"));
+        let (reached, resume) = metastore.data.arm_paused(Fault::LostAnswerAfter);
+        let task = tokio::spawn({
+            let (server, label, name) = (server.clone(), label.clone(), name.clone());
+            async move { create(&server, ADMIN, &label, &name).await }
+        });
+        reached.await.unwrap();
+        let landed = metastore.replace_root(other).await;
+        let head = metastore.head_version().await;
+        resume.send(()).unwrap();
+        let unknown = task.await.unwrap();
+        assert_eq!(unknown.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unknown.body["code"], "CATALOG_AUTHORITY_UNKNOWN_OUTCOME");
+        assert_eq!(metastore.head_version().await, head);
+        metastore.restore_root(landed).await;
+        let replayed = create(&server, ADMIN, &label, &name).await;
+        assert_eq!(replayed.status, StatusCode::CREATED, "{}", replayed.body);
+        assert_eq!(metastore.selected().await.0.len(), number + 1);
     }
 }
 
@@ -1036,7 +1121,7 @@ async fn full_history_refuses_new_creates_and_still_serves_existing_ones() {
     assert_eq!(first.status, StatusCode::CREATED);
 
     // Takes 15 of the 16 places for packs. The server itself fills the last one.
-    let engine = Authority::new(metastore.indexed.clone());
+    let engine = Authority::new(metastore.indexed.clone(), metastore.allocation());
     for number in 0..15_u8 {
         let mut txn = engine.begin_points().await.unwrap();
         txn.put("seed", vec![number]).await.unwrap();
@@ -1094,7 +1179,7 @@ async fn full_history_refuses_new_creates_and_still_serves_existing_ones() {
 async fn missing_history_is_never_reported_as_an_absent_catalog() {
     let metastore = Metastore::ready().await;
     let server = metastore.server().await;
-    let engine = Authority::new(metastore.indexed.clone());
+    let engine = Authority::new(metastore.indexed.clone(), metastore.allocation());
     let names: Vec<_> = (0..40).map(|number| format!("c{number}")).collect();
     for (number, name) in names.iter().enumerate() {
         let created = create(&server, ADMIN, &format!("k{number}"), name).await;
@@ -1107,7 +1192,7 @@ async fn missing_history_is_never_reported_as_an_absent_catalog() {
     for pack in engine.selected_pack_paths().await.unwrap().1 {
         metastore.indexed.delete(&pack).await.unwrap();
     }
-    let fresh = Authority::new(metastore.indexed.clone());
+    let fresh = Authority::new(metastore.indexed.clone(), metastore.allocation());
     fresh.verify_current_root().await.unwrap();
     let head = metastore.head_version().await;
     let (reader, writer) = (metastore.server().await, metastore.server().await);

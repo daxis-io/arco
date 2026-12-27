@@ -35,7 +35,7 @@ use crate::authz::access::CatalogOperation;
 use crate::authz::enforce::{AccessRequest, CatalogAuthorizer, CatalogCaller, DecisionMode};
 use crate::authz::securable::{ChainElement, SecurableChain, SecurableRef, SecurableType};
 use crate::authz::visibility::ResolvedPath;
-use crate::metastore::ledger::MetastoreLedgerWatermark;
+use crate::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
 
 /// One pinned attempt of a create.
 struct Attempt {
@@ -60,6 +60,8 @@ pub struct IndexedCatalog {
     pub(super) authority: Authority,
     immutable_reads: ScopedAuthorityStore,
     active_marker: OnceLock<Box<FormatCapabilityMarkerV1>>,
+    /// The workspace ledger next to the root, which requests load.
+    pub(super) permission_ledger: MetastoreLedger,
 }
 
 impl IndexedCatalog {
@@ -68,6 +70,7 @@ impl IndexedCatalog {
         storage: ScopedStorage,
         immutable_reads: ScopedAuthorityStore,
         allocation: Allocation,
+        permission_ledger: MetastoreLedger,
     ) -> Self {
         Self {
             scope,
@@ -75,6 +78,7 @@ impl IndexedCatalog {
             storage,
             immutable_reads,
             active_marker: OnceLock::new(),
+            permission_ledger,
         }
     }
 

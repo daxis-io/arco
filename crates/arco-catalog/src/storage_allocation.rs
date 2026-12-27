@@ -259,6 +259,8 @@ pub struct CatalogStorageProvisioner {
     catalog: ScopedStorage,
     allocation: AllocationIdentity,
     layout: Option<AllocationLayout>,
+    #[cfg(feature = "experimental-indexed-capture")]
+    verifier: std::sync::OnceLock<arco_indexed_state::Authority>,
 }
 
 impl CatalogStorageProvisioner {
@@ -284,6 +286,8 @@ impl CatalogStorageProvisioner {
             catalog,
             allocation: AllocationIdentity::Workspace(allocation),
             layout: None,
+            #[cfg(feature = "experimental-indexed-capture")]
+            verifier: std::sync::OnceLock::new(),
         })
     }
 
@@ -321,6 +325,8 @@ impl CatalogStorageProvisioner {
                 operation_id,
             },
             layout: None,
+            #[cfg(feature = "experimental-indexed-capture")]
+            verifier: std::sync::OnceLock::new(),
         })
     }
 
@@ -355,8 +361,37 @@ impl CatalogStorageProvisioner {
     }
 
     #[cfg(feature = "experimental-indexed-capture")]
-    fn indexed_authority(&self) -> arco_indexed_state::Authority {
-        arco_indexed_state::Authority::new(self.catalog.clone(), self.indexed_allocation())
+    fn indexed_authority(&self) -> &arco_indexed_state::Authority {
+        self.verifier.get_or_init(|| {
+            arco_indexed_state::Authority::new(self.catalog.clone(), self.indexed_allocation())
+        })
+    }
+
+    /// Records every permission advance at the physical HEAD read, before
+    /// checking any packed history. The callback only records a position and
+    /// must not read storage or reenter the provisioner.
+    ///
+    /// # Errors
+    /// Refuses a non-indexed allocation or an already used verifier.
+    #[cfg(feature = "experimental-indexed-capture")]
+    pub fn observe_indexed_permissions(
+        &self,
+        observe: impl Fn(&crate::metastore::ledger::MetastoreLedgerWatermark) -> bool
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<()> {
+        if self.layout != Some(AllocationLayout::IndexedFramedV3) {
+            return Err(refusal());
+        }
+        self.indexed_authority()
+            .observe_permission_reads(move |position| {
+                observe(&crate::metastore::ledger::MetastoreLedgerWatermark {
+                    sequence: position.sequence,
+                    event_id: position.event_id.clone(),
+                })
+            })
+            .map_err(|error| Error::storage(error.to_string()))
     }
 
     async fn verify_indexed_layout(&self) -> Result<()> {
@@ -380,7 +415,7 @@ impl CatalogStorageProvisioner {
 
     #[cfg(feature = "experimental-indexed-capture")]
     async fn read_verified_indexed_head(&self, max_bytes: usize) -> Result<IndexedHeadSnapshot> {
-        // Verify against the physical object using a fresh authority with no cached pages.
+        // The physical check bypasses cached pages but remembers every observed HEAD.
         let verified = self
             .indexed_authority()
             .verified_head_with_root_location(max_bytes)
@@ -779,9 +814,14 @@ impl CatalogStorageProvisioner {
         self,
     ) -> crate::Result<crate::catalog_authority::IndexedCatalog> {
         let allocation = self.indexed_allocation();
+        let data = Arc::clone(self.catalog.backend());
         let (scope, storage, reads) = self.open_indexed_root().await?;
+        // The only ledger whose position HEAD may name is in the same bucket.
+        let workspace = ScopedStorage::new(data, scope.tenant_id(), scope.workspace_id())?;
+        let ledger =
+            crate::metastore::ledger::MetastoreLedger::new(workspace)?.published_by_caller();
         Ok(crate::catalog_authority::IndexedCatalog::new(
-            scope, storage, reads, allocation,
+            scope, storage, reads, allocation, ledger,
         ))
     }
 

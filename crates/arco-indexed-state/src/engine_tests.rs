@@ -1441,6 +1441,8 @@ async fn damage_inside_head_or_a_checkpoint_stops_reads_and_writes() {
     bytes[at + 3] ^= 1;
     let good = storage.get_raw(HEAD).await.unwrap().to_vec();
     replace_head(&storage, bytes).await;
+    // A warm reader must catch the changed body even on a page cache hit.
+    assert_head_refused(&backend, &authority, "same sequence, changed bytes").await;
     backend.counts.reset();
     let cold = authority.cold();
     assert!(cold.verify_current_root().await.is_err());
@@ -2630,4 +2632,72 @@ async fn a_late_reply_of_an_own_write_counts_only_if_history_has_it() {
             assert_eq!(read(&authority, &token, "kv/b").await.unwrap(), [2]);
         }
     }
+}
+
+#[tokio::test]
+async fn a_late_revoke_reply_requires_the_newer_head_to_keep_the_position() {
+    for rollback in [false, true] {
+        let (backend, storage, authority) = open().await;
+        publish_position(&authority, position(1, "grant"))
+            .await
+            .unwrap();
+        let granted = head_bytes(&storage).await;
+        let (applied, reply) = backend.arm(HEAD_NEEDLE, false);
+        let writer = authority.clone();
+        let revoke =
+            tokio::spawn(async move { publish_position(&writer, position(2, "revoke")).await });
+        applied.await.unwrap();
+
+        // Both histories have the same catalog root. Maintenance takes the
+        // sequence past the revoke before this process hears of its success.
+        if rollback {
+            replace_head(&storage, granted).await;
+        }
+        let other = authority.cold();
+        other.pack().await.unwrap();
+        other.checkpoint().await.unwrap();
+        authority.begin_points().await.unwrap();
+        reply.send(()).unwrap();
+        let outcome = revoke.await.unwrap();
+        if rollback {
+            assert!(matches!(outcome, Err(Error::Ambiguous)));
+            assert_head_refused(&backend, &authority, "lost revoke").await;
+        } else {
+            outcome.unwrap();
+            let txn = authority.begin_points().await.unwrap();
+            assert_eq!(txn.permissions(), Some(&position(2, "revoke")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_write_during_a_packed_proof_must_be_proved_before_the_pin_returns() {
+    let (backend, storage, authority) = open().await;
+    put(&authority, "kv/a", "base").await;
+    let base = head_bytes(&storage).await;
+    let (applied, reply) = backend.arm(HEAD_NEEDLE, false);
+    let writer = authority.clone();
+    let write = tokio::spawn(async move {
+        let mut txn = writer.begin_points().await.unwrap();
+        txn.put("kv/b", vec![2]).await.unwrap();
+        txn.publish().await
+    });
+    applied.await.unwrap();
+    fork(&authority, &base, 2, true).await;
+
+    // The first pin only needs to prove the base. Pause this proof after the
+    // range read and let the write reply add its own root to the witness.
+    let (reading, resume) = backend.arm("read:/indexed/packs/", false);
+    let reader = authority.clone();
+    let pin = tokio::spawn(async move { reader.begin_points().await.map(|_| ()) });
+    reading.await.unwrap();
+    backend.counts.reset();
+    reply.send(()).unwrap();
+    wait_for_head_reads(&backend, 1).await;
+    assert_eq!(authority.unproven_roots(), 2);
+    resume.send(()).unwrap();
+
+    assert!(matches!(pin.await.unwrap(), Err(Error::Invalid(_))));
+    assert!(matches!(write.await.unwrap(), Err(Error::Ambiguous)));
+    assert_head_refused(&backend, &authority, "packed fork").await;
 }

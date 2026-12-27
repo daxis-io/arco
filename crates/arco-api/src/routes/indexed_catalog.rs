@@ -12,6 +12,7 @@ use arco_catalog::catalog_authority::{
 use arco_catalog::storage_allocation::CatalogStorageProvisioner;
 use arco_core::ControlPlaneScope;
 use arco_core::storage::StorageBackend;
+use arco_uc::MetastorePermissionSource;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -28,6 +29,7 @@ use crate::server::AppState;
 pub struct IndexedCatalogBinding {
     scope: ControlPlaneScope,
     catalog: IndexedCatalog,
+    pub(crate) permissions: Arc<MetastorePermissionSource>,
 }
 
 impl IndexedCatalogBinding {
@@ -43,8 +45,14 @@ impl IndexedCatalogBinding {
                 "ARCO_INDEXED_CATALOG and a storage bucket are required".into(),
             ));
         };
-        let (scope, catalog) = open_catalog(binding, bucket, registry, data).await?;
-        Ok(Self { scope, catalog })
+        let permissions = Arc::new(MetastorePermissionSource::new(Arc::clone(&data)));
+        let (scope, catalog) =
+            open_catalog(binding, bucket, registry, data, Some(&permissions)).await?;
+        Ok(Self {
+            scope,
+            catalog,
+            permissions,
+        })
     }
 }
 
@@ -54,22 +62,29 @@ pub async fn open_catalog(
     bucket: &str,
     registry: Arc<dyn StorageBackend>,
     data: Arc<dyn StorageBackend>,
+    permissions: Option<&MetastorePermissionSource>,
 ) -> arco_core::Result<(ControlPlaneScope, IndexedCatalog)> {
     let scope = ControlPlaneScope::new(
         &binding.tenant_id,
         &binding.workspace_id,
         &binding.metastore_id,
     )?;
-    let catalog = CatalogStorageProvisioner::new_indexed_metastore(
+    let owner = CatalogStorageProvisioner::new_indexed_metastore(
         registry,
         data,
         &scope,
         bucket,
         binding.operation_id,
-    )?
-    .open_indexed_catalog()
-    .await
-    .map_err(|error| arco_core::Error::storage_with_source("open the indexed metastore", error))?;
+    )?;
+    if let Some(source) = permissions {
+        let record = source.position_recorder(&scope).map_err(|error| {
+            arco_core::Error::storage_with_source("bind the permission witness", error)
+        })?;
+        owner.observe_indexed_permissions(record)?;
+    }
+    let catalog = owner.open_indexed_catalog().await.map_err(|error| {
+        arco_core::Error::storage_with_source("open the indexed metastore", error)
+    })?;
     Ok((scope, catalog))
 }
 

@@ -196,8 +196,15 @@ count too. It refuses a HEAD with
 A later HEAD must also contain the last root that the process proved, and every root
 that it saw since. If the recent roots of HEAD do not show that, the process reads
 the pack index, and checkpoint pages if needed. At most 8 roots may wait for such a
-proof. One more ends the use of this root in the process. If the position of
-`permissions` rose, whoever loads the ledger proves the same for the entries.
+proof. One more ends the use of this root in the process.
+
+The indexed HTTP server records a changed `permissions` position as soon as
+the allocation verifier accepts the HEAD, including at open and before reading
+any pack. A new page cache for physical validation retains the same witness.
+The ledger loader must prove the recorded entries before serving a later
+position. A failed load or view compilation leaves them pending. Up to 8
+distinct positions may await proof per binding. Losing a ninth observation
+fences that binding for its lifetime. Repeated reads of one position count once.
 
 A reply that a newer one overtook is read once more. A late success reply of an own
 write counts only if the newest HEAD contains it. A process that starts after old

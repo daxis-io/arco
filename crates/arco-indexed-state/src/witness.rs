@@ -27,11 +27,16 @@ pub struct Witness {
 
 #[derive(Default)]
 struct Seen {
-    latest: Option<HeadMetadata>,
+    // Keep the bounded inline pages, too. The directory alone cannot detect
+    // different page bytes in two replies with the same sequence.
+    latest: Option<Head>,
+    observe_position: Option<PositionObserver>,
     proven: Option<Root>,
     unproven: Vec<Root>,
     lost: bool,
 }
+
+type PositionObserver = Box<dyn Fn(&Permissions) -> bool + Send + Sync>;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
@@ -61,17 +66,30 @@ fn keeps_permissions(old: Option<&Permissions>, new: Option<&Permissions>) -> bo
 }
 
 impl Seen {
+    fn require_root(&mut self, root: &Root) -> Result<()> {
+        if self.proven.as_ref() != Some(root) && !self.unproven.contains(root) {
+            if self.unproven.len() == MAX_UNPROVEN {
+                self.lost = true;
+                return Err(forked());
+            }
+            self.unproven.push(root.clone());
+        }
+        Ok(())
+    }
+
     /// Compares a HEAD that was just read, and records it unless it is refused.
-    fn observe(&mut self, head: &HeadMetadata) -> Result<Verdict> {
+    fn observe(&mut self, snapshot: &Head) -> Result<Verdict> {
+        let head = &snapshot.metadata;
         if self.lost {
             return Err(forked());
         }
-        if let Some(latest) = &self.latest {
+        if let Some(previous) = &self.latest {
+            let latest = &previous.metadata;
             if head.write.sequence < latest.write.sequence {
                 return Ok(Verdict::Old);
             }
             let same_revision = head.current.revision == latest.current.revision;
-            if (head.write.sequence == latest.write.sequence && head != latest)
+            if (head.write.sequence == latest.write.sequence && snapshot != previous)
                 || head.current.revision < latest.current.revision
                 || (same_revision && head.current != latest.current)
                 || !keeps_permissions(latest.permissions.as_ref(), head.permissions.as_ref())
@@ -87,7 +105,21 @@ impl Seen {
                 None => needed.push(root.clone()),
             }
         }
-        self.latest = Some(head.clone());
+        // A proof or root-page read can fail before the caller receives HEAD.
+        // Register a changed position in observation order, before either read.
+        if let Some(position) = &head.permissions
+            && let Some(observe) = &self.observe_position
+            && self
+                .latest
+                .as_ref()
+                .and_then(|old| old.metadata.permissions.as_ref())
+                != Some(position)
+            && !observe(position)
+        {
+            self.lost = true;
+            return Err(forked());
+        }
+        self.latest = Some(snapshot.clone());
         if needed.is_empty() {
             self.proven = Some(head.current.clone());
             self.unproven.clear();
@@ -96,60 +128,68 @@ impl Seen {
         // This HEAD stands for the roots that it shows. It must itself be in every
         // later history, also if its proof is never finished.
         self.unproven.retain(|root| needed.contains(root));
-        if self.proven.as_ref() != Some(&head.current) {
-            self.unproven.push(head.current.clone());
-        }
-        if self.unproven.len() > MAX_UNPROVEN {
-            self.lost = true;
-            return Err(forked());
-        }
+        self.require_root(&head.current)?;
         Ok(Verdict::Needs(needed))
     }
 
     /// Records that the history of `head` has the `needed` roots. Returns whether
     /// `head` is still the newest one.
     fn prove(&mut self, head: &HeadMetadata, needed: &[Root]) -> bool {
-        let proven = self.proven.as_ref().map(|root| root.revision);
-        if proven <= Some(head.current.revision) {
-            self.proven = Some(head.current.clone());
+        // A late write reply can add an obligation while we read a pack,
+        // even when the newest HEAD has not changed. Pin again in that case.
+        if self.lost
+            || !self.is_latest(head)
+            || self
+                .unproven
+                .iter()
+                .any(|root| *root != head.current && !needed.contains(root))
+        {
+            return false;
         }
-        self.unproven
-            .retain(|root| !needed.contains(root) && *root != head.current);
-        self.is_latest(head)
+        self.proven = Some(head.current.clone());
+        self.unproven.clear();
+        true
     }
 
     /// Records an own successful write. It followed a HEAD that was proven, so it
     /// is proven too, unless a newer HEAD was read before this reply arrived.
-    fn wrote(&mut self, head: &HeadMetadata) -> Result<bool> {
+    fn wrote(&mut self, snapshot: &Head) -> Result<bool> {
+        let head = &snapshot.metadata;
         if self.lost {
             return Err(forked());
         }
         let newer = self
             .latest
             .as_ref()
-            .filter(|latest| latest.write.sequence >= head.write.sequence);
+            .filter(|latest| latest.metadata.write.sequence >= head.write.sequence);
         let Some(newer) = newer else {
-            self.latest = Some(head.clone());
+            if !self.unproven.is_empty() {
+                // An older write reply arrived after we pinned the base.
+                return Ok(self.observe(snapshot)? == Verdict::Proven);
+            }
+            self.latest = Some(snapshot.clone());
             self.proven = Some(head.current.clone());
-            self.unproven.clear();
             return Ok(true);
         };
-        if newer.write.sequence == head.write.sequence {
-            return if newer == head {
-                Ok(true)
-            } else {
-                Err(forked())
-            };
+        if newer == snapshot {
+            return Ok(self.unproven.is_empty());
+        }
+        let newer = &newer.metadata;
+        // A successful write is evidence even if another reply arrived first.
+        // Contradictory histories cannot both be trusted on subsequent pins.
+        if newer.write.sequence == head.write.sequence
+            || !keeps_permissions(head.permissions.as_ref(), newer.permissions.as_ref())
+        {
+            self.lost = true;
+            return Err(forked());
         }
         match shows(newer, &head.current) {
             Some(true) => {}
-            Some(false) => return Err(forked()),
-            None => {
-                let known = self.proven.iter().chain(&self.unproven);
-                if !known.into_iter().any(|root| *root == head.current) {
-                    self.unproven.push(head.current.clone());
-                }
+            Some(false) => {
+                self.lost = true;
+                return Err(forked());
             }
+            None => self.require_root(&head.current)?,
         }
         Ok(false)
     }
@@ -157,7 +197,7 @@ impl Seen {
     fn is_latest(&self, head: &HeadMetadata) -> bool {
         self.latest
             .as_ref()
-            .is_some_and(|latest| latest.write.sequence == head.write.sequence)
+            .is_some_and(|latest| latest.metadata.write.sequence == head.write.sequence)
     }
 }
 
@@ -166,24 +206,43 @@ impl Witness {
         self.seen.lock().map_err(|_| invalid("HEAD witness lock"))
     }
 
-    fn observe(&self, head: &HeadMetadata) -> Result<Verdict> {
+    fn observe(&self, head: &Head) -> Result<Verdict> {
         self.seen()?.observe(head)
     }
 }
 
 impl Authority {
+    /// Connects a fresh physical HEAD verifier to its ledger witness. The
+    /// callback records each new position synchronously under the witness lock.
+    /// It must not perform I/O or reenter this authority. Returning false
+    /// permanently refuses this binding because a position was lost.
+    ///
+    /// # Errors
+    /// Refuses replacement or registration after the first observed HEAD.
+    pub fn observe_permission_reads(
+        &self,
+        observe: impl Fn(&Permissions) -> bool + Send + Sync + 'static,
+    ) -> Result<()> {
+        let mut seen = self.context.witness.seen()?;
+        if seen.latest.is_some() || seen.observe_position.is_some() {
+            return Err(invalid("permission observer requires a new binding"));
+        }
+        seen.observe_position = Some(Box::new(observe));
+        Ok(())
+    }
+
     /// Compares the HEAD of `session` with everything seen before. `false` means
     /// that a newer one was seen meanwhile.
     pub(super) async fn witnessed(&self, session: &mut Session) -> Result<bool> {
         let witness = &self.context.witness;
-        match witness.observe(&session.head.metadata)? {
+        match witness.observe(&session.head)? {
             Verdict::Proven => return Ok(true),
             Verdict::Old => return Ok(false),
             Verdict::Needs(_) => {}
         }
         let _turn = witness.proof.lock().await;
         // Another caller may have proven it, or seen a newer one, in the meantime.
-        let needed = match witness.observe(&session.head.metadata)? {
+        let needed = match witness.observe(&session.head)? {
             Verdict::Proven => return Ok(true),
             Verdict::Old => return Ok(false),
             Verdict::Needs(needed) => needed,
@@ -216,7 +275,7 @@ impl Authority {
             .context
             .witness
             .seen()
-            .and_then(|mut seen| seen.wrote(&head.metadata));
+            .and_then(|mut seen| seen.wrote(head));
         match recorded {
             Ok(true) => Ok(()),
             Ok(false) => {

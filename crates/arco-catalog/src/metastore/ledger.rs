@@ -188,6 +188,10 @@ impl MetastoreLedger {
         self
     }
 
+    pub(super) const fn storage(&self) -> &ScopedStorage {
+        &self.storage
+    }
+
     /// Whether the entries of this ledger belong to the metastore of `scope`.
     ///
     /// # Errors
@@ -196,11 +200,19 @@ impl MetastoreLedger {
         Ok(self.exact_scope()? == *scope)
     }
 
-    /// Refuses a writer that would report an entry which HEAD does not cover.
-    /// Every path that adds entries calls this before its first write, and a
-    /// command that can be resumed calls it on every run: its entries may already
-    /// be there without a publication.
-    async fn require_publication(&self) -> Result<()> {
+    /// Refuses any change to the ledger of an indexed metastore, unless the
+    /// caller publishes it. Such a change would be reported, and HEAD would not
+    /// cover it.
+    ///
+    /// Every function that writes a reservation, an intent, an entry or a
+    /// watermark calls this, so no path can settle or append without it. An
+    /// operation that may succeed without a write calls it first as well: the
+    /// entry it finds may be one that was never published.
+    ///
+    /// Each call asks again, because a ledger object may be older than the indexed
+    /// root. This is not a lock: provisioning an indexed root needs the writers of
+    /// this ledger to be stopped.
+    pub(crate) async fn require_publication(&self) -> Result<()> {
         if self.published_by_caller {
             return Ok(());
         }
@@ -341,6 +353,7 @@ impl MetastoreLedger {
     /// Reserves the event's sequence, or finds it already reserved for this
     /// event.
     async fn reserve_sequence(&self, event: &MetastoreEvent, sequence_path: &str) -> Result<()> {
+        self.require_publication().await?;
         let owner = Bytes::copy_from_slice(event.event_id.as_bytes());
         match self
             .storage
@@ -502,11 +515,13 @@ impl MetastoreLedger {
     ///
     /// # Errors
     /// Returns an error if the replay and watermark disagree or the sequence is exhausted.
+    /// Refuses an indexed metastore before it settles anything.
     ///
     /// In a scope whose slot-ownership protocol is active, it first recovers
     /// slot `head + 1` ([`Self::recover_slots`]), whether or not a pending
     /// watermark covers it.
     pub async fn governance_mutation_view(&self) -> Result<(MetastoreState, u64)> {
+        self.require_publication().await?;
         if protocol::active_ledger_protocol(&self.storage)
             .await?
             .is_some()
@@ -717,6 +732,7 @@ impl MetastoreLedger {
         candidate: MetastoreLedgerWatermark,
         allow_stale_pending_replacement: bool,
     ) -> Result<()> {
+        self.require_publication().await?;
         let bytes = Bytes::from(serde_json::to_vec_pretty(&candidate).map_err(|err| {
             CatalogError::Serialization {
                 message: format!("failed to serialize metastore watermark marker: {err}"),

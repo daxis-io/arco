@@ -227,40 +227,56 @@ type EnforcingSlot = Arc<EnforcingScope>;
 const MAX_UNPROVEN_POSITIONS: usize = 8;
 
 #[derive(Default)]
+struct PendingPositions {
+    entries: Vec<MetastoreLedgerWatermark>,
+    // Once an observation no longer fits, no later replay can prove all of them.
+    lost: bool,
+}
+
+fn position_limit() -> CatalogError {
+    enforcement_unavailable("too many ledger positions could not be proven")
+}
+
+#[derive(Default)]
 struct EnforcingScope {
     /// Every later prefix must contain these entries, also if their own load
     /// failed or was cancelled. Otherwise another ledger could take their place.
-    asked: Mutex<Vec<MetastoreLedgerWatermark>>,
+    asked: Mutex<PendingPositions>,
     /// The last proven view. The lock is held while a new view is proven, so
     /// concurrent requests share one replay.
     proven: tokio::sync::Mutex<Option<ProvenView>>,
 }
 
 impl EnforcingScope {
-    fn asked(&self) -> Result<std::sync::MutexGuard<'_, Vec<MetastoreLedgerWatermark>>> {
-        self.asked
+    fn asked(&self) -> Result<std::sync::MutexGuard<'_, PendingPositions>> {
+        let asked = self
+            .asked
             .lock()
-            .map_err(|_| enforcement_unavailable("the position record is poisoned"))
+            .map_err(|_| enforcement_unavailable("the position record is poisoned"))?;
+        if asked.lost {
+            return Err(position_limit());
+        }
+        Ok(asked)
     }
 
     /// Records a position before anything is read for it.
     fn ask(&self, position: &MetastoreLedgerWatermark) -> Result<()> {
         let mut asked = self.asked()?;
-        if asked.contains(position) {
+        if asked.entries.contains(position) {
             return Ok(());
         }
         if asked
+            .entries
             .iter()
             .any(|known| known.sequence == position.sequence)
         {
             return Err(another_entry());
         }
-        if asked.len() >= MAX_UNPROVEN_POSITIONS {
-            return Err(enforcement_unavailable(
-                "too many ledger positions could not be proven",
-            ));
+        if asked.entries.len() >= MAX_UNPROVEN_POSITIONS {
+            asked.lost = true;
+            return Err(position_limit());
         }
-        asked.push(position.clone());
+        asked.entries.push(position.clone());
         drop(asked);
         Ok(())
     }
@@ -273,20 +289,23 @@ impl EnforcingScope {
         position: &MetastoreLedgerWatermark,
         later: &[MetastoreEvent],
     ) -> Result<()> {
-        let mut before = self.asked()?.clone();
+        let mut before = self.asked()?.entries.clone();
         before.retain(|known| known.sequence <= position.sequence);
         for known in &before {
             let entry = later.iter().find(|event| event.sequence == known.sequence);
-            let same = match entry {
-                Some(event) => event.event_id == known.event_id,
-                None if known == position => true,
-                None => ledger.has_entry(known).await?,
-            };
-            if !same {
-                return Err(another_entry());
+            match entry {
+                Some(event) if event.event_id != known.event_id => return Err(another_entry()),
+                None if known != position => {
+                    // Verify the reservation, scoped event and intent together,
+                    // including positions outside the incremental replay.
+                    Box::pin(ledger.enforcing_successor(known, known)).await?;
+                }
+                _ => {}
             }
         }
-        self.asked()?.retain(|known| !before.contains(known));
+        self.asked()?
+            .entries
+            .retain(|known| !before.contains(known));
         Ok(())
     }
 }
@@ -347,6 +366,24 @@ impl MetastorePermissionSource {
             .map(|entry| Arc::clone(&entry.permissions));
         drop(cached);
         hit
+    }
+
+    /// Returns a synchronous recorder bound to the same ledger witness that
+    /// enforces requests. The allocation verifier calls it before page reads.
+    ///
+    /// # Errors
+    /// Refuses an unavailable witness or a metastore outside this workspace.
+    pub fn position_recorder(
+        &self,
+        scope: &ControlPlaneScope,
+    ) -> Result<impl Fn(&MetastoreLedgerWatermark) -> bool + Send + Sync + 'static + use<>> {
+        if scope.metastore_id() != scope.workspace_id() {
+            return Err(enforcement_unavailable(
+                "the metastore ID must equal the workspace ID",
+            ));
+        }
+        let slot = self.enforcing_slot(scope)?;
+        Ok(move |position: &MetastoreLedgerWatermark| slot.ask(position).is_ok())
     }
 
     fn enforcing_slot(&self, scope: &ControlPlaneScope) -> Result<EnforcingSlot> {
@@ -508,7 +545,7 @@ impl CompiledPermissionSource for MetastorePermissionSource {
         let mut later = Vec::new();
         let state = match proven.as_ref() {
             Some(known) if known.position == *position => {
-                slot.asked()?.retain(|asked| asked != position);
+                slot.asked()?.entries.retain(|asked| asked != position);
                 return Ok(enforce(known.view.clone()));
             }
             Some(known) if known.position.sequence < position.sequence => {
@@ -527,13 +564,14 @@ impl CompiledPermissionSource for MetastorePermissionSource {
             Some(_) => {
                 drop(proven);
                 let state = Box::pin(ledger.enforcing_state(position)).await?;
+                let view = compile_enforcing_view(scope, &state, position)?;
                 slot.settle(&ledger, position, &[]).await?;
-                return Ok(enforce(compile_enforcing_view(scope, &state, position)?));
+                return Ok(enforce(view));
             }
             None => Box::pin(ledger.enforcing_state(position)).await?,
         };
-        slot.settle(&ledger, position, &later).await?;
         let view = compile_enforcing_view(scope, &state, position)?;
+        slot.settle(&ledger, position, &later).await?;
         *proven = Some(ProvenView {
             position: position.clone(),
             state,
@@ -703,6 +741,25 @@ mod tests {
 
     fn scope() -> ControlPlaneScope {
         ControlPlaneScope::workspace_alias("acme", "analytics").expect("scope")
+    }
+
+    #[test]
+    fn losing_a_pending_position_fences_only_that_scope() {
+        let pending = EnforcingScope::default();
+        let entry = |n: usize| MetastoreLedgerWatermark {
+            sequence: n as u64,
+            event_id: format!("entry-{n}"),
+        };
+        for n in 1..=MAX_UNPROVEN_POSITIONS {
+            pending.ask(&entry(n)).expect("room for entry");
+        }
+        pending.ask(&entry(1)).expect("same entry");
+        assert!(pending.ask(&entry(MAX_UNPROVEN_POSITIONS + 1)).is_err());
+        assert!(pending.ask(&entry(1)).is_err());
+        assert!(pending.asked().is_err());
+        EnforcingScope::default()
+            .ask(&entry(1))
+            .expect("independent scope");
     }
 
     fn principal(id: &str) -> PrincipalRecord {

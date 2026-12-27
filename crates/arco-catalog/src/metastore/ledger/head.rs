@@ -537,6 +537,7 @@ impl MetastoreLedger {
     /// Returns an error if a read or write fails or the latest watermark
     /// conflicts with the settled ledger.
     pub async fn repair_head(&self) -> Result<MetastoreLedgerRepair> {
+        self.require_publication().await?;
         let before = self.inspect_head().await?;
         let start = before
             .watermark
@@ -1092,6 +1093,7 @@ impl MetastoreLedger {
         sequence: u64,
         event_id: &str,
     ) -> Result<Reservation> {
+        self.require_publication().await?;
         match self
             .storage
             .put_raw(
@@ -1124,6 +1126,7 @@ impl MetastoreLedger {
     /// Writes an `AppendAborted` no-op create-if-absent at the event key of
     /// the append that reserved the slot, or returns the key's occupant.
     async fn fence_slot(&self, event_id: &str, sequence: u64) -> Result<Fence> {
+        self.require_publication().await?;
         // A reader or failed writer may have selected legacy settlement before the drain.
         if super::protocol::active_ledger_protocol(&self.storage)
             .await?

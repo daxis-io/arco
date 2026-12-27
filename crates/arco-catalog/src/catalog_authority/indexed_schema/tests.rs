@@ -330,17 +330,20 @@ async fn allocated_command() -> AllocatedCommand {
 async fn allocated_rows(pack_schemas: Option<usize>) -> AllocatedCommand {
     let registry = Arc::new(Backend::default());
     let catalog = Arc::new(Backend::default());
-    let owner = CatalogStorageProvisioner::new_indexed_metastore(
-        registry.clone(),
-        catalog.clone(),
-        &scope(),
-        "s3://catalog",
-        OPERATION,
-    )
-    .unwrap();
+    let fresh_owner = || {
+        CatalogStorageProvisioner::new_indexed_metastore(
+            registry.clone(),
+            catalog.clone(),
+            &scope(),
+            "s3://catalog",
+            OPERATION,
+        )
+        .unwrap()
+    };
+    let owner = fresh_owner();
     owner.provision().await.unwrap();
     let storage = ScopedStorage::new_metastore_scoped(catalog.clone(), &scope()).unwrap();
-    if let Some(count) = pack_schemas {
+    let owner = if let Some(count) = pack_schemas {
         // Replace only the empty bootstrap of this isolated fixture before opening it.
         storage.delete(arco_indexed_state::HEAD).await.unwrap();
         activate(&storage).await;
@@ -350,9 +353,14 @@ async fn allocated_rows(pack_schemas: Option<usize>) -> AllocatedCommand {
         txn.put("fixture", b"packed".to_vec()).await.unwrap();
         txn.publish().await.unwrap();
         authority.pack().await.unwrap();
+        // The provisioner witnessed the original bootstrap. Only a cold
+        // process can open this fixture's deliberately replaced history.
+        assert!(owner.open_indexed_schema_writer().await.is_err());
+        fresh_owner()
     } else {
         activate_and_seed_parent(&storage).await;
-    }
+        owner
+    };
     let writer = owner.open_indexed_schema_writer().await.unwrap();
     AllocatedCommand {
         registry,

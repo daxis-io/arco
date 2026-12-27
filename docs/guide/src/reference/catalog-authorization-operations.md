@@ -64,6 +64,17 @@ yet: run bootstrap again with `--recover`, or run the repair again.
 `--metastore`, orphan recovery and `--reconcile-table-securables` are not available
 for an indexed metastore.
 
+Storage access for this differs by command:
+
+- **Every writer of the permission ledger, also where no metastore is indexed,**
+  reads the metadata of `tenant=T/metastore=M/indexed/head`. The storage must answer
+  "not found" for a missing key. S3 answers 403 instead if the caller has
+  `s3:GetObject` but no `s3:ListBucket` for that prefix, and then every change of
+  the ledger fails. This access needs no write permission.
+- **A command with `ARCO_INDEXED_CATALOG`** also reads the allocation record in the
+  registry bucket, the identity claim and the indexed objects, and writes
+  `indexed/head` and, if HEAD is full, new objects below `indexed/`.
+
 Keep `metastore-ledger-repair` and every other offline writer stopped from the
 start of a bootstrap until its receipt is `committed`. An event they append can
 stop a binding run for good. If a run fails on an unresolved slot, stop the

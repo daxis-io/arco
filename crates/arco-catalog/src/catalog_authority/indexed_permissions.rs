@@ -16,7 +16,7 @@ use super::{
     CatalogError, Instant, RETRY_BUDGET, Result, conflict_backoff, conflict_budget_exhausted, sleep,
 };
 use crate::authz::enforce::{CatalogAuthorizer, CatalogCaller};
-use crate::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
+use crate::metastore::ledger::MetastoreLedgerWatermark;
 
 fn unavailable(message: &str) -> CatalogError {
     CatalogError::PreconditionFailed {
@@ -54,9 +54,13 @@ where
 impl IndexedCatalog {
     /// Settles the permission ledger and publishes its last entry in HEAD.
     ///
+    /// The ledger is always the one of the workspace in the same bucket, because
+    /// requests load the entries from there.
+    ///
     /// Returns the position of a HEAD that covers every entry which was in the
-    /// ledger before this call. Call it after adding an entry, and again after a
-    /// crash or a lost reply: it adds no entry and is safe to repeat.
+    /// ledger before this call. The first attempt fixes the last of them, and no
+    /// later attempt succeeds without it. Call it after adding an entry, and again
+    /// after a crash or a lost reply: it adds no entry and is safe to repeat.
     ///
     /// The first position needs a finished bootstrap and the proof of the whole
     /// prefix. A later one needs only the proof that the position in HEAD is still
@@ -67,15 +71,14 @@ impl IndexedCatalog {
     /// # Errors
     /// Refuses a ledger that cannot be settled or proven. If the outcome of the
     /// HEAD write stays unknown, the entries may or may not have an effect yet.
-    pub async fn publish_permissions(
-        &self,
-        ledger: &MetastoreLedger,
-    ) -> Result<MetastoreLedgerWatermark> {
+    pub async fn publish_permissions(&self) -> Result<MetastoreLedgerWatermark> {
+        let ledger = &self.permission_ledger;
         if !ledger.is_for(&self.scope)? {
             return Err(unavailable("the ledger belongs to another metastore"));
         }
         let started = Instant::now();
         let mut attempts = 0_u32;
+        let mut target: Option<MetastoreLedgerWatermark> = None;
         loop {
             attempts = attempts.saturating_add(1);
             // HEAD first: the ledger is then at least as far as the position in it.
@@ -84,14 +87,18 @@ impl IndexedCatalog {
             let settled = Box::pin(ledger.recover_slots())
                 .await?
                 .ok_or_else(|| unavailable("the ledger is empty"))?;
-            match &named {
-                Some(named) if *named == settled => return Ok(settled),
-                Some(named) => {
-                    Box::pin(ledger.enforcing_successor(named, &settled)).await?;
-                }
-                None => {
-                    Box::pin(ledger.enforcing_state(&settled)).await?;
-                }
+            if let Some(named) = &named {
+                Box::pin(ledger.enforcing_successor(named, &settled)).await?;
+            } else {
+                Box::pin(ledger.enforcing_state(&settled)).await?;
+            }
+            // The ledger may have lost or replaced the entry since the last attempt.
+            let target = target.get_or_insert_with(|| settled.clone());
+            if *target != settled {
+                Box::pin(ledger.enforcing_successor(target, &settled)).await?;
+            }
+            if named.as_ref() == Some(&settled) {
+                return Ok(settled);
             }
             let position = Permissions {
                 sequence: settled.sequence,

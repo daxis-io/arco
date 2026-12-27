@@ -242,7 +242,7 @@ struct Context {
     scope: String,
     allocation: Allocation,
     cache: Mutex<Cache>,
-    witness: Witness,
+    witness: Arc<Witness>,
 }
 
 /// One indexed root with its own bounded cache of immutable data.
@@ -373,6 +373,10 @@ impl Authority {
     /// `allocation` is the identity that the caller expects. A HEAD, capture or
     /// token of another one is refused with [`Error::OtherAllocation`].
     pub fn new(storage: ScopedStorage, allocation: Allocation) -> Self {
+        Self::bind(storage, allocation, Arc::default())
+    }
+
+    fn bind(storage: ScopedStorage, allocation: Allocation, witness: Arc<Witness>) -> Self {
         let scope = storage.scope().prefix();
         Self {
             context: Arc::new(Context {
@@ -381,7 +385,7 @@ impl Authority {
                 scope,
                 allocation,
                 cache: Mutex::default(),
-                witness: Witness::default(),
+                witness,
             }),
             token_keys: None,
         }
@@ -437,14 +441,21 @@ impl Authority {
     }
 
     /// Verifies HEAD and reports whether its root pages are inside the snapshot.
-    /// Call on a fresh authority to verify without reusing cached immutable pages.
+    /// Use an empty page cache on every check so a missing pack is visible.
+    /// Keep this binding's witness even if the new physical read fails or is
+    /// cancelled before the caller receives the snapshot.
     pub async fn verified_head_with_root_location(
         &self,
         max_bytes: usize,
     ) -> Result<VerifiedHeadSnapshot> {
-        self.verify_head_snapshot(max_bytes)
-            .await
-            .map(|(snapshot, _)| snapshot)
+        Self::bind(
+            self.context.storage.clone(),
+            self.context.allocation,
+            Arc::clone(&self.context.witness),
+        )
+        .verify_head_snapshot(max_bytes)
+        .await
+        .map(|(snapshot, _)| snapshot)
     }
 
     async fn verify_head_snapshot(&self, max_bytes: usize) -> Result<(VerifiedHeadSnapshot, Work)> {

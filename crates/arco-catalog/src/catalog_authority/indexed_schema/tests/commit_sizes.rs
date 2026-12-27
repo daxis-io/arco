@@ -685,20 +685,20 @@ async fn indexed_commit_size_matrix() {
             println!("made rows after {:.2}s", started.elapsed().as_secs_f64());
             let packed = fixture.packed(rows, FULL).await;
             println!("loaded after {:.2}s", started.elapsed().as_secs_f64());
-            measure_case(
+            Box::pin(measure_case(
                 &fixture,
                 &packed,
                 &format!("{count}/{kind}/full/adjacent"),
                 Names::Adjacent,
-            )
+            ))
             .await;
             if count > 100 {
-                measure_case(
+                Box::pin(measure_case(
                     &fixture,
                     &packed,
                     &format!("{count}/{kind}/full/scattered"),
                     Names::Scattered(count),
-                )
+                ))
                 .await;
             }
             if let Some(rows) = organic {
@@ -709,12 +709,12 @@ async fn indexed_commit_size_matrix() {
                     ("adjacent", Names::Adjacent),
                     ("scattered", Names::Scattered(count)),
                 ] {
-                    measure_case(
+                    Box::pin(measure_case(
                         &fixture,
                         &packed,
                         &format!("{count}/{kind}/organic/{label}"),
                         names,
-                    )
+                    ))
                     .await;
                 }
             }

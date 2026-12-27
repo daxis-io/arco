@@ -78,7 +78,7 @@ async fn main() -> Result<ExitCode> {
         Some("authz-cutover") => anyhow::bail!(
             "authz-cutover is unavailable in P3a; activation and retirement belong to P3d cutover"
         ),
-        Some("bootstrap-metastore") => return bootstrap::run(args).await,
+        Some("bootstrap-metastore") => return Box::pin(bootstrap::run(args)).await,
         #[cfg(feature = "experimental-indexed-catalog")]
         Some("tenant-identity") => return tenant_identity::run(args).await,
         #[cfg(not(feature = "experimental-indexed-catalog"))]

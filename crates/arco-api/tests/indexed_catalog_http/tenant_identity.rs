@@ -108,11 +108,16 @@ impl Metastore {
         assert_eq!(data.put + registry.put + data.list + registry.list, 0);
     }
 
-    fn assert_warm_calls(&self, operation: &str, requests: u32, max_depth: u32, writes: u32) {
+    fn assert_warm_calls(
+        &self,
+        operation: &str,
+        requests: u32,
+        max_depth: u32,
+        writes: u32,
+    ) -> String {
         let (data, registry) = self.take_calls();
         let depth = self.data.steps.take();
         let count = data.total() + registry.total();
-        println!("tenant warm {operation}: {count} calls in {depth} steps, {data:?} {registry:?}");
         assert!(
             count <= requests && depth <= max_depth,
             "{operation}: {count}/{depth} exceeds {requests}/{max_depth}"
@@ -137,6 +142,7 @@ impl Metastore {
         );
         // Admission and disclosure have independent freshness barriers.
         assert_eq!(self.data.identity_heads.swap(0, Ordering::Relaxed), 2);
+        format!("tenant warm {operation}: {count} calls in {depth} steps, {data:?} {registry:?}")
     }
 }
 
@@ -155,13 +161,13 @@ async fn warm_create_get_and_replay_use_the_stable_id_and_two_fresh_identity_pin
     store.data.identity_heads.store(0, Ordering::Relaxed);
     let created = create(&server, SUBJECT, "k1", "sales").await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-    store.assert_warm_calls("create", 15, 8, 1);
+    println!("{}", store.assert_warm_calls("create", 15, 8, 1));
     let read = get(&server, SUBJECT, "sales").await;
     assert_eq!(read.status, StatusCode::OK);
     assert_eq!(read.raw, created.raw);
-    store.assert_warm_calls("get", 12, 5, 0);
+    println!("{}", store.assert_warm_calls("get", 12, 5, 0));
     assert_eq!(create(&server, SUBJECT, "k1", "sales").await, created);
-    store.assert_warm_calls("replay", 12, 6, 0);
+    println!("{}", store.assert_warm_calls("replay", 12, 6, 0));
 
     let cells = store.cells().await;
     let id = created.body["id"].as_str().unwrap();

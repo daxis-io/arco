@@ -710,7 +710,7 @@ async fn wait_for_retry(path: &'static str, started: Instant, attempts: u32) -> 
 /// The offline operator owns a single-command gate. Preparation on every new
 /// base must check both the receipt and all command predicates. A replay skips
 /// submission. After publication or proof return only a new disclosure pin.
-pub(crate) async fn identity_commit<T>(
+pub async fn identity_commit<T>(
     authority: &Authority,
     mut prepare: impl AsyncFnMut(&mut PointTxn) -> Result<(T, bool)>,
 ) -> Result<(T, PointTxn)> {

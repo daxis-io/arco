@@ -282,13 +282,16 @@ async fn concurrent_disables_recheck_the_last_administrator_on_the_winning_base(
     let contender = disable("bob");
     let frozen = Frozen::acknowledge(&first, f.data.clone()).await.unwrap();
     let mut admissions = Vec::new();
-    let result = identity_commit(root.authority(), async |txn: &mut PointTxn| {
-        admissions.push(txn.base_token().revision());
-        let prepared = frozen.prepare(&root, txn).await?;
-        // The other command wins after the first read and before publication.
-        f.run(&contender).await?;
-        Ok(prepared)
-    })
+    let result = Box::pin(identity_commit(
+        root.authority(),
+        async |txn: &mut PointTxn| {
+            admissions.push(txn.base_token().revision());
+            let prepared = frozen.prepare(&root, txn).await?;
+            // The other command wins after the first read and before publication.
+            f.run(&contender).await?;
+            Ok(prepared)
+        },
+    ))
     .await;
     assert!(result.is_err());
     assert_eq!(admissions, [3, 4]);

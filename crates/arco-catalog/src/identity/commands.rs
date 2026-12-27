@@ -43,7 +43,7 @@ pub struct IdentityRequest {
     pub issuer: String,
     /// Configured claim that identifies the principal.
     pub claim: String,
-    /// Client-generated UUIDv7. Setup also uses it as the allocation ID.
+    /// Client-generated `UUIDv7`. Setup also uses it as the allocation ID.
     pub key: Uuid,
     /// A single mutation.
     pub command: IdentityCommand,
@@ -325,11 +325,11 @@ pub async fn execute(
 ) -> Result<IdentityOutcome> {
     let frozen = Frozen::acknowledge(request, Arc::clone(&data)).await?;
     let root = frozen.open(registry, data, bucket).await?;
-    let ((revision, replayed), mut current) =
-        identity_commit(root.authority(), async |txn: &mut PointTxn| {
-            frozen.prepare(&root, txn).await
-        })
-        .await?;
+    let ((revision, replayed), mut current) = Box::pin(identity_commit(
+        root.authority(),
+        async |txn: &mut PointTxn| frozen.prepare(&root, txn).await,
+    ))
+    .await?;
     if !matches!(frozen.proven_receipt(&root, &mut current).await, Ok(Some(selected)) if selected == revision)
     {
         return Err(CatalogError::AmbiguousAuthorityOutcome {

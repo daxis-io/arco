@@ -55,6 +55,9 @@ use crate::writer::{Catalog, Column, LineageEdge, Schema, Table};
 /// Replayed metastore state returned by future catalog product readers.
 pub type MetastoreProjectionState = crate::metastore::replay::MetastoreState;
 
+/// Maximum TTL in seconds for signed URLs minted by the legacy catalog reader.
+pub const MAX_SNAPSHOT_URL_TTL_SECONDS: u32 = 3600;
+
 const SHADOW_COMPARE_READS_ENV: &str = "ARCO_CATALOG_SHADOW_COMPARE_READS";
 
 // ============================================================================
@@ -1078,9 +1081,6 @@ impl CatalogReader {
         paths: Vec<String>,
         ttl: Duration,
     ) -> Result<Vec<SignedUrl>> {
-        // Cap TTL at 1 hour for security
-        let capped_ttl = ttl.min(Duration::from_hours(1));
-
         // Get all mintable paths across all domains
         let mut allowed: HashSet<String> = HashSet::new();
         for domain in [
@@ -1094,7 +1094,7 @@ impl CatalogReader {
             }
         }
 
-        self.mint_signed_urls_with_allowlist(paths, &allowed, capped_ttl)
+        self.mint_signed_urls_with_allowlist(paths, &allowed, ttl)
             .await
     }
 
@@ -1114,7 +1114,7 @@ impl CatalogReader {
         allowlist: &HashSet<String>,
         ttl: Duration,
     ) -> Result<Vec<SignedUrl>> {
-        let capped_ttl = ttl.min(Duration::from_hours(1));
+        let capped_ttl = ttl.min(Duration::from_secs(u64::from(MAX_SNAPSHOT_URL_TTL_SECONDS)));
 
         // Validate all requested paths are in allowlist
         for path in &paths {
@@ -1897,10 +1897,16 @@ mod tests {
         let first_manifest: CatalogDomainManifest =
             serde_json::from_slice(&first_manifest_bytes).expect("parse first manifest");
 
-        writer
-            .create_namespace("silver", None, WriteOptions::default())
-            .await
-            .expect("create silver namespace");
+        let newer_versions = 11;
+        let mut expected_namespaces = vec!["bronze".to_owned()];
+        for version in 1..=newer_versions {
+            let name = format!("silver_{version:02}");
+            writer
+                .create_namespace(&name, None, WriteOptions::default())
+                .await
+                .expect("publish a newer catalog snapshot");
+            expected_namespaces.push(name);
+        }
 
         let reader = CatalogReader::new(storage.clone());
         let mut current_namespaces = reader
@@ -1910,10 +1916,10 @@ mod tests {
         current_namespaces.sort_by(|left, right| left.name.cmp(&right.name));
         assert_eq!(
             current_namespaces
-                .iter()
-                .map(|namespace| namespace.name.as_str())
+                .into_iter()
+                .map(|namespace| namespace.name)
                 .collect::<Vec<_>>(),
-            vec!["bronze", "silver"]
+            expected_namespaces
         );
 
         let tx_id = "01JROOTREADTOKEN000000000001";
@@ -1982,6 +1988,18 @@ mod tests {
             )
             .await
             .expect("write root tx record");
+
+        let reconciler =
+            crate::Reconciler::new(storage).with_min_age_before_delete(chrono::Duration::zero());
+        let report = reconciler
+            .check(CatalogDomain::Catalog)
+            .await
+            .expect("check superseded snapshot");
+        assert_eq!(
+            report.manifest_snapshot_version,
+            first_manifest.snapshot_version + newer_versions
+        );
+        reconciler.repair(&report).await.expect("full repair");
 
         let pinned = reader
             .list_namespaces_for_root_token(&format!("root:{tx_id}"))

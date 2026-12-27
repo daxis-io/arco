@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RetentionPolicy {
-    /// Number of recent snapshot versions to keep per domain.
+    /// Retained for compatibility. Repair keeps every versioned snapshot.
     pub keep_snapshots: u32,
 
     /// Minimum object age in hours before repair can delete it.

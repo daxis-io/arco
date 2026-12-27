@@ -401,14 +401,10 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
-- The Flow sweeper no longer discards a whole pass when one stuck dispatch cannot
-  be prepared, for example because its run's accepted plan is missing or fails its
-  checksum (#930). That dispatch is not sent. It is logged, counted in
-  `redispatch_failed` and `arco_flow_dispatch_preparation_failed_total`, and
-  listed under `errors` as `redispatch_prepare_failed`. The other repairs are
-  still appended and pending outputs are still verified. As with other redispatch
-  errors, `/run` then returns 500 with the summary. A failed append still aborts
-  the pass.
+- Automated and explicit legacy catalog repair retain superseded snapshots,
+  including versions outside the former ten-version window (#925). A signed
+  URL can still be live when an old file's snapshot was replaced recently.
+  Full repair continues to clean up eligible unversioned orphans.
 - A catalog transaction whose reply was lost is no longer reported as
   `ABORTED`, and a retry with the same idempotency key no longer runs it again
   (#889). The transaction record now stores the exact event before it is

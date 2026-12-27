@@ -543,6 +543,12 @@ impl PointTxn {
         self.failed = false;
     }
 
+    /// Did the pinned operation depend on a packed page or revision?
+    /// This includes cache hits and earlier commands on the same selection.
+    pub fn used_pack(&self) -> bool {
+        self.session.used_pack
+    }
+
     /// Work so far, without fixture setup.
     pub fn work(&self) -> &Work {
         &self.session.work

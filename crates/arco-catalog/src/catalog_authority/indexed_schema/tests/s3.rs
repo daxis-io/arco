@@ -254,7 +254,10 @@ impl Arm {
     async fn open(&self) -> IndexedSchemaWriter {
         let mut writer = self.owner().open_indexed_schema_writer().await.unwrap();
         if !self.pinned {
-            writer.immutable_reads = None;
+            // Compare page reads through the checked backend. Keep the same
+            // allocation checks on the two command paths.
+            writer.immutable_reads.as_mut().unwrap().pages =
+                arco_core::ScopedAuthorityStore::new(writer.storage.clone().into());
         }
         writer
     }

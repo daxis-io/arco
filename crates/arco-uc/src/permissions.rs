@@ -76,7 +76,9 @@ use arco_catalog::authz::compiler::{
     compile_permissions, compile_typed_index,
 };
 use arco_catalog::authz::enforce::{CatalogAuthorizer, DecisionMode, PermissionView};
-use arco_catalog::authz::formats::{FormatAccess, load_format_gate, load_format_marker};
+use arco_catalog::authz::formats::{
+    FormatAccess, load_format_gate, load_format_marker, load_required_format_gate,
+};
 use arco_catalog::error::{CatalogError, Result};
 use arco_catalog::identity::memberships::IdentitySnapshot;
 use arco_catalog::metastore::events::{LifecycleState, MetastoreEvent, PrincipalRecord};
@@ -88,6 +90,18 @@ use tokio::sync::watch;
 
 /// Securable object type of the metastore root.
 const METASTORE_OBJECT_TYPE: &str = "METASTORE";
+
+/// A single indexed API operation may reuse its successful, immutable
+/// workspace marker check. Never share this across requests. The permission
+/// source and authorization decisions are still evaluated at every pin.
+#[derive(Default)]
+pub struct RequestMarker(std::sync::OnceLock<MarkerCheck>);
+
+struct MarkerCheck {
+    storage: Arc<dyn StorageBackend>,
+    scope: ControlPlaneScope,
+    position: MetastoreLedgerWatermark,
+}
 
 /// Resolves the authoritative compiled permission view for one request scope.
 ///
@@ -141,6 +155,19 @@ pub trait CompiledPermissionSource: Send + Sync + 'static {
         Err(enforcement_unavailable(
             "this permission source has no enforcing view",
         ))
+    }
+
+    /// Loads enforcing evidence at each pin of one indexed request.
+    ///
+    /// # Errors
+    /// Fails closed under the same conditions as [`Self::enforcing_authorizer`].
+    async fn enforcing_for_request(
+        &self,
+        scope: &ControlPlaneScope,
+        position: &MetastoreLedgerWatermark,
+        _marker: &RequestMarker,
+    ) -> Result<CatalogAuthorizer> {
+        self.enforcing_authorizer(scope, position).await
     }
 }
 
@@ -519,6 +546,26 @@ impl CompiledPermissionSource for MetastorePermissionSource {
         scope: &ControlPlaneScope,
         position: &MetastoreLedgerWatermark,
     ) -> Result<CatalogAuthorizer> {
+        self.load_enforcing(scope, position, None).await
+    }
+
+    async fn enforcing_for_request(
+        &self,
+        scope: &ControlPlaneScope,
+        position: &MetastoreLedgerWatermark,
+        marker: &RequestMarker,
+    ) -> Result<CatalogAuthorizer> {
+        self.load_enforcing(scope, position, Some(marker)).await
+    }
+}
+
+impl MetastorePermissionSource {
+    async fn load_enforcing(
+        &self,
+        scope: &ControlPlaneScope,
+        position: &MetastoreLedgerWatermark,
+        marker: Option<&RequestMarker>,
+    ) -> Result<CatalogAuthorizer> {
         // This source reads the workspace ledger root, so the workspace must
         // be the metastore. Any other metastore would be decided on grants
         // that were not made for it.
@@ -536,8 +583,23 @@ impl CompiledPermissionSource for MetastorePermissionSource {
         slot.ask(position)?;
         // Identity bindings are only written behind the marker, so evidence
         // from a scope without one cannot be verified.
-        let gate = load_format_gate(&storage, FormatAccess::Read).await?;
-        if !gate.is_active() {
+        if let Some(marker) = marker {
+            if !marker.0.get().is_some_and(|check| {
+                Arc::ptr_eq(&check.storage, &self.storage)
+                    && &check.scope == scope
+                    && &check.position == position
+            }) {
+                load_required_format_gate(&storage, FormatAccess::Read).await?;
+                let _ = marker.0.set(MarkerCheck {
+                    storage: Arc::clone(&self.storage),
+                    scope: scope.clone(),
+                    position: position.clone(),
+                });
+            }
+        } else if !load_format_gate(&storage, FormatAccess::Read)
+            .await?
+            .is_active()
+        {
             return Err(enforcement_unavailable("the scope has no format marker"));
         }
         let ledger = MetastoreLedger::new(storage)?;

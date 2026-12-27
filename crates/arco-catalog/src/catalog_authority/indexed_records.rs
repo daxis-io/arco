@@ -23,7 +23,7 @@ use super::{
 use crate::authz::enforce::{
     AccessRequest, CatalogAuthorizer, CatalogCaller, DecisionMode, Verdict,
 };
-use crate::authz::formats::cached_write_format_gate;
+use crate::authz::formats::{FormatAccess, FormatGate, load_required_format_gate};
 
 /// `identity` of an audit row while no tenant identity is read. A server that
 /// still writes it must not become the default.
@@ -73,7 +73,15 @@ pub(super) async fn check_caller(
     active_marker: &OnceLock<Box<FormatCapabilityMarkerV1>>,
     caller: &CatalogCaller,
 ) -> Result<()> {
-    let gate = cached_write_format_gate(storage, active_marker).await?;
+    let gate = if let Some(marker) = active_marker.get() {
+        FormatGate::Active(marker.clone())
+    } else {
+        let gate = load_required_format_gate(storage, FormatAccess::Write).await?;
+        if let FormatGate::Active(marker) = &gate {
+            let _ = active_marker.set(marker.clone());
+        }
+        gate
+    };
     let identity = WriteIdentity::resolve_with(storage.scope(), Some(caller), || {
         std::future::ready(Ok(gate))
     })

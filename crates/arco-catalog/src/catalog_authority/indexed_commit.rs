@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::sync::OnceLock;
 
-use arco_core::{ControlPlaneScope, ScopedAuthorityStore};
+use arco_core::ControlPlaneScope;
 use arco_indexed_state::{Attempt, Authority, Error, PointTxn, Resolution, Token, Work};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -23,16 +23,31 @@ use crate::authz::enforce::{AccessRequest, CatalogAuthorizer, CatalogCaller, Dec
 use crate::authz::securable::{ChainElement, SecurableChain, SecurableRef};
 use crate::authz::visibility::ResolvedPath;
 use crate::metastore::ledger::MetastoreLedgerWatermark;
+use crate::storage_allocation::IndexedReads;
 
-/// Pins the current HEAD for one attempt.
+/// Permission publication and lost-reply proof use independent, full checks.
 pub(super) async fn begin_points(
     authority: &Authority,
-    immutable_reads: Option<&ScopedAuthorityStore>,
+    reads: Option<&IndexedReads>,
+) -> Result<PointTxn> {
+    let Some(reads) = reads else {
+        return pin(authority, None).await;
+    };
+    let (checked, txn) = tokio::join!(reads.validate(), pin(authority, Some(reads)));
+    checked?;
+    txn
+}
+
+/// Private HEAD pin. The caller checks the binding once per attempt and the
+/// layout before any disclosure, either in PUT preflight or on the read path.
+pub(super) async fn pin(
+    authority: &Authority,
+    immutable_reads: Option<&IndexedReads>,
 ) -> Result<PointTxn> {
     match immutable_reads {
         Some(reads) => {
             authority
-                .begin_points_with_immutable_reads(reads.clone())
+                .begin_points_with_immutable_reads(reads.pages.clone())
                 .await
         }
         None => authority.begin_points().await,
@@ -88,7 +103,7 @@ pub(super) struct Group<'a> {
 pub(super) struct Publisher<'a> {
     authority: &'a Authority,
     storage: &'a ScopedStorage,
-    reads: Option<&'a ScopedAuthorityStore>,
+    reads: Option<&'a IndexedReads>,
     marker: &'a OnceLock<Box<FormatCapabilityMarkerV1>>,
     deferred_roots: bool,
     pending: Option<Attempt>,
@@ -287,7 +302,7 @@ impl<'a> Publisher<'a> {
     pub(super) fn new(
         authority: &'a Authority,
         storage: &'a ScopedStorage,
-        reads: Option<&'a ScopedAuthorityStore>,
+        reads: Option<&'a IndexedReads>,
         marker: &'a OnceLock<Box<FormatCapabilityMarkerV1>>,
         deferred_roots: bool,
     ) -> Self {
@@ -455,7 +470,15 @@ impl<'a> Publisher<'a> {
             let first = commands
                 .first()
                 .ok_or_else(|| invalid("empty indexed group"))?;
-            let txn = begin_points(self.authority, self.reads).await?;
+            // Independent reads. No authorization, result or write can
+            // proceed until both the physical pin and its binding succeeded.
+            let txn = if let Some(reads) = self.reads {
+                let (checked, txn) = tokio::join!(reads.binding(), pin(self.authority, self.reads));
+                checked?;
+                txn?
+            } else {
+                pin(self.authority, None).await?
+            };
             // Check the schema adapter's marker before invoking the external
             // loader. A subsequent root replacement must fail PUT preflight
             // definitively, before there is a publication to settle.
@@ -497,6 +520,16 @@ impl<'a> Publisher<'a> {
                 }
             } else {
                 work.add(txn.work());
+                // With no submission there is no preflight. Check the layout
+                // here, including for a refusal. Revalidate the allocation if
+                // private preparation crossed into immutable storage.
+                if let Some(reads) = self.reads {
+                    if txn.used_pack() {
+                        reads.validate().await?;
+                    } else {
+                        reads.layout().await?;
+                    }
+                }
                 None
             };
             let not_taken = commands.split_off(results.len());
@@ -536,7 +569,7 @@ impl Publisher<'_> {
         // This pin must start *after* publication is settled. In particular a
         // revoke may have landed while an earlier pin was proving the outcome.
         for _ in 0..3 {
-            let mut txn = begin_points(self.authority, self.reads).await?;
+            let mut txn = pin(self.authority, self.reads).await?;
             let policy = pinned_permissions(&txn, &first.caller, load).await?;
             let mut checked = Vec::with_capacity(commands.len());
             let mut roots_checked = !self.deferred_roots;
@@ -580,7 +613,10 @@ impl Publisher<'_> {
                 txn.exclude_command();
             }
             work.add(txn.work());
-            if self.reads.is_some() && txn.work().range_reads > 0 {
+            if let Some(reads) = self.reads
+                && txn.used_pack()
+            {
+                reads.validate().await?;
                 let (same, checked_work) = txn.base_is_current().await.map_err(engine_error)?;
                 work.add(&checked_work);
                 if !same {

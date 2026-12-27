@@ -2,7 +2,7 @@
 use std::future::Future;
 use std::sync::OnceLock;
 
-use arco_core::{ControlPlaneScope, ScopedAuthorityStore};
+use arco_core::ControlPlaneScope;
 use arco_indexed_state::{Allocation, Authority, PointTxn, Token, Work};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -19,6 +19,7 @@ use super::{
 use crate::authz::enforce::CatalogAuthorizer;
 use crate::metastore::ledger::MetastoreLedgerWatermark;
 use crate::state_store::VersionedValue;
+use crate::storage_allocation::IndexedReads;
 use crate::write_options::IdempotencyKey;
 
 #[cfg(all(test, feature = "test-utils"))]
@@ -35,7 +36,7 @@ use arco_indexed_state::Error;
 pub struct IndexedSchemaWriter {
     storage: ScopedStorage,
     authority: Authority,
-    immutable_reads: Option<ScopedAuthorityStore>,
+    immutable_reads: Option<IndexedReads>,
     active_marker: OnceLock<Box<FormatCapabilityMarkerV1>>,
 }
 
@@ -92,7 +93,7 @@ pub(super) struct NewSchema<'a> {
 impl IndexedSchemaWriter {
     pub(crate) fn new(
         storage: ScopedStorage,
-        immutable_reads: Option<ScopedAuthorityStore>,
+        immutable_reads: Option<IndexedReads>,
         allocation: Allocation,
     ) -> Self {
         Self {

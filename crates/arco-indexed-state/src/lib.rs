@@ -300,6 +300,8 @@ enum RootCheck {
 struct Session {
     read_paths: Option<BTreeSet<String>>,
     immutable_reads: Option<ScopedAuthorityStore>,
+    // Logical dependency, independent of immutable cache hits and per-command resets.
+    used_pack: bool,
     head: Head,
     version: String,
     /// Revision being staged, whose pages are in `pending`.
@@ -322,6 +324,7 @@ impl Session {
         Self {
             read_paths: None,
             immutable_reads: None,
+            used_pack: false,
             head,
             version,
             staging: None,
@@ -777,6 +780,7 @@ impl Authority {
 
     /// The only pack that covers a revision older than the recent roots.
     async fn pack_for(&self, revision: u64, session: &mut Session) -> Result<PackRef> {
+        session.used_pack = true;
         let covers = |first: u64, last: u64| (first..=last).contains(&revision);
         if let Some(pack) = session
             .head
@@ -827,6 +831,8 @@ impl Authority {
                 .ok_or_else(|| invalid("staged page is missing"))?;
             return Ok(Arc::new(format::decode_page(self.scope(), page, bytes)?));
         }
+        let inline = session.inline(page);
+        session.used_pack |= !inline;
         if let Some(item) = self.known(&page.digest, session)?
             && let Item::Page(owner, node) = &item
         {
@@ -841,7 +847,7 @@ impl Authority {
                 return Ok(node.clone());
             }
         }
-        let bytes = if session.inline(page) {
+        let bytes = if inline {
             session
                 .head
                 .pages()

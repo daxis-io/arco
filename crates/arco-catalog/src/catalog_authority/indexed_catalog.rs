@@ -13,13 +13,13 @@
 use std::future::Future;
 use std::sync::OnceLock;
 
-use arco_core::{ControlPlaneScope, ScopedAuthorityStore};
+use arco_core::ControlPlaneScope;
 use arco_indexed_state::{Allocation, Authority, PointTxn};
 use serde::Serialize;
 use serde_json::value::RawValue;
 
-use super::indexed_commit::begin_points;
 use super::indexed_commit::{Command, Create, Publisher};
+use super::indexed_commit::{begin_points, pin};
 use super::indexed_permissions::pinned_permissions;
 use super::indexed_records::{
     Allow, Answer, CatalogBody, Request, check_caller, current_owner, engine_error, stage_guard,
@@ -33,6 +33,7 @@ use crate::authz::enforce::{AccessRequest, CatalogAuthorizer, CatalogCaller, Dec
 use crate::authz::securable::{ChainElement, SecurableChain, SecurableRef, SecurableType};
 use crate::authz::visibility::ResolvedPath;
 use crate::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
+use crate::storage_allocation::IndexedReads;
 
 /// The input of a create. The request digest covers every field but the ID,
 /// which the server draws once for all attempts.
@@ -48,7 +49,7 @@ pub struct IndexedCatalog {
     pub(super) scope: ControlPlaneScope,
     storage: ScopedStorage,
     pub(super) authority: Authority,
-    pub(super) immutable_reads: ScopedAuthorityStore,
+    pub(super) immutable_reads: IndexedReads,
     active_marker: OnceLock<Box<FormatCapabilityMarkerV1>>,
     /// The workspace ledger next to the root, which requests load.
     pub(super) permission_ledger: MetastoreLedger,
@@ -58,7 +59,7 @@ impl IndexedCatalog {
     pub(crate) fn new(
         scope: ControlPlaneScope,
         storage: ScopedStorage,
-        immutable_reads: ScopedAuthorityStore,
+        immutable_reads: IndexedReads,
         allocation: Allocation,
         permission_ledger: MetastoreLedger,
     ) -> Self {
@@ -163,7 +164,10 @@ impl IndexedCatalog {
             // Denial at admission cannot become a grant. A changed HEAD can
             // move only permissions or pack locations, leaving the token intact.
             let admitted = Self::can_read(&txn, &authorizer, caller, found.as_ref())?;
-            let current = begin_points(&self.authority, Some(&self.immutable_reads)).await?;
+            if txn.used_pack() {
+                self.immutable_reads.validate().await?;
+            }
+            let current = pin(&self.authority, Some(&self.immutable_reads)).await?;
             if !txn.same_base(&current) && admitted {
                 txn = current;
                 continue;

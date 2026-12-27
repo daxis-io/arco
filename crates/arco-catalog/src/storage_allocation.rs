@@ -831,11 +831,7 @@ impl CatalogStorageProvisioner {
     async fn open_indexed_root(
         self,
         defer_catalog_roots: bool,
-    ) -> crate::Result<(
-        ControlPlaneScope,
-        ScopedStorage,
-        arco_core::ScopedAuthorityStore,
-    )> {
+    ) -> crate::Result<(ControlPlaneScope, ScopedStorage, IndexedReads)> {
         let AllocationIdentity::Metastore {
             tenant, metastore, ..
         } = &self.allocation
@@ -849,11 +845,56 @@ impl CatalogStorageProvisioner {
         let mut checked = self.open_checked().await?;
         checked.verified_inline_head = Some(Mutex::default());
         checked.defer_catalog_roots = defer_catalog_roots;
-        // Both handles use the provisioner's exact catalog root. Only the indexed
-        // page reader uses the inner handle after pinning through the checked one.
-        let reads = arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone().into());
-        let storage = ScopedStorage::new_metastore_scoped(Arc::new(checked), &scope)?;
+        // These handles never escape the command adapters. Their HEAD reads
+        // always witness the selection. The adapter checks the external binding
+        // once per attempt and all writes still have independent preflight.
+        let checked = Arc::new(checked);
+        let reads = IndexedReads {
+            pages: arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone().into()),
+            checked: checked.clone(),
+        };
+        let storage = ScopedStorage::new_metastore_scoped(checked, &scope)?;
         Ok((scope, storage, reads))
+    }
+}
+
+/// Private to the two command adapters. No process-wide admission cache.
+#[cfg(feature = "experimental-indexed-capture")]
+#[derive(Clone)]
+pub(crate) struct IndexedReads {
+    pub(crate) pages: arco_core::ScopedAuthorityStore,
+    checked: Arc<CheckedCatalogBackend>,
+}
+
+#[cfg(feature = "experimental-indexed-capture")]
+impl IndexedReads {
+    pub(crate) async fn binding(&self) -> Result<()> {
+        let checked = &self.checked;
+        let (record, claim) = tokio::join!(
+            read(&checked.owner.registry, ALLOCATION_RECORD),
+            read(&checked.owner.catalog, IDENTITY_CLAIM),
+        );
+        let (record, _) = record?;
+        if record != checked.expected
+            || claim?.0
+                != (Record {
+                    ready: false,
+                    ..record
+                })
+        {
+            return Err(refusal());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn layout(&self) -> Result<()> {
+        self.checked.owner.verify_indexed_layout().await
+    }
+
+    pub(crate) async fn validate(&self) -> Result<()> {
+        let (binding, layout) = tokio::join!(self.binding(), self.layout());
+        binding?;
+        layout
     }
 }
 
@@ -927,6 +968,27 @@ impl CheckedCatalogBackend {
         if mutation && matches!(relative, IDENTITY_CLAIM | CatalogPaths::BOOTSTRAP) {
             return Err(refusal());
         }
+        // Only the private command handles split external checks from a
+        // physical pin. General clients, maintenance uploads and conditional
+        // writes always take the full path below.
+        #[cfg(feature = "experimental-indexed-capture")]
+        if let Some(cache) = &self.verified_inline_head
+            && relative == INDEXED_HEAD
+            && !mutation
+            && let Some(limit) = max_bytes
+        {
+            let owner = self.owner.indexed_authority();
+            let head = if self.defer_catalog_roots {
+                owner.witnessed_head_with_root_location(limit).await
+            } else {
+                owner.verified_head_with_root_location(limit).await
+            }
+            .map_err(|e| Error::storage(e.to_string()))?;
+            if let Ok(mut latest) = cache.lock() {
+                *latest = head.root_inline.then(|| head.meta.version.clone());
+            }
+            return Ok(Some((head.bytes, head.meta)));
+        }
         let (current, _) = read(&self.owner.registry, ALLOCATION_RECORD).await?;
         if current != self.expected {
             return Err(refusal());
@@ -959,24 +1021,6 @@ impl CheckedCatalogBackend {
                 // The backend still applies the exact version precondition. A
                 // changed or missing HEAD therefore cannot select this candidate.
                 return Ok(None);
-            }
-            #[cfg(feature = "experimental-indexed-capture")]
-            if self.defer_catalog_roots
-                && !mutation
-                && let Some(limit) = requested_head
-            {
-                let head = self
-                    .owner
-                    .indexed_authority()
-                    .witnessed_head_with_root_location(limit)
-                    .await
-                    .map_err(|e| Error::storage(e.to_string()))?;
-                if let Some(cache) = &self.verified_inline_head
-                    && let Ok(mut latest) = cache.lock()
-                {
-                    *latest = head.root_inline.then(|| head.meta.version.clone());
-                }
-                return Ok(Some((head.bytes, head.meta)));
             }
             let verified = self
                 .owner

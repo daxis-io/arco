@@ -536,11 +536,11 @@ async fn measure_checked_command(
     let registry_calls = registry.counts.snapshot();
     let catalog_calls = catalog.counts.snapshot();
     assert!(
-        matches!(registry_calls, [3, 0, 0, 0, 0, _, _]),
+        matches!(registry_calls, [2, 0, 0, 0, 0, _, _]),
         "{registry_calls:?}"
     );
     assert!(
-        matches!(catalog_calls, [5, 0, 0, 9, 1, _, _]),
+        matches!(catalog_calls, [4, 0, 0, 3, 1, _, _]),
         "{catalog_calls:?}"
     );
     save_report(
@@ -764,7 +764,10 @@ async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
         for (index, use_pinned_ranges) in [false, true].into_iter().enumerate() {
             let mut fixture = allocated_rows(Some(schemas)).await;
             if !use_pinned_ranges {
-                fixture.writer.immutable_reads = None;
+                // Compare page reads through the checked backend. Keep the same
+                // allocation checks on the two command paths.
+                fixture.writer.immutable_reads.as_mut().unwrap().pages =
+                    arco_core::ScopedAuthorityStore::new(fixture.writer.storage.clone().into());
             }
             fixture.catalog.counts.reset();
             fixture.registry.counts.reset();
@@ -857,6 +860,20 @@ async fn packed_receipt_replay_rechecks_the_registry_before_returning() {
         .unwrap();
     assert_eq!(replay.revision, original.revision);
     assert_eq!(replay.work.put_attempts, 0);
+    // Warm this writer too. Cached page and receipt lookups must not
+    // suppress the post-read allocation check.
+    let warmed = fixture
+        .writer
+        .create_schema(
+            "parent",
+            "sales",
+            None,
+            options("alice", "sales"),
+            permitted(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(warmed.revision, original.revision);
     let registry = ScopedStorage::new_metastore_scoped(fixture.registry, &scope()).unwrap();
     fixture.catalog.counts.reset();
     let result = fixture

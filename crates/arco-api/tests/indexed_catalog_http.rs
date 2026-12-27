@@ -2857,6 +2857,65 @@ async fn assert_refused(server: &Router) {
 }
 
 #[tokio::test]
+async fn a_warm_permission_view_cannot_carry_a_marker_across_requests() {
+    let metastore = Metastore::ready().await;
+    let server = metastore.server().await;
+    let created = create(&server, ADMIN, "k0", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let workspace = ScopedStorage::new(metastore.data.clone(), TENANT, WORKSPACE).unwrap();
+    let marker = workspace.get_raw(FORMAT_MARKER_PATH).await.unwrap();
+    let version = metastore.head_version().await;
+    workspace.delete(FORMAT_MARKER_PATH).await.unwrap();
+    assert_refused(&server).await;
+    for invalid in [
+        Bytes::new(),
+        Bytes::from(vec![b'x'; 16 * 1024 + 1]),
+        metastore.indexed.get_raw(FORMAT_MARKER_PATH).await.unwrap(),
+    ] {
+        workspace
+            .put_raw(FORMAT_MARKER_PATH, invalid, WritePrecondition::None)
+            .await
+            .unwrap();
+        assert_refused(&server).await;
+    }
+    assert_eq!(metastore.head_version().await, version);
+    workspace
+        .put_raw(FORMAT_MARKER_PATH, marker, WritePrecondition::None)
+        .await
+        .unwrap();
+    assert_eq!(create(&server, ADMIN, "k0", "sales").await, created);
+}
+
+#[tokio::test]
+async fn a_mixed_layout_blocks_inline_reads_replays_and_writes() {
+    let metastore = Metastore::ready().await;
+    let server = metastore.server().await;
+    let created = create(&server, ADMIN, "k0", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let version = metastore.head_version().await;
+    let legacy = arco_core::CatalogPaths::BOOTSTRAP;
+    metastore
+        .indexed
+        .put_raw(
+            legacy,
+            Bytes::from_static(b"unexpected"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    for answer in [
+        get(&server, ADMIN, "sales").await,
+        create(&server, ADMIN, "k0", "sales").await,
+        create(&server, ADMIN, "k1", "new").await,
+    ] {
+        assert!(answer.status.is_server_error(), "{}", answer.body);
+    }
+    assert_eq!(metastore.head_version().await, version);
+    metastore.indexed.delete(legacy).await.unwrap();
+    assert_eq!(create(&server, ADMIN, "k0", "sales").await, created);
+}
+
+#[tokio::test]
 async fn requests_use_a_fixed_number_of_storage_calls() {
     let metastore = Metastore::ready().await;
     let warm = metastore.server().await;
@@ -2905,39 +2964,52 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         println!("{case} create (data, registry): {create_calls:?} in {create_steps} steps");
         println!("{case} get (data, registry): {get_calls:?} in {get_steps} steps");
         println!("{case} replay (data, registry): {replay_calls:?} in {replay_steps} steps");
-        if case == "packed" {
-            continue;
-        }
-        // (get, get_with_meta, head, put), then the registry's get_with_meta.
-        // Disclosure adds one checked HEAD pin (registry, claim, HEAD and
-        // three layout probes) and two reads to reload the permission marker.
-        let expected = if case == "warm" {
-            [((2, 5, 11, 1), 3), ((2, 4, 8, 0), 2), ((2, 4, 8, 0), 2)]
-        } else {
-            [
-                ((30, 9, 27, 1), 5),
-                ((30, 8, 24, 0), 4),
-                ((30, 8, 24, 0), 4),
-            ]
+        // Upper bounds include both backends. Never trade a physical GET
+        // for a hidden probe, or hide serial work by counting only requests.
+        let budgets = match case {
+            "warm" => [(11, 6), (8, 3), (8, 4)],
+            "cold" => [(54, 37), (51, 34), (51, 35)],
+            "packed" => [(59, 42), (59, 38), (63, 41)],
+            _ => unreachable!(),
         };
-        for ((data, registry), ((get, get_with_meta, head, put), registry_reads)) in
+        let total = |c: Counts| c.get + c.get_with_meta + c.get_range + c.head + c.put + c.list;
+        for (index, (((data, registry), depth), (requests, serial))) in
             [create_calls, get_calls, replay_calls]
                 .into_iter()
-                .zip(expected)
+                .zip([create_steps, get_steps, replay_steps])
+                .zip(budgets)
+                .enumerate()
         {
-            let data_calls = Counts {
-                get,
-                get_with_meta,
-                head,
-                put,
-                ..Counts::default()
-            };
-            assert_eq!(data, data_calls, "{case}");
-            let registry_calls = Counts {
-                get_with_meta: registry_reads,
-                ..Counts::default()
-            };
-            assert_eq!(registry, registry_calls, "{case}");
+            let count = total(data) + total(registry);
+            assert!(
+                count <= requests && depth <= serial,
+                "{case} operation {index}: {count}/{depth} exceeds {requests}/{serial}"
+            );
+            assert_eq!(data.put, u32::from(index == 0));
+            assert_eq!(data.list + registry.list + registry.put, 0);
+            assert!(
+                registry.get_with_meta >= 1,
+                "every request checks the external allocation"
+            );
+            assert!(data.head >= 3, "missing layout probes");
+            if case == "warm" {
+                assert_eq!(
+                    data,
+                    Counts {
+                        get_with_meta: if index == 0 { 5 } else { 4 },
+                        head: 3,
+                        put: u32::from(index == 0),
+                        ..Counts::default()
+                    }
+                );
+                assert_eq!(
+                    registry,
+                    Counts {
+                        get_with_meta: if index == 0 { 2 } else { 1 },
+                        ..Counts::default()
+                    }
+                );
+            }
         }
     }
 }

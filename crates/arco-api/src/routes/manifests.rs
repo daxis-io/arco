@@ -698,8 +698,9 @@ async fn publish_deploy_under_lease(
 ) -> Result<bool, ApiError> {
     // Read the index before the fence. The fence fails if this lease has ended,
     // so a deploy published under a later lease can only come after this read,
-    // and then the conditional index write fails.
-    let decision = decide_manifest_index(storage, publication).await;
+    // and then the conditional index write fails. A refused deploy publishes
+    // nothing, so it needs no fence.
+    let decision = decide_manifest_index(storage, publication).await?;
 
     // From here on no earlier deploy can change a schedule, even one that was
     // paused just before its last write.
@@ -712,7 +713,6 @@ async fn publish_deploy_under_lease(
         }
     }
 
-    let decision = decision?;
     let definitions = load_schedule_definitions(state, storage, schedules).await?;
     let events = schedule_definition_events(ctx, publication, schedules, &definitions);
     if !write_manifest_index(storage, publication, decision).await? {

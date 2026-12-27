@@ -1293,6 +1293,14 @@ mod deploy_replay {
             Ok(versions)
         }
 
+        /// Every stored object but the compaction lock, which a deploy takes
+        /// even if it then refuses.
+        async fn versions_except_lock(&self) -> Result<Vec<(String, String)>> {
+            let mut versions = self.versions().await?;
+            versions.retain(|(path, _)| path != LOCK);
+            Ok(versions)
+        }
+
         /// The code version that a run submitted now is planned from.
         async fn next_run_code_version(&self) -> Result<Option<String>> {
             let (status, body): (_, Value) = helpers::post_json_with_headers(
@@ -1637,6 +1645,46 @@ mod deploy_replay {
             let v2 = ws.deployed("v2", CRON_C, Some("k2-again")).await?;
             assert_eq!(ws.live_manifest().await?, v2);
             assert_eq!(ws.live_cron().await?, CRON_C);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_refused_under_the_lease_publishes_nothing() -> Result<()> {
+        // The index is lost, or names another manifest, after the retry's first
+        // check and before it holds the lock.
+        for index_lost in [true, false] {
+            let ws = Workspace::new()?;
+            ws.deployed("v1", CRON_A, None).await?;
+            FaultBackend::arm(&ws.backend.fail_next, INDEX);
+            let (status, body) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+            FaultBackend::arm(&ws.backend.hold_next, LOCK);
+            let retry = tokio::spawn(deploy(ws.router.clone(), "v2", CRON_B, Some("k2")));
+            ws.backend.wait_until_held().await?;
+            if index_lost {
+                ws.storage.delete(INDEX).await?;
+            } else {
+                ws.deployed("v3", CRON_A, None).await?;
+            }
+            let before = ws.versions_except_lock().await?;
+            ws.backend.resume.notify_one();
+
+            let (status, body) = retry.await??;
+            if index_lost {
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert!(
+                    body.get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| message.contains("index is missing")),
+                    "{body}"
+                );
+            } else {
+                assert_superseded(status, &body);
+            }
+            // This covers the manifest pointer and every snapshot.
+            assert_eq!(ws.versions_except_lock().await?, before);
         }
         Ok(())
     }

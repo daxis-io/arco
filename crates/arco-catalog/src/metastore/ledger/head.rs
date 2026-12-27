@@ -1074,7 +1074,7 @@ impl MetastoreLedger {
     }
 
     pub(super) async fn read_reservation(&self, sequence: u64) -> Result<Option<String>> {
-        let bytes = match self.storage.get_raw(&sequence_path(sequence)).await {
+        let bytes = match self.evidence_bytes(&sequence_path(sequence), 128).await {
             Ok(bytes) => bytes,
             Err(Error::NotFound(_)) => return Ok(None),
             Err(error) => return Err(CatalogError::from(error)),

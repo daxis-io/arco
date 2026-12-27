@@ -66,13 +66,15 @@ repair again, until it reports success. Do not rely on a grant or a revoke befor
 `--metastore`, orphan recovery and `--reconcile-table-securables` are not available
 for an indexed metastore.
 
-A publication proves the ledger from the entry that HEAD already names, not from the
-start. It does not notice that an older entry was lost or damaged since it was first
-proven, and can succeed. Nobody gains access from this: every server that starts later
-checks the whole ledger, finds the gap and refuses every request, while a running
-server keeps the permissions it has proven. If all new servers refuse after a
-successful publication, look for missing objects below `ledger/`. A ledger checkpoint,
-which would bound this check, is planned and does not exist yet.
+The first publication or an upgrade of a long prefix without a checkpoint can
+read the whole ledger. A cold server checks bootstrap evidence, the selected
+checkpoint and its anchor, then up to eight later entries. Short prefixes use
+the first entry as the anchor. If required evidence is missing or inconsistent,
+the server refuses access. It never scans a longer prefix to work around an error.
+
+A checkpoint certifies the earlier entries. Neither a successful publication
+nor a restart verifies the continued presence of every historical object.
+Keep all ledger and checkpoint objects, including those needed by older HEADs.
 
 Storage access for this differs by command:
 
@@ -90,6 +92,11 @@ Storage access for this differs by command:
 - **A command with `ARCO_INDEXED_CATALOG`** also reads the allocation record in the
   registry bucket, the identity claim and the indexed objects, and writes
   `indexed/head` and, if HEAD is full, new objects below `indexed/`.
+- **The indexed server and permission publisher** need read access to
+  `tenant=T/workspace=W/ledger/permission-checkpoints/v1/{digest}.json`.
+  The publisher also needs conditional create access there. It reads the
+  object back to verify its contents when the write result is uncertain
+  or the backend cannot verify the uploaded body.
 
 Keep `metastore-ledger-repair` and every other offline writer stopped from the
 start of a bootstrap until its receipt is `committed`. An event they append can

@@ -67,6 +67,13 @@
 //! names the same prefix. For a later position only the entries after it are
 //! read, once the ledger shows that the proven position is still in it. A
 //! failed proof is never cached.
+//!
+//! Mounted indexed requests carry a [`PermissionPin`] from the checked HEAD.
+//! A miss or an older pin proves its checkpoint and bounded suffix. A warm
+//! advance can prove the checkpoint locally or skip a long gap. Eviction
+//! never removes a scope's position witness.
+
+mod cache;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -82,6 +89,7 @@ use arco_catalog::authz::formats::{
 use arco_catalog::error::{CatalogError, Result};
 use arco_catalog::identity::memberships::IdentitySnapshot;
 use arco_catalog::metastore::events::{LifecycleState, MetastoreEvent, PrincipalRecord};
+use arco_catalog::metastore::ledger::permission_checkpoint::PermissionPin;
 use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
 use arco_catalog::metastore::replay::MetastoreState;
 use arco_core::storage::StorageBackend;
@@ -165,10 +173,10 @@ pub trait CompiledPermissionSource: Send + Sync + 'static {
     async fn enforcing_for_request(
         &self,
         scope: &ControlPlaneScope,
-        position: &MetastoreLedgerWatermark,
+        pin: &PermissionPin,
         _marker: &RequestMarker,
     ) -> Result<CatalogAuthorizer> {
-        self.enforcing_authorizer(scope, position).await
+        self.enforcing_authorizer(scope, pin.position()).await
     }
 }
 
@@ -345,10 +353,33 @@ fn another_entry() -> CatalogError {
 /// A proven prefix. The state is kept so that a later prefix needs only the
 /// entries after this one.
 struct ProvenView {
+    pin: Option<PermissionPin>,
     position: MetastoreLedgerWatermark,
+    projection: ProjectionCache,
+}
+
+struct Projection {
     state: MetastoreState,
     view: PermissionView,
 }
+
+enum ProjectionCache {
+    Indexed(cache::Cached<Projection>),
+    Legacy(Arc<Projection>),
+}
+
+impl ProjectionCache {
+    fn get(&self) -> Option<Arc<Projection>> {
+        match self {
+            Self::Indexed(entry) => entry.get(),
+            Self::Legacy(entry) => Some(Arc::clone(entry)),
+        }
+    }
+}
+
+// Each indexed projection contains at most 1 MiB of encoded state and
+// 4,096 input rows. Keep the position witness even after evicting its data.
+static INDEXED_PROJECTIONS: cache::Budget<Projection> = cache::Budget::new(16, 64);
 
 type ScopeKey = (String, String);
 type RefreshKey = (ScopeKey, Option<(u64, String)>);
@@ -553,10 +584,12 @@ impl CompiledPermissionSource for MetastorePermissionSource {
     async fn enforcing_for_request(
         &self,
         scope: &ControlPlaneScope,
-        position: &MetastoreLedgerWatermark,
+        pin: &PermissionPin,
         marker: &RequestMarker,
     ) -> Result<CatalogAuthorizer> {
-        self.load_enforcing(scope, position, Some(marker)).await
+        pin.validate_read()?;
+        self.load_enforcing(scope, pin.position(), Some((marker, pin)))
+            .await
     }
 }
 
@@ -565,7 +598,7 @@ impl MetastorePermissionSource {
         &self,
         scope: &ControlPlaneScope,
         position: &MetastoreLedgerWatermark,
-        marker: Option<&RequestMarker>,
+        indexed: Option<(&RequestMarker, &PermissionPin)>,
     ) -> Result<CatalogAuthorizer> {
         // This source reads the workspace ledger root, so the workspace must
         // be the metastore. Any other metastore would be decided on grants
@@ -584,7 +617,7 @@ impl MetastorePermissionSource {
         slot.ask(position)?;
         // Identity bindings are only written behind the marker, so evidence
         // from a scope without one cannot be verified.
-        if let Some(marker) = marker {
+        if let Some((marker, _)) = indexed {
             if !marker.0.get().is_some_and(|check| {
                 Arc::ptr_eq(&check.storage, &self.storage)
                     && &check.scope == scope
@@ -604,44 +637,113 @@ impl MetastorePermissionSource {
             return Err(enforcement_unavailable("the scope has no format marker"));
         }
         let ledger = MetastoreLedger::new(storage)?;
-        let mut proven = slot.proven.lock().await;
+        let pin = indexed.map(|(_, pin)| pin);
+        let ledger = if pin.is_some() {
+            ledger.with_bounded_evidence()
+        } else {
+            ledger
+        };
+        slot.resolve(scope, &ledger, position, pin).await
+    }
+}
+
+impl EnforcingScope {
+    async fn resolve(
+        &self,
+        scope: &ControlPlaneScope,
+        ledger: &MetastoreLedger,
+        position: &MetastoreLedgerWatermark,
+        pin: Option<&PermissionPin>,
+    ) -> Result<CatalogAuthorizer> {
+        let mut proven = self.proven.lock().await;
+        let cached = proven.as_ref().and_then(|known| known.projection.get());
         let mut later = Vec::new();
-        let state = match proven.as_ref() {
-            Some(known) if known.position == *position => {
-                slot.asked()?.entries.retain(|asked| asked != position);
-                return Ok(enforce(known.view.clone()));
+        let state = match (proven.as_ref(), cached) {
+            (Some(known), Some(data))
+                if known.position == *position && known.pin.as_ref() == pin =>
+            {
+                self.asked()?.entries.retain(|asked| asked != position);
+                return Ok(enforce(data.view.clone()));
             }
-            Some(known) if known.position.sequence < position.sequence => {
+            (Some(known), _)
+                if known.position.sequence == position.sequence && known.position != *position =>
+            {
+                return Err(another_entry());
+            }
+            (Some(known), _) if known.position.sequence > position.sequence => {
+                // An overtaken request proves its older pin independently.
+                // It must not replace the newer cached view.
+                drop(proven);
+                let state = Box::pin(load_prefix(ledger, position, pin)).await?;
+                let view = compile_enforcing_view(scope, &state, position)?;
+                self.settle(ledger, position, &[]).await?;
+                return Ok(enforce(view));
+            }
+            (Some(known), Some(data)) if known.pin.is_none() && pin.is_none() => {
                 later = Box::pin(ledger.enforcing_successor(&known.position, position)).await?;
-                let mut state = known.state.clone();
+                let mut state = data.state.clone();
                 for event in &later {
                     state.apply_event(event);
                 }
                 state
             }
-            Some(known) if known.position.sequence == position.sequence => {
-                return Err(another_entry());
+            (Some(known), Some(data))
+                if known.position.sequence < position.sequence
+                    && known
+                        .pin
+                        .as_ref()
+                        .zip(pin)
+                        .is_some_and(|(old, new)| old.same_allocation(new)) =>
+            {
+                let (old, new) = known.pin.as_ref().zip(pin).ok_or_else(another_entry)?;
+                let pending = self.asked()?.entries.clone();
+                let (state, events) =
+                    Box::pin(ledger.refresh_indexed_permissions(old, &data.state, new, &pending))
+                        .await?;
+                later = events;
+                state
             }
-            // A request that pinned an older HEAD gets its own older view. It does
-            // not replace the newer one or hold up others.
-            Some(_) => {
-                drop(proven);
-                let state = Box::pin(ledger.enforcing_state(position)).await?;
-                let view = compile_enforcing_view(scope, &state, position)?;
-                slot.settle(&ledger, position, &[]).await?;
-                return Ok(enforce(view));
+            (known, _) => {
+                // A jump need not walk the gap, but a new proof must not
+                // silently forget a previously witnessed ledger position.
+                if let Some(known) = known.filter(|known| known.position != *position) {
+                    Box::pin(ledger.enforcing_successor(&known.position, &known.position)).await?;
+                }
+                Box::pin(load_prefix(ledger, position, pin)).await?
             }
-            None => Box::pin(ledger.enforcing_state(position)).await?,
         };
         let view = compile_enforcing_view(scope, &state, position)?;
-        slot.settle(&ledger, position, &later).await?;
-        *proven = Some(ProvenView {
-            position: position.clone(),
+        self.settle(ledger, position, &later).await?;
+        let data = Projection {
             state,
             view: view.clone(),
+        };
+        // No await between releasing the superseded projection and recording
+        // its successor. A full budget may evict data, never the witness.
+        drop(proven.take());
+        let projection = if pin.is_some() {
+            ProjectionCache::Indexed(INDEXED_PROJECTIONS.insert(scope.tenant_id(), data))
+        } else {
+            ProjectionCache::Legacy(Arc::new(data))
+        };
+        *proven = Some(ProvenView {
+            pin: pin.cloned(),
+            position: position.clone(),
+            projection,
         });
         drop(proven);
         Ok(enforce(view))
+    }
+}
+
+async fn load_prefix(
+    ledger: &MetastoreLedger,
+    position: &MetastoreLedgerWatermark,
+    pin: Option<&PermissionPin>,
+) -> Result<MetastoreState> {
+    match pin {
+        Some(pin) => ledger.indexed_permissions(pin).await,
+        None => ledger.enforcing_state(position).await,
     }
 }
 

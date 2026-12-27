@@ -152,6 +152,7 @@ const MANAGED_ROOTS: &str = "crates/arco-catalog/src/storage_governance/managed_
 const MANIFEST_ROUTES: &str = "crates/arco-api/src/routes/manifests.rs";
 const MARKING: &str = "crates/arco-catalog/src/state_store/control_mvp/bounded/marking.rs";
 const METASTORE_LEDGER: &str = "crates/arco-catalog/src/metastore/ledger.rs";
+const LEDGER_EVIDENCE: &str = "crates/arco-catalog/src/metastore/ledger/permission_checkpoint.rs";
 const LEDGER_PROTOCOL: &str = "crates/arco-catalog/src/metastore/ledger/protocol.rs";
 const LEDGER_SLOTS: &str = "crates/arco-catalog/src/metastore/ledger/slots.rs";
 const METASTORE_LEDGER_HEAD: &str = "crates/arco-catalog/src/metastore/ledger/head.rs";
@@ -1094,6 +1095,11 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
                     caller(
                         BOOTSTRAP,
                         Item::Fn("enforcing_state"),
+                        ".enforcing_bootstrap(head, usize::MAX)",
+                    ),
+                    caller(
+                        BOOTSTRAP,
+                        Item::Fn("enforcing_bootstrap"),
                         ".read_record::<Receipt>(BOOTSTRAP_RECEIPT_PATH)",
                     ),
                     caller(
@@ -1521,11 +1527,23 @@ fn ledger_families() -> Vec<Family> {
                     Item::Const("METASTORE_SLOT_INTENT_PREFIX"),
                     r#""ledger/metastore-intents/""#,
                 ),
-                does(
-                    Read,
+                key(
                     LEDGER_SLOTS,
                     Item::Fn("read_intent"),
-                    ".get_raw(&metastore_slot_intent_path(sequence))",
+                    "&metastore_slot_intent_path(sequence)",
+                ),
+                caller(LEDGER_SLOTS, Item::Fn("read_intent"), ".evidence_bytes("),
+                does(
+                    Read,
+                    LEDGER_EVIDENCE,
+                    Item::Fn("evidence_bytes"),
+                    ".get_raw(path)",
+                ),
+                does(
+                    Read,
+                    LEDGER_EVIDENCE,
+                    Item::Fn("evidence_bytes"),
+                    ".get_bounded_with_meta(path, limit)",
                 ),
                 does(
                     Create,

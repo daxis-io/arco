@@ -22,7 +22,7 @@ use crate::authz::access::CatalogOperation;
 use crate::authz::enforce::{AccessRequest, CatalogAuthorizer, CatalogCaller, DecisionMode};
 use crate::authz::securable::{ChainElement, SecurableChain, SecurableRef};
 use crate::authz::visibility::ResolvedPath;
-use crate::metastore::ledger::MetastoreLedgerWatermark;
+use crate::metastore::ledger::permission_checkpoint::PermissionPin;
 use crate::storage_allocation::IndexedReads;
 
 /// Permission publication and lost-reply proof use independent, full checks.
@@ -319,7 +319,7 @@ impl<'a> Publisher<'a> {
     pub(super) async fn single<F>(
         &mut self,
         command: Command<'_>,
-        load: &(impl Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> F + Send + Sync),
+        load: &(impl Fn(ControlPlaneScope, PermissionPin) -> F + Send + Sync),
     ) -> Result<(Completed, Work)>
     where
         F: Future<Output = Result<CatalogAuthorizer>> + Send,
@@ -450,7 +450,7 @@ impl<'a> Publisher<'a> {
     pub(super) async fn commit<'c, F>(
         &mut self,
         commands: Vec<Command<'c>>,
-        load: &(impl Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> F + Send + Sync),
+        load: &(impl Fn(ControlPlaneScope, PermissionPin) -> F + Send + Sync),
     ) -> Result<Group<'c>>
     where
         F: Future<Output = Result<CatalogAuthorizer>> + Send,
@@ -463,7 +463,7 @@ impl<'a> Publisher<'a> {
     async fn commit_group<'c, F>(
         &mut self,
         mut commands: Vec<Command<'c>>,
-        load: &(impl Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> F + Send + Sync),
+        load: &(impl Fn(ControlPlaneScope, PermissionPin) -> F + Send + Sync),
     ) -> Result<Group<'c>>
     where
         F: Future<Output = Result<CatalogAuthorizer>> + Send,
@@ -568,7 +568,7 @@ impl Publisher<'_> {
         &self,
         commands: &[Command<'_>],
         results: &[Result<Saved>],
-        load: &(impl Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> F + Send + Sync),
+        load: &(impl Fn(ControlPlaneScope, PermissionPin) -> F + Send + Sync),
         work: &mut Work,
     ) -> Result<Vec<Result<Disclosure>>>
     where
@@ -644,7 +644,7 @@ impl Publisher<'_> {
         commands: &[Command<'_>],
         results: Vec<Result<Saved>>,
         selected: Option<&Token>,
-        load: &(impl Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> F + Send + Sync),
+        load: &(impl Fn(ControlPlaneScope, PermissionPin) -> F + Send + Sync),
         work: &mut Work,
     ) -> Vec<Result<Completed>>
     where

@@ -52,7 +52,12 @@ async fn a_lost_group_reply_keeps_order_and_only_audits_selected_creates() {
     ];
     fixture.catalog.counts.reset();
     fixture.catalog.lose("/indexed/head", true);
-    let group = publisher.commit(commands, &permitted()).await.unwrap();
+    let group = publisher
+        .commit(commands, &|scope, pin| {
+            permitted()(scope, pin.into_position())
+        })
+        .await
+        .unwrap();
     assert!(group.not_taken.is_empty());
     assert_eq!(group.outcomes.len(), 6);
     assert_eq!(group.work.put_attempts, 1);
@@ -108,7 +113,10 @@ async fn a_mixed_group_publishes_catalog_and_schema_together() {
         assert_eq!(named, position());
         std::future::ready(Ok(authorizer_with_catalog_grant(&named, true, true)))
     };
-    let group = publisher.commit(commands, &load).await.unwrap();
+    let group = publisher
+        .commit(commands, &|scope, pin| load(scope, pin.into_position()))
+        .await
+        .unwrap();
     assert_eq!(group.work.put_attempts, 1);
     assert!(group.not_taken.is_empty());
     let catalog = group.outcomes[0].as_ref().unwrap();
@@ -139,7 +147,12 @@ async fn a_full_prefix_of_replays_leaves_the_suffix_in_order_without_writing() {
     let mut commands = (0..64).map(|_| command("a")).collect::<Vec<_>>();
     commands.extend([command("b"), command("c")]);
     fixture.catalog.counts.reset();
-    let prefix = publisher.commit(commands, &permitted()).await.unwrap();
+    let prefix = publisher
+        .commit(commands, &|scope, pin| {
+            permitted()(scope, pin.into_position())
+        })
+        .await
+        .unwrap();
     assert_eq!(prefix.outcomes.len(), 64);
     assert_eq!(prefix.not_taken.len(), 2);
     for result in prefix.outcomes {
@@ -149,7 +162,9 @@ async fn a_full_prefix_of_replays_leaves_the_suffix_in_order_without_writing() {
     }
     assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
     let suffix = publisher
-        .commit(prefix.not_taken, &permitted())
+        .commit(prefix.not_taken, &|scope, pin| {
+            permitted()(scope, pin.into_position())
+        })
         .await
         .unwrap();
     assert!(suffix.not_taken.is_empty());
@@ -175,7 +190,11 @@ async fn an_unsettled_group_blocks_followers_until_its_base_is_fenced() {
     fixture.catalog.counts.reset();
     fixture.catalog.lose("/indexed/head", false);
     for name in ["first", "later"] {
-        let result = publisher.commit(vec![command(name)], &permitted()).await;
+        let result = publisher
+            .commit(vec![command(name)], &|scope, pin| {
+                permitted()(scope, pin.into_position())
+            })
+            .await;
         assert!(matches!(
             result,
             Err(CatalogError::AmbiguousAuthorityOutcome { .. })
@@ -200,7 +219,9 @@ async fn an_unsettled_group_blocks_followers_until_its_base_is_fenced() {
         std::future::ready(Ok(authorizer_at(&named, true)))
     };
     let group = publisher
-        .commit(vec![command("first"), command("later")], &load)
+        .commit(vec![command("first"), command("later")], &|scope, pin| {
+            load(scope, pin.into_position())
+        })
         .await
         .unwrap();
     assert_eq!(group.outcomes.len(), 2);
@@ -237,7 +258,10 @@ async fn disclosure_is_per_caller_and_does_not_reopen_a_settled_group() {
     };
     fixture.catalog.lose("/indexed/head", true);
     fixture.catalog.counts.reset();
-    let group = publisher.commit(commands, &load).await.unwrap();
+    let group = publisher
+        .commit(commands, &|scope, pin| load(scope, pin.into_position()))
+        .await
+        .unwrap();
     assert_eq!(loads.load(Ordering::SeqCst), 2);
     assert!(matches!(
         group.outcomes[0],
@@ -250,7 +274,7 @@ async fn disclosure_is_per_caller_and_does_not_reopen_a_settled_group() {
     let next = publisher
         .commit(
             vec![create(authority, "bob", "next", "next", None)],
-            &permitted(),
+            &|scope, pin| permitted()(scope, pin.into_position()),
         )
         .await
         .unwrap();

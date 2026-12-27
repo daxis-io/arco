@@ -271,23 +271,49 @@ impl PointTxn {
     /// `Ambiguous`, pin again: HEAD tells which position it names.
     ///
     /// # Errors
-    /// Refuses staged changes and a position that is not later than the pinned one.
+    /// Refuses staged changes, a non-advancing position or loss of a checkpoint.
     pub async fn publish_permissions(mut self, position: Permissions) -> (Result<()>, Work) {
-        let result = self.publish_position(position).await;
+        let result = self.publish_position(position, None).await;
         (result, self.session.work)
     }
 
-    async fn publish_position(&mut self, position: Permissions) -> Result<()> {
+    /// Selects a permission prefix and its immutable checkpoint in one HEAD CAS.
+    /// The caller must first durably store and verify the checkpoint for this
+    /// allocation, and prove the prefix as for [`Self::publish_permissions`].
+    ///
+    /// # Errors
+    /// Refuses staged changes, an inconsistent checkpoint or a non-advancing
+    /// position, except for a first checkpoint at the exact pinned position.
+    pub async fn publish_checkpointed_permissions(
+        mut self,
+        position: Permissions,
+        checkpoint: PermissionCheckpoint,
+    ) -> (Result<()>, Work) {
+        let result = self.publish_position(position, Some(checkpoint)).await;
+        (result, self.session.work)
+    }
+
+    async fn publish_position(
+        &mut self,
+        position: Permissions,
+        checkpoint: Option<PermissionCheckpoint>,
+    ) -> Result<()> {
         if !self.unchanged() {
             return Err(invalid("a permission position is published alone"));
-        }
-        let pinned = self.permissions();
-        if pinned.is_some_and(|pinned| position.sequence <= pinned.sequence) {
-            return Err(invalid("the permission position must advance"));
         }
         let mut head = self.session.head.clone();
         head.begin_write(&self.attempt)?;
         head.metadata.permissions = Some(position);
+        head.metadata.permission_checkpoint = checkpoint;
+        let pinned = &self.session.head.metadata;
+        if !head.metadata.keeps_permissions(pinned)
+            || (head.metadata.permissions == pinned.permissions
+                && head.metadata.permission_checkpoint == pinned.permission_checkpoint)
+        {
+            return Err(invalid(
+                "the permission position or checkpoint must advance",
+            ));
+        }
         let bytes = head.encode()?;
         let authority = self.authority.clone();
         match authority

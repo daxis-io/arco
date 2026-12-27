@@ -2,7 +2,8 @@
 //!
 //! Every case uses real provisioning, a ledger that `bootstrap_metastore`
 //! wrote, signed tokens and the server's own configuration checks. Faults are
-//! injected at the conditional write of HEAD and its subsequent reads.
+//! injected at checkpoint publication, the conditional write of HEAD and
+//! its subsequent reads.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
@@ -42,7 +43,7 @@ use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
 use arco_core::{ControlPlaneScope, ScopedStorage};
-use arco_indexed_state::{Allocation, Authority, FIRST_INCARNATION};
+use arco_indexed_state::{Allocation, Authority, FIRST_INCARNATION, Permissions};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -51,6 +52,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use jsonwebtoken::{EncodingKey, Header, encode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -63,6 +65,7 @@ const KEY: &str = "indexed-catalog-http-test-signing-key";
 const ADMIN: &str = "admin";
 const HEAD: &str = "/indexed/head";
 const LATEST_WATERMARK: &str = "/ledger/metastore-latest/watermark.json";
+const PERMISSION_CHECKPOINTS: &str = "/ledger/permission-checkpoints/v1/";
 
 // ============================================================================
 // Storage with counted requests and faults at the HEAD write
@@ -85,6 +88,11 @@ enum Fault {
     LostAnswerPauseProof(Pause),
 }
 
+enum CheckpointFault {
+    LostAnswer,
+    CorruptAndLoseAnswer,
+}
+
 struct Pause {
     arrived: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
@@ -105,6 +113,16 @@ struct Counts {
     head: u32,
     put: u32,
     list: u32,
+}
+
+impl Counts {
+    fn reads(self) -> u32 {
+        self.get + self.get_with_meta
+    }
+
+    fn total(self) -> u32 {
+        self.reads() + self.get_range + self.head + self.put + self.list
+    }
 }
 
 /// The longest chain of requests that had to wait for each other. Backends that
@@ -133,9 +151,12 @@ struct Backend {
     inner: MemoryBackend,
     counts: Mutex<Counts>,
     fault: Mutex<Option<Fault>>,
+    checkpoint_fault: Mutex<Option<CheckpointFault>>,
+    checkpoint_reads: Mutex<Vec<(String, usize)>>,
     /// A pause in the first read after a request pinned HEAD.
     after_pin: Mutex<Option<Pause>>,
     after_head: Mutex<Option<Pause>>,
+    after_checkpoint: Mutex<Option<Pause>>,
     fail_next_head: AtomicBool,
     steps: Arc<Steps>,
     fail_readiness: AtomicBool,
@@ -150,6 +171,15 @@ impl Backend {
 
     fn take_counts(&self) -> Counts {
         std::mem::take(&mut *self.counts.lock().unwrap())
+    }
+
+    fn take_checkpoint_read(&self) -> String {
+        let mut reads = self.checkpoint_reads.lock().unwrap();
+        assert_eq!(reads.len(), 1, "expected one bounded readback: {reads:?}");
+        let (path, limit) = reads.pop().unwrap();
+        drop(reads);
+        assert!((1..=1_048_576).contains(&limit));
+        path
     }
 
     fn arm(&self, fault: Fault) {
@@ -177,6 +207,8 @@ impl Backend {
     async fn after_read(&self, path: &str) {
         let pause = if path.ends_with("/manifests/format-capability-marker.json") {
             self.after_pin.lock().unwrap().take()
+        } else if path.contains(PERMISSION_CHECKPOINTS) {
+            self.after_checkpoint.lock().unwrap().take()
         } else if path.ends_with(HEAD) {
             self.after_head.lock().unwrap().take()
         } else {
@@ -227,6 +259,10 @@ impl StorageBackend for Backend {
     }
 
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        assert!(
+            !path.contains(PERMISSION_CHECKPOINTS),
+            "unbounded checkpoint GET"
+        );
         self.count(|counts| counts.get += 1);
         let result = self.steps.run(self.inner.get(path)).await;
         self.after_read(path).await;
@@ -239,6 +275,12 @@ impl StorageBackend for Backend {
         max_bytes: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
         self.count(|counts| counts.get_with_meta += 1);
+        if path.contains(PERMISSION_CHECKPOINTS) {
+            self.checkpoint_reads
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), max_bytes));
+        }
         if path.ends_with(HEAD) && self.fail_next_head.swap(false, Ordering::Relaxed) {
             return Err(arco_core::Error::storage("injected: HEAD unavailable"));
         }
@@ -260,6 +302,21 @@ impl StorageBackend for Backend {
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
         self.count(|counts| counts.put += 1);
+        if path.contains(PERMISSION_CHECKPOINTS) {
+            assert!(matches!(precondition, WritePrecondition::DoesNotExist));
+            let fault = self.checkpoint_fault.lock().unwrap().take();
+            if let Some(fault) = fault {
+                let object = match fault {
+                    CheckpointFault::LostAnswer => data,
+                    CheckpointFault::CorruptAndLoseAnswer => changed_checkpoint(&data),
+                };
+                let result = self.inner.put(path, object, precondition).await?;
+                assert!(matches!(result, WriteResult::Success { .. }));
+                return Err(arco_core::Error::storage(
+                    "injected: lost checkpoint answer",
+                ));
+            }
+        }
         let fault = if path.ends_with(HEAD) {
             self.fault.lock().unwrap().take()
         } else {
@@ -412,6 +469,10 @@ struct Metastore {
 }
 
 impl Metastore {
+    fn take_calls(&self) -> (Counts, Counts) {
+        (self.data.take_counts(), self.registry.take_counts())
+    }
+
     fn allocation(&self) -> Allocation {
         Allocation::new(self.operation_id, FIRST_INCARNATION)
     }
@@ -535,6 +596,28 @@ impl Metastore {
         let event =
             MetastoreEvent::new_scoped(&scope(), Uuid::new_v4().to_string(), sequence, mutation);
         self.ledger.append_owned(&event).await.unwrap();
+    }
+
+    /// Grow the prefix without growing the live permission set.
+    async fn append_until(&self, sequence: u64) {
+        for _ in self.latest().await.0..sequence {
+            self.append_only(grant("padding", LifecycleState::Active))
+                .await;
+        }
+        assert_eq!(self.latest().await.0, sequence);
+    }
+
+    /// The checkpoint selected by this HEAD, which may be behind its position.
+    async fn checkpoint_digest(&self, position: &(u64, String)) -> String {
+        let txn = self.engine().begin_points().await.unwrap();
+        let checkpoint = txn.permission_checkpoint().unwrap();
+        assert_eq!(checkpoint.position.sequence, position.0);
+        assert_eq!(checkpoint.position.event_id, position.1);
+        let path = checkpoint_path(&checkpoint.digest);
+        let bytes = self.data.inner.get(&path).await.unwrap();
+        assert_eq!(usize::try_from(checkpoint.bytes).unwrap(), bytes.len());
+        assert_eq!(hex::encode(Sha256::digest(&bytes)), checkpoint.digest);
+        checkpoint.digest.clone()
     }
 
     /// Adds a bound principal that may create catalogs.
@@ -1995,11 +2078,113 @@ async fn a_full_head_is_packed_before_its_first_position() {
     );
 }
 
-/// Requests for the permission ledger: from nothing, and after one more entry.
+fn checkpoint_path(digest: &str) -> String {
+    format!("tenant={TENANT}/workspace={WORKSPACE}{PERMISSION_CHECKPOINTS}{digest}.json")
+}
+
+/// Preserve valid JSON and the entire encoded length, but change the content.
+fn changed_checkpoint(bytes: &[u8]) -> Bytes {
+    let changed = std::str::from_utf8(bytes)
+        .unwrap()
+        .replace("padding", "changed");
+    assert_ne!(bytes, changed.as_bytes());
+    assert_eq!(bytes.len(), changed.len());
+    Bytes::from(changed)
+}
+
+/// The old writer could publish a long prefix with no checkpoint. A request
+/// must not perform the operator's backfill or replay the entire ledger.
 #[tokio::test]
-async fn only_later_entries_are_read_after_a_change() {
+async fn a_long_legacy_position_requires_explicit_same_position_backfill() {
     let metastore = Metastore::ready().await;
-    for entries in [10, 100] {
+    let created = create(&metastore.server().await, ADMIN, "k0", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    metastore.append_until(100).await;
+    let latest = metastore.latest().await;
+    let position = Permissions {
+        sequence: latest.0,
+        event_id: latest.1.clone(),
+    };
+    // Use the engine's legacy position-only CAS and canonical HEAD encoding.
+    let txn = metastore.engine().begin_points().await.unwrap();
+    txn.publish_permissions(position).await.0.unwrap();
+    let txn = metastore.engine().begin_points().await.unwrap();
+    assert!(txn.permission_checkpoint().is_none());
+    let head = metastore.head_version().await;
+    metastore.take_calls();
+    let server = metastore.server().await;
+    assert_refused(&server).await;
+    let (data, registry) = metastore.take_calls();
+    assert!(data.total() + registry.total() < 100);
+    assert_eq!(data.put + data.list + registry.put + registry.list, 0);
+    assert_eq!(metastore.head_version().await, head);
+
+    let backfilled = metastore.publish().await.unwrap();
+    assert_eq!((backfilled.sequence, backfilled.event_id), latest);
+    assert_eq!(metastore.latest().await, latest);
+    assert_eq!(metastore.position().await.unwrap(), latest);
+    metastore.checkpoint_digest(&latest).await;
+    let repaired = metastore.head_version().await;
+    assert_ne!(repaired, head);
+    for reader in [&server, &metastore.server().await] {
+        assert_eq!(get(reader, ADMIN, "sales").await.raw, created.raw);
+        assert_eq!(create(reader, ADMIN, "k0", "sales").await, created);
+    }
+    metastore.publish().await.unwrap();
+    assert_eq!(metastore.head_version().await, repaired);
+}
+
+/// A lost PUT answer needs one read of exactly the proposed immutable object.
+#[tokio::test]
+async fn a_lost_checkpoint_answer_is_settled_by_bounded_readback() {
+    let metastore = Metastore::ready().await;
+    metastore.append_until(10).await;
+    let latest = metastore.latest().await;
+    let data = &metastore.data;
+    *data.checkpoint_fault.lock().unwrap() = Some(CheckpointFault::LostAnswer);
+    data.take_counts();
+    let published = metastore.publish().await.unwrap();
+    assert_eq!((published.sequence, published.event_id), latest);
+    assert_eq!(data.take_counts().put, 2, "one checkpoint and one HEAD");
+    let digest = metastore.checkpoint_digest(&latest).await;
+    assert_eq!(data.take_checkpoint_read(), checkpoint_path(&digest));
+    assert_eq!(metastore.latest().await, latest);
+    let created = create(&metastore.server().await, ADMIN, "k", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+}
+
+/// Neither an ambiguous checkpoint PUT nor a retry colliding with its orphan
+/// may select the wrong bytes or repair the immutable object in place.
+#[tokio::test]
+async fn a_corrupt_checkpoint_collision_never_reaches_head() {
+    let metastore = Metastore::ready().await;
+    let head = metastore.head_version().await;
+    let position = metastore.position().await;
+    metastore.append_until(10).await;
+    let data = &metastore.data;
+    *data.checkpoint_fault.lock().unwrap() = Some(CheckpointFault::CorruptAndLoseAnswer);
+    let mut orphan = None;
+    for _ in 0..2 {
+        data.take_counts();
+        assert!(metastore.publish().await.is_err());
+        assert_eq!(data.take_counts().put, 1, "must not attempt a HEAD write");
+        let path = data.take_checkpoint_read();
+        let meta = data.inner.head(&path).await.unwrap().unwrap();
+        let stored = data.inner.get(&path).await.unwrap();
+        assert_ne!(checkpoint_path(&hex::encode(Sha256::digest(stored))), path);
+        let observed = (path, meta.version);
+        assert_eq!(*orphan.get_or_insert_with(|| observed.clone()), observed);
+        assert_eq!(metastore.head_version().await, head);
+        assert_eq!(metastore.position().await, position);
+    }
+}
+
+/// The original refused-create workload grows both history and live state.
+#[tokio::test]
+async fn refused_creates_are_bounded_even_as_live_grants_grow() {
+    let metastore = Metastore::ready().await;
+    let mut first = None;
+    for entries in [10, 100, 1_000] {
         while metastore.latest().await.0 < entries {
             let id = format!("p{}", metastore.latest().await.0);
             let state = LifecycleState::Active;
@@ -2008,6 +2193,14 @@ async fn only_later_entries_are_read_after_a_change() {
         metastore.publish().await.unwrap();
         let server = metastore.server().await;
         let mut loads = Vec::new();
+        let digest = metastore.checkpoint_digest(&metastore.latest().await).await;
+        let size = metastore
+            .data
+            .inner
+            .get(&checkpoint_path(&digest))
+            .await
+            .unwrap()
+            .len();
         for load in ["cold", "same position", "one more entry"] {
             if load == "one more entry" {
                 metastore.data.take_counts();
@@ -2031,18 +2224,420 @@ async fn only_later_entries_are_read_after_a_change() {
             }
             metastore.data.take_counts();
             metastore.data.steps.take();
+            metastore.registry.take_counts();
             let answer = create(&server, "stranger", "k", "sales").await;
             assert_eq!(answer.status, StatusCode::FORBIDDEN);
             let counts = metastore.data.take_counts();
+            let external = metastore.registry.take_counts();
             println!(
-                "{entries} entries, {load}: {counts:?} in {} steps",
+                "{entries} entries ({size} bytes), denied {load} (data, registry): {counts:?} {external:?} in {} steps",
                 metastore.data.steps.take()
             );
-            loads.push(counts.get);
+            loads.push(counts.total() + external.total());
         }
-        assert!(loads[0] >= 3 * u32::try_from(entries).unwrap());
+        assert!(loads[0] <= 30);
+        assert_eq!(*first.get_or_insert_with(|| loads.clone()), loads);
         // The place, event and intent of the known entry and of the new one.
         assert_eq!(loads[2] - loads[1], 6);
+    }
+}
+
+/// Pause the response that carries the old grant while a different writer
+/// publishes the revoke. The older proof must never disclose the saved result.
+#[tokio::test]
+async fn revocation_during_checkpoint_refresh_prevents_disclosure() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    metastore.append_until(10).await;
+    metastore.publish().await.unwrap();
+    let initial = create(&metastore.server().await, "bob", "k", "sales").await;
+    assert_eq!(initial.status, StatusCode::CREATED);
+    let server = metastore.server().await;
+    let (arrived, reached) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    *metastore.data.after_checkpoint.lock().unwrap() = Some(Pause { arrived, release });
+    let replay = create(&server, "bob", "k", "sales");
+    tokio::pin!(replay);
+    tokio::select! {
+        reached = reached => reached.unwrap(),
+        answer = &mut replay => panic!("expected a cold checkpoint read: {answer:?}"),
+    }
+    metastore
+        .create_catalog_grant("bob", LifecycleState::Deleted)
+        .await;
+    let final_head = metastore.head_version().await;
+    resume.send(()).unwrap();
+    let answer = replay.await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert!(!answer.raw.contains(initial.body["id"].as_str().unwrap()));
+    assert_eq!(metastore.head_version().await, final_head);
+    assert_eq!(get(&server, ADMIN, "sales").await.raw, initial.raw);
+}
+
+/// Even a valid checkpoint cannot cover a missing anchor or a hole after it.
+#[tokio::test]
+async fn a_missing_checkpoint_anchor_or_interior_tail_slot_refuses_access() {
+    let metastore = Metastore::ready().await;
+    metastore.append_until(10).await;
+    metastore.publish().await.unwrap();
+    let anchor = metastore.latest().await;
+    metastore.append_until(13).await;
+    let middle = metastore.latest().await;
+    metastore.append_until(18).await;
+    metastore.publish().await.unwrap();
+    let initial = create(&metastore.server().await, ADMIN, "k0", "sales").await;
+    assert_eq!(initial.status, StatusCode::CREATED);
+    for (_, id) in [anchor, middle] {
+        let path = format!("tenant={TENANT}/workspace={WORKSPACE}/ledger/metastore/{id}.json");
+        let bytes = metastore.data.inner.get(&path).await.unwrap();
+        metastore.data.inner.delete(&path).await.unwrap();
+        assert_refused(&metastore.server().await).await;
+        metastore
+            .data
+            .inner
+            .put(&path, bytes, WritePrecondition::DoesNotExist)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        get(&metastore.server().await, ADMIN, "sales").await.raw,
+        initial.raw
+    );
+}
+
+/// Only the length of the ledger changes. Each cold request has its own server
+/// and reads a real catalog. Include the external registry and every probe.
+#[tokio::test]
+async fn only_later_entries_are_read_after_a_change() {
+    let mut first_open = None;
+    let mut first_cold = None;
+    for entries in [10, 100, 1_000] {
+        let metastore = Metastore::ready().await;
+        let created = create(&metastore.server().await, ADMIN, "k", "sales").await;
+        assert_eq!(created.status, StatusCode::CREATED);
+        metastore.append_until(entries).await;
+        metastore.publish().await.unwrap();
+        let digest = metastore.checkpoint_digest(&metastore.latest().await).await;
+        let checkpoint = metastore
+            .data
+            .inner
+            .get(&checkpoint_path(&digest))
+            .await
+            .unwrap();
+        assert!(
+            checkpoint.len() <= 16 * 1024,
+            "checkpoint grew with history"
+        );
+
+        metastore.take_calls();
+        let server = metastore.server().await;
+        let opened = metastore.take_calls();
+        assert_eq!(*first_open.get_or_insert(opened), opened);
+        metastore.data.steps.take();
+        let cold = get(&server, ADMIN, "sales").await;
+        assert_eq!(cold.status, StatusCode::OK);
+        assert_eq!(cold.raw, created.raw);
+        let calls = metastore.take_calls();
+        let steps = metastore.data.steps.take();
+        println!(
+            "{entries} entries ({} bytes), open {opened:?}, cold get {calls:?} in {steps} steps",
+            checkpoint.len()
+        );
+        assert_eq!(*first_cold.get_or_insert(calls), calls);
+        let (data, registry) = calls;
+        assert!(data.total() + registry.total() <= 37 && steps <= 29);
+        assert_eq!(data.put + data.list + registry.put + registry.list, 0);
+        assert!(registry.get_with_meta >= 1);
+
+        assert_eq!(get(&server, ADMIN, "sales").await, cold);
+        let (warm, external) = metastore.take_calls();
+        assert_eq!(warm.total() + external.total(), 8);
+        assert_eq!(create(&server, ADMIN, "k", "sales").await, created);
+        let (replay, registry) = metastore.take_calls();
+        assert_eq!(replay.total() + registry.total(), 8);
+        let new = create(&server, ADMIN, "next", "next").await;
+        assert_eq!(new.status, StatusCode::CREATED);
+        let (write, registry) = metastore.take_calls();
+        assert_eq!(write.total() + registry.total(), 11);
+
+        metastore
+            .create_catalog_grant("one", LifecycleState::Active)
+            .await;
+        metastore.take_calls();
+        assert_eq!(get(&server, ADMIN, "sales").await, cold);
+        let (advanced, registry) = metastore.take_calls();
+        assert_eq!(registry, external);
+        // Place, event and intent of both the known and new entries.
+        assert_eq!(advanced.reads(), warm.reads() + 6);
+        assert_eq!(advanced.total(), warm.total() + 6);
+        assert_eq!(get(&server, ADMIN, "sales").await, cold);
+        assert_eq!(metastore.take_calls(), (warm, external));
+    }
+}
+
+/// At the limit the old checkpoint plus all eight later entries is sufficient.
+/// The ninth entry must be covered by a new checkpoint.
+#[tokio::test]
+async fn permission_checkpoints_cover_at_most_eight_later_entries() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    metastore.append_until(10).await;
+    metastore.publish().await.unwrap();
+    let base = metastore.latest().await;
+    let digest = metastore.checkpoint_digest(&base).await;
+    let warm = metastore.server().await;
+    let other = create(&warm, ADMIN, "admin", "other").await;
+    assert_eq!(other.status, StatusCode::CREATED);
+    let created = create(&warm, "bob", "k", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let behind = metastore.server().await;
+    assert_eq!(create(&behind, "bob", "k", "sales").await, created);
+
+    // The last entry in the tail is a revoke. Omitting it would replay a receipt.
+    metastore.append_until(17).await;
+    metastore
+        .create_catalog_grant("bob", LifecycleState::Deleted)
+        .await;
+    assert_eq!(metastore.checkpoint_digest(&base).await, digest);
+    for (server, cold) in [(&warm, false), (&metastore.server().await, true)] {
+        metastore.take_calls();
+        assert_eq!(get(server, ADMIN, "other").await.raw, other.raw);
+        let (data, registry) = metastore.take_calls();
+        let calls = data.total() + registry.total();
+        if cold {
+            assert!(calls <= 37 + 8 * 3);
+        } else {
+            // The known slot and eight later slots, three reads apiece.
+            assert_eq!(calls, 8 + 9 * 3);
+        }
+        let denied = create(server, "bob", "k", "sales").await;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    }
+
+    metastore
+        .create_catalog_grant("bob", LifecycleState::Active)
+        .await;
+    let latest = metastore.latest().await;
+    assert_eq!(latest.0, 19);
+    let next = metastore.checkpoint_digest(&latest).await;
+    assert_ne!(next, digest);
+    // A nine-entry jump cannot silently replay an unbounded suffix from cache.
+    let path = checkpoint_path(&next);
+    let bytes = metastore.data.inner.get(&path).await.unwrap();
+    metastore.data.inner.delete(&path).await.unwrap();
+    // The up-to-date reader proves the rollover from its own verified state.
+    // It needs only the old and new ledger slots, even with no object available.
+    metastore.take_calls();
+    assert_eq!(get(&warm, ADMIN, "other").await.raw, other.raw);
+    let (data, registry) = metastore.take_calls();
+    assert_eq!(data.total() + registry.total(), 8 + 6);
+    let denied = create(&behind, "bob", "k", "sales").await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    metastore
+        .data
+        .inner
+        .put(&path, bytes, WritePrecondition::None)
+        .await
+        .unwrap();
+    assert_eq!(create(&behind, "bob", "k", "sales").await, created);
+}
+
+/// When the anchor is immediately after a warm view, even a full tail
+/// cannot justify an extra GET of the checkpoint.
+#[tokio::test]
+async fn adjacent_checkpoint_and_full_tail_never_cost_more_than_direct_refresh() {
+    let metastore = Metastore::ready().await;
+    metastore.append_until(9).await;
+    metastore.publish().await.unwrap();
+    let warm = metastore.server().await;
+    let created = create(&warm, ADMIN, "k", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    metastore.append_until(10).await;
+    metastore.publish().await.unwrap();
+    metastore.append_until(18).await;
+    metastore.publish().await.unwrap();
+    metastore.data.checkpoint_reads.lock().unwrap().clear();
+    metastore.take_calls();
+    assert_eq!(get(&warm, ADMIN, "sales").await.raw, created.raw);
+    let (data, registry) = metastore.take_calls();
+    assert_eq!(data.total() + registry.total(), 8 + 10 * 3);
+    assert!(metastore.data.checkpoint_reads.lock().unwrap().is_empty());
+}
+
+/// A cancelled proof must be checked even when a checkpoint supersedes it.
+/// Reuse that work if it closes the gap up to the anchor.
+#[tokio::test]
+async fn pending_witness_does_not_add_a_checkpoint_read_to_warm_refresh() {
+    let metastore = Metastore::ready().await;
+    metastore.append_until(10).await;
+    metastore.publish().await.unwrap();
+    metastore.append_until(17).await;
+    metastore.publish().await.unwrap();
+    let server = metastore.server().await;
+    let created = create(&server, ADMIN, "k", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    metastore.append_until(18).await;
+    metastore.publish().await.unwrap();
+    let (pinned, _hold) = metastore.data.pause_after_pin();
+    tokio::select! {
+        reached = pinned => reached.unwrap(),
+        answer = get(&server, ADMIN, "sales") => panic!("unexpected answer: {answer:?}"),
+    }
+    metastore.append_until(19).await;
+    metastore.publish().await.unwrap();
+    metastore.append_until(26).await;
+    metastore.publish().await.unwrap();
+    metastore.data.checkpoint_reads.lock().unwrap().clear();
+    metastore.take_calls();
+    assert_eq!(get(&server, ADMIN, "sales").await.raw, created.raw);
+    let (data, registry) = metastore.take_calls();
+    assert_eq!(data.total() + registry.total(), 8 + 10 * 3);
+    assert!(metastore.data.checkpoint_reads.lock().unwrap().is_empty());
+}
+
+/// A revoke inside a large jump must survive checkpoint creation, cache
+/// replacement and a new server. Neither a replay nor a new create may succeed.
+#[tokio::test]
+async fn a_revoke_inside_a_checkpoint_survives_a_large_jump_and_restart() {
+    let metastore = Metastore::ready().await;
+    metastore.creator("bob").await;
+    metastore.append_until(10).await;
+    metastore.publish().await.unwrap();
+    let warm = metastore.server().await;
+    let other = create(&warm, ADMIN, "other", "other").await;
+    assert_eq!(other.status, StatusCode::CREATED);
+    let created = create(&warm, "bob", "k", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    metastore
+        .append_only(grant("bob", LifecycleState::Deleted))
+        .await;
+    metastore.append_until(100).await;
+    metastore.publish().await.unwrap();
+    let head = metastore.head_version().await;
+    for (server, limit) in [(&warm, 15), (&metastore.server().await, 30)] {
+        metastore.take_calls();
+        let denied = create(server, "bob", "k", "sales").await;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+        let (data, registry) = metastore.take_calls();
+        // Warm: one checkpoint and two slots in addition to normal admission.
+        assert!(data.total() + registry.total() <= limit);
+        assert_eq!(data.list + registry.list, 0);
+        let new = create(server, "bob", "new", "new").await;
+        assert_eq!(new.status, StatusCode::FORBIDDEN);
+        // Show that the checkpoint is usable and the denial is specific to Bob.
+        assert_eq!(get(server, ADMIN, "other").await.raw, other.raw);
+    }
+    assert_eq!(metastore.head_version().await, head);
+}
+
+/// Keep all original ledger entries available. A reader that falls back to
+/// replay on checkpoint damage would wrongly authorize the administrator.
+#[tokio::test]
+async fn a_missing_damaged_or_oversized_permission_checkpoint_fails_closed() {
+    let metastore = Metastore::ready().await;
+    metastore.append_until(100).await;
+    metastore.publish().await.unwrap();
+    let created = create(&metastore.server().await, ADMIN, "k0", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let digest = metastore.checkpoint_digest(&metastore.latest().await).await;
+    let path = checkpoint_path(&digest);
+    let bytes = metastore.data.inner.get(&path).await.unwrap();
+    let head = metastore.head_version().await;
+    let mut oversized = bytes.to_vec();
+    oversized.push(b' ');
+    let mut beyond_limit = bytes.to_vec();
+    beyond_limit.resize(1_048_577, b' ');
+    for damaged in [
+        None,
+        Some(changed_checkpoint(&bytes)),
+        Some(Bytes::from(oversized)),
+        Some(Bytes::from(beyond_limit)),
+    ] {
+        if let Some(damaged) = damaged {
+            metastore
+                .data
+                .inner
+                .put(&path, damaged, WritePrecondition::None)
+                .await
+                .unwrap();
+        } else {
+            metastore.data.inner.delete(&path).await.unwrap();
+        }
+        let server = metastore.server().await;
+        metastore.take_calls();
+        assert_refused(&server).await;
+        let (data, registry) = metastore.take_calls();
+        assert!(data.total() + registry.total() <= 3 * 54);
+        assert_eq!(data.put + data.list + registry.put + registry.list, 0);
+        assert_eq!(metastore.head_version().await, head);
+    }
+    metastore
+        .data
+        .inner
+        .put(&path, bytes, WritePrecondition::None)
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&metastore.server().await, ADMIN, "sales").await.raw,
+        created.raw
+    );
+}
+
+/// A matching digest is insufficient. Even when HEAD selects an intact object
+/// of the right size and position, all three scope components must match.
+#[tokio::test]
+async fn a_permission_checkpoint_from_another_scope_fails_closed() {
+    let metastore = Metastore::ready().await;
+    metastore.append_until(10).await;
+    metastore.publish().await.unwrap();
+    let created = create(&metastore.server().await, ADMIN, "k0", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let position = metastore.latest().await;
+    let digest = metastore.checkpoint_digest(&position).await;
+    let path = checkpoint_path(&digest);
+    let bytes = metastore.data.inner.get(&path).await.unwrap();
+    let original = std::str::from_utf8(&bytes).unwrap();
+    let head = metastore
+        .indexed
+        .get_raw(arco_indexed_state::HEAD)
+        .await
+        .unwrap();
+    let start = head
+        .windows(digest.len())
+        .position(|window| window == digest.as_bytes())
+        .unwrap();
+    for (field, value, other) in [
+        ("tenant_id", TENANT, "else"),
+        ("workspace_id", WORKSPACE, "alternate"),
+        ("metastore_id", WORKSPACE, "alternate"),
+    ] {
+        let foreign = original.replacen(
+            &format!(r#""{field}":"{value}""#),
+            &format!(r#""{field}":"{other}""#),
+            1,
+        );
+        assert_ne!(original, foreign);
+        assert_eq!(original.len(), foreign.len());
+        let replacement = hex::encode(Sha256::digest(foreign.as_bytes()));
+        metastore
+            .data
+            .inner
+            .put(
+                &checkpoint_path(&replacement),
+                Bytes::from(foreign),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        // Only change the fixed-width digest, preserving HEAD framing and pages.
+        let mut selected = head.to_vec();
+        selected
+            .get_mut(start..start + digest.len())
+            .unwrap()
+            .copy_from_slice(replacement.as_bytes());
+        metastore.restore_root(Bytes::from(selected)).await;
+        assert_eq!(metastore.checkpoint_digest(&position).await, replacement);
+        assert_refused(&metastore.server().await).await;
     }
 }
 
@@ -3019,11 +3614,10 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         // for a hidden probe, or hide serial work by counting only requests.
         let budgets = match case {
             "warm" => [(11, 6), (8, 3), (8, 4)],
-            "cold" => [(54, 37), (51, 34), (51, 35)],
-            "packed" => [(59, 42), (59, 38), (63, 41)],
+            "cold" => [(48, 31), (45, 28), (45, 29)],
+            "packed" => [(53, 36), (53, 32), (57, 35)],
             _ => unreachable!(),
         };
-        let total = |c: Counts| c.get + c.get_with_meta + c.get_range + c.head + c.put + c.list;
         for (index, (((data, registry), depth), (requests, serial))) in
             [create_calls, get_calls, replay_calls]
                 .into_iter()
@@ -3031,7 +3625,7 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
                 .zip(budgets)
                 .enumerate()
         {
-            let count = total(data) + total(registry);
+            let count = data.total() + registry.total();
             assert!(
                 count <= requests && depth <= serial,
                 "{case} operation {index}: {count}/{depth} exceeds {requests}/{serial}"

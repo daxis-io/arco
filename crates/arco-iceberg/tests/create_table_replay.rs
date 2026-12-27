@@ -341,13 +341,24 @@ fn orders() -> Value {
     })
 }
 
+fn field<'a>(body: &'a Value, pointer: &str) -> &'a Value {
+    body.pointer(pointer).expect("JSON field")
+}
+
+fn set_field(body: &mut Value, pointer: &str, value: &str) {
+    *body.pointer_mut(pointer).expect("JSON field") = json!(value);
+}
+
 fn table_uuid(body: &Value) -> &str {
-    body["metadata"]["table-uuid"].as_str().expect("table UUID")
+    field(body, "/metadata/table-uuid")
+        .as_str()
+        .expect("table UUID")
 }
 
 fn assert_same_table(left: &Value, right: &Value) {
-    assert_eq!(left["metadata-location"], right["metadata-location"]);
-    assert_eq!(left["metadata"], right["metadata"]);
+    for pointer in ["/metadata-location", "/metadata"] {
+        assert_eq!(field(left, pointer), field(right, pointer));
+    }
 }
 
 #[tokio::test]
@@ -383,8 +394,11 @@ async fn retried_create_after_a_commit_returns_current_metadata() {
 
     let second = fixture.create_ok(Some(KEY)).await;
 
-    assert_eq!(second["metadata"]["properties"]["stage"], "committed");
-    assert_ne!(second["metadata-location"], first["metadata-location"]);
+    assert_eq!(field(&second, "/metadata/properties/stage"), "committed");
+    assert_ne!(
+        field(&second, "/metadata-location"),
+        field(&first, "/metadata-location")
+    );
     assert_same_table(&second, &fixture.load_ok().await);
     assert_eq!(fixture.table_objects().await, objects);
 }
@@ -464,11 +478,11 @@ async fn new_create_that_meets_another_tables_pointer_rolls_back_its_own_entry()
             let (status, body) = fixture.create(key).await;
 
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            assert_eq!(body["error"]["type"], "AlreadyExistsException");
+            assert_eq!(field(&body, "/error/type"), "AlreadyExistsException");
             assert_eq!(fixture.catalog_id().await, None);
             let objects = fixture.table_objects().await;
-            assert_eq!(objects.len(), 1, "only the other pointer remains");
-            assert_eq!(objects[0].1, foreign_pointer());
+            let remaining: Vec<_> = objects.into_iter().map(|(_, bytes)| bytes).collect();
+            assert_eq!(remaining, [foreign_pointer()], "only the other pointer");
         }
     }
 }
@@ -614,11 +628,11 @@ async fn failed_create_does_not_roll_back_a_table_that_replaced_its_own() {
 #[tokio::test]
 async fn reused_key_with_a_different_body_is_refused_without_damage() {
     let mut other_properties = orders();
-    other_properties["properties"]["owner"] = json!("someone-else");
+    set_field(&mut other_properties, "/properties/owner", "someone-else");
     // The catalog entry does not record the schema, so the catalog step alone
     // cannot tell this body from the first one.
     let mut other_schema = orders();
-    other_schema["schema"]["fields"][0]["type"] = json!("string");
+    set_field(&mut other_schema, "/schema/fields/0/type", "string");
 
     for control_v1 in [false, true] {
         for body in [&other_properties, &other_schema] {

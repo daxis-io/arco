@@ -519,6 +519,7 @@ pub async fn load_idempotency_record(
 pub struct FailPrefixOnNoneBackend {
     inner: MemoryBackend,
     fail_prefix: String,
+    remaining_passes: std::sync::atomic::AtomicUsize,
     remaining_failures: std::sync::atomic::AtomicUsize,
 }
 
@@ -527,7 +528,20 @@ impl FailPrefixOnNoneBackend {
         Self {
             inner: MemoryBackend::new(),
             fail_prefix: fail_prefix.into(),
+            remaining_passes: std::sync::atomic::AtomicUsize::new(0),
             remaining_failures: std::sync::atomic::AtomicUsize::new(failures),
+        }
+    }
+
+    /// Fails the write that finalizes a catalog transaction record. The first
+    /// update of that record stores its event and passes.
+    pub fn failing_catalog_record_finalize() -> Self {
+        Self {
+            remaining_passes: std::sync::atomic::AtomicUsize::new(1),
+            ..Self::new(
+                format!("tenant={TENANT}/workspace={WORKSPACE}/transactions/catalog/"),
+                1,
+            )
         }
     }
 }
@@ -558,6 +572,10 @@ impl StorageBackend for FailPrefixOnNoneBackend {
                 WritePrecondition::None | WritePrecondition::MatchesVersion(_)
             )
         {
+            if self.remaining_passes.load(Ordering::SeqCst) > 0 {
+                self.remaining_passes.fetch_sub(1, Ordering::SeqCst);
+                return self.inner.put(path, data, precondition).await;
+            }
             let remaining = self.remaining_failures.load(Ordering::SeqCst);
             if remaining > 0 {
                 self.remaining_failures.fetch_sub(1, Ordering::SeqCst);

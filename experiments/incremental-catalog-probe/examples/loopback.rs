@@ -19,7 +19,7 @@ use arco_catalog::catalog_authority::schema_point_txn::{
 use arco_core::{ControlPlaneScope, storage::WritePrecondition};
 
 use arco_core::ScopedStorage;
-use arco_incremental_catalog_probe::{Authority, Outcome, Token};
+use arco_incremental_catalog_probe::{Authority, FIXTURE_ALLOCATION, Outcome, Token};
 use arco_storage_s3::S3StorageBackend;
 use serde_json::{Value, json};
 
@@ -66,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "moraine",
         &workspace,
     )?;
-    let authority = Authority::new(storage.clone());
+    let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     let value = match command {
         "fold-run" | "fold-verify" => {
             fold_cost::run(storage.clone(), &workspace, command, args.next()).await?

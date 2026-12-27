@@ -23,6 +23,9 @@ use crate::storage_allocation::{ALLOCATION_RECORD, CatalogStorageProvisioner, ID
 mod commit_sizes;
 mod s3;
 
+const ALLOCATION: Allocation = Allocation::new(OPERATION, arco_indexed_state::FIRST_INCARNATION);
+const OPERATION: Uuid = Uuid::from_u128(0x018f0000_0000_7000_8000_000000000002);
+
 fn scope() -> ControlPlaneScope {
     ControlPlaneScope::new("tenant", "request", "indexed-catalog").unwrap()
 }
@@ -119,7 +122,7 @@ async fn activate(storage: &ScopedStorage) {
 }
 
 async fn assert_commit_records(storage: ScopedStorage, created: &IndexedSchemaCommit) {
-    let fresh = Authority::new(storage);
+    let fresh = Authority::new(storage, ALLOCATION);
     let schema_key = key(&super::super::object_key(
         super::super::SCHEMA_KIND,
         &created.schema.id,
@@ -167,7 +170,7 @@ async fn assert_commit_records(storage: ScopedStorage, created: &IndexedSchemaCo
 
 async fn activate_and_seed_parent(storage: &ScopedStorage) {
     activate(storage).await;
-    let setup = Authority::new(storage.clone());
+    let setup = Authority::new(storage.clone(), ALLOCATION);
     let mut txn = setup.begin_points().await.unwrap();
     for (key, bytes) in schema_fixture_rows(0).unwrap() {
         txn.point_put(&key, bytes).await.unwrap();
@@ -194,7 +197,7 @@ async fn allocated_rows(pack_schemas: Option<usize>) -> AllocatedCommand {
         catalog.clone(),
         &scope(),
         "s3://catalog",
-        Uuid::new_v4(),
+        OPERATION,
     )
     .unwrap();
     owner.provision().await.unwrap();
@@ -203,7 +206,7 @@ async fn allocated_rows(pack_schemas: Option<usize>) -> AllocatedCommand {
         // Replace only the empty bootstrap of this isolated fixture before opening it.
         storage.delete(arco_indexed_state::HEAD).await.unwrap();
         activate(&storage).await;
-        let authority = Authority::new(storage.clone());
+        let authority = Authority::new(storage.clone(), ALLOCATION);
         initialize_rows(&authority, count).await;
         let mut txn = authority.begin_points().await.unwrap();
         txn.put("fixture", b"packed".to_vec()).await.unwrap();
@@ -437,7 +440,7 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
 #[tokio::test]
 async fn packed_root_must_still_exist_before_publication() {
     let fixture = allocated_command().await;
-    Authority::new(fixture.storage.clone())
+    Authority::new(fixture.storage.clone(), ALLOCATION)
         .pack()
         .await
         .unwrap();
@@ -477,8 +480,11 @@ async fn seeded_writer(count: usize) -> (Arc<Backend>, IndexedSchemaWriter) {
     let backend = Arc::new(Backend::default());
     let storage = ScopedStorage::new_metastore_scoped(backend.clone(), &scope()).unwrap();
     activate(&storage).await;
-    initialize_rows(&Authority::new(storage.clone()), count).await;
-    (backend, IndexedSchemaWriter::new(storage, None).unwrap())
+    initialize_rows(&Authority::new(storage.clone(), ALLOCATION), count).await;
+    (
+        backend,
+        IndexedSchemaWriter::new(storage, None, ALLOCATION).unwrap(),
+    )
 }
 
 async fn initialize_rows(authority: &Authority, count: usize) {
@@ -567,13 +573,14 @@ async fn packed_receipt_replay_rechecks_the_registry_before_returning() {
         )
         .await
         .unwrap();
-    Authority::new(fixture.storage.clone())
+    Authority::new(fixture.storage.clone(), ALLOCATION)
         .pack()
         .await
         .unwrap();
     let fresh = IndexedSchemaWriter::new(
         fixture.writer.storage.clone(),
         fixture.writer.immutable_reads.clone(),
+        ALLOCATION,
     )
     .unwrap();
     let replay = fresh

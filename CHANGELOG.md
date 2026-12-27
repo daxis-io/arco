@@ -401,6 +401,18 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- Automated and explicit legacy catalog repair retain superseded snapshots,
+  including versions outside the former ten-version window (#925). A signed
+  URL can still be live when an old file's snapshot was replaced recently.
+  Full repair continues to clean up eligible unversioned orphans.
+- A catalog transaction whose reply was lost is no longer reported as
+  `ABORTED`, and a retry with the same idempotency key no longer runs it again
+  (#889). The transaction record now stores the exact event before it is
+  appended. If the outcome is unknown, the record stays `PREPARED` with
+  `repair_pending`, and a retry settles that same event: it returns the original
+  receipt, publishes the event if it is still pending, or runs the change again
+  only if the event can no longer be applied. If the catalog changed under a
+  pending event, the retry returns `412` and the transaction stays `PREPARED`.
 - Native table update and drop and UC table delete commit only against the table
   ID they authorized. A table dropped and recreated under the same name during
   the request is refused (412 native, 409 UC) and keeps its catalog state and
@@ -440,11 +452,6 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   reported without stopping other dispatches or timers. The scan start varies
   across activations without storing a cursor. No migration or new storage
   permissions are needed.
-- UC S3 table READ treats a registered location with an `--xa-s3` bucket name, an
-  access point for a directory bucket, as ambiguous and denies the session. It
-  also refuses such a bucket in the binding. The S3 qualification tool refuses it
-  in its manifest. A trailing dot no longer hides this or another
-  reserved suffix from the overlap check.
 
 ### Fixed
 

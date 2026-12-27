@@ -92,6 +92,11 @@ All names are relative to the authenticated scope. `<id>` is an object ID.
 | Read token | none, prefix `arcoread1.` | prefix |
 | List cursor (reserved, item 2.2) | none, prefix `arcolist1.` | prefix |
 
+The `<digest>` of a capture record is the plain SHA-256 of its capture ID, and that
+of a protection record is the plain SHA-256 of its own bytes. Both are 64 lowercase
+hexadecimal characters without a file suffix. They do not use the digest input of
+section 2, because the engine never reads these records.
+
 Object names carry no format version. This matters for HEAD: a later version must
 replace the same object. If it used another name, an old server would keep
 reading and writing the old one.
@@ -171,6 +176,12 @@ sequence gives different bytes. This also holds for packing, checkpoints and
 restores. It matters on S3, where the write condition is derived from the
 content. That a provider never matches an old condition again is still to be
 qualified for each provider. The random attempt ID keeps a recreated HEAD different too.
+
+**Expected allocation.** Whoever opens a root states the operation ID and incarnation
+that it expects. Each HEAD that is read, and each HEAD inside a capture, is compared
+with both, also when the server is warm and when an unclear write is resolved. A
+mismatch is refused and proves nothing about an earlier write. The allocation record
+has no incarnation in version 1, so its owner expects 1.
 
 **Carry-forward.** Every HEAD writer copies the fields it does not mean to change.
 A writer must refuse a HEAD whose fields it cannot carry forward.
@@ -491,7 +502,9 @@ Each conditional HEAD write is sent once. The client does not repeat it by itsel
 | The provider refused the condition | Not published by this attempt |
 | Anything else | Unclear. Read HEAD again |
 
-**Commit or restore, unclear.** The attempt's commit ID decides:
+**Commit or restore, unclear.** An attempt names the scope and the allocation that it
+wrote to. The history of any other root leaves it unclear. In its own root, the
+attempt's commit ID decides:
 
 - HEAD still has the pinned version: still unclear, a delayed write can land.
 - The root at the attempt's revision has the attempt's commit ID: published.
@@ -550,7 +563,16 @@ tag     = HMAC-SHA-256(key, digest input of section 2 with domain "read-token",
 
 Base64url has no padding. Keys have at least 32 random bytes and belong to the
 server configuration, not to storage. A server signs with one key and accepts up to
-4, so that an old key can stay valid until its tokens expire.
+4 different keys. There is no default key. A server without a key issues no token
+and refuses every token.
+
+**Key rotation.** Each step is complete on every server before the next one starts:
+
+1. Every server accepts the new key and still signs with the old one.
+2. Every server signs with the new key and still accepts the old one.
+3. The old key is removed after every token signed with it has expired: no earlier
+   than `retention_ms` plus D, the clock allowance below, after the last server
+   stopped signing with it.
 
 A token names no HEAD version, state digest, page or object. It is checked in this
 order: prefix, tag, allocation and incarnation, expiry, then the root of its
@@ -889,7 +911,7 @@ not encodings.
 | Packed commits, splitting by bytes, two commands per revision | Final | 1.1c measures them and adds packing by bytes, consolidation inside the checkpoint, and cleaning |
 | Removing a key | Final, with joining and sharing of siblings | 1.2 uses it in commands |
 | Large values | Checks the reference. Refuses to return such a row, as unsupported | 1.2 |
-| Tokens | Encoding, checks and expiry rule. Issuing needs clock evidence that nothing can create yet | PR B supplies keys; 1.1b adds the clock check; 3.6 adds the API |
+| Tokens | Encoding, checks and expiry rule. Issuing needs clock evidence that nothing can create yet | PR B gives the engine its key interface; 1.1b adds the clock check; 3.6 adds the setting for keys together with the API |
 | Receipts, audit rows and other row values | Opaque bytes to the engine | PR B, as in section 11. Every row value starts with a version |
 | Capture records | Moves the path | PR B |
 

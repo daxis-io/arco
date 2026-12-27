@@ -927,6 +927,12 @@ pub struct ControlPlaneDurableAppend {
     pub lock_path: String,
     /// Fencing token held by the append attempt.
     pub fencing_token: u64,
+    /// Exact bytes of the event, recorded before the append was attempted.
+    ///
+    /// Catalog transactions append one event and set this, so a retry can
+    /// finish an append whose outcome was lost without rebuilding the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_json: Option<String>,
 }
 
 /// Catalog transaction success receipt.

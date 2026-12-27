@@ -207,6 +207,10 @@ struct Arm {
 }
 
 impl Arm {
+    fn allocation(&self) -> Allocation {
+        Allocation::new(self.operation, arco_indexed_state::FIRST_INCARNATION)
+    }
+
     fn owner(&self) -> CatalogStorageProvisioner {
         CatalogStorageProvisioner::new_indexed_metastore(
             self.registry.clone(),
@@ -231,7 +235,7 @@ impl Arm {
         };
         arm.owner().provision().await.unwrap();
         activate(&arm.raw).await;
-        let authority = Authority::new(arm.raw.clone());
+        let authority = Authority::new(arm.raw.clone(), arm.allocation());
         let rows: Vec<_> = schema_fixture_rows(schemas).unwrap().into_iter().collect();
         for batch in rows.chunks(112) {
             for chunk in batch.chunks(16) {
@@ -279,7 +283,7 @@ async fn write(writer: &IndexedSchemaWriter, name: &str) -> (IndexedSchemaCommit
 async fn readback(arm: &Arm, created: &IndexedSchemaCommit) -> (u128, Wire) {
     let target = TARGET.get().unwrap();
     target.take_wire();
-    let fresh = Authority::new(arm.raw.clone());
+    let fresh = Authority::new(arm.raw.clone(), arm.allocation());
     let schema_key = key(&super::super::super::object_key(
         super::super::super::SCHEMA_KIND,
         &created.schema.id,
@@ -323,7 +327,7 @@ async fn pack(arm: &Arm) -> serde_json::Value {
     let target = TARGET.get().unwrap();
     target.take_wire();
     let started = Instant::now();
-    let work = Authority::new(arm.raw.clone())
+    let work = Authority::new(arm.raw.clone(), arm.allocation())
         .pack_with_checkpoint()
         .await
         .unwrap();

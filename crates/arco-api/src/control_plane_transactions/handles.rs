@@ -43,8 +43,9 @@ use arco_proto::arco::controlplane::v1::{
 };
 
 use super::{
-    CatalogMutation, ControlPlaneTransactionService, OrchestrationBatchMutation,
-    RESERVED_ROOT_CHILD_KEY_PREFIX, ResolvedRequestMetadata, RootMutation, canonical_event_id_time,
+    AuthorizedCatalogMutation, CatalogMutation, ControlPlaneTransactionService,
+    IdempotencyClaimPolicy, OrchestrationBatchMutation, RESERVED_ROOT_CHILD_KEY_PREFIX,
+    ResolvedRequestMetadata, RootMutation, Subject, canonical_event_id_time,
     controller_owned_event, hash_root_mutations, root_domain_commit_from_catalog,
     root_domain_commit_from_orchestration, sanitize_runtime_events_for_request_hash,
     stamp_cancellation_principal, validate_event_id_window, validate_transaction_event_key,
@@ -2163,6 +2164,11 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         } else {
             &handle.participants
         };
+        if !self.has_low_level_claim(participants, &staged).await {
+            return Ok(());
+        }
+        // Inspecting a claim can repair it, and the outcome tells its state.
+        self.authorize_participants(participants, &staged).await?;
         for (participant, mutation) in participants.iter().zip(&staged) {
             let evidence = self.inspect_participant(participant, mutation).await;
             let claim_exists = evidence.is_err()
@@ -2233,6 +2239,45 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether any participant, or catalog or orchestration child of a root
+    /// participant, may already have claimed its key. This reads no claim.
+    async fn has_low_level_claim(
+        &self,
+        participants: &[ControlPlaneHandleParticipant],
+        staged: &[PersistedHandleMutation],
+    ) -> bool {
+        for (participant, mutation) in participants.iter().zip(staged) {
+            if participant.tx_id.is_some() {
+                return true;
+            }
+            let metadata =
+                self.handle_metadata(&participant.request_id, &participant.idempotency_key);
+            let mut claims = vec![(participant.domain, participant.idempotency_key.clone())];
+            if let StagedMutation::Root { mutations } = &mutation.mutation {
+                claims.extend(mutations.iter().map(|mutation| {
+                    let domain = mutation.domain();
+                    let child = self
+                        .transaction_service
+                        .root_participant_metadata(&metadata, domain);
+                    (domain, child.idempotency_key)
+                }));
+            }
+            for (domain, key) in claims {
+                let path = ControlPlaneTxPaths::idempotency(domain, &key);
+                // A failed probe proves nothing, so inspection decides.
+                if !matches!(
+                    self.transaction_service.storage.head_raw(&path).await,
+                    Ok(None)
+                        | Err(arco_core::Error::NotFound(_)
+                            | arco_core::Error::ResourceNotFound { .. })
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     async fn terminal_transition(
@@ -2376,6 +2421,14 @@ enum LowLevelReconciliationMode {
     ObserveOnly,
 }
 
+/// What one commit or recovery call may execute: the handle's staged mutations,
+/// and the decisions the call made on each one's catalog operations.
+#[derive(Debug)]
+struct AuthorizedExecution {
+    staged: Vec<PersistedHandleMutation>,
+    authorized: Vec<Vec<AuthorizedCatalogMutation>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandleDriveMode {
     Commit,
@@ -2432,6 +2485,10 @@ impl LowLevelEvidence {
 impl ControlPlaneTransactionHandleService<'_> {
     /// Commits a prepared handle or resumes an already-started commit using
     /// the same persisted low-level idempotency identities.
+    ///
+    /// The request principal must be authorized for every catalog operation in
+    /// the handle, whatever its state, before the handle is changed, repaired or
+    /// returned. That one decision then covers this call's whole execution.
     pub(super) async fn commit_handle(
         &self,
         handle_id: &str,
@@ -2445,9 +2502,11 @@ impl ControlPlaneTransactionHandleService<'_> {
                 "handle commit time precedes the current revision",
             ));
         }
-        match stored.record.status {
+        let execution = match stored.record.status {
             ControlPlaneHandleStatus::Visible => {
-                self.verify_exact_visible_handle(&stored.record).await?;
+                let execution = self.authorize_execution(&stored.record).await?;
+                self.verify_exact_visible_participants(&stored.record, &execution)
+                    .await?;
                 return Ok(stored.record);
             }
             ControlPlaneHandleStatus::Prepared => {
@@ -2458,7 +2517,7 @@ impl ControlPlaneTransactionHandleService<'_> {
                     ));
                 }
                 // Rejection before this CAS leaves the handle abortable and expirable.
-                self.authorize_catalog_participants(&stored.record).await?;
+                let execution = self.authorize_execution(&stored.record).await?;
                 ensure_revision_capacity(
                     &stored.record,
                     remaining_participant_count(&stored.record)
@@ -2493,11 +2552,13 @@ impl ControlPlaneTransactionHandleService<'_> {
                     }
                     stored = winner;
                 }
+                execution
             }
             ControlPlaneHandleStatus::Committing => {
-                self.authorize_catalog_participants(&stored.record).await?;
+                self.authorize_execution(&stored.record).await?
             }
             ControlPlaneHandleStatus::RepairRequired => {
+                self.authorize_execution(&stored.record).await?;
                 return Err(ApiError::conflict(
                     "repair-required transaction handle must use recovery",
                 ));
@@ -2512,16 +2573,18 @@ impl ControlPlaneTransactionHandleService<'_> {
                     "terminal transaction handle cannot be committed",
                 ));
             }
-        }
+        };
         if stored.record.status == ControlPlaneHandleStatus::Visible {
-            self.verify_exact_visible_handle(&stored.record).await?;
+            self.verify_exact_visible_participants(&stored.record, &execution)
+                .await?;
             return Ok(stored.record);
         }
-        Box::pin(self.drive_commit(stored, now, HandleDriveMode::Commit)).await
+        Box::pin(self.drive_commit(stored, &execution, now, HandleDriveMode::Commit)).await
     }
 
     /// Recovers an uncertain or partially visible handle without undoing or
-    /// allocating a new handle participant identity.
+    /// allocating a new handle participant identity. Every call is authorized
+    /// again, as in [`Self::commit_handle`].
     pub(super) async fn recover_handle(
         &self,
         handle_id: &str,
@@ -2537,12 +2600,15 @@ impl ControlPlaneTransactionHandleService<'_> {
         }
         match stored.record.status {
             ControlPlaneHandleStatus::Visible => {
-                self.verify_exact_visible_handle(&stored.record).await?;
+                let execution = self.authorize_execution(&stored.record).await?;
+                self.verify_exact_visible_participants(&stored.record, &execution)
+                    .await?;
                 Ok(stored.record)
             }
             ControlPlaneHandleStatus::Committing | ControlPlaneHandleStatus::RepairRequired => {
-                self.authorize_catalog_participants(&stored.record).await?;
-                Box::pin(self.drive_commit(stored, now, HandleDriveMode::Recovery)).await
+                let execution = self.authorize_execution(&stored.record).await?;
+                Box::pin(self.drive_commit(stored, &execution, now, HandleDriveMode::Recovery))
+                    .await
             }
             _ => Err(ApiError::conflict(
                 "transaction handle is not in a recoverable visibility state",
@@ -2550,43 +2616,92 @@ impl ControlPlaneTransactionHandleService<'_> {
         }
     }
 
-    /// Authorizes every catalog operation in the handle, directly staged or in
-    /// a root, for the request principal.
-    ///
-    /// This only reads, and runs before a commit or recovery changes the
-    /// handle, so a refusal leaves the handle usable. Each participant is
-    /// authorized again when it executes.
-    async fn authorize_catalog_participants(
+    /// Authorizes the handle's catalog operations for the request principal and
+    /// loads what this call may execute. It only reads, so a refusal leaves the
+    /// handle usable.
+    async fn authorize_execution(
         &self,
         handle: &ControlPlaneHandleRecord,
-    ) -> Result<(), ApiError> {
+    ) -> Result<AuthorizedExecution, ApiError> {
         let staged = self.load_execution_staged(handle).await?;
-        for (participant, mutation) in handle.participants.iter().zip(&staged) {
+        let authorized = self
+            .authorize_participants(&handle.participants, &staged)
+            .await?;
+        Ok(AuthorizedExecution { staged, authorized })
+    }
+
+    /// Authorizes every catalog operation of the participants, directly staged
+    /// or in a root. Returns each participant's decisions in order.
+    async fn authorize_participants(
+        &self,
+        participants: &[ControlPlaneHandleParticipant],
+        staged: &[PersistedHandleMutation],
+    ) -> Result<Vec<Vec<AuthorizedCatalogMutation>>, ApiError> {
+        let service = &self.transaction_service;
+        let mut decisions = Vec::with_capacity(staged.len());
+        // Tables that operations still to run will register.
+        let mut registered = BTreeSet::new();
+        for (participant, mutation) in participants.iter().zip(staged) {
             let metadata =
                 self.handle_metadata(&participant.request_id, &participant.idempotency_key);
-            match &mutation.mutation {
-                StagedMutation::Catalog { operation } => {
-                    Box::pin(self.transaction_service.authorize_catalog_mutation(
+            let (operations, in_root) = match &mutation.mutation {
+                StagedMutation::Catalog { operation } => (vec![operation], false),
+                StagedMutation::Root { mutations } => (
+                    mutations
+                        .iter()
+                        .filter_map(|mutation| match mutation {
+                            StagedRootMutation::Catalog { operation } => Some(operation),
+                            StagedRootMutation::Orchestration { .. } => None,
+                        })
+                        .collect(),
+                    true,
+                ),
+                StagedMutation::Orchestration { .. } => (Vec::new(), false),
+            };
+            let mut authorized = Vec::with_capacity(operations.len());
+            for operation in operations {
+                let command = operation.to_runtime();
+                let mut decision = if in_root {
+                    Box::pin(service.authorize_root_catalog_mutation(
                         &metadata,
-                        operation.to_runtime(),
-                        None,
+                        &participant.request_hash,
+                        command,
                     ))
-                    .await?;
+                    .await?
+                } else {
+                    Box::pin(service.authorize_catalog_mutation(&metadata, command, None)).await?
+                };
+                let subject = Subject::of(decision.command())?;
+                let (changes, registers) = (subject.changes(), subject.registers());
+                if changes.is_some_and(|name| registered.contains(&name)) {
+                    decision = service.authorize_registered_table(decision).await?;
                 }
-                StagedMutation::Root { mutations } => {
-                    for mutation in mutations {
-                        if let StagedRootMutation::Catalog { operation } = mutation {
-                            Box::pin(self.transaction_service.authorize_root_catalog_mutation(
-                                &metadata,
-                                &participant.request_hash,
-                                operation.to_runtime(),
-                            ))
-                            .await?;
-                        }
-                    }
+                if participant.low_level_status != Some(ControlPlaneTxStatus::Visible) {
+                    registered.extend(registers);
                 }
-                StagedMutation::Orchestration { .. } => {}
+                authorized.push(decision);
             }
+            decisions.push(authorized);
+        }
+        Ok(decisions)
+    }
+
+    /// Refuses a claim now holding one of the participant's keys that this
+    /// call's decisions do not cover.
+    async fn require_participant_claims(
+        &self,
+        participant: &ControlPlaneHandleParticipant,
+        authorized: &[AuthorizedCatalogMutation],
+    ) -> Result<(), ApiError> {
+        let metadata = self.handle_metadata(&participant.request_id, &participant.idempotency_key);
+        for mutation in authorized {
+            Box::pin(self.transaction_service.require_participant_claims(
+                mutation,
+                &metadata,
+                &participant.request_hash,
+                participant.kind == ControlPlaneTxKind::RootCommit,
+            ))
+            .await?;
         }
         Ok(())
     }
@@ -2612,6 +2727,7 @@ impl ControlPlaneTransactionHandleService<'_> {
     async fn drive_commit(
         &self,
         mut stored: VersionedHandle,
+        execution: &AuthorizedExecution,
         now: DateTime<Utc>,
         mode: HandleDriveMode,
     ) -> Result<ControlPlaneHandleRecord, ApiError> {
@@ -2622,7 +2738,7 @@ impl ControlPlaneTransactionHandleService<'_> {
                 "repair-required transaction handle must use recovery",
             ));
         }
-        let staged = self.load_execution_staged(&stored.record).await?;
+        let staged = &execution.staged;
 
         self.ensure_drive_revision_capacity(&stored.record)?;
 
@@ -2635,6 +2751,21 @@ impl ControlPlaneTransactionHandleService<'_> {
                 .ok_or_else(|| ApiError::internal("prepared handle participant index is missing"))?
                 .clone();
             self.validate_staged_participant_binding(&participant, mutation)?;
+            let decided = execution.authorized.get(index).ok_or_else(|| {
+                ApiError::internal("prepared handle participant was not authorized")
+            })?;
+            let mut authorized = Vec::with_capacity(decided.len());
+            for mutation in decided {
+                authorized.push(
+                    self.transaction_service
+                        .bind_registered_table(mutation.clone())
+                        .await?,
+                );
+            }
+            // Inspecting a claim can repair or adopt it, and one can have
+            // appeared since this call was authorized.
+            self.require_participant_claims(&participant, &authorized)
+                .await?;
             let observed = match self.inspect_participant(&participant, mutation).await {
                 Ok(evidence) => evidence,
                 Err(_inspection_error) => {
@@ -2679,7 +2810,7 @@ impl ControlPlaneTransactionHandleService<'_> {
                     .persist_participant_evidence(stored, index, observed, now)
                     .await?;
                 if stored.record.status == ControlPlaneHandleStatus::Visible {
-                    self.verify_exact_visible_participants(&stored.record, &staged)
+                    self.verify_exact_visible_participants(&stored.record, execution)
                         .await?;
                     return Ok(stored.record);
                 }
@@ -2767,7 +2898,9 @@ impl ControlPlaneTransactionHandleService<'_> {
                 effective_participant.tx_id.clone_from(&observed.tx_id);
                 effective_participant.low_level_status = observed.status;
             }
-            match Box::pin(self.execute_participant(&effective_participant, mutation)).await {
+            match Box::pin(self.execute_participant(&effective_participant, mutation, &authorized))
+                .await
+            {
                 Ok(provisional) => {
                     let Ok(evidence) = self
                         .inspect_exact_visible_participant(
@@ -2794,7 +2927,7 @@ impl ControlPlaneTransactionHandleService<'_> {
                         .persist_participant_evidence(stored, index, evidence, now)
                         .await?;
                     if stored.record.status == ControlPlaneHandleStatus::Visible {
-                        self.verify_exact_visible_participants(&stored.record, &staged)
+                        self.verify_exact_visible_participants(&stored.record, execution)
                             .await?;
                         return Ok(stored.record);
                     }
@@ -2807,17 +2940,21 @@ impl ControlPlaneTransactionHandleService<'_> {
                     }
                 }
                 Err(_execution_error) => {
-                    let evidence = self
-                        .inspect_participant(&participant, mutation)
-                        .await
-                        .unwrap_or_else(|_| LowLevelEvidence {
-                            tx_id: participant.tx_id.clone(),
-                            status: participant.low_level_status,
-                            receipt_path: participant.receipt_path.clone(),
-                            uncertain: true,
-                            repair_pending: false,
-                            durable_append_present: false,
-                        });
+                    let covered = self
+                        .require_participant_claims(&participant, &authorized)
+                        .await;
+                    let inspected = match covered {
+                        Ok(()) => self.inspect_participant(&participant, mutation).await,
+                        Err(refusal) => Err(refusal),
+                    };
+                    let evidence = inspected.unwrap_or_else(|_| LowLevelEvidence {
+                        tx_id: participant.tx_id.clone(),
+                        status: participant.low_level_status,
+                        receipt_path: participant.receipt_path.clone(),
+                        uncertain: true,
+                        repair_pending: false,
+                        durable_append_present: false,
+                    });
                     let category = if evidence.status == Some(ControlPlaneTxStatus::Aborted)
                         && !evidence.uncertain
                     {
@@ -2841,7 +2978,7 @@ impl ControlPlaneTransactionHandleService<'_> {
             ));
         }
         if self
-            .verify_exact_visible_participants(&stored.record, &staged)
+            .verify_exact_visible_participants(&stored.record, execution)
             .await
             .is_err()
         {
@@ -2877,7 +3014,8 @@ impl ControlPlaneTransactionHandleService<'_> {
             && winner.mutation_refs == visible.mutation_refs
             && winner.participants == visible.participants
         {
-            self.verify_exact_visible_handle(&winner).await?;
+            self.verify_exact_visible_participants(&winner, execution)
+                .await?;
             return Ok(winner);
         }
         Err(ApiError::conflict(
@@ -2999,16 +3137,22 @@ impl ControlPlaneTransactionHandleService<'_> {
         &self,
         participant: &ControlPlaneHandleParticipant,
         staged: &PersistedHandleMutation,
+        authorized: &[AuthorizedCatalogMutation],
     ) -> Result<LowLevelEvidence, ApiError> {
         let metadata = self.handle_metadata(&participant.request_id, &participant.idempotency_key);
         match &staged.mutation {
-            StagedMutation::Catalog { operation } => {
+            StagedMutation::Catalog { .. } => {
+                let mutation = authorized.first().ok_or_else(|| {
+                    ApiError::internal("handle catalog operation was not authorized")
+                })?;
                 let outcome = self
                     .transaction_service
-                    .execute_catalog_mutation_for_handle(
+                    .execute_catalog_mutation_with_policy(
                         &metadata,
-                        operation.to_runtime(),
-                        participant.tx_id.as_deref(),
+                        mutation,
+                        IdempotencyClaimPolicy::FrozenHandle {
+                            expected_tx_id: participant.tx_id.as_deref(),
+                        },
                     )
                     .await?;
                 let receipt_path = self
@@ -3062,12 +3206,15 @@ impl ControlPlaneTransactionHandleService<'_> {
                         request,
                         tx_id,
                         &participant.request_hash,
+                        authorized.to_vec(),
                     ))
                     .await?
                     .receipt;
                     receipt.tx_id
                 } else {
-                    let response = service.commit_root_transaction_for_handle(request).await?;
+                    let response = service
+                        .commit_root_transaction_for_handle(request, authorized.to_vec())
+                        .await?;
                     let receipt = response.receipt.ok_or_else(|| {
                         ApiError::internal("visible root transaction is missing receipt")
                     })?;
@@ -3622,30 +3769,31 @@ impl ControlPlaneTransactionHandleService<'_> {
         Ok(durable)
     }
 
+    /// Verifies, and where needed repairs, the evidence of every participant of
+    /// a visible handle, once this call's decisions cover its claims.
     async fn verify_exact_visible_participants(
         &self,
         handle: &ControlPlaneHandleRecord,
-        staged: &[PersistedHandleMutation],
+        execution: &AuthorizedExecution,
     ) -> Result<(), ApiError> {
-        if staged.len() != handle.participants.len() || staged.is_empty() {
+        let AuthorizedExecution { staged, authorized } = execution;
+        if staged.len() != handle.participants.len()
+            || authorized.len() != staged.len()
+            || staged.is_empty()
+        {
             return Err(ApiError::internal(
                 "visible handle participant set is inconsistent",
             ));
         }
-        for (participant, mutation) in handle.participants.iter().zip(staged) {
+        for ((participant, mutation), authorized) in
+            handle.participants.iter().zip(staged).zip(authorized)
+        {
+            self.require_participant_claims(participant, authorized)
+                .await?;
             self.inspect_exact_visible_participant(participant, mutation, None)
                 .await?;
         }
         Ok(())
-    }
-
-    async fn verify_exact_visible_handle(
-        &self,
-        handle: &ControlPlaneHandleRecord,
-    ) -> Result<(), ApiError> {
-        let staged = self.load_all_staged(handle).await?;
-        self.verify_exact_visible_participants(handle, &staged)
-            .await
     }
 
     async fn inspect_low_level(

@@ -627,6 +627,86 @@ async fn a_claim_on_another_table_discloses_no_state() -> Result<()> {
     Ok(())
 }
 
+/// A used key gives a caller who may not manage its table the same refusal for
+/// the matching request and for a different body. A caller who may still gets
+/// the conflict.
+#[tokio::test]
+async fn a_refused_key_does_not_tell_whether_the_body_matches() -> Result<()> {
+    const UNMANAGED_UPDATE: &str =
+        "update_table_denied:authz_absence_of_allow:requires_MANAGE_on_TABLE";
+    for surface in SURFACES {
+        for state in [
+            ClaimState::Visible,
+            ClaimState::InProgress,
+            ClaimState::RepairPending,
+            ClaimState::Unrecorded,
+            ClaimState::Malformed,
+        ] {
+            let what = format!("{surface:?} {state:?}");
+            let fixture = Fixture::new().await?;
+            send(
+                &fixture.router,
+                surface,
+                &update("changed"),
+                "used",
+                Some(ADMIN),
+            )
+            .await?
+            .assert_ok(&what);
+            send(&fixture.router, surface, &drop_table(), "drop", Some(ADMIN))
+                .await?
+                .assert_ok(&what);
+            let replacement = register_table(&fixture.storage, SCHEMA, TABLE, USER).await?;
+            seed_newcomer(&fixture.storage, &replacement).await?;
+            fixture
+                .rewrite_claim(
+                    ControlPlaneTxDomain::Catalog,
+                    &catalog_key(surface, "used"),
+                    state,
+                )
+                .await?;
+
+            for body in ["changed", "different"] {
+                fixture
+                    .assert_refused(
+                        surface,
+                        &update(body),
+                        "used",
+                        Some(NEWCOMER),
+                        UNMANAGED_UPDATE,
+                    )
+                    .await?;
+            }
+            fixture
+                .assert_refused(
+                    surface,
+                    &drop_table(),
+                    "used",
+                    Some(NEWCOMER),
+                    UNMANAGED_DROP,
+                )
+                .await?;
+            if state != ClaimState::Malformed {
+                let reply = send(
+                    &fixture.router,
+                    surface,
+                    &update("different"),
+                    "used",
+                    Some(ADMIN),
+                )
+                .await?;
+                assert_eq!(reply.status, StatusCode::CONFLICT, "{what}");
+                assert_eq!(
+                    reply.message(),
+                    "Idempotency-Key already used with different request body",
+                    "{what}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A root claims its key before its catalog participant does. Its transaction
 /// ID is not returned to a caller who may not manage the table it is for.
 #[tokio::test]

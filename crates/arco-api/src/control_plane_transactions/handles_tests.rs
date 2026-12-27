@@ -176,11 +176,19 @@ struct SettableGrants(Mutex<Vec<CompiledPermissionRow>>);
 impl SettableGrants {
     /// Replaces every grant with the usage privileges and `privilege`.
     fn set(&self, object_type: &str, object_id: &str, privilege: Privilege) {
-        *self.0.lock().expect("grants mutex") = vec![
+        self.set_all(&[(object_type, object_id, privilege)]);
+    }
+
+    /// Replaces every grant with the usage privileges and `grants`.
+    fn set_all(&self, grants: &[(&str, &str, Privilege)]) {
+        let mut rows = vec![
             user_grant("CATALOG", "default", Privilege::UseCatalog),
             user_grant("SCHEMA", "default.default", Privilege::UseSchema),
-            user_grant(object_type, object_id, privilege),
         ];
+        rows.extend(grants.iter().map(|(object_type, object_id, privilege)| {
+            user_grant(object_type, object_id, *privilege)
+        }));
+        *self.0.lock().expect("grants mutex") = rows;
     }
 }
 
@@ -3957,6 +3965,553 @@ async fn a_refused_commit_leaves_the_handle_prepared() {
     }
 }
 
+fn drop_operation(table: &str) -> CatalogDdlOperation {
+    CatalogDdlOperation {
+        op: Some(catalog_ddl_operation::Op::DropTable(DropTableOp {
+            catalog: "default".to_string(),
+            schema: "default".to_string(),
+            table: table.to_string(),
+        })),
+    }
+}
+
+/// Prepares a handle that stages each operation as its own participant, inside
+/// a root when `root`. Returns the handle and its review token.
+async fn prepare_operations(
+    handles: &ControlPlaneTransactionHandleService<'_>,
+    root: bool,
+    operations: Vec<CatalogDdlOperation>,
+    now: chrono::DateTime<Utc>,
+) -> (ControlPlaneHandleRecord, String) {
+    let created = handles
+        .create_handle(Duration::from_mins(10), now)
+        .await
+        .expect("create handle");
+    let handle_id = &created.handle.handle_id;
+    let token = created.review_token.expose();
+    for (ordinal, operation) in (1_u64..).zip(operations) {
+        if root {
+            let mutation = DomainMutation {
+                kind: Some(domain_mutation::Kind::Catalog(operation)),
+            };
+            handles
+                .stage_root(handle_id, token, ordinal, vec![mutation], now)
+                .await
+                .expect("stage root");
+        } else {
+            handles
+                .stage_catalog(handle_id, token, ordinal, operation, now)
+                .await
+                .expect("stage catalog");
+        }
+    }
+    let prepared = handles
+        .prepare_handle(handle_id, token, now)
+        .await
+        .expect("prepare handle");
+    (prepared, token.to_string())
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    backend: Arc<dyn StorageBackend>,
+    path: &str,
+) -> T {
+    let (bytes, _) = raw_object_snapshot(backend, path)
+        .await
+        .expect("stored object");
+    serde_json::from_slice(bytes.as_ref()).expect("decode stored object")
+}
+
+async fn overwrite_json<T: serde::Serialize>(
+    backend: Arc<dyn StorageBackend>,
+    path: &str,
+    value: &T,
+) {
+    let storage = request_context()
+        .scoped_storage(backend)
+        .expect("scoped storage");
+    let bytes = serde_json::to_vec(value).expect("encode replaced JSON");
+    let result = storage
+        .put_raw(path, Bytes::from(bytes), WritePrecondition::None)
+        .await
+        .expect("replace JSON");
+    assert!(matches!(result, WriteResult::Success { .. }));
+}
+
+/// A visible handle, whose participant's claim still needs its cached record
+/// repaired, is neither repaired nor returned once the grant is revoked.
+#[tokio::test]
+async fn a_visible_handle_is_authorized_before_it_is_repaired_or_returned() {
+    for root in [false, true] {
+        let backend = Arc::new(NoListFaultBackend::new());
+        let erased: Arc<dyn StorageBackend> = backend.clone();
+        let grants = Arc::new(SettableGrants::default());
+        let (mut state, ctx) = service(erased.clone());
+        state.catalog_permissions = grants.clone();
+        let handles = ControlPlaneTransactionHandleService::new(&state, ctx)
+            .expect("construct visible handle service");
+        let now = instant(1_784_000_940);
+        let later = now + chrono::Duration::seconds(1);
+        let table = register_fixture_table(erased.clone(), "orders").await;
+        grants.set("TABLE", &table, Privilege::Manage);
+        let (prepared, token) =
+            prepare_operations(&handles, root, vec![drop_operation("orders")], now).await;
+        let handle_id = &prepared.handle_id;
+        let visible = handles
+            .commit_handle(handle_id, &token, now)
+            .await
+            .expect("commit the drop");
+        assert_eq!(visible.status, ControlPlaneHandleStatus::Visible);
+
+        let participant = &visible.participants[0];
+        let claim_path =
+            ControlPlaneTxPaths::idempotency(participant.domain, &participant.idempotency_key);
+        let intact: ControlPlaneIdempotencyRecord = read_json(erased.clone(), &claim_path).await;
+        let mut damaged = intact.clone();
+        damaged.visible_at = None;
+        damaged.tx_record = None;
+        overwrite_json(erased.clone(), &claim_path, &damaged).await;
+
+        grants.set("TABLE", &table, Privilege::Select);
+        let before = stored_objects(&backend).await;
+        for recover in [false, true] {
+            let refused = if recover {
+                handles.recover_handle(handle_id, &token, later).await
+            } else {
+                handles.commit_handle(handle_id, &token, later).await
+            }
+            .expect_err("the grant was revoked");
+            assert_eq!(
+                refused.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "root={root} recover={recover}"
+            );
+            assert_eq!(
+                refused.message(),
+                "drop_table_denied:authz_absence_of_allow:requires_MANAGE_on_SCHEMA"
+            );
+            assert_eq!(
+                stored_objects(&backend).await,
+                before,
+                "root={root} recover={recover}"
+            );
+        }
+
+        grants.set("TABLE", &table, Privilege::Manage);
+        for recover in [false, true] {
+            overwrite_json(erased.clone(), &claim_path, &damaged).await;
+            let returned = if recover {
+                handles.recover_handle(handle_id, &token, later).await
+            } else {
+                handles.commit_handle(handle_id, &token, later).await
+            }
+            .expect("the table's manager gets the visible handle");
+            assert_eq!(returned, visible, "root={root} recover={recover}");
+            let repaired: ControlPlaneIdempotencyRecord =
+                read_json(erased.clone(), &claim_path).await;
+            assert_eq!(repaired, intact, "root={root} recover={recover}");
+        }
+    }
+}
+
+/// A commit executes every participant under the decision it made before it
+/// changed the handle. A grant revoked after that neither strands the handle
+/// nor stops it part way. The next call is authorized again.
+#[tokio::test]
+async fn a_revocation_after_preflight_does_not_split_the_commit() {
+    for root in [false, true] {
+        let backend = Arc::new(NoListFaultBackend::new());
+        let erased: Arc<dyn StorageBackend> = backend.clone();
+        let grants = Arc::new(SettableGrants::default());
+        let (mut state, ctx) = service(erased.clone());
+        state.catalog_permissions = grants.clone();
+        let handles = ControlPlaneTransactionHandleService::new(&state, ctx)
+            .expect("construct revoked commit service");
+        let now = instant(1_784_000_941);
+        let orders = register_fixture_table(erased.clone(), "orders").await;
+        let events = register_fixture_table(erased.clone(), "events").await;
+        grants.set_all(&[
+            ("TABLE", &orders, Privilege::Manage),
+            ("TABLE", &events, Privilege::Manage),
+        ]);
+        let (prepared, token) = prepare_operations(
+            &handles,
+            root,
+            vec![drop_operation("orders"), drop_operation("events")],
+            now,
+        )
+        .await;
+        let handle_id = &prepared.handle_id;
+
+        let handle_path = ControlPlaneTxPaths::handle_record(handle_id).expect("handle path");
+        let (entered, release, attempted) = backend.gate_matching_put_after(handle_path, 0);
+        let commit = handles.commit_handle(handle_id, &token, now);
+        let revoke = async {
+            entered.notified().await;
+            let bytes = attempted
+                .lock()
+                .expect("handle transition mutex")
+                .clone()
+                .expect("captured handle transition");
+            let transition: ControlPlaneHandleRecord =
+                serde_json::from_slice(bytes.as_ref()).expect("decode handle transition");
+            assert_eq!(transition.status, ControlPlaneHandleStatus::Committing);
+            grants.set("TABLE", &orders, Privilege::Select);
+            release.notify_one();
+        };
+        let (committed, ()) = tokio::join!(commit, revoke);
+        assert_eq!(
+            committed
+                .expect("commit under the preflight decision")
+                .status,
+            ControlPlaneHandleStatus::Visible,
+            "root={root}"
+        );
+        for name in ["orders", "events"] {
+            assert_eq!(fixture_table_id(erased.clone(), name).await, None, "{name}");
+        }
+
+        let refused = handles
+            .commit_handle(handle_id, &token, now)
+            .await
+            .expect_err("a later call is authorized again");
+        assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
+    }
+}
+
+/// No grant can name a table that the same handle registers, so changing one
+/// needs a metastore administrator, and anyone else is refused before the
+/// handle starts committing.
+#[tokio::test]
+async fn a_handle_may_change_a_table_it_registers_only_for_an_administrator() {
+    for root in [false, true] {
+        let backend = Arc::new(NoListFaultBackend::new());
+        let erased: Arc<dyn StorageBackend> = backend.clone();
+        let grants = Arc::new(SettableGrants::default());
+        let (mut state, ctx) = service(erased.clone());
+        state.catalog_permissions = grants.clone();
+        let handles = ControlPlaneTransactionHandleService::new(&state, ctx)
+            .expect("construct dependent handle service");
+        let now = instant(1_784_000_942);
+        let (prepared, token) = prepare_operations(
+            &handles,
+            root,
+            vec![catalog_operation("orders"), drop_operation("orders")],
+            now,
+        )
+        .await;
+        let handle_id = &prepared.handle_id;
+
+        grants.set_all(&[
+            ("SCHEMA", "default.default", Privilege::CreateTable),
+            ("SCHEMA", "default.default", Privilege::Manage),
+        ]);
+        let before = stored_objects(&backend).await;
+        let refused = handles
+            .commit_handle(handle_id, &token, now)
+            .await
+            .expect_err("a schema manager may not change the table");
+        assert_eq!(
+            refused.message(),
+            "drop_table_denied:authz_absence_of_allow:requires_MANAGE_on_METASTORE"
+        );
+        assert_eq!(stored_objects(&backend).await, before, "root={root}");
+
+        grants.set_all(&[("METASTORE", WORKSPACE, Privilege::Manage)]);
+        let visible = handles
+            .commit_handle(handle_id, &token, now)
+            .await
+            .expect("an administrator commits both");
+        assert_eq!(visible.status, ControlPlaneHandleStatus::Visible);
+        assert_eq!(fixture_table_id(erased, "orders").await, None);
+    }
+}
+
+/// Aborting a handle whose operation already holds a claim inspects that claim,
+/// so it needs the operation's grant. Without a claim it needs none.
+#[tokio::test]
+async fn aborting_a_claimed_handle_is_authorized() {
+    let backend = Arc::new(NoListFaultBackend::new());
+    let erased: Arc<dyn StorageBackend> = backend.clone();
+    let (mut state, ctx) = service(erased.clone());
+    state.catalog_permissions = Arc::new(SettableGrants::default());
+    let handles = ControlPlaneTransactionHandleService::new(&state, ctx)
+        .expect("construct claimed abort service");
+    let now = instant(1_784_000_943);
+
+    let (claimed, token) =
+        prepare_operations(&handles, false, vec![catalog_operation("orders")], now).await;
+    let participant = &claimed.participants[0];
+    seed_visible_catalog_claim(
+        erased,
+        participant,
+        &participant.request_id,
+        &participant.request_id,
+        &participant.request_hash,
+        None,
+        now,
+    )
+    .await;
+    let before = stored_objects(&backend).await;
+    let refused = handles
+        .abort_handle(&claimed.handle_id, &token, now)
+        .await
+        .expect_err("the claim's outcome is not disclosed");
+    assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(stored_objects(&backend).await, before);
+
+    let (unclaimed, token) =
+        prepare_operations(&handles, false, vec![catalog_operation("events")], now).await;
+    let aborted = handles
+        .abort_handle(&unclaimed.handle_id, &token, now)
+        .await
+        .expect("abort without a claim");
+    assert_eq!(aborted.status, ControlPlaneHandleStatus::Aborted);
+}
+
+/// A claim for another table that appears after authorization is refused before
+/// its lifecycle is decoded, and before a stale one is fenced and replaced.
+#[tokio::test]
+async fn a_late_claim_is_covered_before_it_is_decoded_or_fenced() {
+    for stale in [false, true] {
+        let backend = Arc::new(NoListFaultBackend::new());
+        let erased: Arc<dyn StorageBackend> = backend.clone();
+        let grants = Arc::new(SettableGrants::default());
+        let (mut state, mut ctx) = service(erased.clone());
+        state.catalog_permissions = grants.clone();
+        ctx.idempotency_key = Some("late-claim".to_string());
+        let request_id = ctx.request_id.clone();
+        let transactions =
+            ControlPlaneTransactionService::new(&state, ctx).expect("construct late claim service");
+        let table = register_fixture_table(erased.clone(), "orders").await;
+        grants.set("TABLE", &table, Privilege::Manage);
+
+        let operation = drop_operation("orders");
+        let request_hash = catalog_request_hash(&operation);
+        let tx_id = ulid::Ulid::new().to_string();
+        let long_ago = instant(1_600_000_000);
+        let claim_path =
+            ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, "late-claim");
+        let record_path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &tx_id);
+        let (entered, release) = backend.gate_next_matching_put(claim_path.clone());
+        let apply = transactions.apply_catalog_ddl(ApplyCatalogDdlRequest {
+            ddl: Some(operation),
+        });
+        let appear = async {
+            entered.notified().await;
+            put_json(
+                erased.clone(),
+                &claim_path,
+                &ControlPlaneIdempotencyRecord {
+                    tx_id: tx_id.clone(),
+                    kind: ControlPlaneTxKind::CatalogDdl,
+                    request_id: request_id.clone(),
+                    idempotency_key: "late-claim".to_string(),
+                    request_hash: request_hash.clone(),
+                    created_at: long_ago,
+                    visible_at: None,
+                    tx_record: None,
+                    binding: None,
+                    authorized_table_id: Some("the-table-dropped-before".to_string()),
+                },
+            )
+            .await;
+            if stale {
+                put_json(
+                    erased.clone(),
+                    &record_path,
+                    &ControlPlaneTxRecord::<serde_json::Value> {
+                        tx_id: tx_id.clone(),
+                        kind: ControlPlaneTxKind::CatalogDdl,
+                        status: ControlPlaneTxStatus::Prepared,
+                        repair_pending: false,
+                        request_id: request_id.clone(),
+                        idempotency_key: "late-claim".to_string(),
+                        request_hash: request_hash.clone(),
+                        lock_path: CatalogPaths::domain_lock(CatalogDomain::Catalog),
+                        fencing_token: 0,
+                        prepared_at: long_ago,
+                        visible_at: None,
+                        durable_append: None,
+                        result: None,
+                    },
+                )
+                .await;
+            } else {
+                put_json(
+                    erased.clone(),
+                    &record_path,
+                    &serde_json::json!({ "status": 7 }),
+                )
+                .await;
+            }
+            let before = stored_objects(&backend).await;
+            release.notify_one();
+            before
+        };
+        let (applied, before) = tokio::join!(apply, appear);
+        let refused = applied.expect_err("the late claim is for another table");
+        assert_eq!(
+            refused.status(),
+            axum::http::StatusCode::FORBIDDEN,
+            "stale={stale}"
+        );
+        assert_eq!(
+            refused.message(),
+            "drop_table_denied:authz_absence_of_allow:requires_MANAGE_on_TABLE"
+        );
+        assert_eq!(stored_objects(&backend).await, before, "stale={stale}");
+        assert_eq!(fixture_table_id(erased, "orders").await, Some(table));
+    }
+}
+
+/// A visible claim for another table that appears after a handle was authorized
+/// is neither repaired nor adopted while the handle is driven.
+#[tokio::test]
+async fn a_late_claim_is_covered_before_the_handle_inspects_it() {
+    let backend = Arc::new(NoListFaultBackend::new());
+    let erased: Arc<dyn StorageBackend> = backend.clone();
+    let grants = Arc::new(SettableGrants::default());
+    let (mut state, ctx) = service(erased.clone());
+    state.catalog_permissions = grants.clone();
+    let handles = ControlPlaneTransactionHandleService::new(&state, ctx)
+        .expect("construct late inspection service");
+    let now = instant(1_784_000_945);
+    let original = register_fixture_table(erased.clone(), "orders").await;
+    grants.set("TABLE", &original, Privilege::Manage);
+    let (prepared, token) =
+        prepare_operations(&handles, false, vec![drop_operation("orders")], now).await;
+    let committed = handles
+        .commit_handle(&prepared.handle_id, &token, now)
+        .await
+        .expect("drop the first table");
+    let participant = &committed.participants[0];
+    let claim_path =
+        ControlPlaneTxPaths::idempotency(participant.domain, &participant.idempotency_key);
+    let mut claim: ControlPlaneIdempotencyRecord = read_json(erased.clone(), &claim_path).await;
+    claim.visible_at = None;
+    claim.tx_record = None;
+
+    // Put the handle back before its commit, without the claim, for a manager
+    // of only the table that replaced the dropped one.
+    let handle_path = ControlPlaneTxPaths::handle_record(&prepared.handle_id).expect("handle path");
+    overwrite_json(erased.clone(), &handle_path, &prepared).await;
+    request_context()
+        .scoped_storage(erased.clone())
+        .expect("scoped storage")
+        .delete(&claim_path)
+        .await
+        .expect("remove the claim");
+    let replacement = register_fixture_table(erased.clone(), "orders").await;
+    grants.set("TABLE", &replacement, Privilege::Manage);
+
+    let (entered, release) = backend.gate_next_matching_put(handle_path);
+    let commit = handles.commit_handle(&prepared.handle_id, &token, now);
+    let appear = async {
+        entered.notified().await;
+        put_json(erased.clone(), &claim_path, &claim).await;
+        release.notify_one();
+    };
+    let (refused, ()) = tokio::join!(commit, appear);
+    let refused = refused.expect_err("the late claim is for the dropped table");
+    assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
+    let kept: ControlPlaneIdempotencyRecord = read_json(erased.clone(), &claim_path).await;
+    assert_eq!(kept, claim, "the claim was repaired");
+    let handle = handles
+        .get_handle(&prepared.handle_id)
+        .await
+        .expect("load handle");
+    assert_eq!(handle.participants, prepared.participants);
+    assert_eq!(fixture_table_id(erased, "orders").await, Some(replacement));
+}
+
+/// A frozen claim that records no table and appears after authorization is
+/// resumed only for a caller who may manage the schema.
+#[tokio::test]
+async fn a_late_unrecorded_frozen_claim_needs_the_schema() {
+    let backend = Arc::new(NoListFaultBackend::new());
+    let erased: Arc<dyn StorageBackend> = backend.clone();
+    let grants = Arc::new(SettableGrants::default());
+    let (mut state, ctx) = service(erased.clone());
+    state.catalog_permissions = grants.clone();
+    let handles = ControlPlaneTransactionHandleService::new(&state, ctx)
+        .expect("construct late frozen claim service");
+    let now = instant(1_784_000_944);
+    let table = register_fixture_table(erased.clone(), "orders").await;
+    grants.set("TABLE", &table, Privilege::Manage);
+    let (prepared, token) =
+        prepare_operations(&handles, false, vec![drop_operation("orders")], now).await;
+    let participant = &prepared.participants[0];
+
+    let tx_id = ulid::Ulid::new().to_string();
+    let claim_path = ControlPlaneTxPaths::idempotency(
+        ControlPlaneTxDomain::Catalog,
+        &participant.idempotency_key,
+    );
+    let record_path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &tx_id);
+    let claim = ControlPlaneIdempotencyRecord {
+        tx_id: tx_id.clone(),
+        kind: ControlPlaneTxKind::CatalogDdl,
+        request_id: participant.request_id.clone(),
+        idempotency_key: participant.idempotency_key.clone(),
+        request_hash: participant.request_hash.clone(),
+        created_at: now,
+        visible_at: None,
+        tx_record: None,
+        binding: None,
+        authorized_table_id: None,
+    };
+    let record = ControlPlaneTxRecord::<serde_json::Value> {
+        tx_id: tx_id.clone(),
+        kind: ControlPlaneTxKind::CatalogDdl,
+        status: ControlPlaneTxStatus::Prepared,
+        repair_pending: false,
+        request_id: participant.request_id.clone(),
+        idempotency_key: participant.idempotency_key.clone(),
+        request_hash: participant.request_hash.clone(),
+        lock_path: CatalogPaths::domain_lock(CatalogDomain::Catalog),
+        fencing_token: 0,
+        prepared_at: now,
+        visible_at: None,
+        durable_append: None,
+        result: None,
+    };
+    let (entered, release) = backend.gate_next_matching_put(claim_path.clone());
+    let commit = handles.commit_handle(&prepared.handle_id, &token, now);
+    let appear = async {
+        entered.notified().await;
+        put_json(erased.clone(), &claim_path, &claim).await;
+        put_json(erased.clone(), &record_path, &record).await;
+        release.notify_one();
+    };
+    let (committed, ()) = tokio::join!(commit, appear);
+    committed.expect_err("the claim is not resumed without the schema");
+    assert_eq!(
+        fixture_table_id(erased.clone(), "orders").await,
+        Some(table.clone())
+    );
+    let kept: ControlPlaneIdempotencyRecord = read_json(erased.clone(), &claim_path).await;
+    assert_eq!(kept, claim);
+    let kept: ControlPlaneTxRecord<serde_json::Value> =
+        read_json(erased.clone(), &record_path).await;
+    assert_eq!(kept, record);
+
+    grants.set_all(&[
+        ("TABLE", &table, Privilege::Manage),
+        ("SCHEMA", "default.default", Privilege::Manage),
+    ]);
+    let recovered = handles
+        .recover_handle(&prepared.handle_id, &token, now)
+        .await
+        .expect("a schema manager resumes the claim");
+    assert_eq!(recovered.status, ControlPlaneHandleStatus::Visible);
+    assert_eq!(
+        recovered.participants[0].tx_id.as_deref(),
+        Some(tx_id.as_str())
+    );
+    assert_eq!(fixture_table_id(erased, "orders").await, None);
+}
+
 #[tokio::test]
 async fn frozen_catalog_identity_rejects_a_different_prepublished_payload() {
     let backend = Arc::new(NoListFaultBackend::new());
@@ -7075,7 +7630,13 @@ async fn frozen_root_handle_wrapper_never_replaces_an_aborted_claim() {
     context.idempotency_key = Some(identity);
     ControlPlaneTransactionService::new(&state, context)
         .expect("construct frozen root service")
-        .commit_root_transaction_for_handle(request)
+        .commit_root_transaction_with_policy(
+            request,
+            None,
+            super::IdempotencyClaimPolicy::FrozenHandle {
+                expected_tx_id: None,
+            },
+        )
         .await
         .expect_err("frozen root claim cannot allocate a replacement transaction ID");
     let scoped = request_context()
@@ -7164,6 +7725,7 @@ async fn post_lock_root_visibility_must_match_the_frozen_request_hash() {
             &tx_id,
             &marker_path,
             &expected_hash,
+            &[],
             super::VisibleMarkerPolicy::DeferredForHandleValidation,
         )
         .await

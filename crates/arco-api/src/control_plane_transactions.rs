@@ -84,7 +84,7 @@ mod handles;
 #[cfg(test)]
 mod handles_tests;
 
-use authorization::AuthorizedCatalogMutation;
+use authorization::{AuthorizedCatalogMutation, Subject};
 
 #[cfg(test)]
 mod admission_tests {
@@ -310,17 +310,22 @@ impl<'a> ControlPlaneTransactionService<'a> {
     ) -> Result<CommitRootTransactionResponse, ApiError> {
         Box::pin(self.commit_root_transaction_with_policy(
             request,
+            None,
             IdempotencyClaimPolicy::LegacyReplaceRetryable,
         ))
         .await
     }
 
+    /// Commits a durable handle's root under the decisions its request already
+    /// made on the root's catalog operations.
     async fn commit_root_transaction_for_handle(
         &self,
         request: CommitRootTransactionRequest,
+        authorized: Vec<AuthorizedCatalogMutation>,
     ) -> Result<CommitRootTransactionResponse, ApiError> {
         Box::pin(self.commit_root_transaction_with_policy(
             request,
+            Some(authorized),
             IdempotencyClaimPolicy::FrozenHandle {
                 expected_tx_id: None,
             },
@@ -328,9 +333,12 @@ impl<'a> ControlPlaneTransactionService<'a> {
         .await
     }
 
+    /// `decided` carries the decisions of the same request when it already
+    /// authorized the root's catalog operations.
     async fn commit_root_transaction_with_policy(
         &self,
         mut request: CommitRootTransactionRequest,
+        decided: Option<Vec<AuthorizedCatalogMutation>>,
         claim_policy: IdempotencyClaimPolicy<'_>,
     ) -> Result<CommitRootTransactionResponse, ApiError> {
         crate::worker_pull_pilot::require_legacy_flow_writes(&self.state.config)?;
@@ -369,9 +377,16 @@ impl<'a> ControlPlaneTransactionService<'a> {
         let request_hash = root_request_hash(&mutations, &meta)?;
         // Every catalog operation is authorized before the root claims its key,
         // discloses an earlier outcome, or runs any participant.
-        let authorized =
-            Box::pin(self.authorize_root_catalog_mutations(&meta, &request_hash, &mutations))
-                .await?;
+        let authorized = match decided {
+            Some(decided) => {
+                Self::require_same_operations(&mutations, &decided)?;
+                decided
+            }
+            None => {
+                Box::pin(self.authorize_root_catalog_mutations(&meta, &request_hash, &mutations))
+                    .await?
+            }
+        };
         let admission = if claim_policy.is_frozen() {
             None
         } else {
@@ -392,15 +407,10 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 &request_hash,
                 claim_policy,
                 admission,
-                authorized
-                    .iter()
-                    .find_map(AuthorizedCatalogMutation::table_id),
+                // Domains are unique, so a root has at most one.
+                authorized.first(),
             )
             .await?;
-        if let Some(existing) = claim.existing() {
-            self.require_covered_root_claim(&meta, &authorized, existing, claim.is_resumable())
-                .await?;
-        }
 
         if let IdempotencyClaim::ExistingVisible(existing) = &claim {
             let record = self
@@ -492,6 +502,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         request: CommitRootTransactionRequest,
         expected_tx_id: &str,
         expected_request_hash: &str,
+        authorized: Vec<AuthorizedCatalogMutation>,
     ) -> Result<TxExecutionOutcome<RootTxReceipt>, ApiError> {
         request
             .validate_contract()
@@ -508,15 +519,13 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 "root recovery request does not match the reviewed staged mutation",
             ));
         }
-        let authorized =
-            Box::pin(self.authorize_root_catalog_mutations(&meta, &computed_hash, &mutations))
-                .await?;
+        Self::require_same_operations(&mutations, &authorized)?;
         let idempotency_path = ControlPlaneTxPaths::idempotency(
             ControlPlaneTxDomain::Root,
             meta.idempotency_key.as_str(),
         );
         let marker = self
-            .load_json_with_version_required::<ControlPlaneIdempotencyRecord>(&idempotency_path)
+            .load_root_claim(&meta, &idempotency_path, expected_request_hash, &authorized)
             .await?
             .ok_or_else(|| ApiError::conflict("root recovery idempotency marker is missing"))?;
         if marker.value.tx_id != expected_tx_id
@@ -534,13 +543,6 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 "root recovery claim-only marker contains visibility evidence",
             ));
         }
-        self.require_covered_root_claim(
-            &meta,
-            &authorized,
-            &marker.value,
-            marker.value.tx_record.is_none(),
-        )
-        .await?;
         if marker.value.tx_record.is_some() {
             let record = self
                 .resolve_existing_visible_record_with_policy::<RootTxReceipt>(
@@ -575,8 +577,6 @@ impl<'a> ControlPlaneTransactionService<'a> {
             ));
         }
         if stored.value.status == ControlPlaneTxStatus::Visible {
-            self.require_covered_root_claim(&meta, &authorized, &marker.value, false)
-                .await?;
             let record = self
                 .resolve_existing_visible_record_with_policy::<RootTxReceipt>(
                     ControlPlaneTxDomain::Root,
@@ -613,7 +613,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         }
 
         let observed_child_domains = self
-            .preflight_root_recovery_children(&meta, &mutations)
+            .preflight_root_recovery_children(&meta, &mutations, &authorized)
             .await?;
         let super_manifest_path = ControlPlaneTxPaths::root_super_manifest(expected_tx_id);
         if let Some(existing) = self
@@ -725,22 +725,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 ));
             }
 
-            if adopt_existing_manifest {
-                // Another recovery can have finished while this one waited.
-                let marker = self
-                    .load_json_required::<ControlPlaneIdempotencyRecord>(idempotency_path)
-                    .await?
-                    .ok_or_else(|| {
-                        ApiError::conflict("root recovery idempotency marker disappeared")
-                    })?;
-                self.require_covered_root_claim(
-                    meta,
-                    &authorized,
-                    &marker,
-                    marker.tx_record.is_none(),
-                )
-                .await?;
-            }
+            // Another recovery can have finished while this one waited.
             if adopt_existing_manifest
                 && let Some(outcome) = self
                     .resolve_visible_root_recovery(
@@ -748,6 +733,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                         tx_id,
                         idempotency_path,
                         expected_request_hash,
+                        &authorized,
                         if handle_owned {
                             VisibleMarkerPolicy::DeferredForHandleValidation
                         } else {
@@ -759,7 +745,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 return Ok(outcome);
             }
 
-            let mut authorized = authorized.iter();
+            let mut catalog_operations = authorized.iter();
             let mut repair_pending = false;
             let mut domain_commits = Vec::with_capacity(mutations.len());
             let mut manifest_domains = BTreeMap::new();
@@ -767,7 +753,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 let participant_meta = self.root_participant_metadata(meta, mutation.domain());
                 match mutation {
                     RootMutation::Catalog(_) => {
-                        let mutation = authorized.next().ok_or_else(|| {
+                        let mutation = catalog_operations.next().ok_or_else(|| {
                             ApiError::internal("root catalog operation was not authorized")
                         })?;
                         let outcome = if handle_owned {
@@ -829,7 +815,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
 
             if handle_owned {
                 let validated_domains = self
-                    .preflight_root_recovery_children(meta, &mutations)
+                    .preflight_root_recovery_children(meta, &mutations, &authorized)
                     .await?
                     .ok_or_else(|| {
                         ApiError::conflict(
@@ -994,18 +980,51 @@ impl<'a> ControlPlaneTransactionService<'a> {
         result
     }
 
+    /// Loads a root's claim for recovery, once each of the root's catalog
+    /// operations is known to cover it.
+    async fn load_root_claim(
+        &self,
+        meta: &ResolvedRequestMetadata,
+        idempotency_path: &str,
+        request_hash: &str,
+        authorized: &[AuthorizedCatalogMutation],
+    ) -> Result<Option<VersionedValue<ControlPlaneIdempotencyRecord>>, ApiError> {
+        let subject = authorized
+            .first()
+            .map(|mutation| Subject::of(mutation.command()))
+            .transpose()?;
+        let Some(claim) = self.load_claim(idempotency_path, subject.as_ref()).await? else {
+            return Ok(None);
+        };
+        let exact = claim.value.kind == ControlPlaneTxKind::RootCommit
+            && claim.value.request_hash == request_hash;
+        for mutation in authorized {
+            Box::pin(self.require_claim(
+                mutation,
+                ControlPlaneTxDomain::Root,
+                meta,
+                &claim.value,
+                exact,
+            ))
+            .await?;
+        }
+        Ok(Some(claim))
+    }
+
     async fn resolve_visible_root_recovery(
         &self,
         meta: &ResolvedRequestMetadata,
         tx_id: &str,
         idempotency_path: &str,
         expected_request_hash: &str,
+        authorized: &[AuthorizedCatalogMutation],
         visible_marker_policy: VisibleMarkerPolicy,
     ) -> Result<Option<TxExecutionOutcome<RootTxReceipt>>, ApiError> {
         let marker = self
-            .load_json_required::<ControlPlaneIdempotencyRecord>(idempotency_path)
+            .load_root_claim(meta, idempotency_path, expected_request_hash, authorized)
             .await?
-            .ok_or_else(|| ApiError::conflict("root recovery idempotency marker disappeared"))?;
+            .ok_or_else(|| ApiError::conflict("root recovery idempotency marker disappeared"))?
+            .value;
         if marker.tx_id != tx_id
             || marker.kind != ControlPlaneTxKind::RootCommit
             || marker.request_id != meta.request_id
@@ -1089,23 +1108,6 @@ impl<'a> ControlPlaneTransactionService<'a> {
         .await
     }
 
-    /// Authorizes and executes a durable handle's catalog operation. The handle
-    /// has no authority of its own: the request principal needs the privilege.
-    async fn execute_catalog_mutation_for_handle(
-        &self,
-        meta: &ResolvedRequestMetadata,
-        command: CatalogMutation,
-        expected_tx_id: Option<&str>,
-    ) -> Result<TxExecutionOutcome<CatalogTxReceipt>, ApiError> {
-        let mutation = Box::pin(self.authorize_catalog_mutation(meta, command, None)).await?;
-        self.execute_catalog_mutation_with_policy(
-            meta,
-            &mutation,
-            IdempotencyClaimPolicy::FrozenHandle { expected_tx_id },
-        )
-        .await
-    }
-
     async fn execute_catalog_mutation_with_policy(
         &self,
         meta: &ResolvedRequestMetadata,
@@ -1126,10 +1128,9 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 &request_hash,
                 claim_policy,
                 None,
-                mutation.table_id(),
+                Some(mutation),
             )
             .await?;
-        self.require_covered_claim(mutation, &claim).await?;
 
         if !claim_policy.is_frozen()
             && let IdempotencyClaim::ExistingRepairPending(existing) = &claim
@@ -1151,10 +1152,9 @@ impl<'a> ControlPlaneTransactionService<'a> {
                     &request_hash,
                     claim_policy,
                     None,
-                    mutation.table_id(),
+                    Some(mutation),
                 )
                 .await?;
-            self.require_covered_claim(mutation, &claim).await?;
         }
 
         if let IdempotencyClaim::ExistingVisible(existing) = &claim {
@@ -2173,7 +2173,9 @@ impl<'a> ControlPlaneTransactionService<'a> {
         &self,
         meta: &ResolvedRequestMetadata,
         mutations: &[RootMutation],
+        authorized: &[AuthorizedCatalogMutation],
     ) -> Result<Option<BTreeMap<ControlPlaneTxDomain, RootTxManifestDomain>>, ApiError> {
+        let mut catalog_operations = authorized.iter();
         let mut domains = BTreeMap::new();
         let mut all_visible = true;
         for mutation in mutations {
@@ -2201,13 +2203,25 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 }
             };
             let marker_path = ControlPlaneTxPaths::idempotency(domain, &child_meta.idempotency_key);
-            let Some(marker) = self
-                .load_json_required::<ControlPlaneIdempotencyRecord>(&marker_path)
-                .await?
-            else {
+            let operation = match mutation {
+                RootMutation::Catalog(_) => Some(catalog_operations.next().ok_or_else(|| {
+                    ApiError::internal("root catalog operation was not authorized")
+                })?),
+                _ => None,
+            };
+            let subject = operation
+                .map(|operation| Subject::of(operation.command()))
+                .transpose()?;
+            let Some(marker) = self.load_claim(&marker_path, subject.as_ref()).await? else {
                 all_visible = false;
                 continue;
             };
+            let marker = marker.value;
+            if let Some(operation) = operation {
+                let exact = marker.kind == kind && marker.request_hash == request_hash;
+                Box::pin(self.require_claim(operation, domain, &child_meta, &marker, exact))
+                    .await?;
+            }
             if marker.kind != kind
                 || marker.request_id != child_meta.request_id
                 || marker.idempotency_key != child_meta.idempotency_key
@@ -2523,6 +2537,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
         })
     }
 
+    /// Claims the request's key, or returns the earlier claim that holds it.
+    ///
+    /// `authorized` is the catalog operation the key is for, if there is one. An
+    /// existing claim is compared, classified, fenced and returned only once
+    /// that decision covers it, however late the claim appeared.
     async fn claim_idempotency(
         &self,
         domain: ControlPlaneTxDomain,
@@ -2531,8 +2550,12 @@ impl<'a> ControlPlaneTransactionService<'a> {
         request_hash: &str,
         policy: IdempotencyClaimPolicy<'_>,
         admission: Option<&OrchestrationBatchMutation>,
-        authorized_table_id: Option<&str>,
+        authorized: Option<&AuthorizedCatalogMutation>,
     ) -> Result<IdempotencyClaim, ApiError> {
+        let subject = authorized
+            .map(|mutation| Subject::of(mutation.command()))
+            .transpose()?;
+        let authorized_table_id = authorized.and_then(AuthorizedCatalogMutation::table_id);
         // The production activation check (ADR-045 section 14.3): a scope whose
         // format-capability marker this binary cannot write refuses the claim
         // before anything is written.
@@ -2570,10 +2593,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         // exact replay may itself be what made the run terminal.
         let mut existing_claim = policy.expected_tx_id().is_some();
         if !existing_claim && let Some(batch) = admission {
-            existing_claim = self
-                .load_json_required::<ControlPlaneIdempotencyRecord>(&path)
-                .await?
-                .is_some();
+            existing_claim = self.load_claim(&path, subject.as_ref()).await?.is_some();
             if !existing_claim {
                 batch.validate_event_ids(Utc::now(), &self.state.config)?;
                 validate_cancellable_runs(self.storage.clone(), &batch.events).await?;
@@ -2612,18 +2632,35 @@ impl<'a> ControlPlaneTransactionService<'a> {
             match claim_write {
                 WriteOutcome::Written => return Ok(IdempotencyClaim::Fresh(claim)),
                 WriteOutcome::PreconditionFailed => {
-                    let existing = self
-                        .load_json_with_version_required::<ControlPlaneIdempotencyRecord>(&path)
-                        .await?
-                        .ok_or_else(|| {
-                            if policy.is_frozen() {
-                                ApiError::conflict("frozen handle idempotency marker is missing")
-                            } else {
-                                ApiError::internal(
-                                    "idempotency marker disappeared after claim conflict",
-                                )
-                            }
-                        })?;
+                    let existing =
+                        self.load_claim(&path, subject.as_ref())
+                            .await?
+                            .ok_or_else(|| {
+                                if policy.is_frozen() {
+                                    ApiError::conflict(
+                                        "frozen handle idempotency marker is missing",
+                                    )
+                                } else {
+                                    ApiError::internal(
+                                        "idempotency marker disappeared after claim conflict",
+                                    )
+                                }
+                            })?;
+                    let admitted =
+                        admit_bound_claim(&existing.value, replay_bindings.request.as_ref());
+                    if let Some(mutation) = authorized {
+                        let exact = existing.value.kind == kind
+                            && existing.value.request_hash == request_hash
+                            && admitted.is_ok();
+                        Box::pin(self.require_claim(
+                            mutation,
+                            domain,
+                            meta,
+                            &existing.value,
+                            exact,
+                        ))
+                        .await?;
+                    }
                     if let IdempotencyClaimPolicy::FrozenHandle { expected_tx_id } = policy
                         && (existing.value.kind != kind
                             || existing.value.request_id != meta.request_id
@@ -2644,7 +2681,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                             "Idempotency-Key already used with different request body",
                         ));
                     }
-                    admit_bound_claim(&existing.value, replay_bindings.request.as_ref())?;
+                    admitted?;
                     match self
                         .classify_existing_idempotency(domain, &existing.value, policy)
                         .await?
@@ -4349,23 +4386,6 @@ impl IdempotencyClaim {
             | Self::ExistingInProgress(record)
             | Self::ExistingRepairPending(record) => record.tx_id.as_str(),
         }
-    }
-
-    /// The claim an earlier request made, if this request did not make it.
-    const fn existing(&self) -> Option<&ControlPlaneIdempotencyRecord> {
-        match self {
-            Self::Fresh(_) => None,
-            Self::ExistingPrepared(record)
-            | Self::ExistingVisible(record)
-            | Self::ExistingInProgress(record)
-            | Self::ExistingRepairPending(record) => Some(record),
-        }
-    }
-
-    /// Whether this request continues the claim itself, instead of reporting
-    /// its state to the caller.
-    const fn is_resumable(&self) -> bool {
-        matches!(self, Self::ExistingPrepared(_))
     }
 }
 

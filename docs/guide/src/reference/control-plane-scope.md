@@ -88,9 +88,15 @@ refers to another table at commit, the request gets `412`
 A retry is authorized again, on the table the earlier attempt was for. A caller
 who may manage that table gets the recorded outcome, even after the name was
 dropped or reused. A caller who may manage only a later table of the same name
-gets the same `403` whatever state the earlier transaction is in. If a claim from
-an earlier version does not record its table, the retry needs `MANAGE` on the
-schema.
+gets the same `403` whatever state the earlier transaction is in, and whether or
+not the request body matches it. If a claim from an earlier version does not
+record its table, the retry needs `MANAGE` on the schema, and an update or drop
+that reuses the key with a different body needs metastore `MANAGE` to be told of
+the conflict.
+
+These rules are enforced completely only once every older server replica is
+drained. An older replica does not check these grants, and does not record or
+preserve the `authorizedTableId` that new idempotency claims carry.
 
 Grants are read when a request is authorized, as on the native table routes, so
 revoking one does not stop a request that already passed the check. Transactions

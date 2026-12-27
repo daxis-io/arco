@@ -150,13 +150,17 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   earlier outcome is returned, and a root checks every catalog operation before
   any participant runs. A retry is checked on the table its earlier attempt was
   for, so a caller who may manage only a later table of the same name gets `403`,
-  with no detail of the earlier transaction. A refusal is `403` (`PERMISSION_DENIED` on gRPC), and a
-  request without a principal is refused. An update or drop binds the table ID
+  with no detail of the earlier transaction or of whether the request matches
+  it. A refusal is `403` (`PERMISSION_DENIED` on gRPC), and a request without a
+  principal is refused. An update or drop binds the table ID
   it was authorized on, and gets `412` (`FAILED_PRECONDITION`) if the name
   refers to another table at commit. Creating catalogs and schemas and renaming
   tables have no privilege on these routes yet, so they are refused for every
   caller. A `control/v1` scope keeps its existing `503`, which a root with a
-  catalog operation now returns before it claims its key.
+  catalog operation now returns before it claims its key. **Upgrade note:** the
+  rule is enforced completely only once every older server replica is drained.
+  An older replica does not check these grants, and does not record or preserve
+  the `authorizedTableId` that new idempotency claims carry.
 - **Breaking Rust API:** `BackfillController::reconcile` now takes
   `LedgerFreshness`, and `BackfillController::with_defaults` no longer accepts
   a compaction-lag argument. Update callers to supply the ledger-cut witness.

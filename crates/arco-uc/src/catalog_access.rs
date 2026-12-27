@@ -224,6 +224,16 @@ impl CatalogAccess {
         ])
     }
 
+    /// Act on a table whose identity is not known: `MANAGE` on the metastore,
+    /// which satisfies every requirement here.
+    #[must_use]
+    pub fn manage_metastore() -> Self {
+        Self::ddl(vec![Self::requirement(
+            Securable::Metastore,
+            Privilege::Manage,
+        )])
+    }
+
     /// Returns the requirements.
     #[must_use]
     pub fn requirements(&self) -> &[Requirement] {

@@ -40,8 +40,8 @@ use support::catalog_grants::{
 use support::{
     SCHEMA, USER, catalog_create_catalog_request, catalog_create_schema_request,
     catalog_drop_table_request, catalog_rename_table_request, catalog_request,
-    catalog_update_table_request, load_catalog_tx_record, load_idempotency_record, root_request,
-    scoped_storage, test_router_with_backend,
+    catalog_update_table_request, load_idempotency_record, root_request, scoped_storage,
+    test_router_with_backend,
 };
 
 const APPLY: &str = "/api/v1/transactions/applyCatalogDdl";
@@ -800,6 +800,7 @@ mod replaced_during_the_request {
     use arco_api::server::Server;
 
     use super::support::catalog_grants::ReplacingPermissions;
+    use super::support::load_catalog_tx_record;
     use super::*;
 
     #[tokio::test]

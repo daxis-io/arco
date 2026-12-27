@@ -330,7 +330,7 @@ pub(super) async fn load_repaired_cut(
     ledger: &LedgerWriter,
     compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
-    needs_cut: impl Fn(&FoldState) -> bool,
+    needs_cut: impl Fn(&FoldState) -> bool + Send + Sync,
 ) -> Result<(OrchestrationManifest, FoldState, LedgerFreshness, bool)> {
     let storage = ledger.storage();
     let (mut manifest, mut state) = compactor.load_state_for_legacy_effects().await?;
@@ -379,7 +379,7 @@ pub(super) async fn publish_unless_hiding(
     compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
     events: Vec<OrchestrationEvent>,
-    may_hide: impl Fn(&FoldState) -> bool,
+    may_hide: impl Fn(&FoldState) -> bool + Send + Sync,
 ) -> Result<bool> {
     let storage = ledger.storage();
     let guard = orchestration_compaction_lock(&storage)

@@ -376,10 +376,11 @@ Both return `id`, `name`, `created_at` and `updated_at`. A 503 with code
 
 Know these limits:
 
-- A permission change takes effect when the indexed HEAD names its ledger entry,
-  not when the entry is written. A create that is pending at that moment is
-  authorized again. A request that already read HEAD still answers with the
-  permissions of that HEAD, and the audit record names them.
+- A permission change takes effect when the indexed HEAD selects the ledger
+  entry. A pending create on the previous HEAD must retry admission. A selected
+  create keeps the authorization evidence of its commit. Creates, reads and
+  replays check permissions again on a fresh pin before returning data. A
+  revoke can therefore withhold the answer even when a create committed.
 - No route or command grants or revokes on an indexed metastore yet. The existing
   ones of a default server answer 409, also to a retry, and change nothing. A read
   of a default server that would have to settle an unfinished ledger entry fails

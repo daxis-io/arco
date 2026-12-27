@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, StorageBackend};
+use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, PutPreparation, StorageBackend};
 use arco_core::{
     CatalogPaths, ControlPlaneScope, Error, Result, ScopedStorage, WritePrecondition, WriteResult,
 };
@@ -1052,6 +1052,18 @@ impl StorageBackend for CheckedCatalogBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> Result<WriteResult> {
+        self.prepare_put(path, data, precondition)
+            .await?
+            .submit()
+            .await
+    }
+
+    async fn prepare_put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> Result<PutPreparation<'_>> {
         let relative = self.object(path)?;
         let verified = self
             .check_with_head_snapshot(relative, true, Some(usize::MAX), Some(&precondition))
@@ -1064,7 +1076,7 @@ impl StorageBackend for CheckedCatalogBackend {
                 WritePrecondition::MatchesVersion(version) if *version == meta.version => {}
                 WritePrecondition::None => return Err(refusal()),
                 _ => {
-                    return Ok(WriteResult::PreconditionFailed {
+                    return Ok(PutPreparation::PreconditionFailed {
                         current_version: meta.version,
                     });
                 }
@@ -1073,7 +1085,7 @@ impl StorageBackend for CheckedCatalogBackend {
         self.owner
             .catalog
             .backend()
-            .put(path, data, precondition)
+            .prepare_put(path, data, precondition)
             .await
     }
     async fn delete(&self, path: &str) -> Result<()> {

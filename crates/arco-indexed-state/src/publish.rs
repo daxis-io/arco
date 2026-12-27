@@ -1,5 +1,6 @@
 //! Uploads, HEAD writes and the outcome of each (section 8 of the format).
 
+use arco_core::storage::PutPreparation;
 use arco_core::{AuthorityWritePrecondition, WriteResult};
 
 use super::*;
@@ -53,19 +54,18 @@ impl Authority {
     }
 
     pub(super) async fn create_head(&self, head: &Head) -> Result<()> {
-        let written = self
-            .context
-            .store
-            .put(
-                HEAD,
+        let mut work = Work::default();
+        match self
+            .write_head(
                 head.encode()?,
                 AuthorityWritePrecondition::DoesNotExist,
+                &mut work,
             )
-            .await;
-        match written {
-            Ok(WriteResult::Success { .. }) => self.wrote(head, &mut Work::default()).await,
-            Ok(WriteResult::PreconditionFailed { .. }) => Err(Error::Conflict),
-            Err(_) => Err(Error::Ambiguous),
+            .await?
+        {
+            HeadWrite::Selected(_) => self.wrote(head, &mut work).await,
+            HeadWrite::Refused => Err(Error::Conflict),
+            HeadWrite::Unknown => Err(Error::Ambiguous),
         }
     }
 
@@ -103,29 +103,30 @@ impl Authority {
         }
     }
 
-    /// Sends one conditional HEAD write, once.
+    /// Preflight errors prove that no HEAD request was sent. From submission
+    /// onwards every error needs settlement, regardless of its storage type.
     pub(super) async fn write_head(
         &self,
         bytes: Bytes,
-        version: &str,
+        condition: AuthorityWritePrecondition,
         work: &mut Work,
-    ) -> HeadWrite {
-        work.put_attempts += 1;
-        work.put_bytes += bytes.len() as u64;
-        let reply = self
+    ) -> Result<HeadWrite> {
+        let size = bytes.len() as u64;
+        let prepared = self
             .context
             .store
-            .put(
-                HEAD,
-                bytes,
-                AuthorityWritePrecondition::MatchesVersion(version.to_owned()),
-            )
-            .await;
-        match reply {
+            .prepare_put(HEAD, bytes, condition)
+            .await?;
+        let PutPreparation::Ready(request) = prepared else {
+            return Ok(HeadWrite::Refused);
+        };
+        work.put_attempts += 1;
+        work.put_bytes += size;
+        Ok(match request.await {
             Ok(WriteResult::Success { version }) => HeadWrite::Selected(version),
             Ok(WriteResult::PreconditionFailed { .. }) => HeadWrite::Refused,
             Err(_) => HeadWrite::Unknown,
-        }
+        })
     }
 
     /// Checks that one more pack will also have a place in the checkpoint.
@@ -282,8 +283,12 @@ impl PointTxn {
         let bytes = head.encode()?;
         let authority = self.authority.clone();
         match authority
-            .write_head(bytes, &self.session.version, &mut self.session.work)
-            .await
+            .write_head(
+                bytes,
+                AuthorityWritePrecondition::MatchesVersion(self.session.version.clone()),
+                &mut self.session.work,
+            )
+            .await?
         {
             HeadWrite::Selected(_) => authority.wrote(&head, &mut self.session.work).await,
             HeadWrite::Refused => Err(Error::Conflict),
@@ -337,8 +342,12 @@ impl PointTxn {
             Err(error) => return Err(error),
         };
         let version = match authority
-            .write_head(bytes, &self.session.version, &mut self.session.work)
-            .await
+            .write_head(
+                bytes,
+                AuthorityWritePrecondition::MatchesVersion(self.session.version.clone()),
+                &mut self.session.work,
+            )
+            .await?
         {
             HeadWrite::Selected(version) => version,
             HeadWrite::Refused => return Err(Error::Conflict),

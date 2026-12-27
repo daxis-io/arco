@@ -549,6 +549,11 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
         } else {
             fixture.storage.clone()
         };
+        let before = fixture
+            .storage
+            .get_raw(arco_indexed_state::HEAD)
+            .await
+            .unwrap();
         fixture.registry.counts.reset();
         fixture.catalog.counts.reset();
         let result = fixture
@@ -569,7 +574,19 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
                 },
             )
             .await;
-        assert!(result.is_err(), "published after {key} changed");
+        assert!(
+            matches!(result, Err(CatalogError::Storage { .. })),
+            "expected a preflight refusal after {key} changed, got {:?}",
+            result.err()
+        );
+        assert_eq!(
+            fixture
+                .storage
+                .get_raw(arco_indexed_state::HEAD)
+                .await
+                .unwrap(),
+            before
+        );
         assert_eq!(
             fixture.registry.counts.snapshot()[4],
             u64::from(key == ALLOCATION_RECORD)
@@ -579,6 +596,84 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
             u64::from(key != ALLOCATION_RECORD)
         );
     }
+}
+
+#[tokio::test]
+async fn permission_head_cas_distinguishes_preflight_from_an_unclear_submission() {
+    let next = arco_indexed_state::Permissions {
+        sequence: 2,
+        event_id: "revoked".into(),
+    };
+    let fixture = allocated_command().await;
+    let txn = fixture.writer.authority.begin_points().await.unwrap();
+    fixture.storage.delete(IDENTITY_CLAIM).await.unwrap();
+    fixture.catalog.counts.reset();
+    let (outcome, work) = txn.publish_permissions(next.clone()).await;
+    assert!(matches!(outcome, Err(Error::Storage(_))), "{outcome:?}");
+    assert_eq!((work.put_attempts, work.put_bytes), (0, 0));
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
+
+    // After submission both transport failures look the same. Only a fresh
+    // pin can distinguish a lost request from a lost success reply.
+    for lands in [false, true] {
+        let fixture = allocated_command().await;
+        let authority = &fixture.writer.authority;
+        let txn = authority.begin_points().await.unwrap();
+        let previous = txn.permissions().unwrap().clone();
+        let base = txn.base_token().clone();
+        fixture.catalog.counts.reset();
+        fixture.catalog.lose("/indexed/head", lands);
+        let (outcome, work) = txn.publish_permissions(next.clone()).await;
+        assert!(matches!(outcome, Err(Error::Ambiguous)), "{outcome:?}");
+        let counts = fixture.catalog.counts.snapshot();
+        assert_eq!((work.put_attempts, counts[4]), (1, 1));
+        assert!(work.put_bytes > 0);
+        assert_eq!(work.put_bytes, counts[6]);
+        let observed = authority.begin_points().await.unwrap();
+        assert_eq!(observed.base_token(), &base);
+        assert_eq!(
+            observed.permissions(),
+            Some(if lands { &next } else { &previous })
+        );
+    }
+}
+
+#[tokio::test]
+async fn maintenance_rechecks_the_allocation_after_uploading_a_pack() {
+    let fixture = allocated_command().await;
+    let registry = ScopedStorage::new_metastore_scoped(fixture.registry, &scope()).unwrap();
+    let before = fixture
+        .storage
+        .get_raw(arco_indexed_state::HEAD)
+        .await
+        .unwrap();
+    let (uploaded, resume) = fixture.catalog.arm("/indexed/packs/", false);
+    fixture.catalog.counts.reset();
+    let authority = fixture.writer.authority;
+    let packing = tokio::spawn(async move { authority.pack().await });
+    tokio::time::timeout(Duration::from_secs(5), uploaded)
+        .await
+        .unwrap()
+        .unwrap();
+    registry.delete(ALLOCATION_RECORD).await.unwrap();
+    resume.send(()).unwrap();
+
+    let outcome = packing.await.unwrap();
+    assert!(matches!(outcome, Err(Error::Storage(_))), "{outcome:?}");
+    // The uploaded pack remains unselected. No HEAD write was submitted.
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 1);
+    assert_eq!(
+        fixture.storage.list("indexed/packs").await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .get_raw(arco_indexed_state::HEAD)
+            .await
+            .unwrap(),
+        before
+    );
 }
 
 #[tokio::test]

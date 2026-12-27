@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use crate::error::Result;
 use crate::root_storage::RootStorage;
-use crate::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
+use crate::storage::{ObjectMeta, PutPreparation, StorageBackend, WritePrecondition, WriteResult};
 
 /// Preconditions allowed for authority-object publication.
 ///
@@ -142,6 +142,21 @@ impl ScopedAuthorityStore {
     ) -> Result<WriteResult> {
         self.storage.put_raw(path, data, precondition.into()).await
     }
+
+    /// Prepares one conditional authority write on this exact root.
+    ///
+    /// # Errors
+    /// Path or admission errors here prove the write has not been sent.
+    pub async fn prepare_put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: AuthorityWritePrecondition,
+    ) -> Result<PutPreparation<'_>> {
+        self.storage
+            .prepare_put(path, data, precondition.into())
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +168,48 @@ mod tests {
     use super::{AuthorityWritePrecondition, ScopedAuthorityStore};
     use crate::storage::{MemoryBackend, WriteResult};
     use crate::{RootStorage, ScopedStorage};
+
+    #[tokio::test]
+    async fn prepared_writes_defer_io_and_keep_the_original_condition() -> crate::Result<()> {
+        let backend = Arc::new(MemoryBackend::new());
+        let root = ScopedStorage::new(backend.clone(), "tenant", "workspace")?;
+        let other = ScopedStorage::new(backend, "another", "workspace")?;
+        let store = ScopedAuthorityStore::new(root.into());
+        let path = "indexed/head";
+        let create = AuthorityWritePrecondition::DoesNotExist;
+        assert!(
+            store
+                .prepare_put("../other", "bad".into(), create.clone())
+                .await
+                .is_err()
+        );
+
+        let dropped = store
+            .prepare_put(path, "unused".into(), create.clone())
+            .await?;
+        drop(dropped);
+        assert!(store.head(path).await?.is_none());
+        let initial = store.prepare_put(path, "initial".into(), create).await?;
+        assert!(store.head(path).await?.is_none());
+        let WriteResult::Success { version } = initial.submit().await? else {
+            panic!("initial HEAD should be absent");
+        };
+        let condition = AuthorityWritePrecondition::MatchesVersion(version);
+        let delayed = store
+            .prepare_put(path, "late".into(), condition.clone())
+            .await?;
+        assert!(matches!(
+            store.put(path, "winner".into(), condition).await?,
+            WriteResult::Success { .. }
+        ));
+        assert!(matches!(
+            delayed.submit().await?,
+            WriteResult::PreconditionFailed { .. }
+        ));
+        assert_eq!(store.get(path).await?, Bytes::from_static(b"winner"));
+        assert!(other.head_raw(path).await?.is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn classified_memory_ranges_preserve_shared_origin_and_scope() -> crate::Result<()> {

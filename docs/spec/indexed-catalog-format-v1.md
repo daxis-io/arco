@@ -527,6 +527,17 @@ other attempt uses its name.
 
 ### Writing HEAD
 
+Preflight binds the target root, HEAD bytes and original condition to one
+request. For a checked allocation it verifies the registry, claim, layout and
+proposed HEAD before submitting that request. A failed check or an already
+false condition proves this attempt sent no HEAD write. Count zero HEAD PUTs
+and zero HEAD bytes in that case. Any packs already uploaded remain unselected.
+
+The provider still checks the condition when the request arrives. Once
+submission starts, a storage error leaves the outcome unclear even if it
+has the same error type as a preflight failure. This rule covers the first
+HEAD, commits, permission advances and maintenance.
+
 Each conditional HEAD write is sent once. The client does not repeat it by itself.
 
 | Reply | Outcome |

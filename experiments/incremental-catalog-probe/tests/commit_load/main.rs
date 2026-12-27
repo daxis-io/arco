@@ -102,9 +102,7 @@ impl History {
 
     fn faults(&self, seed: u64, delays: Delays) -> Arc<Faults> {
         let kinds = [Kind::RangeGet, Kind::CreatePut, Kind::ConditionalPut];
-        let clock = std::time::SystemTime::now();
-        let clock = clock.duration_since(std::time::UNIX_EPOCH).unwrap();
-        let faults = Faults::new(self.backend.clone(), seed ^ clock.as_nanos() as u64);
+        let faults = Faults::new(self.backend.clone(), seed);
         Arc::new(
             kinds
                 .into_iter()
@@ -346,25 +344,30 @@ fn setting<T: FromStr>(name: &str, default: T) -> T {
     })
 }
 
-/// Prints one line of JSON for each upkeep policy. No figure is judged here.
-async fn measure(schemas: usize) {
+/// Prints one line of JSON for each rate and upkeep policy. No figure is judged here.
+/// With these delays `low` is below the capacity of one server, and 25 is above it.
+async fn measure(schemas: usize, low: f64) {
     let file = std::env::var("ARCO_COMMIT_LOAD_SAMPLES").ok();
     let delays = file.as_ref().map_or_else(synthetic, |path| {
         let text = std::fs::read_to_string(path).unwrap();
         let samples: BTreeMap<String, Vec<f64>> = serde_json::from_str(&text).unwrap();
         ["RangeGet", "CreatePut", "ConditionalPut"].map(|kind| samples[kind].clone())
     });
-    let history = History::load(schemas, 0).await;
-    for (beside, checkpoint_at) in [(false, 15), (true, 12)] {
+    let rate = setting("RATE", 0.0);
+    let loads = if rate > 0.0 {
+        vec![(rate, setting("SECONDS", 60))]
+    } else {
+        vec![(low, 60), (25.0, 12)]
+    };
+    // The next pack makes a checkpoint due, so that a short run has one.
+    let checkpoint_at = setting("CHECKPOINT_AT", 12);
+    let history = History::load(schemas, 11).await;
+    for ((rate, seconds), beside) in loads.into_iter().flat_map(|l| [(l, false), (l, true)]) {
         let load = Load {
             beside,
-            checkpoint_at: setting("CHECKPOINT_AT", checkpoint_at),
+            checkpoint_at,
             outside: Duration::from_millis(setting("OUTSIDE_MS", 0)),
-            ..load(
-                setting("SEED", 1),
-                setting("RATE", 25.0),
-                setting("SECONDS", 12),
-            )
+            ..load(setting("SEED", 1), rate, seconds)
         };
         let faults = history.faults(load.seed, delays.clone());
         let (run, mut report) = history.run(arrivals(&load), &load, &faults).await;
@@ -379,10 +382,10 @@ async fn measure(schemas: usize) {
 
 #[tokio::test(start_paused = true)]
 async fn load_on_a_small_history() {
-    measure(1_000).await;
+    measure(1_000, 5.0).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn load_on_a_large_history() {
-    measure(setting("LARGE", 100_000)).await;
+    measure(setting("LARGE", 100_000), 2.0).await;
 }

@@ -29,7 +29,7 @@ One test shows the difference.
 
 `commit_load/` sends schema creates to one committing server at a given rate,
 whatever its speed, and prints one JSON line that starts with `commit-load` for each
-history and upkeep policy. Latency counts from the arrival. Either the writer waits
+history, rate and upkeep policy. Latency counts from the arrival. Either the writer waits
 for the checkpoint, or the checkpoint runs beside it through the same engine call,
 where each can make the other's HEAD write fail.
 
@@ -42,13 +42,13 @@ Commands that arrive after a group has started wait for the next one. Every grou
 reads HEAD first.
 
 ```sh
-ARCO_COMMIT_LOAD_SECONDS=60 cargo test --locked --manifest-path \
+ARCO_COMMIT_LOAD_RATE=10 ARCO_COMMIT_LOAD_SECONDS=60 cargo test --locked --manifest-path \
   experiments/incremental-catalog-probe/Cargo.toml --test commit_load load_on_a_small
 ```
 
 `ARCO_COMMIT_LOAD_SAMPLES` names a JSON file with an array of milliseconds for each of
 `RangeGet`, `CreatePut` and `ConditionalPut`. Keep measured files out of the repository.
-`RATE`, `SECONDS`, `SEED`, `CHECKPOINT_AT` (packs in HEAD), `LARGE` (schemas) and
+`RATE`, `SECONDS` (used with `RATE`), `SEED`, `CHECKPOINT_AT` (packs in HEAD), `LARGE` (schemas) and
 `OUTSIDE_MS` have the same prefix. The last one is a fixed time before each group for
 the missing parts. Timers have a resolution of one millisecond.
 

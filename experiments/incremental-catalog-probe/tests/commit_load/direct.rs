@@ -98,8 +98,8 @@ impl Direct {
 fn outcome(error: &Error) -> Outcome {
     match error {
         Error::Conflict => Outcome::Conflict,
-        Error::Backpressure(_) => Outcome::Saved,
-        Error::Ambiguous => Outcome::Saved,
+        Error::Backpressure(_) => Outcome::Failed("backpressure"),
+        Error::Ambiguous => Outcome::Failed("outcome unknown"),
         Error::Storage(_) => Outcome::Failed("storage"),
         _ => Outcome::Failed("other"),
     }
@@ -117,7 +117,7 @@ impl Publisher for Direct {
             Err(error) => return failed(1, outcome(&error), &Work::default()),
         };
         let mut taken = 0;
-        for command in waiting.iter().rev() {
+        for command in waiting {
             if taken > 0 {
                 match open.txn.next_command() {
                     Ok(_) => {}

@@ -34,7 +34,7 @@ pub struct Load {
 /// resolution of the timers.
 pub fn arrivals(load: &Load) -> Vec<Command> {
     let mut commands = Vec::new();
-    let (mut state, mut at) = (1_u64, 0.0);
+    let (mut state, mut at) = (load.seed, 0.0);
     loop {
         // One step of the SplitMix64 generator.
         state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -121,7 +121,7 @@ async fn checkpoint_if_due(
             counts.done += 1;
             counts.work.add(&work);
         }
-        Err(Error::Conflict) => counts.done += 1,
+        Err(Error::Conflict) => counts.conflicts += 1,
         Err(_) => {
             counts.failed += 1;
             return false;
@@ -147,7 +147,6 @@ pub async fn serve(publisher: &impl Publisher, commands: Vec<Command>, load: &Lo
             if start.elapsed() >= load.window {
                 break;
             }
-            let begun = start.elapsed();
             let arrived = commands.partition_point(|command| command.at <= start.elapsed());
             queues.push(arrived - next);
             if !load.outside.is_zero() {
@@ -161,12 +160,7 @@ pub async fn serve(publisher: &impl Publisher, commands: Vec<Command>, load: &Lo
                 Outcome::Conflict => None,
             };
             if let Some(fate) = fate {
-                fates[next..next + group.taken].fill(fate.clone());
-                if let Fate::Saved(_) = fate {
-                    for command in &commands[next..next + group.taken] {
-                        fates[command.number] = Fate::Saved(command.at + now - begun);
-                    }
-                }
+                fates[next..next + group.taken].fill(fate);
                 next += group.taken;
             }
             groups.push(group);
@@ -246,12 +240,7 @@ pub fn report(run: &Run, load: &Load, log: &[Request]) -> Value {
         Kind::ConditionalPut,
         Kind::Other,
     ] {
-        let total = log
-            .iter()
-            .filter(|request| {
-                request.kind == kind && !(kind == Kind::RangeGet && request.path.ends_with("/head"))
-            })
-            .count();
+        let total = log.iter().filter(|request| request.kind == kind).count();
         let counts = json!({"total": total, "per_commit": each(total, commits),
             "per_change": each(total, changes)});
         requests.insert(format!("{kind:?}"), counts);
@@ -261,7 +250,7 @@ pub fn report(run: &Run, load: &Load, log: &[Request]) -> Value {
             && request.kind == Kind::CreatePut
             && request.outcome == Some(Reply::Ok)
     });
-    let all = finished.clone();
+    let all = finished.iter().chain(&unfinished).copied().collect();
     json!({
         "load": {"seed": load.seed, "arrivals_per_second": load.per_second,
             "window_ms": load.window.as_millis() as u64,

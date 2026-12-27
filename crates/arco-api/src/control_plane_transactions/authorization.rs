@@ -533,8 +533,8 @@ impl ControlPlaneTransactionService<'_> {
         let Some(child) = child else {
             return match marker? {
                 Some(marker) => self.recorded_event_table(&marker, implied).await,
-                None if implied => Err(unresolved_table(&claim.tx_id)),
-                None => Ok(None),
+                // Only the child's own claim shows that it recorded no event.
+                None => Err(unresolved_table(&claim.tx_id)),
             };
         };
         // The root's receipt names the child, so its own claim is not needed.

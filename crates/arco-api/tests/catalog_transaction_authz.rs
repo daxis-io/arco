@@ -8,6 +8,7 @@
 #![allow(clippy::expect_used)]
 #![allow(missing_docs)]
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1175,12 +1176,42 @@ impl Fixture {
         Ok(())
     }
 
+    /// Takes out of `after` what a root adds to `before` when its participant is
+    /// refused: its claim, its aborted record, and its use of the root lock.
+    async fn take_aborted_root(
+        &self,
+        key: &str,
+        before: &mut BTreeMap<String, Bytes>,
+        after: &mut BTreeMap<String, Bytes>,
+    ) -> Result<()> {
+        let scoped = |path: &str| {
+            format!(
+                "tenant={}/workspace={}/{path}",
+                support::TENANT,
+                support::WORKSPACE
+            )
+        };
+        let domain = ControlPlaneTxDomain::Root;
+        let claim = load_idempotency_record(self.backend.clone(), domain, key).await?;
+        let claim_path = scoped(&ControlPlaneTxPaths::idempotency(domain, key));
+        assert!(after.remove(&claim_path).is_some());
+        let record_path = scoped(&ControlPlaneTxPaths::record(domain, &claim.tx_id));
+        let record = after.remove(&record_path).context("root record")?;
+        let record: ControlPlaneTxRecord<Value> = serde_json::from_slice(&record)?;
+        assert_eq!(record.status, ControlPlaneTxStatus::Aborted);
+        assert!(record.result.is_none());
+        assert!(!before.contains_key(&claim_path) && !before.contains_key(&record_path));
+        let lock = scoped(&ControlPlaneTxPaths::root_lock());
+        assert_ne!(before.remove(&lock), after.remove(&lock));
+        Ok(())
+    }
+
     /// How a reply to a used key differs from the uniform refusal, or what it
     /// wrote. `kept` is the store the refusal must leave.
     async fn not_refused(
         &self,
         reply: &Reply,
-        kept: &std::collections::BTreeMap<String, Bytes>,
+        kept: &BTreeMap<String, Bytes>,
     ) -> Result<Option<String>> {
         if reply.status != StatusCode::FORBIDDEN || reply.message() != CLAIM_DENIED {
             return Ok(Some(format!("{} {}", reply.status, reply.message())));
@@ -1231,8 +1262,8 @@ async fn unresolvable_evidence_is_not_an_attempt_without_a_table() -> Result<()>
 }
 
 /// An attempt that stopped before it recorded an event changed no table, so
-/// `MANAGE` on the schema still covers its claim. One that may have appended an
-/// event does not count as such.
+/// `MANAGE` on the schema still covers its claim. For a root, its child's claim
+/// has to show that. An attempt that may have appended an event does not count.
 #[tokio::test]
 async fn an_attempt_without_an_event_is_covered_by_the_schema() -> Result<()> {
     let mut disclosed = Vec::new();
@@ -1243,19 +1274,18 @@ async fn an_attempt_without_an_event_is_covered_by_the_schema() -> Result<()> {
             send(&fixture.router, surface, &drop_table(), "drop", Some(ADMIN))
                 .await?
                 .assert_ok(&what);
-            let domain = match surface {
-                Surface::Apply => ControlPlaneTxDomain::Catalog,
-                Surface::Root => {
-                    let child = catalog_key(surface, "drop");
-                    let path =
-                        ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &child);
-                    fixture.storage.delete(&path).await?;
-                    ControlPlaneTxDomain::Root
-                }
-            };
-            let tx_id = fixture
-                .rewrite_claim(domain, "drop", ClaimState::Unrecorded)
-                .await?;
+            let mut claims = vec![(ControlPlaneTxDomain::Catalog, catalog_key(surface, "drop"))];
+            if surface == Surface::Root {
+                claims.push((ControlPlaneTxDomain::Root, "drop".to_string()));
+            }
+            let mut claimed = None;
+            for (domain, key) in claims {
+                let tx_id = fixture
+                    .rewrite_claim(domain, &key, ClaimState::Unrecorded)
+                    .await?;
+                claimed = Some((domain, tx_id));
+            }
+            let (domain, tx_id) = claimed.context("claim")?;
             if appended {
                 let path = ControlPlaneTxPaths::record(domain, &tx_id);
                 let mut record: Value =
@@ -1284,6 +1314,46 @@ async fn an_attempt_without_an_event_is_covered_by_the_schema() -> Result<()> {
         }
     }
     assert!(disclosed.is_empty(), "{disclosed:#?}");
+    Ok(())
+}
+
+/// A root that published its super-manifest and stopped before it was finalized
+/// has no receipt. Without its child's claim nothing shows whether the child
+/// changed a table, so a claim that records no scope needs an administrator. A
+/// recorded scope does not depend on the child.
+#[tokio::test]
+async fn an_unfinished_root_without_its_child_claim_needs_an_administrator() -> Result<()> {
+    let fixture = Fixture::with_managers().await?;
+    let root = Surface::Root;
+    send(&fixture.router, root, &drop_table(), "drop", Some(ADMIN))
+        .await?
+        .assert_ok("root drop");
+    let child =
+        ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &catalog_key(root, "drop"));
+    fixture.storage.delete(&child).await?;
+
+    for (state, covered) in [
+        (ClaimState::InProgress, vec![USER, ADMIN]),
+        (ClaimState::Unrecorded, vec![ADMIN]),
+    ] {
+        let tx_id = fixture
+            .rewrite_claim(ControlPlaneTxDomain::Root, "drop", state)
+            .await?;
+        let manifest = ControlPlaneTxPaths::root_super_manifest(&tx_id);
+        fixture.storage.get_raw(&manifest).await?;
+        for user in [SCHEMA_MANAGER, USER, ADMIN] {
+            let what = format!("{state:?} as {user}");
+            if covered.contains(&user) {
+                let reply = send(&fixture.router, root, &drop_table(), "drop", Some(user)).await?;
+                assert_eq!(reply.status, StatusCode::CONFLICT, "{what}");
+                assert!(reply.message().contains(&tx_id), "{what}");
+            } else {
+                fixture
+                    .assert_refused(root, &drop_table(), "drop", Some(user), CLAIM_DENIED)
+                    .await?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1366,10 +1436,9 @@ async fn a_late_claim_is_covered_before_it_is_decoded_or_fenced() -> Result<()> 
 
             // The store as it is once the late claim is written.
             fixture.put(&claim_path, claim.to_vec()).await?;
-            let kept = store_cut(&fixture.backend).await?;
+            let mut kept = store_cut(&fixture.backend).await?;
             fixture.storage.delete(&claim_path).await?;
-            let record = fixture.storage.get_raw(&record_path).await?;
-            *fixture.faults.late.lock().expect("late") = Some((claim_path.clone(), claim.clone()));
+            *fixture.faults.late.lock().expect("late") = Some((claim_path, claim));
 
             let reply = send(
                 &fixture.router,
@@ -1383,19 +1452,22 @@ async fn a_late_claim_is_covered_before_it_is_decoded_or_fenced() -> Result<()> 
                 fixture.faults.late.lock().expect("late").is_none(),
                 "{what}: the claim did not appear"
             );
-            // A root has claimed its own key when its participant's appears.
-            let kept = if surface == Surface::Root && domain == ControlPlaneTxDomain::Catalog {
-                store_cut(&fixture.backend).await?
-            } else {
-                kept
-            };
-            let unchanged = fixture.storage.get_raw(&claim_path).await? == claim
-                && fixture.storage.get_raw(&record_path).await? == record
-                && fixture.table(TABLE).await?.map(|table| table.id) == Some(replacement);
-            if let Some(problem) = fixture.not_refused(&reply, &kept).await? {
-                disclosed.push(format!("{what}: {problem}"));
-            } else if !unchanged {
-                disclosed.push(format!("{what}: the claim or table changed"));
+            let mut after = store_cut(&fixture.backend).await?;
+            let refused = reply.status == StatusCode::FORBIDDEN && reply.message() == CLAIM_DENIED;
+            if refused && surface == Surface::Root && domain == ControlPlaneTxDomain::Catalog {
+                fixture
+                    .take_aborted_root("late", &mut kept, &mut after)
+                    .await?;
+            }
+            let changed: Vec<_> = kept
+                .keys()
+                .chain(after.keys())
+                .filter(|path| kept.get(*path) != after.get(*path))
+                .collect();
+            if !refused {
+                disclosed.push(format!("{what}: {} {}", reply.status, reply.message()));
+            } else if !changed.is_empty() {
+                disclosed.push(format!("{what}: changed {changed:?}"));
             }
         }
     }

@@ -202,7 +202,8 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     };
     if let Some(publisher) = publisher {
         publisher.publish().await.context(
-            "the bootstrap is in the ledger but not in effect; run it again with --recover",
+            "the bootstrap is in the ledger, but its publication could not be confirmed, so it \
+             may or may not be in effect; run it again with --recover",
         )?;
     }
     serde_json::to_writer_pretty(io::stdout().lock(), &report)?;

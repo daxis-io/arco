@@ -1380,8 +1380,7 @@ enum FrozenCommand {
         schema: String,
         name: String,
         patch: TablePatch,
-        /// The identity the name must resolve to at commit. It is not part of
-        /// the request digest, so a keyed replay keeps its receipt.
+        /// The live table precondition. A required format also binds the receipt.
         expect: TableExpectation,
     },
     RenameTable {
@@ -1394,8 +1393,7 @@ enum FrozenCommand {
         catalog: String,
         schema: String,
         name: String,
-        /// The identity the name must resolve to at commit. It is not part of
-        /// the request digest, so a keyed replay keeps its receipt.
+        /// The live table precondition. A required format also binds the receipt.
         expect: TableExpectation,
     },
 }
@@ -2545,18 +2543,41 @@ pub enum TableExpectation {
     /// Authorized on this stable table ID. The name must resolve to it, and
     /// only a receipt that records it replays.
     Existing(String),
+    /// The same stable table ID and format must still be present at commit.
+    /// A replay must record this ID and match the format in the request digest.
+    ExistingWithFormat {
+        /// The stable table ID observed before the mutation.
+        id: String,
+        /// The required table format.
+        format: TableFormat,
+    },
     /// Authorized on the schema. The name must not resolve to any table, and
     /// only a receipt that records no table replays.
     Absent,
 }
 
 impl TableExpectation {
-    /// Admits a live resolution: `observed` is the ID the name resolves to, or
-    /// `None` when it does not resolve.
-    pub(crate) fn admit(&self, observed: Option<&str>) -> Result<()> {
+    /// Admits the row that the name resolves to in the mutation's own state.
+    pub(crate) fn admit(&self, observed: Option<(&str, Option<&str>)>) -> Result<()> {
+        self.admit_id(observed.map(|(id, _)| id))?;
+        if let Self::ExistingWithFormat { format, .. } = self
+            && !observed
+                .and_then(|(_, stored)| stored)
+                .is_some_and(|stored| stored.eq_ignore_ascii_case(format.as_str()))
+        {
+            return Err(CatalogError::PreconditionFailed {
+                message: "table format changed before commit".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn admit_id(&self, observed: Option<&str>) -> Result<()> {
         let admitted = match self {
             Self::Unchecked => true,
-            Self::Existing(expected) => observed == Some(expected.as_str()),
+            Self::Existing(expected) | Self::ExistingWithFormat { id: expected, .. } => {
+                observed == Some(expected.as_str())
+            }
             Self::Absent => observed.is_none(),
         };
         if admitted {
@@ -2568,21 +2589,13 @@ impl TableExpectation {
 
     /// Admits a stored replay whose receipt recorded `recorded`, the table ID
     /// the original mutation committed, or `None` for an unbound drop receipt.
-    /// The receipt must need exactly the decision the caller holds.
+    /// Called after the receipt matches the request digest, including any
+    /// required format. The receipt must need exactly the decision the caller holds.
     ///
     /// The refusal is the one a changed live identity gets, so it does not
     /// disclose that a receipt exists.
     pub(crate) fn admit_replay(&self, recorded: Option<&str>) -> Result<()> {
-        let admitted = match self {
-            Self::Unchecked => true,
-            Self::Existing(authorized) => recorded == Some(authorized.as_str()),
-            Self::Absent => recorded.is_none(),
-        };
-        if admitted {
-            Ok(())
-        } else {
-            Err(table_identity_changed())
-        }
+        self.admit_id(recorded)
     }
 }
 
@@ -4675,8 +4688,20 @@ fn freeze_mutation(
     command: &FrozenCommand,
     opts: WriteOptions,
 ) -> Result<FrozenMutation> {
-    let canonical =
-        serde_json::to_vec(&command_value(command)).map_err(|error| serialization_error(&error))?;
+    let mut request = command_value(command);
+    if let Some(TableExpectation::ExistingWithFormat { format, .. }) = table_expectation(command) {
+        // A receipt may answer a format-bound request only if the committed write had that guard.
+        let fields = request
+            .as_object_mut()
+            .ok_or_else(|| CatalogError::InvariantViolation {
+                message: "table mutation request is not a JSON object".to_string(),
+            })?;
+        fields.insert(
+            "expected_format".to_string(),
+            serde_json::Value::String(format.as_str().to_string()),
+        );
+    }
+    let canonical = serde_json::to_vec(&request).map_err(|error| serialization_error(&error))?;
     let digest = sha256_hex(&canonical);
     let idempotency_hash = opts
         .idempotency_key
@@ -5643,12 +5668,19 @@ async fn resolve_table_expecting(
         .await?
         .map(|value| decode_index_id(value.bytes()))
         .transpose()?;
-    expect.admit(observed.as_deref())?;
+    expect.admit_id(observed.as_deref())?;
     let id = observed.ok_or_else(|| CatalogError::NotFound {
         entity: "table".to_string(),
         name: name.to_string(),
     })?;
-    let record = require_record(txn, &object_key(TABLE_KIND, &id), "table", name).await?;
+    let record: TableRecordV1 =
+        require_record(txn, &object_key(TABLE_KIND, &id), "table", name).await?;
+    if record.id != id || record.schema_id != schema_id || record.name != name {
+        return Err(CatalogError::InvariantViolation {
+            message: format!("table name index does not match its object {id}"),
+        });
+    }
+    expect.admit(Some((&record.id, record.format.as_deref())))?;
     Ok((index_key, record))
 }
 
@@ -8688,7 +8720,12 @@ mod adr045_writer_tests {
                 authority.drop_table_expecting("sales", "emea", "orders", expect, opts)
             };
 
-            let original = TableExpectation::Existing(register().await.unwrap().id);
+            let original_id = register().await.unwrap().id;
+            let original = TableExpectation::Existing(original_id.clone());
+            let original_with_format = TableExpectation::ExistingWithFormat {
+                id: original_id,
+                format: TableFormat::Iceberg,
+            };
             update(original.clone(), as_("alice", KEY_A)).await.unwrap();
             drop(original.clone(), as_("alice", KEY_A)).await.unwrap();
             let replacement = TableExpectation::Existing(register().await.unwrap().id);
@@ -8709,6 +8746,10 @@ mod adr045_writer_tests {
                 let dropped = drop(expect, as_("alice", KEY_A)).await;
                 assert_eq!(admitted(dropped), drop_replays, "{what} drop");
             }
+            let error = drop(original_with_format, as_("alice", KEY_A))
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), idempotency_conflict().to_string());
             if bound {
                 // A receipt that does not admit the caller stays the key
                 // conflict, whatever the caller was authorized for.

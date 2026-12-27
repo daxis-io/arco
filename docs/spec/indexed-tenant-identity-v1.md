@@ -4,7 +4,8 @@ This supplement to the [indexed catalog format](indexed-catalog-format-v1.md)
 covers the engine, allocation, record codecs, operator commands and reader
 under `experimental-indexed-capture`. See the
 [offline administration guide](../guide/src/reference/tenant-identity.md).
-Metastore bootstrap and catalog serving still use their existing paths.
+Indexed tenant binding is opt-in at bootstrap and serving. See the
+[server configuration](../guide/src/reference/configuration.md#experimental-indexed-catalog-server).
 
 ## Allocation and HEAD
 
@@ -149,5 +150,31 @@ On a snapshot-capable backend a warm checked pin issues **three parallel
 reads** for registry, claim and HEAD. Cold packed pages and ancestry proofs
 can add range reads. The [allocation tests](../../crates/arco-catalog/src/storage_allocation/identity_tests.rs)
 count both stores. The [reader tests](../../crates/arco-catalog/src/identity/reader/tests.rs)
-cover sharing, cancellation and rollback. These costs apply to the library
-reader alone. The catalog HTTP path does not yet call it.
+cover sharing, cancellation and rollback. These costs apply to the standalone reader.
+
+## Tenant-bound serving
+
+A request validates the immutable tenant registry record and local claim
+alongside the metastore binding. Admission and disclosure each require a
+fresh tenant HEAD observation after their own metastore pin. Both reads
+use the physical version witness opened for the allocation. Missing evidence,
+a stale permission view or a mismatched registration cannot authorize a
+request. A changed identity revision requires confirmation of the exact
+metastore selection. If that selection also changed, retry from a fresh
+pair within the existing retry budget.
+
+These observations establish overlapping cuts. They do not make the
+tenant and metastore HEADs one atomic transaction. A disablement ordered
+after admission may race a successful metastore CAS. Settle that attempt
+before checking identity again. If the caller is no longer eligible,
+withhold the response and report an uncertain outcome for a newly selected
+write. Do not resubmit that mutation to recover a response. An established
+replay remains subject to current authorization. The audit field records the
+decimal identity revision used at admission. A retry cannot change the
+principal ID that owns the operation.
+
+The inline steady-state budget for the opt-in path adds two binding reads
+and two fresh tenant observations per request. These are separate costs from
+loading a permission checkpoint. Packed pages, an identity change, a lost
+reply or a conflict can require additional reads. No background polling is
+required.

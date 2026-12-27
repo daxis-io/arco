@@ -327,6 +327,15 @@ can serve catalog create and get from one indexed metastore. Set
 }
 ```
 
+For a fresh metastore using [indexed tenant identity](tenant-identity.md),
+set `ARCO_INDEXED_TENANT_IDENTITY=true` at bootstrap and on every serving
+replica. Keep the issuer and principal claim identical to tenant setup.
+The verified claim value identifies a subject. The tenant reservation
+supplies its principal ID. The server requires an active administrator,
+a matching tenant setup and registration for this metastore allocation.
+A legacy receipt cannot enable this mode. Clearing the option on an
+identity-bound metastore does not authorize access using the legacy path.
+
 The metastore must already be provisioned with this operation ID in
 `ARCO_STORAGE_BUCKET`. The metastore ID must equal the workspace ID. The server
 also needs `ARCO_JWT_ISSUER`, `ARCO_JWT_AUDIENCE` and one token verification
@@ -396,9 +405,12 @@ Know these limits:
   catalog is hidden from them, because names are unique.
 - A key belongs to its caller. If two callers send the same key, neither sees
   the other's result or is stopped by it.
-- The audit row has the value `unchecked` as its tenant identity, because the
-  server does not read tenant identity yet. A principal that the tenant disabled
-  is refused only by the permission ledger.
+- The audit row on an identity-bound metastore records the admission revision.
+  The server checks current identity again before disclosing a result, even
+  on replay or recovery after a lost reply. A disablement can overlap a
+  successful write. Retry an uncertain create with the same key and body.
+- The older pilot records `unchecked` and checks only metastore permissions.
+  It cannot enforce tenant-wide disablement.
 - Who may see a catalog depends on its current owner in a separate guard record.
   A catalog without an active guard answers like an absent one.
 - A running server can reuse the indexed format marker and a proven permission

@@ -84,7 +84,11 @@ pub(crate) use indexed_records::{
     engine_error as identity_engine_error, key_starts_new_work, operation_id,
 };
 #[cfg(feature = "experimental-indexed-capture")]
+mod indexed_identity;
+#[cfg(feature = "experimental-indexed-capture")]
 mod indexed_permissions;
+#[cfg(feature = "experimental-indexed-capture")]
+pub(crate) use indexed_identity::TenantGate;
 #[cfg(feature = "experimental-indexed-capture")]
 mod indexed_records;
 #[cfg(feature = "experimental-indexed-capture")]

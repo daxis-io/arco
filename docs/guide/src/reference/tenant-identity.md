@@ -100,3 +100,26 @@ A new request key may be at most 23 hours old or five minutes ahead of the
 server. A matching reserved setup can resume at any age and its setup receipt
 is permanent. If an ordinary key has no available outcome and its window has
 elapsed, reconcile the original operation before issuing a new command.
+
+## Connect a fresh metastore
+
+Set up tenant identity first. Provision a fresh indexed metastore and use
+the same `ARCO_INDEXED_CATALOG` and `ARCO_STORAGE_BUCKET` for bootstrap and
+serving. Set `ARCO_INDEXED_TENANT_IDENTITY=true` for both. This setting is
+unnecessary for the offline tenant command. Configure the server's verified
+JWT issuer, audience and user claim. Use the same issuer and claim in the
+[metastore bootstrap binding](catalog-authorization-operations.md). Bootstrap
+registers the metastore allocation and checks the active administrator before
+activation. Tenant administration and metastore grants are separate.
+
+Start each replica with the same registry and data buckets. A server requires
+an active metastore administrator whose principal kind, credentials and
+identity binding agree with tenant identity. If the last such administrator
+is disabled, the scope closes. Re-enable a matching administrator through
+the offline command to resume serving. Removing the environment flag does
+not grant access to a metastore bootstrapped with tenant identity.
+
+The claim is a **subject**, which can differ from the stable principal ID.
+For example, a reservation mapping `external-login` to `alice` requires the
+verified token claim to contain `external-login`. Use `alice` in the
+metastore bootstrap. The owner, receipt and audit record use `alice`.

@@ -303,6 +303,7 @@ pub struct TenantIdentityProvisioner(CatalogStorageProvisioner);
 /// setup. Serving also requires verification of the permanent setup receipt.
 #[cfg(feature = "experimental-indexed-capture")]
 pub struct AllocatedTenantIdentity {
+    checked: Arc<CheckedCatalogBackend>,
     tenant: String,
     operation_id: Uuid,
     setup_digest: String,
@@ -311,6 +312,25 @@ pub struct AllocatedTenantIdentity {
 
 #[cfg(feature = "experimental-indexed-capture")]
 impl AllocatedTenantIdentity {
+    // The verifier is the same one that witnesses checked physical HEAD
+    // reads. It is never exported to a caller or used for publication.
+    pub(crate) fn serving_authority(&self) -> arco_indexed_state::Authority {
+        self.checked.owner.indexed_authority().clone()
+    }
+
+    pub(crate) async fn check_binding(&self) -> Result<()> {
+        let owner = &self.checked.owner;
+        let (current, claim) = tokio::join!(
+            read(&owner.registry, ALLOCATION_RECORD),
+            read(&owner.catalog, IDENTITY_CLAIM)
+        );
+        let current = current?.0;
+        if current != self.checked.expected || !matches_claim(&current, &claim?.0) {
+            return Err(refusal());
+        }
+        Ok(())
+    }
+
     /// Tenant bound to both the registry and local claim.
     #[must_use]
     pub fn tenant_id(&self) -> &str {
@@ -439,8 +459,10 @@ impl TenantIdentityProvisioner {
         };
         let allocation = checked.owner.indexed_allocation();
         checked.verified_inline_head = Some(Mutex::default());
-        let storage = IdentityStorage::new(Arc::new(checked), &tenant)?;
+        let checked = Arc::new(checked);
+        let storage = IdentityStorage::new(checked.clone(), &tenant)?;
         Ok(AllocatedTenantIdentity {
+            checked,
             tenant,
             operation_id,
             setup_digest,
@@ -1095,6 +1117,7 @@ impl CatalogStorageProvisioner {
         // once per attempt and all writes still have independent preflight.
         let checked = Arc::new(checked);
         let reads = IndexedReads {
+            tenant: None,
             pages: arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone()),
             checked: checked.clone(),
         };
@@ -1107,13 +1130,52 @@ impl CatalogStorageProvisioner {
 #[cfg(feature = "experimental-indexed-capture")]
 #[derive(Clone)]
 pub(crate) struct IndexedReads {
+    pub(crate) tenant: Option<Arc<crate::catalog_authority::TenantGate>>,
     pub(crate) pages: arco_core::ScopedAuthorityStore,
     checked: Arc<CheckedCatalogBackend>,
 }
 
 #[cfg(feature = "experimental-indexed-capture")]
 impl IndexedReads {
+    pub(crate) fn paired(&self, root: &AllocatedTenantIdentity) -> bool {
+        let catalog = &self.checked.owner;
+        let identity = &root.checked.owner;
+        Arc::ptr_eq(&catalog.data_backend, &identity.data_backend)
+            && catalog.registry.backend_identity() == identity.registry.backend_identity()
+            && matches!(
+                (&catalog.allocation, &identity.allocation),
+                (
+                    AllocationIdentity::Metastore { tenant, storage_bucket, .. },
+                    AllocationIdentity::TenantIdentity { tenant: owner, storage_bucket: bucket, .. },
+                ) if tenant == owner && storage_bucket == bucket
+            )
+    }
+
+    pub(crate) fn same_allocation(&self, other: &Self) -> bool {
+        self.checked.expected == other.checked.expected
+            && self
+                .checked
+                .owner
+                .catalog
+                .same_root(&other.checked.owner.catalog)
+            && self
+                .checked
+                .owner
+                .registry
+                .same_root(&other.checked.owner.registry)
+    }
+
     pub(crate) async fn binding(&self) -> Result<()> {
+        if let Some(tenant) = &self.tenant {
+            let (catalog, identity) = tokio::join!(self.catalog_binding(), tenant.binding());
+            identity?;
+            catalog
+        } else {
+            self.catalog_binding().await
+        }
+    }
+
+    async fn catalog_binding(&self) -> Result<()> {
         let checked = &self.checked;
         let (record, claim) = tokio::join!(
             read(&checked.owner.registry, ALLOCATION_RECORD),

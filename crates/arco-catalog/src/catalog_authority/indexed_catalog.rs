@@ -130,8 +130,9 @@ impl IndexedCatalog {
             id: Uuid::now_v7().to_string(),
             name,
         };
-        let command = Command::freeze(
+        let command = Command::for_caller(
             &self.authority,
+            Some(&self.immutable_reads),
             caller,
             Create::Catalog(command),
             Some(idempotency_key),
@@ -185,10 +186,37 @@ impl IndexedCatalog {
     {
         let not_found = || catalog_not_found(name);
         validate_name(name, "catalog").map_err(|_| not_found())?;
+        let gate = self.immutable_reads.tenant.as_deref();
+        let mut before = gate.map(super::TenantGate::known);
         let mut txn = begin_points(&self.authority, Some(&self.immutable_reads)).await?;
+        let verified = caller;
         for _ in 0..3 {
             let Some(authorizer) = admitted_permissions(&txn, caller, &load).await? else {
                 return Err(not_found());
+            };
+            let resolved;
+            let caller = if let Some((gate, known)) = gate.zip(before) {
+                let Some(cut) = Box::pin(gate.observe(
+                    known,
+                    &txn,
+                    &self.authority,
+                    &self.immutable_reads,
+                    &authorizer,
+                    &[verified.principal_id()],
+                ))
+                .await?
+                else {
+                    before = Some(gate.known());
+                    txn = begin_points(&self.authority, Some(&self.immutable_reads)).await?;
+                    continue;
+                };
+                let id = gate
+                    .principal(&cut, 0, verified, &authorizer)
+                    .ok_or_else(not_found)?;
+                resolved = verified.resolved(id);
+                &resolved
+            } else {
+                verified
             };
             let found = match self.find_catalog(&mut txn, name, caller).await {
                 Ok(found) => found,
@@ -207,6 +235,7 @@ impl IndexedCatalog {
             if txn.used_pack() {
                 self.immutable_reads.validate().await?;
             }
+            before = gate.map(super::TenantGate::known);
             let current = pin(&self.authority, Some(&self.immutable_reads)).await?;
             if !txn.same_base(&current) && admitted {
                 txn = current;
@@ -215,6 +244,25 @@ impl IndexedCatalog {
             let Some(policy) = admitted_permissions(&current, caller, &load).await? else {
                 return Err(not_found());
             };
+            if let Some((gate, known)) = gate.zip(before) {
+                let Some(cut) = Box::pin(gate.observe(
+                    known,
+                    &current,
+                    &self.authority,
+                    &self.immutable_reads,
+                    &policy,
+                    &[verified.principal_id()],
+                ))
+                .await?
+                else {
+                    before = Some(gate.known());
+                    txn = begin_points(&self.authority, Some(&self.immutable_reads)).await?;
+                    continue;
+                };
+                if gate.principal(&cut, 0, verified, &policy) != Some(caller.principal_id()) {
+                    return Err(not_found());
+                }
+            }
             check_caller(&self.storage, &self.active_marker, caller).await?;
             if !admitted || !Self::can_read(&current, &policy, caller, found.as_ref())? {
                 return Err(not_found());

@@ -382,3 +382,44 @@ async fn pending_registry_cannot_reenroll_detached_or_advanced_state() {
         assert_eq!(data.get_raw(INDEXED_HEAD).await.unwrap(), original);
     }
 }
+
+#[tokio::test]
+async fn serving_pairs_only_the_same_data_and_registry_handles() {
+    let f = Fixture::default();
+    let scope = ControlPlaneScope::new("acme", "demo", "demo").unwrap();
+    f.setup().provision().await.unwrap();
+    let root = f.discover().await.unwrap();
+    let catalog = |registry, data| {
+        CatalogStorageProvisioner::new_indexed_metastore(registry, data, &scope, "bucket", OTHER)
+            .unwrap()
+    };
+    catalog(f.registry.clone(), f.data.clone())
+        .provision()
+        .await
+        .unwrap();
+    let open = async |registry, data| {
+        catalog(registry, data)
+            .open_indexed_root(true)
+            .await
+            .unwrap()
+            .2
+    };
+    let reads = open(f.registry.clone(), f.data.clone()).await;
+    assert!(reads.paired(&root));
+
+    // Even byte-identical registry evidence cannot pair a different backend.
+    let detached = Fixture::default();
+    let source = catalog(f.registry.clone(), f.data.clone());
+    let alternate = catalog(detached.registry.clone(), f.data.clone());
+    alternate
+        .registry
+        .put_raw(
+            ALLOCATION_RECORD,
+            source.registry.get_raw(ALLOCATION_RECORD).await.unwrap(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let unrelated = open(detached.registry.clone(), f.data.clone()).await;
+    assert!(!unrelated.paired(&root));
+}

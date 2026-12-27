@@ -259,6 +259,10 @@ pub struct Config {
     #[serde(default)]
     pub indexed_catalog: Option<IndexedCatalogConfig>,
 
+    /// Require the tenant's indexed identity authority on this server.
+    #[serde(default)]
+    pub indexed_tenant_identity: bool,
+
     /// Base64-encoded 32-byte key that seals control catalog list cursors.
     ///
     /// Required whenever the pilot root is configured. Private deployment
@@ -543,6 +547,7 @@ impl Default for Config {
             governed_catalog_read: None,
             catalog_control_v1_root: None,
             indexed_catalog: None,
+            indexed_tenant_identity: false,
             catalog_control_v1_cursor_key: None,
             catalog_control_v1_conflict_budget_ms: None,
             audit: AuditConfig::default(),
@@ -1067,6 +1072,12 @@ impl Config {
         }
 
         config.indexed_catalog = indexed_catalog_from_env()?;
+        config.indexed_tenant_identity = indexed_tenant_identity_from_env()?;
+        if config.indexed_tenant_identity && config.indexed_catalog.is_none() {
+            return Err(Error::InvalidInput(
+                "indexed tenant identity requires ARCO_INDEXED_CATALOG".into(),
+            ));
+        }
 
         let control_tenant = env_string("ARCO_CATALOG_CONTROL_V1_TENANT_ID");
         let control_workspace = env_string("ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID");
@@ -1326,6 +1337,23 @@ fn parse_indexed_catalog(value: &std::ffi::OsStr) -> Result<IndexedCatalogConfig
     })?;
     serde_json::from_str(value)
         .map_err(|error| Error::InvalidInput(format!("invalid ARCO_INDEXED_CATALOG: {error}")))
+}
+
+/// Whether this indexed deployment requires the tenant root.
+///
+/// # Errors
+/// Invalid flags or an unsupported build cannot turn enforcement off.
+pub fn indexed_tenant_identity_from_env() -> Result<bool> {
+    match std::env::var_os("ARCO_INDEXED_TENANT_IDENTITY").as_deref() {
+        None => Ok(false),
+        Some(value) if value == "false" => Ok(false),
+        Some(value) if value == "true" && cfg!(feature = "experimental-indexed-catalog") => {
+            Ok(true)
+        }
+        Some(_) => Err(Error::InvalidInput(
+            "ARCO_INDEXED_TENANT_IDENTITY requires true or false and indexed support".into(),
+        )),
+    }
 }
 
 fn env_string(name: &str) -> Option<String> {

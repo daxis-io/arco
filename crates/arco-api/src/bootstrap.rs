@@ -152,13 +152,62 @@ impl Options {
     }
 }
 
+#[cfg(feature = "experimental-indexed-catalog")]
+async fn indexed_bootstrap(
+    config: &Config,
+    ledger: &MetastoreLedger,
+    publisher: &PermissionPublisher,
+    bucket: &str,
+    recover: bool,
+    tenant_identity: bool,
+) -> Result<serde_json::Value> {
+    use crate::tenant_identity::{bucket_name, setting};
+    use arco_api::config::JwtConfig;
+
+    let (allocation, registry) = publisher.allocation();
+    if !tenant_identity {
+        return Ok(serde_json::to_value(
+            Box::pin(ledger.bootstrap_unregistered_metastore(
+                &config.bootstrap,
+                &config.operator,
+                recover,
+                registry,
+                bucket,
+            ))
+            .await?,
+        )?);
+    }
+    let issuer = setting("ARCO_JWT_ISSUER")?.context("ARCO_JWT_ISSUER is required")?;
+    let claim = setting("ARCO_JWT_USER_CLAIM")?.unwrap_or_else(|| JwtConfig::default().user_claim);
+    ensure!(
+        config.bootstrap.binding.as_ref() == Some(&IdentityBinding::new(issuer, claim)),
+        "bootstrap identity must match ARCO_JWT_ISSUER and ARCO_JWT_USER_CLAIM"
+    );
+    ensure!(
+        setting("ARCO_IDENTITY_REGISTRY_BUCKET")?
+            .is_none_or(|name| name == allocation.registry_bucket)
+            && !bucket_name(&allocation.registry_bucket).eq_ignore_ascii_case(bucket_name(bucket)),
+        "identity and metastore require the same registry, separate from catalog data"
+    );
+    let report = Box::pin(ledger.bootstrap_indexed_metastore(
+        &config.bootstrap,
+        &config.operator,
+        recover,
+        registry,
+        bucket,
+        allocation.operation_id,
+    ))
+    .await?;
+    Ok(serde_json::to_value(report)?)
+}
+
 /// Executes bootstrap without starting the HTTP server.
 pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     let args = args.collect::<Vec<_>>();
     if args.as_slice() == ["--help"] {
         writeln!(
             io::stdout().lock(),
-            "{USAGE}\n\nRequires an active slot protocol and offline operator storage credentials. --recover only resumes the existing receipt with the same principal and identity; it never replaces an administrator. Orphaned-slot recovery is forward-only below release 1 and does not open the scope. For an indexed metastore, set ARCO_INDEXED_CATALOG as for its server: the command then also publishes the permissions. Without it the command refuses before it changes anything, also with --recover."
+            "{USAGE}\n\nRequires an active slot protocol and offline operator storage credentials. --recover only resumes the existing receipt with the same principal and identity; it never replaces an administrator. Orphaned-slot recovery is forward-only below release 1 and does not open the scope. For an indexed metastore, set ARCO_INDEXED_CATALOG as for its server: the command then also publishes the permissions. Without it the command refuses before it changes anything, also with --recover. With ARCO_INDEXED_TENANT_IDENTITY=true, first set up the tenant and onboard its principals. Use the same JWT issuer and user claim as the indexed server. Registration precedes bootstrap and cannot be moved to another allocation."
         )?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -172,6 +221,11 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
         publisher.is_none() || (config.metastore.is_none() && config.orphan_recovery.is_none()),
         "an indexed metastore is bootstrapped without --metastore and without orphan recovery"
     );
+    let tenant_identity = arco_api::config::indexed_tenant_identity_from_env()?;
+    ensure!(
+        !tenant_identity || publisher.is_some(),
+        "ARCO_INDEXED_TENANT_IDENTITY requires ARCO_INDEXED_CATALOG"
+    );
     let storage = if let Some(id) = config.metastore.as_deref() {
         let scope = ControlPlaneScope::new(&config.tenant, &config.workspace, id)?;
         ScopedStorage::new_metastore_scoped(backend, &scope)?
@@ -182,7 +236,20 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     if publisher.is_some() {
         ledger = ledger.published_by_caller();
     }
-    let report = if let Some(mut approval) = config.orphan_recovery {
+    let report = if publisher.is_some() {
+        #[cfg(not(feature = "experimental-indexed-catalog"))]
+        bail!("indexed bootstrap requires experimental-indexed-catalog");
+        #[cfg(feature = "experimental-indexed-catalog")]
+        Box::pin(indexed_bootstrap(
+            &config,
+            &ledger,
+            publisher.as_ref().context("indexed publisher required")?,
+            &bucket,
+            options.recover,
+            tenant_identity,
+        ))
+        .await?
+    } else if let Some(mut approval) = config.orphan_recovery {
         approval.accept_forward_only = options.accept_forward_only;
         writeln!(
             io::stderr().lock(),

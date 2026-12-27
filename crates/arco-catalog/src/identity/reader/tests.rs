@@ -240,6 +240,48 @@ async fn unknown_disabled_and_wrong_issuer_or_claim_never_resolve() {
 }
 
 #[tokio::test]
+async fn invalid_subjects_deny_only_their_own_slots_but_a_bad_provider_fails_the_batch() {
+    let f = Fixture::new().await;
+    let oversized = "x".repeat(513);
+    let escaped = "\n".repeat(257);
+    let missing = VerifiedSubject {
+        subject: "",
+        ..ALICE
+    };
+    let mut callers = [missing; SESSION_CALLERS + 5];
+    // Skip an entire session. Preserve absolute result positions in the next.
+    callers[SESSION_CALLERS] = ALICE;
+    callers[SESSION_CALLERS + 1].subject = &oversized;
+    callers[SESSION_CALLERS + 2].subject = &escaped;
+    callers[SESSION_CALLERS + 3] = ALICE;
+    let cut = f.reader.read(f.reader.ticket(), &callers).await.unwrap();
+    for index in 0..callers.len() {
+        if index == SESSION_CALLERS || index == SESSION_CALLERS + 3 {
+            assert_eq!(cut.principal(index), Some(&f.alice()));
+        } else {
+            assert!(cut.principal(index).is_none());
+        }
+    }
+    for invalid in [
+        VerifiedSubject {
+            issuer: "",
+            ..ALICE
+        },
+        VerifiedSubject {
+            claim: "",
+            ..missing
+        },
+    ] {
+        assert!(
+            f.reader
+                .read(f.reader.ticket(), &[ALICE, invalid])
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn reservations_require_full_values_and_both_directions() {
     let f = Fixture::new().await;
     let alice = f.alice();
@@ -423,6 +465,52 @@ async fn cancelling_a_newer_head_fences_an_older_in_flight_point_read() {
     f.disable().await;
     let fresh = f.reader.read(old, &[ALICE]).await.unwrap();
     assert!(fresh.principal(0).is_none());
+}
+
+#[tokio::test]
+async fn readiness_cannot_use_a_cut_fenced_by_a_failed_or_cancelled_refresh() {
+    for cancel in [false, true] {
+        let f = Fixture::new().await;
+        let first = f.read().await.unwrap();
+        let operation = f.pack_new_revision().await;
+        let cut = f.reader.read(f.reader.ticket(), &[]).await.unwrap();
+        assert!(cut.revision() > first.revision());
+        // A successful, independent refresh does not cancel earlier work.
+        first.ensure_current().unwrap();
+
+        // Pause a dependent readiness lookup after the reader returned a cut.
+        let (held, release) = f.backend.arm("read:indexed/packs/", false);
+        let mut pending = Box::pin(cut.registered("m", operation));
+        tokio::select! {
+            _ = &mut pending => panic!("expected a cold packed registration read"),
+            response = held => response.unwrap(),
+        }
+        if cancel {
+            let gate = f.backend.gate.lock().await;
+            let mut refresh = Box::pin(f.read());
+            assert!(poll!(&mut refresh).is_pending());
+            drop(refresh);
+            drop(gate);
+        } else {
+            let healthy = f.backend.inner.get(&f.head).await.unwrap();
+            f.backend.inner.delete(&f.head).await.unwrap();
+            assert!(f.read().await.is_err());
+            f.replace_head(healthy).await;
+        }
+        assert!(cut.ensure_current().is_err());
+
+        // Recovery may select exactly the same revision. It must never lift
+        // the fence on earlier tickets, even if their page checks succeed.
+        let fresh = f.reader.read(f.reader.ticket(), &[]).await.unwrap();
+        assert_eq!(fresh.revision(), cut.revision());
+        release.send(()).unwrap();
+        assert!(pending.await.unwrap());
+        f.backend.counts.reset();
+        assert!(first.ensure_current().is_err());
+        assert!(cut.ensure_current().is_err());
+        fresh.ensure_current().unwrap();
+        assert_eq!(f.backend.counts.snapshot(), [0; 7]);
+    }
 }
 
 #[tokio::test]

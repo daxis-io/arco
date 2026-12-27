@@ -10,9 +10,10 @@ use arco_catalog::catalog_authority::{
     CatalogBody, IndexedCatalog, catalog_create_forbidden, catalog_not_found,
 };
 use arco_catalog::storage_allocation::CatalogStorageProvisioner;
+use arco_catalog::storage_allocation::TenantIdentityProvisioner;
 use arco_core::ControlPlaneScope;
 use arco_core::storage::StorageBackend;
-use arco_uc::MetastorePermissionSource;
+use arco_uc::{MetastorePermissionSource, permissions::CompiledPermissionSource};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -45,9 +46,50 @@ impl IndexedCatalogBinding {
                 "ARCO_INDEXED_CATALOG and a storage bucket are required".into(),
             ));
         };
-        let permissions = Arc::new(MetastorePermissionSource::new(Arc::clone(&data)));
-        let (scope, catalog) =
+        let identity = if config.indexed_tenant_identity {
+            let verified = crate::context::identity_configuration(config).ok_or_else(|| {
+                arco_core::Error::InvalidInput(
+                    "indexed identity requires JWT issuer, claim and audience".into(),
+                )
+            })?;
+            let root = TenantIdentityProvisioner::open_ready(
+                registry.clone(),
+                data.clone(),
+                &binding.tenant_id,
+                bucket,
+            )
+            .await?;
+            Some((root, verified))
+        } else {
+            None
+        };
+        let permissions = Arc::new(match &identity {
+            Some((root, _)) => {
+                MetastorePermissionSource::for_tenant_identity(data.clone(), root.operation_id())
+            }
+            None => MetastorePermissionSource::new(data.clone()),
+        });
+        let (scope, mut catalog) =
             open_catalog(binding, bucket, registry, data, Some(&permissions)).await?;
+        if let Some((root, verified)) = identity {
+            let source = permissions.as_ref();
+            catalog =
+                Box::pin(
+                    catalog.with_tenant_identity(root, verified, |scope, pin| async move {
+                        source
+                            .enforcing_for_request(
+                                &scope,
+                                &pin,
+                                &arco_uc::permissions::RequestMarker::default(),
+                            )
+                            .await
+                    }),
+                )
+                .await
+                .map_err(|err| {
+                    arco_core::Error::storage_with_source("indexed identity scope_not_ready", err)
+                })?;
+        }
         Ok(Self {
             scope,
             catalog,

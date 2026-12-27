@@ -29,6 +29,36 @@ provisioning access. An explicit deployment contract is required before
 activation. See [enrollment](catalog-storage-enrollment.md#metastore-root-library-provisioning)
 for fresh-root restrictions, scope binding and version compatibility.
 
+## Experimental indexed tenant identity
+
+The generated tables and JSON fixture below cover the default deployment.
+Their read-only tenant bootstrap rule applies to the legacy principal
+authority. The opt-in `experimental-indexed-catalog` build also supports
+[indexed tenant administration](tenant-identity.md). Scope every additional
+grant to the chosen `tenant={tenant}/identity/` prefix in its bucket.
+
+| Role | Independent registry bucket | Data bucket |
+|---|---|---|
+| Indexed server with `ARCO_INDEXED_TENANT_IDENTITY=true` | Read `admin/catalog-storage-allocation.json` | Read `manifests/storage-identity.json`, layout markers, `indexed/head`, packs and checkpoints |
+| Offline bootstrap with an existing registration | Same reads as the server | Same tenant reads as the server |
+| Offline bootstrap performing the first registration | Same reads as the server | Also create and verify audit attempts, create immutable packs and checkpoints, and update `indexed/head` by version match |
+
+For a separate registration role, use the offline `tenant-identity` command
+with `register_metastore` before `bootstrap-metastore`. Use the same metastore
+ID and allocation operation ID for both commands. Bootstrap reuses that
+registration even after a lost reply. Otherwise it performs registration
+itself, using the bootstrap operator's credentials. The additional writes
+are conditional creates under `decision-audit/v1/attempts/`, `indexed/packs/`
+and `indexed/checkpoints/`, and conditional updates to the tenant HEAD.
+Reserve allocation and claim creation for the tenant setup operator.
+Never grant tenant write access to the serving process.
+
+A fresh indexed bootstrap without the identity setting checks for a
+preexisting registration before creating a legacy receipt. Allow it to
+read the tenant allocation and claim, and to read the identity root if
+present. A registered metastore cannot silently fall back to legacy
+bootstrap after an interruption. Existing legacy receipts retain their mode.
+
 ## How to read the contract
 
 Every object Arco stores belongs to one **family**. A family has:

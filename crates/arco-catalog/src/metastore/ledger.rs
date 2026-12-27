@@ -136,9 +136,18 @@ pub struct MetastoreLedger {
     published_by_caller: bool,
     /// Indexed proof readers use one bounded response per ledger object.
     bounded_evidence: bool,
+    expected_tenant_identity: Option<uuid::Uuid>,
 }
 
 impl MetastoreLedger {
+    /// Bind this permission reader to the tenant setup named by its server.
+    /// An unbound reader must refuse an identity-backed receipt.
+    #[must_use]
+    pub const fn expect_tenant_identity(mut self, setup: uuid::Uuid) -> Self {
+        self.expected_tenant_identity = Some(setup);
+        self
+    }
+
     /// Creates a metastore ledger over scoped storage.
     ///
     /// # Errors
@@ -162,6 +171,7 @@ impl MetastoreLedger {
             abandon: AbandonBounds::default(),
             published_by_caller: false,
             bounded_evidence: false,
+            expected_tenant_identity: None,
         })
     }
 

@@ -167,7 +167,7 @@ any two components to share one.
 | `event-streams` | ARCO_EVENT_STREAM_BINDINGS or ARCO_ACTIVITY_TABLE_BINDINGS is set on the API |
 | `usage` | ARCO_USAGE_TABLE_BINDINGS is set on the API |
 | `managed-delta` | ARCO_MANAGED_DELTA_ROOT is set on the API |
-| `catalog-repair` | ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the compactor's internal reconcile endpoint |
+| `catalog-repair` | Full-scope repair via ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce or the compactor's internal reconcile endpoint |
 | `orchestration-repair` | ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the flow compactor's internal reconcile endpoint |
 
 <!-- generated:storage-access-contract:gates:end -->
@@ -241,8 +241,8 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `maintenance-retention-pins` | `workspace` | `retention/pins/{pin_id}/{latest\|revisions/{revision}}.json` | if-absent | - | maintenance activation publishes a source pin create-only under the retention epoch; GC lists pins to protect their targets and deletes expired ones; catalog repair lists them to build its protection set |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/{snapshot_id}.json` | - | - | workspace snapshot records that retention pins can target |
 | `workspace-export-records` | `workspace` | `retention/exports/{export_id}.json` | - | - | workspace export records that retention pins can target |
-| `catalog-tier1-snapshots` | `workspace` | `snapshots/{domain}/v{version}/{file}.parquet` | if-absent | - | Tier-1 compaction writes snapshot Parquet create-only; the compactor's repair checks (dry run by default) list it and enforce-mode repair deletes orphans; the API compacts in-process without a remote compactor URL and under the Unity Catalog facade |
-| `catalog-tier2-state` | `workspace` | `state/executions/snapshot_v{version}_{ulid}.parquet` | if-absent | - | the executions compactor writes Tier-2 Parquet create-only; a repair check that names the executions domain lists it |
+| `catalog-tier1-snapshots` | `workspace` | `snapshots/{domain}/v{version}/{file}.parquet` | if-absent | - | Tier-1 compaction writes snapshot Parquet create-only. Repair checks list snapshots, and full repair retains versioned files and deletes eligible unversioned orphans. The API compacts in-process without a remote compactor URL and under the Unity Catalog facade. |
+| `catalog-tier2-state` | `workspace` | `state/executions/snapshot_v{version}_{ulid}.parquet` | if-absent | - | The executions compactor writes Tier-2 Parquet create-only. Repair checks list it for the executions domain. Full repair retains versioned snapshots. A selected snapshot protects the entire state/executions/ prefix. Full repair can delete eligible unversioned orphans while the executions manifest selects no snapshot. |
 | `catalog-quarantine` | `workspace` | `quarantine/{domain}/{event_file}` | if-absent | - | the executions compactor copies unknown-version and late events into quarantine create-only |
 | `anti-entropy-cursors` | `workspace` | `state/anti_entropy/{domain}/cursor.json` | unconditional | unconditional | anti-entropy, run as a job or automatically by the compactor when idle, overwrites its scan cursor without a precondition |
 | `uc-delta-preview-records` | `workspace` | `uc/delta_preview/{table_id}.json` | if-absent | if-match | Unity Catalog Delta preview commits advance a per-table record by version match |

@@ -239,7 +239,9 @@ async fn latency_counts_from_the_arrival() {
 async fn a_rate_above_capacity_shows_a_growing_queue_and_unfinished_commands() {
     let history = History::load(100, 0).await;
     let load = load(3, 100.0, 6);
-    let faults = history.faults(3, fixed(100.0, 200.0, 400.0));
+    // A group takes at least 1,100 ms. About 110 commands arrive meanwhile, and one
+    // revision holds at most 64.
+    let faults = history.faults(3, fixed(100.0, 200.0, 1_000.0));
     let (run, report) = history.run(arrivals(&load), &load, &faults).await;
     let count = |name: &str| report[name].as_u64().unwrap();
     let arrived = count("arrived");
@@ -357,7 +359,7 @@ async fn measure(schemas: usize, low: f64) {
     let loads = if rate > 0.0 {
         vec![(rate, setting("SECONDS", 60))]
     } else {
-        vec![(low, 60), (25.0, 12)]
+        vec![(low, 40), (25.0, 12)]
     };
     // The next pack makes a checkpoint due, so that a short run has one.
     let checkpoint_at = setting("CHECKPOINT_AT", 12);

@@ -169,10 +169,12 @@ impl StorageBackend for FaultBackend {
 
 /// A well-formed pointer that belongs to some other table.
 fn foreign_pointer() -> Bytes {
-    let pointer = IcebergTablePointer::new(
+    let mut pointer = IcebergTablePointer::new(
         Uuid::from_u128(7),
         "tenant=acme/workspace=analytics/warehouse/other/metadata/00000.metadata.json".to_string(),
     );
+    // Fixed, so that every copy has the same bytes.
+    pointer.updated_at = chrono::DateTime::UNIX_EPOCH;
     Bytes::from(serde_json::to_vec(&pointer).expect("serialize pointer"))
 }
 

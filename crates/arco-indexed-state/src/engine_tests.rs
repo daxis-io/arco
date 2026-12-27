@@ -9,6 +9,8 @@ use super::test_support::Backend;
 use super::*;
 use crate::format::{MAX_PACKS, MAX_VALUE};
 
+mod progress;
+
 /// Another operation, and the same operation in a later incarnation.
 const OTHER_ALLOCATIONS: [Allocation; 2] = [
     Allocation::new(

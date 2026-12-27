@@ -18,8 +18,7 @@ use arco_indexed_state::{Allocation, Authority, PointTxn};
 use serde::Serialize;
 use serde_json::value::RawValue;
 
-use super::indexed_commit::pin;
-use super::indexed_commit::{Command, Create, Publisher};
+use super::indexed_commit::{Command, Create, Publisher, pin};
 use super::indexed_identity::Admission;
 use super::indexed_permissions::pinned_permissions;
 use super::indexed_records::{
@@ -188,10 +187,7 @@ impl IndexedCatalog {
         let not_found = || catalog_not_found(name);
         validate_name(name, "catalog").map_err(|_| not_found())?;
         let gate = self.immutable_reads.tenant.as_deref();
-        let mut before = gate.map(super::TenantGate::known);
-        let mut txn = Admission::Read
-            .start(&self.authority, &self.immutable_reads)
-            .await?;
+        let (mut before, mut txn) = self.start_read().await?;
         let verified = caller;
         for _ in 0..3 {
             let permissions = admitted_permissions(&txn, caller, &load);
@@ -217,10 +213,7 @@ impl IndexedCatalog {
                 ))
                 .await?
                 else {
-                    before = Some(gate.known());
-                    txn = Admission::Read
-                        .start(&self.authority, &self.immutable_reads)
-                        .await?;
+                    (before, txn) = self.start_read().await?;
                     continue;
                 };
                 let id = gate
@@ -268,10 +261,7 @@ impl IndexedCatalog {
                 ))
                 .await?
                 else {
-                    before = Some(gate.known());
-                    txn = Admission::Read
-                        .start(&self.authority, &self.immutable_reads)
-                        .await?;
+                    (before, txn) = self.start_read().await?;
                     continue;
                 };
                 if gate.principal(&cut, 0, verified, &policy) != Some(caller.principal_id()) {
@@ -288,6 +278,20 @@ impl IndexedCatalog {
         Err(CatalogError::AmbiguousAuthorityOutcome {
             message: "indexed read could not confirm its selection".into(),
         })
+    }
+
+    // Always sample the identity witness before starting the catalog pin,
+    // including when a moving pair forces admission to restart.
+    async fn start_read(&self) -> Result<(Option<u64>, PointTxn)> {
+        let before = self
+            .immutable_reads
+            .tenant
+            .as_deref()
+            .map(super::TenantGate::known);
+        let txn = Admission::Read
+            .start(&self.authority, &self.immutable_reads)
+            .await?;
+        Ok((before, txn))
     }
 
     fn can_read(

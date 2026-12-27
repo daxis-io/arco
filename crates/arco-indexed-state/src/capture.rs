@@ -13,6 +13,8 @@ pub struct CapturedRevision {
     session: Session,
     encoded: Bytes,
     selected: Token,
+    /// Only identity retains pages across calls, bounded by this total key count.
+    remaining_keys: Option<usize>,
 }
 
 /// In-process traversal of one frozen revision; no retention or deletion authority.
@@ -113,22 +115,14 @@ impl Authority {
         if token.scope != self.context.scope {
             return Err(invalid("token scope"));
         }
-        let mut session = self.pin().await?;
-        self.check_token(token, &mut session).await?;
-        for tree in token.root.trees() {
-            self.page(tree, &mut session).await?;
-        }
-        self.freeze(session, token.clone())
+        let mut captured = self.freeze(self.pin().await?, token.clone())?;
+        captured.verify_selected_root().await?;
+        Ok(captured)
     }
 
     fn freeze(&self, session: Session, selected: Token) -> Result<CapturedRevision> {
         let encoded = session.head.encode()?;
-        Ok(CapturedRevision {
-            authority: self.clone(),
-            session,
-            encoded,
-            selected,
-        })
+        Ok(CapturedRevision::new(self, session, encoded, selected))
     }
 
     /// Decodes a frozen selection supplied by a trusted capture-record owner.
@@ -155,16 +149,46 @@ impl Authority {
         if selected.scope != self.context.scope || selected.revision() > current.revision {
             return Err(invalid("captured token scope or sequence"));
         }
-        Ok(CapturedRevision {
-            authority: self.clone(),
-            session: Session::new(head, String::new(), Work::default()),
+        Ok(CapturedRevision::new(
+            self,
+            Session::new(head, String::new(), Work::default()),
             encoded,
             selected,
-        })
+        ))
     }
 }
 
 impl CapturedRevision {
+    fn new(authority: &Authority, mut session: Session, encoded: Bytes, selected: Token) -> Self {
+        let remaining_keys = authority.is_identity().then_some(MAX_LOOKUP_KEYS);
+        if remaining_keys.is_some() {
+            session.keep_pages();
+        }
+        Self {
+            authority: authority.clone(),
+            session,
+            encoded,
+            selected,
+            remaining_keys,
+        }
+    }
+
+    /// Starts a fresh point-read budget on this exact frozen selection.
+    /// No live HEAD read, retention protection or new freshness evidence.
+    #[must_use]
+    pub fn new_session(&self) -> Self {
+        Self::new(
+            &self.authority,
+            Session::new(
+                self.session.head.clone(),
+                self.session.version.clone(),
+                Work::default(),
+            ),
+            self.encoded.clone(),
+            self.selected.clone(),
+        )
+    }
+
     /// Inventories object paths needed to read this revision under a frozen HEAD.
     ///
     /// Traverses every current-state page using a fresh cache and the existing
@@ -268,11 +292,21 @@ impl CapturedRevision {
     }
 
     /// Reads 1..=32 keys in order under this frozen selection and session budget.
+    /// Tenant identity counts 32 keys across all calls, including duplicates.
+    /// Use [`Self::new_session`] for the next group on the same selection.
     /// It never consults live HEAD or creates retention protection.
     pub async fn get_many(&mut self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
         check_keys(keys)?;
-        // Whole packs serve one call. A long-lived capture must not hold them.
-        self.session.forget_packs();
+        if let Some(remaining) = &mut self.remaining_keys {
+            // Charge before the first await. Failed or cancelled reads may have
+            // populated the retained page, pack index and whole pack caches.
+            *remaining = remaining
+                .checked_sub(keys.len())
+                .ok_or(Error::Limit("keys of one identity session"))?;
+        } else {
+            // Whole packs serve one call in a long-lived catalog capture.
+            self.session.forget_packs();
+        }
         let token = self.token().clone();
         self.authority
             .check_token(&token, &mut self.session)

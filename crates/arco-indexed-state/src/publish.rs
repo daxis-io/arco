@@ -298,6 +298,9 @@ impl PointTxn {
         position: Permissions,
         checkpoint: Option<PermissionCheckpoint>,
     ) -> Result<()> {
+        if self.authority.is_identity() {
+            return Err(Error::Unsupported("tenant identity permission position"));
+        }
         if !self.unchanged() {
             return Err(invalid("a permission position is published alone"));
         }

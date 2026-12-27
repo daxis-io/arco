@@ -1,4 +1,4 @@
-//! Indexed catalog state: ordered pages below one conditionally written HEAD.
+//! Indexed catalog and tenant identity state below one conditionally written HEAD per root.
 //!
 //! The stored format is `docs/spec/indexed-catalog-format-v1.md`. Each revision
 //! has a catalog tree, which a restore can put back, and a records tree, which
@@ -30,7 +30,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use arco_core::storage::ObjectMeta;
-use arco_core::{ScopedAuthorityStore, ScopedStorage};
+use arco_core::{AuthorityRoot, RootStorage, ScopedAuthorityStore, ScopedStorage};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +49,7 @@ pub const FIRST_INCARNATION: u64 = 1;
 /// Default time for which a superseded revision stays readable: 30 days.
 const RETENTION_MS: u64 = 2_592_000_000;
 const READ_BUDGET: &str = "selected read budget";
+const MAX_LOOKUP_KEYS: usize = 32;
 
 /// A failed operation. No failure is ever reported as a success.
 #[derive(Debug)]
@@ -130,6 +131,8 @@ fn now_ms() -> Result<i64> {
 pub enum RecordDigest {
     /// The bytes of a principal, for the key of a receipt.
     Principal,
+    /// Length-framed issuer, claim name and subject of a tenant identity.
+    Subject,
     /// One request without its idempotency key.
     Request,
     /// The identity of one keyed operation.
@@ -237,7 +240,7 @@ pub struct Scan {
 }
 
 struct Context {
-    storage: ScopedStorage,
+    storage: RootStorage,
     store: ScopedAuthorityStore,
     scope: String,
     allocation: Allocation,
@@ -390,19 +393,19 @@ pub struct VerifiedHeadSnapshot {
 }
 
 impl Authority {
-    /// Binds one workspace or metastore root. No global backend or cache exists.
+    /// Binds one workspace, metastore or tenant identity root. No global cache exists.
     ///
     /// `allocation` is the identity that the caller expects. A HEAD, capture or
     /// token of another one is refused with [`Error::OtherAllocation`].
-    pub fn new(storage: ScopedStorage, allocation: Allocation) -> Self {
-        Self::bind(storage, allocation, Arc::default())
+    pub fn new(storage: impl Into<RootStorage>, allocation: Allocation) -> Self {
+        Self::bind(storage.into(), allocation, Arc::default())
     }
 
-    fn bind(storage: ScopedStorage, allocation: Allocation, witness: Arc<Witness>) -> Self {
+    fn bind(storage: RootStorage, allocation: Allocation, witness: Arc<Witness>) -> Self {
         let scope = storage.scope().prefix();
         Self {
             context: Arc::new(Context {
-                store: ScopedAuthorityStore::new(storage.clone().into()),
+                store: ScopedAuthorityStore::new(storage.clone()),
                 storage,
                 scope,
                 allocation,
@@ -431,11 +434,19 @@ impl Authority {
         &self.context.scope
     }
 
+    fn is_identity(&self) -> bool {
+        matches!(
+            self.context.storage.scope().root(),
+            AuthorityRoot::TenantIdentity
+        )
+    }
+
     /// The digest of a value that a row stores, bound to this root's scope.
     #[must_use]
     pub fn record_digest(&self, kind: RecordDigest, bytes: &[u8]) -> String {
         let domain = match kind {
             RecordDigest::Principal => "principal",
+            RecordDigest::Subject => "subject",
             RecordDigest::Request => "request",
             RecordDigest::Operation => "operation",
         };
@@ -444,6 +455,14 @@ impl Authority {
 
     /// Checks backend identity, prefix and scope before sharing gate evidence.
     pub fn matches_storage(&self, storage: &ScopedStorage) -> bool {
+        self.context
+            .storage
+            .as_legacy_scoped()
+            .is_some_and(|root| root.same_root(storage))
+    }
+
+    /// Checks the physical binding of any root, including a tenant identity.
+    pub fn matches_root(&self, storage: &RootStorage) -> bool {
         self.context.storage.same_root(storage)
     }
 
@@ -472,6 +491,23 @@ impl Authority {
     ) -> Result<VerifiedHeadSnapshot> {
         self.fresh_reader()
             .verify_head_snapshot(max_bytes, RootCheck::All)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Pins a fresh tenant identity HEAD for a read, checking inline bytes and
+    /// allowing already authenticated content to satisfy packed root reads.
+    /// This proves the selected content, not continued physical availability.
+    /// Use [`Self::verified_head_with_root_location`] for physical verification
+    /// at startup and before mutation.
+    pub async fn verified_identity_head_with_root_location(
+        &self,
+        max_bytes: usize,
+    ) -> Result<VerifiedHeadSnapshot> {
+        if !self.is_identity() {
+            return Err(Error::Unsupported("tenant identity read on catalog root"));
+        }
+        self.verify_head_snapshot(max_bytes, RootCheck::All)
             .await
             .map(|(snapshot, _)| snapshot)
     }
@@ -597,10 +633,49 @@ impl Authority {
     /// No other code turns HEAD bytes into a selection.
     fn open_head(&self, bytes: &Bytes) -> Result<Head> {
         let head = Head::decode(self.scope(), bytes)?;
-        if head.metadata.allocation != self.context.allocation {
+        let meta = &head.metadata;
+        if meta.allocation != self.context.allocation {
             return Err(Error::OtherAllocation);
         }
+        if self.is_identity() {
+            if meta.restore_generation != 0
+                || meta.permissions.is_some()
+                || meta.permission_checkpoint.is_some()
+                || meta.history.oldest != 0
+            {
+                return Err(invalid("tenant identity HEAD"));
+            }
+            for root in meta.recent.iter().chain([&meta.current]) {
+                Self::check_identity_root(root)?;
+            }
+        }
         Ok(head)
+    }
+
+    /// Tenant identity starts empty and writes only the non-restorable records tree.
+    fn check_identity_root(root: &Root) -> Result<()> {
+        if root.catalog.revision != 0
+            || root.catalog.count != 0
+            || (root.revision == 0 && root.records.count != 0)
+        {
+            return Err(invalid("tenant identity root"));
+        }
+        Ok(())
+    }
+
+    /// The common format allows a trimmed prefix. Identity must keep every
+    /// root, including when packing history together for maintenance.
+    fn check_pack_roots(&self, index: &PackIndex) -> Result<()> {
+        if self.is_identity() {
+            // The decoder already verified contiguity and the end of the range.
+            if index.roots.first().map(|root| root.revision) != Some(index.first) {
+                return Err(invalid("trimmed tenant identity pack"));
+            }
+            for root in &index.roots {
+                Self::check_identity_root(root)?;
+            }
+        }
+        Ok(())
     }
 
     fn head_session(&self, bytes: &Bytes, version: String) -> Result<Session> {
@@ -696,6 +771,7 @@ impl Authority {
             let path = format::pack_path(&pack.object);
             let bytes = self.range(&path, 0..pack.index_bytes, session).await?;
             let index = Arc::new(format::decode_pack_index(self.scope(), pack, &bytes)?);
+            self.check_pack_roots(&index)?;
             self.remember(
                 &pack.index_digest,
                 pack.index_bytes,
@@ -712,6 +788,7 @@ impl Authority {
         let path = format::pack_path(&pack.object);
         let bytes = self.range(&path, 0..pack.bytes, session).await?;
         let (index, pages) = format::decode_pack(self.scope(), pack, &bytes)?;
+        self.check_pack_roots(&index)?;
         let index = Arc::new(index);
         self.remember(
             &pack.index_digest,
@@ -833,7 +910,11 @@ impl Authority {
         }
         let inline = session.inline(page);
         session.used_pack |= !inline;
-        if let Some(item) = self.known(&page.digest, session)?
+        // Identity read pins may use this authority's warm cache for packed
+        // pages. Always check bytes carried in the fresh HEAD itself.
+        let verify_inline = exact_location && self.is_identity() && inline;
+        if !verify_inline
+            && let Some(item) = self.known(&page.digest, session)?
             && let Item::Page(owner, node) = &item
         {
             if !format::same_page(owner, node, page) {
@@ -1085,7 +1166,7 @@ impl Authority {
 }
 
 fn check_keys(keys: &[&str]) -> Result<()> {
-    if keys.is_empty() || keys.len() > 32 {
+    if keys.is_empty() || keys.len() > MAX_LOOKUP_KEYS {
         return Err(invalid("lookup key count"));
     }
     if !keys.iter().all(|key| format::is_key(key)) {

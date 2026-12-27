@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn checkpoint(sequence: u64, event: &str) -> PermissionCheckpoint {
+pub(super) fn checkpoint(sequence: u64, event: &str) -> PermissionCheckpoint {
     PermissionCheckpoint {
         position: position(sequence, event),
         digest: format!("{sequence:064x}"),

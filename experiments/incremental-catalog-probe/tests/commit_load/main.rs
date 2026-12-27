@@ -129,28 +129,36 @@ impl History {
         };
         let run = serve(&publisher, commands, load).await;
         let mut report = report(&run, load, &faults.log());
-        report["whole_run"]["immutable_reads_by_range"] = self.ranges().await;
+        let whole = &mut report["whole_run"];
+        let packs = &whole["requests_with_upkeep_and_retries"]["pack_get"]["total"];
+        whole["immutable_reads_by_range"] = self.ranges(packs.as_u64().unwrap()).await;
         (run, report)
     }
 
     /// What the immutable reads of the last run asked for. The log of the wrapper has
-    /// no ranges, but the backend below it does.
-    async fn ranges(&self) -> Value {
+    /// no ranges, but the backend below it does. The labels of packs add up to
+    /// `pack_gets`, the count of the wrapper.
+    async fn ranges(&self, pack_gets: u64) -> Value {
         let ranges = std::mem::take(&mut *self.backend.ranges.lock().unwrap());
-        let mut counts = [0; 4];
+        let mut counts = [0; 6];
         for (path, range) in ranges {
-            let size = self.backend.inner.head(&path).await.unwrap().unwrap().size;
-            let kind = match (range.start, range.end) {
-                _ if path.contains("/checkpoints/") => 3,
-                (0, end) if end == size => 1,
+            let object = self.backend.inner.head(&path).await.unwrap();
+            let kind = match (range.start, object.map(|object| object.size)) {
+                _ if path.contains("/checkpoints/") => 5,
+                (_, None) => 4,
+                // Only the check of an uncertain upload asks for a byte too many.
+                (_, Some(size)) if range.end > size => 3,
+                (0, Some(size)) if range.end == size => 1,
                 (0, _) => 0,
                 _ => 2,
             };
             counts[kind] += 1;
         }
-        let [index, whole, page, checkpoint] = counts;
+        let [index, whole, page, check, missing, checkpoint] = counts;
         json!({"pack_index": index, "whole_pack": whole, "tree_page": page,
-            "checkpoint_page": checkpoint})
+            "pack_upload_check": check, "missing_pack": missing,
+            "did_not_reach_storage": pack_gets - (index + whole + page + check + missing),
+            "checkpoint_object": checkpoint})
     }
 
     /// Compares the stored state with what the run says. Each saved group is one
@@ -336,6 +344,44 @@ async fn a_lost_reply_is_neither_finished_nor_a_known_failure() {
     );
 }
 
+/// Twenty creates at once need a pack. Returns the report after `fault`.
+async fn with_uncertain_upload(fault: impl FnOnce(&Faults)) -> Value {
+    let history = History::load(100, 15).await;
+    let mut load = load(1, 0.0, 10);
+    load.checkpoint_at = usize::MAX;
+    let faults = history.faults(1, fixed(2.0, 2.0, 2.0));
+    fault(&faults);
+    let (run, report) = history.run(at([0; 20]), &load, &faults).await;
+    assert_eq!(faults.unfired(), Vec::<String>::new());
+    history.check(&run).await;
+    report
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_check_of_a_landed_upload_is_not_an_index_read() {
+    let report = with_uncertain_upload(|faults| faults.lose_reply("/packs/", 1)).await;
+    assert_eq!(report["at_the_end_of_the_window"]["finished"], 20);
+    let ranges = &report["whole_run"]["immutable_reads_by_range"];
+    assert_eq!(ranges["pack_upload_check"], 1);
+    assert_eq!(ranges["missing_pack"], 0);
+    assert_eq!(ranges["did_not_reach_storage"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn uploads_that_never_land_are_reported_as_a_known_failure() {
+    let report = with_uncertain_upload(|faults| {
+        faults.fail_write("/packs/", 1);
+        faults.fail_write("/packs/", 2);
+    })
+    .await;
+    let failed = &report["at_the_end_of_the_window"]["failed_and_not_saved"];
+    assert_eq!(*failed, json!({"storage": 20}));
+    let ranges = &report["whole_run"]["immutable_reads_by_range"];
+    assert_eq!(ranges["missing_pack"], 2);
+    assert_eq!(ranges["pack_upload_check"], 0);
+    assert_eq!(ranges["did_not_reach_storage"], 0);
+}
+
 /// The second group starts 1 ms before the end of this window, and any takes longer.
 fn cut_short() -> Load {
     let mut load = load(1, 0.0, 60);
@@ -404,7 +450,8 @@ async fn a_checkpoint_beside_the_writer_and_a_commit_can_each_lose() {
 
 #[tokio::test(start_paused = true)]
 async fn requests_agree_with_the_work_that_the_engine_counts() {
-    let history = History::load(100, 15).await;
+    // Large enough for a pack that the engine does not read whole.
+    let history = History::load(1_000, 15).await;
     let faults = history.faults(1, fixed(2.0, 2.0, 2.0));
     let commands = at((0..6).map(|number| number * 1_000));
     let (run, report) = history.run(commands, &load(1, 0.0, 10), &faults).await;
@@ -428,9 +475,12 @@ async fn requests_agree_with_the_work_that_the_engine_counts() {
     assert_eq!(requests["head_put"]["per_saved_change"], 1.17);
     let ranges = &whole["immutable_reads_by_range"];
     let range = |name: &str| ranges[name].as_u64().unwrap();
-    let packs = range("pack_index") + range("whole_pack") + range("tree_page");
-    assert_eq!(packs, total("pack_get"));
-    assert_eq!(range("checkpoint_page"), total("checkpoint_get"));
+    for unused in ["pack_upload_check", "missing_pack", "did_not_reach_storage"] {
+        assert_eq!(range(unused), 0, "{unused}");
+    }
+    // One index leads to many pages, and it stays in the cache.
+    assert!((1..range("tree_page")).contains(&range("pack_index")));
+    assert_eq!(range("checkpoint_object"), total("checkpoint_get"));
     let counted = &report["commit_work"]["saved_inside_window"];
     assert_eq!(counted["immutable_reads"], commits.range_reads);
     history.check(&run).await;

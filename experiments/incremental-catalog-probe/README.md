@@ -70,7 +70,7 @@ ARCO_COMMIT_LOAD_RATE=10 ARCO_COMMIT_LOAD_SECONDS=60 cargo test --locked --manif
 `RATE`, `SECONDS` (used with `RATE`), `SEED`, `CHECKPOINT_AT` (packs in HEAD), `LARGE` (schemas) and
 `OUTSIDE_MS` have the same prefix. The last one is a fixed time before each group for
 the missing parts. `LARGE` is 20,000 by default to keep CI short, and at most 100,000,
-where the trees are deeper and a create reads more pages. Timers have a resolution of one millisecond.
+where the trees start with the same five levels but many more pages. Timers have a resolution of one millisecond.
 
 ## HTTP shape
 

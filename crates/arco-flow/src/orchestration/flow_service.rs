@@ -319,10 +319,12 @@ pub async fn load_backfill_cut(
 /// Also returns whether it closed an epoch.
 ///
 /// It closes the open append epoch without folding what that epoch appended:
-/// the caller cannot list the ledger to find it. The writer of such a batch was
-/// told that it failed. Closing the epoch also lets later sweeps resume the
-/// non-destructive repairs of every run in the workspace, as any other publish
-/// here does.
+/// the caller cannot list the ledger to find it. No push writer reports success
+/// before its batch is visible, but it may still be waiting, may have crashed,
+/// or may retry the same paths later. Like any other publish here, this makes
+/// later sweeps read the workspace as current, so a legacy lease expiry can beat
+/// a completion in the lost batch. The sweeper's `needs_cut` rules that out;
+/// backfill planning accepts it.
 pub(super) async fn load_repaired_cut(
     ledger: &LedgerWriter,
     compactor: &MicroCompactor,

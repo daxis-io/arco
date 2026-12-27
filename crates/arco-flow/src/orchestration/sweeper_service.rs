@@ -266,13 +266,22 @@ async fn run_handler(
     // due retry (issues #337 and #338). The witness reads the orchestration
     // compaction lock after `load_state`, so an acquisition that starts
     // between the two reads shows as a newer sequence and reports Stale.
-    let mut ledger_freshness = orchestration_ledger_freshness(&state.storage, &manifest).await;
-    let mut settlement_blocked = false;
-    if ledger_freshness == LedgerFreshness::Stale && has_unsettled_cancellation(&fold_state) {
-        match close_unpublished_epoch(&state).await {
-            Ok(current) => (manifest, fold_state, ledger_freshness) = current,
+    let ledger_freshness = orchestration_ledger_freshness(&state.storage, &manifest).await;
+    let lease_expiry_supported = crate::orchestration::compactor::manifest_supports(
+        &manifest,
+        crate::orchestration::compactor::LEASE_EXPIRY_V1,
+    );
+    // Only a cancellation settlement may rely on the epoch being closed here.
+    // Everything else in this pass keeps the freshness seen before that.
+    let mut settlement_freshness = ledger_freshness;
+    let mut settlement_failed = false;
+    if ledger_freshness == LedgerFreshness::Stale
+        && can_settle_on_stale_ledger(&fold_state, lease_expiry_supported)
+    {
+        match close_unpublished_epoch(&state, lease_expiry_supported).await {
+            Ok(current) => (manifest, fold_state, settlement_freshness) = current,
             Err(error) => {
-                settlement_blocked = true;
+                settlement_failed = true;
                 errors.push(error);
             }
         }
@@ -293,10 +302,6 @@ async fn run_handler(
         .map(|row| (row.dispatch_id.clone(), row))
         .collect();
 
-    let lease_expiry_supported = crate::orchestration::compactor::manifest_supports(
-        &manifest,
-        crate::orchestration::compactor::LEASE_EXPIRY_V1,
-    );
     let repairs = sweeper.scan_with_lease_expiry(
         &manifest.watermarks,
         ledger_freshness,
@@ -314,9 +319,13 @@ async fn run_handler(
     let mut redispatch_failed = 0;
     let mut skipped_due_to_lag = 0;
     let mut settlements: BTreeMap<String, CancelSettlement> = BTreeMap::new();
-    if sweeper.withholds_for_lag(&manifest.watermarks, ledger_freshness, now) {
+    // The settlement publishes too, so it needs the same condition as the repair.
+    if sweeper.withholds_for_lag(&manifest.watermarks, settlement_freshness, now)
+        || (settlement_freshness != LedgerFreshness::Current
+            && !can_settle_on_stale_ledger(&fold_state, lease_expiry_supported))
+    {
         skipped_due_to_lag += unsettled.len();
-    } else if !settlement_blocked {
+    } else if !settlement_failed {
         for task in unsettled {
             settlements
                 .entry(task.run_id)
@@ -514,7 +523,7 @@ async fn run_handler(
                 // The expiry can leave the task waiting for a retry that a
                 // cancelled run must not start. While an append may be
                 // unpublished, leave that to the next sweep.
-                if ledger_freshness == LedgerFreshness::Current
+                if settlement_freshness == LedgerFreshness::Current
                     && cancel_requested(&fold_state, &run_id)
                 {
                     settlements
@@ -618,10 +627,25 @@ fn awaits_cancellation(fold: &FoldState, task: &TaskRow) -> bool {
         && cancel_requested(fold, &task.run_id)
 }
 
-fn has_unsettled_cancellation(fold: &FoldState) -> bool {
+/// Whether a cancellation waits that may be settled while an append could be
+/// unpublished.
+///
+/// That append may be the completion or heartbeat of a task that still looks
+/// RUNNING. Any publish hides it: the epoch then matches and the watermark is
+/// recent, so this sweep or a later one could fail the task for good with an
+/// unconditional expiry. Without checked expiry, wait until no task is RUNNING
+/// or something else publishes. A lease that has not expired yet counts too,
+/// because it can expire before the lost append is retried. Checked expiry acts
+/// on a stale projection anyway, so a publish exposes nothing more.
+fn can_settle_on_stale_ledger(fold: &FoldState, lease_expiry_supported: bool) -> bool {
     fold.tasks
         .values()
         .any(|task| awaits_cancellation(fold, task))
+        && (lease_expiry_supported
+            || fold
+                .tasks
+                .values()
+                .all(|task| task.state != TaskState::Running))
 }
 
 /// Closes an append epoch that never published, so a waiting cancellation can
@@ -633,12 +657,13 @@ fn has_unsettled_cancellation(fold: &FoldState) -> bool {
 /// ledger.
 async fn close_unpublished_epoch(
     state: &SweeperServiceState,
+    lease_expiry_supported: bool,
 ) -> Result<(OrchestrationManifest, FoldState, LedgerFreshness), RunError> {
     match load_repaired_cut(
         &state.ledger,
         &state.compactor,
         state.orch_compactor_url.as_ref().map(Redacted::expose_str),
-        has_unsettled_cancellation,
+        |fold| can_settle_on_stale_ledger(fold, lease_expiry_supported),
     )
     .await
     {

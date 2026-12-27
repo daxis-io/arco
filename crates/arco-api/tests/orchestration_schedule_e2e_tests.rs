@@ -1214,8 +1214,8 @@ mod deploy_replay {
         }
     }
 
-    /// A dispatched task attempt whose worker has not reported yet.
-    struct Attempt {
+    /// A dispatched task whose worker has not reported yet.
+    struct DispatchedTask {
         task_key: String,
         attempt: u32,
         attempt_id: String,
@@ -1331,7 +1331,7 @@ mod deploy_replay {
         }
 
         /// Submits a run and dispatches its task.
-        async fn dispatched_attempt(&self) -> Result<Attempt> {
+        async fn dispatch_task(&self) -> Result<DispatchedTask> {
             self.next_run_code_version().await?;
             let compactor = MicroCompactor::new(self.storage.clone());
             let (manifest, fold) = compactor.load_state().await?;
@@ -1341,7 +1341,7 @@ mod deploy_replay {
                 .filter_map(ReadyDispatchAction::into_event_data)
                 .map(|data| OrchestrationEvent::new("test-tenant", "test-workspace", data))
                 .collect();
-            let attempt = events
+            let task = events
                 .iter()
                 .find_map(|event| match &event.data {
                     OrchestrationEventData::DispatchRequested {
@@ -1349,7 +1349,7 @@ mod deploy_replay {
                         attempt,
                         attempt_id,
                         ..
-                    } => Some(Attempt {
+                    } => Some(DispatchedTask {
                         task_key: task_key.clone(),
                         attempt: *attempt,
                         attempt_id: attempt_id.clone(),
@@ -1362,17 +1362,17 @@ mod deploy_replay {
                 .append_all(events)
                 .await?;
             compactor.compact_events(paths).await?;
-            Ok(attempt)
+            Ok(task)
         }
 
-        /// Sends the worker callback that reports the attempt as started.
-        async fn report_started(&self, attempt: &Attempt) -> Result<(StatusCode, Value)> {
+        /// Sends the worker callback that reports the task as started.
+        async fn report_started(&self, task: &DispatchedTask) -> Result<(StatusCode, Value)> {
             helpers::post_json_with_headers(
                 self.router.clone(),
-                &format!("/api/v1/tasks/{}/started", attempt.task_key),
+                &format!("/api/v1/tasks/{}/started", task.task_key),
                 json!({
-                    "attempt": attempt.attempt,
-                    "attemptId": attempt.attempt_id,
+                    "attempt": task.attempt,
+                    "attemptId": task.attempt_id,
                     "workerId": "worker-1",
                     "startedAt": Utc::now().to_rfc3339()
                 }),
@@ -1495,12 +1495,12 @@ mod deploy_replay {
         for cron in [CRON_B, NO_SCHEDULE] {
             let ws = Workspace::new()?;
             let v1 = ws.deployed("v1", CRON_A, None).await?;
-            let attempt = ws.dispatched_attempt().await?;
+            let task = ws.dispatch_task().await?;
             FaultBackend::arm(&ws.backend.hold_next, INDEX);
             let paused = tokio::spawn(deploy(ws.router.clone(), "v2", cron, Some("k2")));
             ws.backend.wait_until_held().await?;
             ws.expire_lease().await?;
-            let (status, body) = ws.report_started(&attempt).await?;
+            let (status, body) = ws.report_started(&task).await?;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(ws.live_manifest().await?, v1);
             ws.backend.resume.notify_one();
@@ -1557,17 +1557,17 @@ mod deploy_replay {
     async fn worker_callback_stays_retryable_when_the_lock_storage_fails() -> Result<()> {
         let ws = Workspace::new()?;
         ws.deployed("v1", CRON_A, None).await?;
-        let attempt = ws.dispatched_attempt().await?;
+        let task = ws.dispatch_task().await?;
         for step in LOCK_STEPS {
             ws.backend.fail_lock(step);
-            let (status, body) = ws.report_started(&attempt).await?;
+            let (status, body) = ws.report_started(&task).await?;
             assert_eq!(
                 status,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "{step:?}: {body}"
             );
         }
-        let (status, body) = ws.report_started(&attempt).await?;
+        let (status, body) = ws.report_started(&task).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         Ok(())
     }

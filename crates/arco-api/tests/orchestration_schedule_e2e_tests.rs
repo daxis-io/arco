@@ -1070,6 +1070,7 @@ mod deploy_replay {
     use arco_core::lock::DistributedLock;
     use arco_core::storage::{ListPage, ObjectMeta, WritePrecondition, WriteResult};
     use arco_core::{ApiPaths, Error as CoreError};
+    use arco_flow::orchestration::controllers::{ReadyDispatchAction, ReadyDispatchController};
     use bytes::Bytes;
     use serde_json::{Value, json};
     use tokio::sync::Notify;
@@ -1085,14 +1086,15 @@ mod deploy_replay {
     const CRON_C: &str = "0 12 * * *";
     const NO_SCHEDULE: &str = "";
 
-    /// A path fragment, and how many matching writes to let through first.
+    /// A path fragment, and how many matching calls to let through first.
     type Fault = Mutex<Option<(&'static str, usize)>>;
 
-    /// Memory storage that can fail, or hold back, one write whose path
-    /// contains an armed fragment.
+    /// Memory storage that can fail one read, or fail or hold back one write,
+    /// whose path contains an armed fragment.
     #[derive(Default)]
     struct FaultBackend {
         inner: MemoryBackend,
+        fail_read: Fault,
         fail_next: Fault,
         hold_next: Fault,
         held: Notify,
@@ -1124,6 +1126,22 @@ mod deploy_replay {
             }
         }
 
+        fn read_fault(&self, path: &str) -> arco_core::Result<()> {
+            if Self::take(&self.fail_read, path) {
+                return Err(CoreError::storage(format!("injected read failure: {path}")));
+            }
+            Ok(())
+        }
+
+        /// Fails one step of taking a lock that an earlier holder released.
+        fn fail_lock(&self, step: LockStep) {
+            match step {
+                LockStep::Write => Self::arm(&self.fail_next, LOCK),
+                LockStep::Head => Self::arm(&self.fail_read, LOCK),
+                LockStep::Read => Self::arm_after(&self.fail_read, LOCK, 1),
+            }
+        }
+
         async fn wait_until_held(&self) -> Result<()> {
             tokio::time::timeout(Duration::from_secs(20), self.held.notified())
                 .await
@@ -1131,9 +1149,19 @@ mod deploy_replay {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum LockStep {
+        Write,
+        Head,
+        Read,
+    }
+
+    const LOCK_STEPS: [LockStep; 3] = [LockStep::Write, LockStep::Head, LockStep::Read];
+
     #[async_trait::async_trait]
     impl StorageBackend for FaultBackend {
         async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            self.read_fault(path)?;
             self.inner.get(path).await
         }
 
@@ -1177,12 +1205,20 @@ mod deploy_replay {
         }
 
         async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+            self.read_fault(path)?;
             self.inner.head(path).await
         }
 
         async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
             self.inner.signed_url(path, expiry).await
         }
+    }
+
+    /// A dispatched task attempt whose worker has not reported yet.
+    struct Attempt {
+        task_key: String,
+        attempt: u32,
+        attempt_id: String,
     }
 
     struct Workspace {
@@ -1273,6 +1309,57 @@ mod deploy_replay {
                 .await?;
             Ok(fold.runs.get(run_id).context("run")?.code_version.clone())
         }
+
+        /// Submits a run and dispatches its task.
+        async fn dispatched_attempt(&self) -> Result<Attempt> {
+            self.next_run_code_version().await?;
+            let compactor = MicroCompactor::new(self.storage.clone());
+            let (manifest, fold) = compactor.load_state().await?;
+            let events: Vec<_> = ReadyDispatchController::with_defaults()
+                .reconcile(&manifest, &fold)
+                .into_iter()
+                .filter_map(ReadyDispatchAction::into_event_data)
+                .map(|data| OrchestrationEvent::new("test-tenant", "test-workspace", data))
+                .collect();
+            let attempt = events
+                .iter()
+                .find_map(|event| match &event.data {
+                    OrchestrationEventData::DispatchRequested {
+                        task_key,
+                        attempt,
+                        attempt_id,
+                        ..
+                    } => Some(Attempt {
+                        task_key: task_key.clone(),
+                        attempt: *attempt,
+                        attempt_id: attempt_id.clone(),
+                    }),
+                    _ => None,
+                })
+                .context("dispatch request")?;
+            let paths = events.iter().map(LedgerWriter::event_path).collect();
+            LedgerWriter::new(self.storage.clone())
+                .append_all(events)
+                .await?;
+            compactor.compact_events(paths).await?;
+            Ok(attempt)
+        }
+
+        /// Sends the worker callback that reports the attempt as started.
+        async fn report_started(&self, attempt: &Attempt) -> Result<(StatusCode, Value)> {
+            helpers::post_json_with_headers(
+                self.router.clone(),
+                &format!("/api/v1/tasks/{}/started", attempt.task_key),
+                json!({
+                    "attempt": attempt.attempt,
+                    "attemptId": attempt.attempt_id,
+                    "workerId": "worker-1",
+                    "startedAt": Utc::now().to_rfc3339()
+                }),
+                &[("Authorization", "Bearer test-token")],
+            )
+            .await
+        }
     }
 
     async fn deploy(
@@ -1345,6 +1432,123 @@ mod deploy_replay {
             assert_eq!(ws.live_cron().await?, CRON_B);
             assert_eq!(ws.next_run_code_version().await?.as_deref(), Some("v2"));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_applies_schedules_that_failed_after_the_index_write() -> Result<()> {
+        // The schedule event cannot be stored, or it is stored but the
+        // compaction that publishes it fails. The first pointer write is the
+        // fence's.
+        for (part, skip) in [(LEDGER, 0), (POINTER, 1)] {
+            let ws = Workspace::new()?;
+            let v1 = ws.deployed("v1", CRON_A, None).await?;
+            FaultBackend::arm_after(&ws.backend.fail_next, part, skip);
+            let (status, body) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{part}: {body}");
+
+            // Until a retry, runs use the new manifest and the old schedule
+            // stays. Another publication does not apply the new one.
+            let v2 = ws.live_manifest().await?;
+            assert_ne!(v2, v1, "{part}");
+            assert_eq!(ws.live_cron().await?, CRON_A, "{part}");
+            assert_eq!(
+                ws.next_run_code_version().await?.as_deref(),
+                Some("v2"),
+                "{part}"
+            );
+            assert_eq!(ws.live_cron().await?, CRON_A, "{part}");
+
+            let (status, body) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+            assert_eq!(status, StatusCode::OK, "{part}: {body}");
+            assert_eq!(manifest_id(&body)?, v2, "{part}");
+            assert_eq!(ws.live_manifest().await?, v2, "{part}");
+            assert_eq!(ws.live_cron().await?, CRON_B, "{part}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_finishes_an_index_write_that_landed_after_the_lease() -> Result<()> {
+        // Only a worker callback takes the lock in between, so the paused index
+        // write still matches.
+        for cron in [CRON_B, NO_SCHEDULE] {
+            let ws = Workspace::new()?;
+            let v1 = ws.deployed("v1", CRON_A, None).await?;
+            let attempt = ws.dispatched_attempt().await?;
+            FaultBackend::arm(&ws.backend.hold_next, INDEX);
+            let paused = tokio::spawn(deploy(ws.router.clone(), "v2", cron, Some("k2")));
+            ws.backend.wait_until_held().await?;
+            ws.expire_lease().await?;
+            let (status, body) = ws.report_started(&attempt).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(ws.live_manifest().await?, v1);
+            ws.backend.resume.notify_one();
+
+            let (status, body) = paused.await??;
+            let v2 = ws.live_manifest().await?;
+            assert_ne!(v2, v1, "{body}");
+            assert_eq!(ws.live_cron().await?, CRON_A);
+            if cron == NO_SCHEDULE {
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+                assert_eq!(manifest_id(&body)?, v2);
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert!(
+                    body.get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| !message.contains("is not live")),
+                    "{body}"
+                );
+            }
+
+            let (status, body) = ws.deploy("v2", cron, Some("k2")).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(manifest_id(&body)?, v2);
+            assert_eq!(ws.live_manifest().await?, v2);
+            let expected = if cron == NO_SCHEDULE { CRON_A } else { cron };
+            assert_eq!(ws.live_cron().await?, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deploy_reports_a_lock_storage_failure_as_an_internal_error() -> Result<()> {
+        for step in LOCK_STEPS {
+            let ws = Workspace::new()?;
+            let v1 = ws.deployed("v1", CRON_A, None).await?;
+            ws.backend.fail_lock(step);
+            let (status, body) = ws.deploy("v2", NO_SCHEDULE, Some("k2")).await?;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{step:?}: {body}"
+            );
+            assert_eq!(ws.live_manifest().await?, v1, "{step:?}");
+
+            let (status, body) = ws.deploy("v2", NO_SCHEDULE, Some("k2")).await?;
+            assert_eq!(status, StatusCode::OK, "{step:?}: {body}");
+            assert_eq!(ws.live_manifest().await?, manifest_id(&body)?, "{step:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_callback_stays_retryable_when_the_lock_storage_fails() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        let attempt = ws.dispatched_attempt().await?;
+        for step in LOCK_STEPS {
+            ws.backend.fail_lock(step);
+            let (status, body) = ws.report_started(&attempt).await?;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{step:?}: {body}"
+            );
+        }
+        let (status, body) = ws.report_started(&attempt).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
         Ok(())
     }
 

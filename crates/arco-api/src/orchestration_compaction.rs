@@ -191,22 +191,36 @@ pub struct CompactionLease<'a> {
     guard: LockGuard<dyn StorageBackend>,
 }
 
+/// Only a lock that stays held is a conflict. A lock that cannot be read or
+/// written is an internal error.
+fn map_lock_acquisition_error(error: arco_core::Error) -> ApiError {
+    match error {
+        arco_core::Error::LockContended { .. } => ApiError::conflict(format!(
+            "failed to acquire orchestration compaction lock: {error}"
+        )),
+        arco_core::Error::Storage { .. } => error.into(),
+        _ => ApiError::internal(format!(
+            "failed to acquire orchestration compaction lock: {error}"
+        )),
+    }
+}
+
 /// Takes the orchestration compaction lock. Release the lease when done.
 ///
 /// # Errors
 ///
-/// Returns an error if the lock stays held or storage fails.
+/// Returns a conflict if the lock stays held, or an internal error if it cannot
+/// be read or written.
 pub async fn acquire_compaction_lease(
     config: &Config,
     storage: ScopedStorage,
 ) -> Result<CompactionLease<'_>, ApiError> {
     let lock_path = orchestration_compaction_lock_path();
     let lock = DistributedLock::new(storage.backend().clone(), lock_path);
-    let guard = lock.acquire(DEFAULT_LOCK_TTL, 10).await.map_err(|e| {
-        ApiError::conflict(format!(
-            "failed to acquire orchestration compaction lock: {e}"
-        ))
-    })?;
+    let guard = lock
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await
+        .map_err(map_lock_acquisition_error)?;
     Ok(CompactionLease {
         config,
         storage,
@@ -318,11 +332,10 @@ pub async fn compact_event_paths_with_result(
 
     let lock_path = orchestration_compaction_lock_path();
     let lock = DistributedLock::new(storage.backend().clone(), lock_path);
-    let guard = lock.acquire(DEFAULT_LOCK_TTL, 10).await.map_err(|e| {
-        ApiError::conflict(format!(
-            "failed to acquire orchestration compaction lock: {e}"
-        ))
-    })?;
+    let guard = lock
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await
+        .map_err(map_lock_acquisition_error)?;
     let fencing_token = guard.fencing_token().sequence();
 
     // A remote compactor must see the fold capabilities the repaired events
@@ -798,6 +811,41 @@ mod tests {
                 StatusCode::INTERNAL_SERVER_ERROR
             );
         }
+    }
+
+    #[test]
+    fn only_a_held_lock_maps_to_conflict() {
+        let held = || arco_core::Error::LockContended {
+            holder: "other".to_string(),
+            retries: 10,
+        };
+        assert_eq!(
+            map_lock_acquisition_error(held()).status(),
+            StatusCode::CONFLICT
+        );
+        for failure in [
+            arco_core::Error::storage("disk unavailable"),
+            arco_core::Error::Internal {
+                message: "parse lock".to_string(),
+            },
+            arco_core::Error::PreconditionFailed {
+                message: "lock fencing sequence exhausted".to_string(),
+            },
+        ] {
+            assert_eq!(
+                map_lock_acquisition_error(failure).status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+
+        // Workers retry a 500 from a task callback but treat a 409 as final.
+        let callback = callback_storage_error(map_lock_acquisition_error(held()), |error| {
+            format!("{error:?}")
+        });
+        assert!(
+            matches!(callback, CallbackStorageError::Other(_)),
+            "{callback:?}"
+        );
     }
 
     #[tokio::test]

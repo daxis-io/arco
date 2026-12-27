@@ -813,7 +813,7 @@ fn schedule_definition_events(
         (status = 201, description = "Manifest deployed", body = DeployManifestResponse),
         (status = 400, description = "Invalid manifest", body = ApiErrorBody),
         (status = 404, description = "Workspace not found", body = ApiErrorBody),
-        (status = 409, description = "Idempotency key used for a different manifest, another manifest deployed since this keyed deploy began, or orchestration state that is missing, locked or changed during the deploy", body = ApiErrorBody),
+        (status = 409, description = "Idempotency key used for a different manifest, another manifest deployed since this keyed deploy began, orchestration state that is missing for a manifest with schedules, or an orchestration lock that stayed held or was lost during the deploy. The manifest can already be live; the API guide says how to retry", body = ApiErrorBody),
     ),
     tag = "Manifests",
     security(

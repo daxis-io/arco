@@ -4012,6 +4012,14 @@ async fn prepare_operations(
     (prepared, token.to_string())
 }
 
+/// Waits for a storage gate, so that a call which never reaches it fails the
+/// test instead of hanging it.
+async fn reached(gate: &Notify) {
+    tokio::time::timeout(Duration::from_secs(30), gate.notified())
+        .await
+        .expect("the call reached the storage gate");
+}
+
 async fn read_json<T: serde::de::DeserializeOwned>(
     backend: Arc<dyn StorageBackend>,
     path: &str,
@@ -4147,7 +4155,7 @@ async fn a_revocation_after_preflight_does_not_split_the_commit() {
         let (entered, release, attempted) = backend.gate_matching_put_after(handle_path, 0);
         let commit = handles.commit_handle(handle_id, &token, now);
         let revoke = async {
-            entered.notified().await;
+            reached(&entered).await;
             let bytes = attempted
                 .lock()
                 .expect("handle transition mutex")
@@ -4298,7 +4306,7 @@ async fn a_late_claim_is_covered_before_it_is_decoded_or_fenced() {
             ddl: Some(operation),
         });
         let appear = async {
-            entered.notified().await;
+            reached(&entered).await;
             put_json(
                 erased.clone(),
                 &claim_path,
@@ -4395,7 +4403,10 @@ async fn a_late_claim_is_covered_before_the_handle_inspects_it() {
     // Put the handle back before its commit, without the claim, for a manager
     // of only the table that replaced the dropped one.
     let handle_path = ControlPlaneTxPaths::handle_record(&prepared.handle_id).expect("handle path");
-    overwrite_json(erased.clone(), &handle_path, &prepared).await;
+    rewrite_handle(erased.clone(), &prepared.handle_id, |record| {
+        *record = prepared.clone();
+    })
+    .await;
     request_context()
         .scoped_storage(erased.clone())
         .expect("scoped storage")
@@ -4408,7 +4419,7 @@ async fn a_late_claim_is_covered_before_the_handle_inspects_it() {
     let (entered, release) = backend.gate_next_matching_put(handle_path);
     let commit = handles.commit_handle(&prepared.handle_id, &token, now);
     let appear = async {
-        entered.notified().await;
+        reached(&entered).await;
         put_json(erased.clone(), &claim_path, &claim).await;
         release.notify_one();
     };
@@ -4479,7 +4490,7 @@ async fn a_late_unrecorded_frozen_claim_needs_the_schema() {
     let (entered, release) = backend.gate_next_matching_put(claim_path.clone());
     let commit = handles.commit_handle(&prepared.handle_id, &token, now);
     let appear = async {
-        entered.notified().await;
+        reached(&entered).await;
         put_json(erased.clone(), &claim_path, &claim).await;
         put_json(erased.clone(), &record_path, &record).await;
         release.notify_one();

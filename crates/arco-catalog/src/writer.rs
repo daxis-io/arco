@@ -6990,9 +6990,10 @@ impl CatalogWriter {
             let observed = state
                 .tables
                 .iter()
-                .find(|table| table.namespace_id == namespace_id && table.name == name)
-                .map(|table| table.id.as_str());
-            if let Err(error) = expect.admit(observed) {
+                .find(|table| table.namespace_id == namespace_id && table.name == name);
+            if let Err(error) =
+                expect.admit(observed.map(|table| (table.id.as_str(), table.format.as_deref())))
+            {
                 guard.release().await?;
                 return Err(error);
             }
@@ -7044,9 +7045,10 @@ impl CatalogWriter {
             let observed = state
                 .tables
                 .iter()
-                .find(|table| table.namespace_id == namespace_id && table.name == name)
-                .map(|table| table.id.as_str());
-            if let Err(error) = expect.admit(observed) {
+                .find(|table| table.namespace_id == namespace_id && table.name == name);
+            if let Err(error) =
+                expect.admit(observed.map(|table| (table.id.as_str(), table.format.as_deref())))
+            {
                 guard.release().await?;
                 return Err(error);
             }

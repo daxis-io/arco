@@ -145,7 +145,9 @@ impl AuthorizedCatalogMutation {
     /// The existing table the decision covers, which the claim records.
     pub(super) fn table_id(&self) -> Option<&str> {
         match &self.target {
-            TableExpectation::Existing(id) => Some(id),
+            TableExpectation::Existing(id) | TableExpectation::ExistingWithFormat { id, .. } => {
+                Some(id)
+            }
             TableExpectation::Absent | TableExpectation::Unchecked => None,
         }
     }

@@ -4,7 +4,7 @@ use super::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-fn request(command: Value) -> Result<IdentityRequest> {
+fn request(command: &Value) -> Result<IdentityRequest> {
     let value = json!({
         "tenant":"acme", "operator":"bootstrap", "issuer":"https://issuer", "claim":"sub",
         "key": Uuid::now_v7(), "command": command,
@@ -25,7 +25,7 @@ fn catalog() -> IndexedCatalogConfig {
 #[test]
 fn seven_commands_have_distinct_payloads_and_no_storage_or_credential_overrides() -> Result<()> {
     for action in ["setup", "onboard"] {
-        request(json!({"action":action, "id":"alice", "kind":"user", "subject":"alice-subject"}))?;
+        request(&json!({"action":action, "id":"alice", "kind":"user", "subject":"alice-subject"}))?;
     }
     for action in [
         "disable",
@@ -33,14 +33,14 @@ fn seven_commands_have_distinct_payloads_and_no_storage_or_credential_overrides(
         "administrator_add",
         "administrator_remove",
     ] {
-        request(json!({"action":action, "id":"alice"}))?;
+        request(&json!({"action":action, "id":"alice"}))?;
     }
     request(
-        json!({"action":"register_metastore", "id":"accounts", "operation_id":Uuid::now_v7()}),
+        &json!({"action":"register_metastore", "id":"accounts", "operation_id":Uuid::now_v7()}),
     )?;
-    let bad = request(json!({"action":"disable", "id":"alice", "operator":"untrusted"}));
+    let bad = request(&json!({"action":"disable", "id":"alice", "operator":"untrusted"}));
     assert!(bad.is_err());
-    let mut raw = serde_json::to_value(request(json!({"action":"disable","id":"alice"}))?)?;
+    let mut raw = serde_json::to_value(request(&json!({"action":"disable","id":"alice"}))?)?;
     raw["registry_bucket"] = json!("s3://foreign");
     assert!(read_request(serde_json::to_vec(&raw)?.as_slice()).is_err());
     assert!(read_request(vec![b' '; MAX_INPUT + 1].as_slice()).is_err());
@@ -49,7 +49,7 @@ fn seven_commands_have_distinct_payloads_and_no_storage_or_credential_overrides(
 
 #[test]
 fn diagnostics_never_print_request_values_or_provider_details() {
-    let error = request(json!({"action":"sensitive-value"})).err();
+    let error = request(&json!({"action":"sensitive-value"})).err();
     assert!(error.is_some_and(|message| !message.to_string().contains("sensitive-value")));
     let ambiguous = failure(&CatalogError::AmbiguousAuthorityOutcome {
         message: "sensitive-value".into(),
@@ -61,7 +61,7 @@ fn diagnostics_never_print_request_values_or_provider_details() {
 
 #[test]
 fn tenant_binding_and_independent_bucket_are_checked_before_opening_storage() -> Result<()> {
-    let request = request(json!({"action":"disable","id":"alice"}))?;
+    let request = request(&json!({"action":"disable","id":"alice"}))?;
     let registry = |issuer, claim, registry, binding| {
         checked_registry(&request, issuer, claim, "s3://data", registry, binding)
     };
@@ -99,7 +99,7 @@ fn tenant_binding_and_independent_bucket_are_checked_before_opening_storage() ->
 #[test]
 fn registration_requires_the_exact_metastore_allocation() -> Result<()> {
     let mut binding = catalog();
-    let request = request(json!({
+    let request = request(&json!({
         "action":"register_metastore", "id":"accounts", "operation_id": binding.operation_id
     }))?;
     let validate = |catalog| {
@@ -160,7 +160,7 @@ async fn setup_envelope_and_replay_report_the_selected_revision_without_credenti
     use arco_core::storage::{MemoryBackend, StorageBackend};
     use std::sync::Arc;
 
-    let setup = request(json!({
+    let setup = request(&json!({
         "action":"setup", "id":"alice", "kind":"user", "subject":"private-claim-value"
     }))?;
     let registry: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());

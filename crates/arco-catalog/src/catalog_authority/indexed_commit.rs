@@ -309,7 +309,9 @@ impl<'a> Publisher<'a> {
     where
         F: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
-        let mut group = self.commit(vec![command], load).await?;
+        // Keep the full group state machine out of each direct caller's
+        // future. Allocate once per request, outside the CAS retry loop.
+        let mut group = Box::pin(self.commit(vec![command], load)).await?;
         if !group.not_taken.is_empty() || group.outcomes.len() != 1 {
             return Err(invalid(
                 "a single create did not produce exactly one outcome",

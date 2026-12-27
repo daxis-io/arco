@@ -336,7 +336,7 @@ pub fn report(run: &Run, load: &Load, log: &[Request]) -> Value {
         "note": "with the group that was in progress at the end of the window",
         "saved_commits": commits, "saved_changes": changes,
         "changes_per_group": each(changes, commits), "count_by_size": sizes,
-        "commit_conflicts": with(Outcome::Conflict).count(), "packs_uploaded": packs.count(),
+        "commit_conflicts": with(Outcome::Conflict).count(), "pack_puts_acknowledged": packs.count(),
         "checkpoints": {"done": upkeep.done, "conflicts": upkeep.conflicts,
             "failed": upkeep.failed},
         "work_of_checkpoints_done": {"head_reads": upkeep.work.head_reads,

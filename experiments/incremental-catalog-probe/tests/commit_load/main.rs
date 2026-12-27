@@ -137,7 +137,8 @@ impl History {
 
     /// What the immutable reads of the last run asked for. The log of the wrapper has
     /// no ranges, but the backend below it does. The labels of packs add up to
-    /// `pack_gets`, the count of the wrapper.
+    /// `pack_gets`, the count of the wrapper. A pack is looked up after the run, so a
+    /// read that missed it before a successful retry counts as `pack_upload_check`.
     async fn ranges(&self, pack_gets: u64) -> Value {
         let ranges = std::mem::take(&mut *self.backend.ranges.lock().unwrap());
         let mut counts = [0; 6];
@@ -156,7 +157,7 @@ impl History {
         }
         let [index, whole, page, check, missing, checkpoint] = counts;
         json!({"pack_index": index, "whole_pack": whole, "tree_page": page,
-            "pack_upload_check": check, "missing_pack": missing,
+            "pack_upload_check": check, "pack_missing_after_run": missing,
             "did_not_reach_storage": pack_gets - (index + whole + page + check + missing),
             "checkpoint_object": checkpoint})
     }
@@ -325,7 +326,7 @@ async fn refused_commands_are_reported_as_failed_and_are_not_saved() {
         json!({"finished": 20, "failed_and_not_saved": {"backpressure": 40},
             "outcome_unknown": 0, "unfinished": 0})
     );
-    assert_eq!(report["whole_run"]["packs_uploaded"], 1);
+    assert_eq!(report["whole_run"]["pack_puts_acknowledged"], 1);
     history.check(&run).await;
 }
 
@@ -361,9 +362,11 @@ async fn with_uncertain_upload(fault: impl FnOnce(&Faults)) -> Value {
 async fn the_check_of_a_landed_upload_is_not_an_index_read() {
     let report = with_uncertain_upload(|faults| faults.lose_reply("/packs/", 1)).await;
     assert_eq!(report["at_the_end_of_the_window"]["finished"], 20);
+    // The pack landed, but its reply was lost.
+    assert_eq!(report["whole_run"]["pack_puts_acknowledged"], 0);
     let ranges = &report["whole_run"]["immutable_reads_by_range"];
     assert_eq!(ranges["pack_upload_check"], 1);
-    assert_eq!(ranges["missing_pack"], 0);
+    assert_eq!(ranges["pack_missing_after_run"], 0);
     assert_eq!(ranges["did_not_reach_storage"], 0);
 }
 
@@ -377,7 +380,7 @@ async fn uploads_that_never_land_are_reported_as_a_known_failure() {
     let failed = &report["at_the_end_of_the_window"]["failed_and_not_saved"];
     assert_eq!(*failed, json!({"storage": 20}));
     let ranges = &report["whole_run"]["immutable_reads_by_range"];
-    assert_eq!(ranges["missing_pack"], 2);
+    assert_eq!(ranges["pack_missing_after_run"], 2);
     assert_eq!(ranges["pack_upload_check"], 0);
     assert_eq!(ranges["did_not_reach_storage"], 0);
 }
@@ -475,7 +478,11 @@ async fn requests_agree_with_the_work_that_the_engine_counts() {
     assert_eq!(requests["head_put"]["per_saved_change"], 1.17);
     let ranges = &whole["immutable_reads_by_range"];
     let range = |name: &str| ranges[name].as_u64().unwrap();
-    for unused in ["pack_upload_check", "missing_pack", "did_not_reach_storage"] {
+    for unused in [
+        "pack_upload_check",
+        "pack_missing_after_run",
+        "did_not_reach_storage",
+    ] {
         assert_eq!(range(unused), 0, "{unused}");
     }
     // One index leads to many pages, and it stays in the cache.

@@ -64,6 +64,13 @@ impl IndexedCatalog {
     /// unproven prefix. HEAD never moves back: a ledger that ends before the
     /// position in HEAD, or has another entry there, is refused.
     ///
+    /// So a later publication does not notice that an entry before the one in HEAD
+    /// was lost or damaged since it was proven. That fails closed: a new server
+    /// proves the whole prefix, cannot, and refuses every request, as it already did
+    /// for the position before. A running server keeps the prefix that it proved.
+    /// Proving everything each time would make the cost of a publication grow with
+    /// the history. The planned ledger checkpoint is to bound that proof.
+    ///
     /// # Errors
     /// Refuses a ledger that cannot be settled or proven. If the outcome of the
     /// HEAD write stays unknown, the entries may or may not have an effect yet.

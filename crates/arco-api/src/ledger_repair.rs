@@ -124,7 +124,8 @@ async fn run_scoped(
     let exit = if report.outcome == MetastoreLedgerSlotRepairOutcome::Resolved {
         if let Some(publisher) = publisher {
             publisher.publish().await.context(
-                "the ledger is repaired but its last entry is not in effect; run the repair again",
+                "the ledger is repaired, but the publication of its last entry could not be \
+                 confirmed, so the entry may or may not be in effect; run the repair again",
             )?;
         }
         ExitCode::SUCCESS

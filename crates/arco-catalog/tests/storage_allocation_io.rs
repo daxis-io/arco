@@ -321,6 +321,104 @@ async fn protected_records_have_no_second_name_in_an_object_store() {
     }
 }
 
+/// The permission ledger must know whether its metastore has an indexed root. That
+/// one key is outside the enrolled root, and only its metadata can be requested.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn only_the_metadata_of_the_paired_indexed_head_is_visible_outside_the_root() {
+    const PAIRED: &str = "tenant=acme/metastore=production/indexed/head";
+    let registry = Arc::new(ObservedBackend::default());
+    let data = Arc::new(ObservedBackend::default());
+    let checked = enrolled(registry.clone(), data.clone()).await;
+    let mut others = vec![
+        "tenant=acme/metastore=other/indexed/head".to_string(),
+        "tenant=other/metastore=production/indexed/head".to_string(),
+        "tenant=acme/workspace=other/indexed/head".to_string(),
+        "tenant=acme/metastore=production/".to_string(),
+        "tenant=acme/metastore=production/indexed".to_string(),
+        "tenant=acme/metastore=production/indexed/head.json".to_string(),
+        "tenant=acme/metastore=production/indexed/packs/one".to_string(),
+        "tenant=acme/metastore=production/manifests/storage-identity.json".to_string(),
+        "tenant=acme/workspace=production/../metastore=production/indexed/head".to_string(),
+    ];
+    others.extend(separator_variants(
+        "tenant=acme/metastore=production",
+        "indexed/head",
+    ));
+
+    for stored in [false, true] {
+        if stored {
+            for path in others.iter().map(String::as_str).chain([PAIRED]) {
+                data.put(path, Bytes::from_static(b"head"), WritePrecondition::None)
+                    .await
+                    .unwrap();
+            }
+        }
+        registry.take_calls();
+        data.take_calls();
+        assert_eq!(checked.head(PAIRED).await.unwrap().is_some(), stored);
+        assert_eq!(registry.take_calls().values().sum::<usize>(), 1);
+        // Claim, bootstrap and root as for every operation, then the request itself.
+        let calls = data.take_calls();
+        assert_eq!(calls.values().sum::<usize>(), 4, "{calls:?}");
+        assert_eq!(calls.get(&("head".into(), "indexed".into())), Some(&1));
+
+        data.writes.store(0, Ordering::SeqCst);
+        for path in &others {
+            assert!(checked.head(path).await.is_err(), "{path}");
+        }
+        for path in others.iter().map(String::as_str).chain([PAIRED]) {
+            assert!(checked.get(path).await.is_err(), "{path}");
+            assert!(
+                checked.get_bounded_with_meta(path, 64).await.is_err(),
+                "{path}"
+            );
+            assert!(checked.get_range(path, 0..1).await.is_err(), "{path}");
+            assert!(
+                checked.get_range_with_ownership(path, 0..1).await.is_err(),
+                "{path}"
+            );
+            for precondition in [WritePrecondition::None, WritePrecondition::DoesNotExist] {
+                let put = checked.put(path, Bytes::new(), precondition);
+                assert!(put.await.is_err(), "{path}");
+            }
+            assert!(checked.delete(path).await.is_err(), "{path}");
+            assert!(checked.list(path).await.is_err(), "{path}");
+            assert!(checked.list_page(path, None, 1).await.is_err(), "{path}");
+            assert!(
+                checked
+                    .signed_url(path, Duration::from_secs(1))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+        let calls = data.take_calls();
+        assert!(calls.is_empty(), "a refusal reached the data: {calls:?}");
+        assert_eq!(data.writes.load(Ordering::SeqCst), 0);
+    }
+
+    // Without a valid allocation or root there is no answer, so it is never "absent".
+    data.delete(PAIRED).await.unwrap();
+    registry.unavailable.store(true, Ordering::SeqCst);
+    data.take_calls();
+    assert!(checked.head(PAIRED).await.is_err());
+    assert!(data.take_calls().is_empty());
+    registry.unavailable.store(false, Ordering::SeqCst);
+    let claim = data.get(CLAIM).await.unwrap();
+    data.delete(CLAIM).await.unwrap();
+    data.take_calls();
+    assert!(checked.head(PAIRED).await.is_err());
+    assert_eq!(
+        data.take_calls().get(&("head".into(), "indexed".into())),
+        None
+    );
+    data.put(CLAIM, claim, WritePrecondition::DoesNotExist)
+        .await
+        .unwrap();
+    assert!(checked.head(PAIRED).await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn enrollment_reads_identity_records_once_per_operation() {
     let registry = Arc::new(ObservedBackend::default());
@@ -669,6 +767,11 @@ async fn metastore_allocation_binds_root_and_retries_across_workspace_contexts()
     );
     assert!(checked.head(&root).await.unwrap().is_some());
     assert!(checked.head(ROOT).await.is_err());
+    // Only a workspace root has a paired metastore outside itself.
+    for metastore in ["request-a", "request-b", "other"] {
+        let path = format!("tenant=acme/metastore={metastore}/indexed/head");
+        assert!(checked.head(&path).await.is_err(), "{path}");
+    }
     assert!(
         checked
             .head("tenant=acme/metastore=other/manifests/root.manifest.json")

@@ -185,8 +185,17 @@ impl MetastoreLedger {
     /// Allows entries in the ledger of an indexed metastore.
     ///
     /// Requests on an indexed root use only the prefix that its HEAD names, so
-    /// an entry has no effect until HEAD covers it. The caller promises to
-    /// publish the new position before it reports any entry as done.
+    /// an entry has no effect until HEAD covers it. This turns off the check that
+    /// refuses changes there, and the caller takes over its duty:
+    ///
+    /// - `Ok` from an append, a settlement, a repair or a bootstrap on this handle
+    ///   means that the entry is stored. It does not mean that it is in effect.
+    /// - The entry is in effect once `IndexedCatalog::publish_permissions` returned a
+    ///   position that covers it, which is one with the same or a later sequence.
+    /// - Until then the caller must not report the change as done. A revoke that is
+    ///   reported earlier may still let its principal in.
+    /// - If the publication fails, the change may or may not be in effect. Publish
+    ///   again; do not append a second entry.
     #[must_use]
     pub const fn published_by_caller(mut self) -> Self {
         self.published_by_caller = true;

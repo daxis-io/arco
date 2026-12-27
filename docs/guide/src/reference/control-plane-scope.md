@@ -85,6 +85,12 @@ An update or drop applies only to the table ID it was authorized on; if the name
 refers to another table at commit, the request gets `412`
 (`FAILED_PRECONDITION`).
 
+There is one exception to a refusal storing nothing. If another request claims
+the key of a root's catalog participant after the root was authorized, the root is
+refused when it reaches that participant. It leaves its own claim, an aborted
+record and its use of the root lock. An orchestration participant listed before
+the catalog one has already run.
+
 A retry is authorized again, on the table the earlier attempt was for. A caller
 who may manage that table gets the recorded outcome, even after the name was
 dropped or reused.
@@ -97,12 +103,13 @@ whatever state the earlier transaction is in and whatever the request contains.
 A root without a catalog operation is held to this too when its key was used by a
 root with one. A key used without a catalog operation needs no catalog grant.
 
-A claim from an earlier version does not record this. The same request is then
-authorized on the table its event names, or with `MANAGE` on the schema if the
-attempt stopped before it recorded an event. A completed attempt always has one:
-if its event cannot be read, only metastore `MANAGE` covers the claim, also for a
-caller who may manage the table. A different request needs metastore `MANAGE` to
-be told of the conflict, unless the claim is for a completed root without a
+A claim from an earlier version does not record this. The same update or drop is
+then authorized on the table that the claim's event names. If no table can be
+identified, for any reason, only metastore `MANAGE` covers the claim. This
+includes an attempt that stopped before it recorded an event: only a metastore
+administrator can retry it on that key, and other callers use a new key. The same
+registration needs its usual grants. A different request needs metastore `MANAGE`
+to be told of the conflict, unless the claim is for a completed root without a
 catalog operation.
 
 These rules are enforced completely only once every older server replica is

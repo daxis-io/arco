@@ -128,16 +128,6 @@ fn is_catalog(commit: &DomainCommit) -> bool {
     commit.domain == ControlPlaneTxDomain::Catalog
 }
 
-/// Whether a transaction has an event, or may have one: it completed, or an
-/// append was attempted.
-const fn implies_event<T>(record: &ControlPlaneTxRecord<T>) -> bool {
-    matches!(record.status, ControlPlaneTxStatus::Visible)
-        || record.visible_at.is_some()
-        || record.result.is_some()
-        || record.repair_pending
-        || record.durable_append.is_some()
-}
-
 /// A catalog operation the request principal may perform, with what the
 /// decision covers. It is never stored, so a later request decides again.
 #[derive(Debug, Clone)]
@@ -434,7 +424,8 @@ impl ControlPlaneTransactionService<'_> {
     }
 
     /// The scope of a claim from a version that did not record one, or `None`
-    /// when it cannot be known.
+    /// when it cannot be known. An update or drop needs evidence of its table:
+    /// lost evidence looks the same as an attempt that changed nothing.
     async fn unrecorded_scope(
         &self,
         subject: Option<&Subject<'_>>,
@@ -444,7 +435,7 @@ impl ControlPlaneTransactionService<'_> {
         same: bool,
     ) -> Option<ClaimCatalogScope> {
         if same {
-            // The same request names the same catalog and schema.
+            // The claim's hash covers the operation, its catalog and its schema.
             let Some(subject) = subject else {
                 return Some(ClaimCatalogScope::NoCatalogOperation);
             };
@@ -452,7 +443,7 @@ impl ControlPlaneTransactionService<'_> {
                 return Some(subject.scope(None));
             }
             return match self.recorded_table(domain, meta, claim).await {
-                Ok(table) => Some(subject.scope(table)),
+                Ok(table) => table.map(|table| subject.scope(Some(table))),
                 Err(error) => {
                     self.log_unreadable_claim(&error);
                     None
@@ -503,107 +494,63 @@ impl ControlPlaneTransactionService<'_> {
         }
     }
 
-    /// The ID of the table that the attempt of `claim` changed, or `None` when
-    /// the attempt recorded no event. A root's table is that of its catalog
-    /// participant.
-    ///
-    /// Fails when an event is recorded or implied but its table cannot be told,
-    /// so that missing evidence is never taken for an attempt without an event.
+    /// The ID of the table that the event of `claim` changes, if its evidence
+    /// names one. A root's table is that of its catalog participant.
     async fn recorded_table(
         &self,
         domain: ControlPlaneTxDomain,
         meta: &ResolvedRequestMetadata,
         claim: &ControlPlaneIdempotencyRecord,
     ) -> Result<Option<String>, ApiError> {
-        if domain != ControlPlaneTxDomain::Root {
-            return self.recorded_event_table(claim, false).await;
-        }
-        let root = self.claim_record::<RootTxReceipt>(domain, claim).await?;
-        let implied = claim.visible_at.is_some() || root.as_ref().is_some_and(implies_event);
-        let child = root
-            .and_then(|root| root.result)
-            .and_then(|receipt| receipt.domain_commits.into_iter().find(is_catalog));
-        let participant = self.root_participant_metadata(meta, ControlPlaneTxDomain::Catalog);
-        let marker = self
-            .load_json_required::<ControlPlaneIdempotencyRecord>(&ControlPlaneTxPaths::idempotency(
-                ControlPlaneTxDomain::Catalog,
-                &participant.idempotency_key,
-            ))
-            .await;
-        let Some(child) = child else {
-            return match marker? {
-                Some(marker) => self.recorded_event_table(&marker, implied).await,
-                // Only the child's own claim shows that it recorded no event.
-                None => Err(unresolved_table(&claim.tx_id)),
-            };
-        };
-        // The root's receipt names the child, so its own claim is not needed.
-        match marker {
-            Ok(Some(marker)) if marker.tx_id == child.tx_id => {
-                self.recorded_event_table(&marker, true).await
-            }
-            _ => {
-                let path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &child.tx_id);
-                let record = self.load_json_required::<CatalogTxRecord>(&path).await?;
-                self.event_table(&child.tx_id, record, true).await
-            }
-        }
-    }
-
-    /// [`Self::recorded_table`] for a catalog claim. `implied` says that its
-    /// attempt is known to have an event.
-    async fn recorded_event_table(
-        &self,
-        claim: &ControlPlaneIdempotencyRecord,
-        implied: bool,
-    ) -> Result<Option<String>, ApiError> {
-        if let Some(ClaimCatalogScope::Table { table_id, .. }) = &claim.catalog_scope {
-            return Ok(Some(table_id.clone()));
-        }
-        let record = self
-            .claim_record::<CatalogTxReceipt>(ControlPlaneTxDomain::Catalog, claim)
-            .await?;
-        let implied = implied || claim.visible_at.is_some();
-        self.event_table(&claim.tx_id, record, implied).await
-    }
-
-    async fn event_table(
-        &self,
-        tx_id: &str,
-        record: Option<CatalogTxRecord>,
-        implied: bool,
-    ) -> Result<Option<String>, ApiError> {
-        let implied = implied || record.as_ref().is_some_and(implies_event);
-        let (append, receipt) = record.map_or((None, None), |record| {
-            (record.durable_append, record.result)
-        });
-        let event: Option<CatalogEvent<CatalogDdlEvent>> =
-            if let Some(json) = append.and_then(|append| append.event_json) {
-                Some(serde_json::from_str(&json).map_err(|error| {
-                    ApiError::internal(format!("failed to decode recorded catalog event: {error}"))
-                })?)
-            } else if let Some(receipt) = receipt {
-                self.load_json_required(&CatalogPaths::ledger_event(
-                    CatalogDomain::Catalog,
-                    &receipt.event_id,
-                ))
+        let child = if domain == ControlPlaneTxDomain::Root {
+            self.claim_record::<RootTxReceipt>(domain, claim)
                 .await?
+                .and_then(|root| root.result)
+                .and_then(|receipt| receipt.domain_commits.into_iter().find(is_catalog))
+        } else {
+            None
+        };
+        let record: Option<CatalogTxRecord> = if let Some(child) = child {
+            let path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &child.tx_id);
+            self.load_json_required(&path).await?
+        } else {
+            let marker;
+            let claim = if domain == ControlPlaneTxDomain::Root {
+                let meta = self.root_participant_metadata(meta, ControlPlaneTxDomain::Catalog);
+                let path = ControlPlaneTxPaths::idempotency(
+                    ControlPlaneTxDomain::Catalog,
+                    &meta.idempotency_key,
+                );
+                marker = self
+                    .load_json_required::<ControlPlaneIdempotencyRecord>(&path)
+                    .await?;
+                let Some(marker) = &marker else {
+                    return Ok(None);
+                };
+                marker
             } else {
-                None
+                claim
             };
-        match event
-            .as_ref()
-            .and_then(|event| event.payload.changed_table_id())
-        {
-            Some(table_id) => Ok(Some(table_id.to_string())),
-            None if implied => Err(unresolved_table(tx_id)),
-            None => Ok(None),
-        }
+            self.claim_record::<CatalogTxReceipt>(ControlPlaneTxDomain::Catalog, claim)
+                .await?
+        };
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let append = record.durable_append.and_then(|append| append.event_json);
+        let event: Option<CatalogEvent<CatalogDdlEvent>> = if let Some(json) = append {
+            Some(serde_json::from_str(&json).map_err(|error| {
+                ApiError::internal(format!("failed to decode recorded catalog event: {error}"))
+            })?)
+        } else if let Some(receipt) = record.result {
+            self.load_json_required(&CatalogPaths::ledger_event(
+                CatalogDomain::Catalog,
+                &receipt.event_id,
+            ))
+            .await?
+        } else {
+            None
+        };
+        Ok(event.and_then(|event| event.payload.changed_table_id().map(str::to_string)))
     }
-}
-
-fn unresolved_table(tx_id: &str) -> ApiError {
-    ApiError::internal(format!(
-        "the table that catalog transaction '{tx_id}' changed cannot be resolved"
-    ))
 }

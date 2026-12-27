@@ -1176,6 +1176,47 @@ impl Fixture {
         Ok(())
     }
 
+    /// Puts an applied request back to before its claims became visible, as a
+    /// version that recorded no scope could leave it. Returns the transaction ID
+    /// that its key names.
+    async fn unfinish(
+        &self,
+        surface: Surface,
+        key: &str,
+        left: Unfinished,
+        stale: bool,
+    ) -> Result<String> {
+        let mut claims = vec![(ControlPlaneTxDomain::Catalog, catalog_key(surface, key))];
+        if surface == Surface::Root {
+            claims.push((ControlPlaneTxDomain::Root, key.to_string()));
+        }
+        let mut named = None;
+        for (domain, key) in claims {
+            let tx_id = self
+                .rewrite_claim(domain, &key, ClaimState::Unrecorded)
+                .await?;
+            let claim_path = ControlPlaneTxPaths::idempotency(domain, &key);
+            let record_path = ControlPlaneTxPaths::record(domain, &tx_id);
+            for (path, field) in [(&claim_path, "createdAt"), (&record_path, "preparedAt")] {
+                let mut value: Value = serde_json::from_slice(&self.storage.get_raw(path).await?)?;
+                let fields = value.as_object_mut().context("object")?;
+                if stale {
+                    fields.insert(field.to_string(), Value::from("2020-01-01T00:00:00Z"));
+                }
+                if left == Unfinished::Appended && path == &record_path {
+                    fields.insert("repairPending".to_string(), Value::Bool(true));
+                }
+                self.put(path, serde_json::to_vec(&value)?).await?;
+            }
+            // Only the catalog record is lost. A root keeps its own.
+            if left == Unfinished::RecordMissing && domain == ControlPlaneTxDomain::Catalog {
+                self.storage.delete(&record_path).await?;
+            }
+            named = Some(tx_id);
+        }
+        named.context("claim")
+    }
+
     /// Takes out of `after` what a root adds to `before` when its participant is
     /// refused: its claim, its aborted record, and its use of the root lock.
     async fn take_aborted_root(
@@ -1261,52 +1302,53 @@ async fn unresolvable_evidence_is_not_an_attempt_without_a_table() -> Result<()>
     Ok(())
 }
 
-/// An attempt that stopped before it recorded an event changed no table, so
-/// `MANAGE` on the schema still covers its claim. For a root, its child's claim
-/// has to show that. An attempt that may have appended an event does not count.
+/// What a claim that never became visible leaves of its attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unfinished {
+    NoEvent,
+    /// An append may have happened, but its event is not recorded.
+    Appended,
+    RecordMissing,
+}
+
+/// A claim without a recorded scope that names no table needs an administrator,
+/// also when its attempt may have changed nothing: a drop that published and
+/// then lost its record looks the same. Nobody else learns of the claim or
+/// replaces it, before or after the stale timeout.
 #[tokio::test]
-async fn an_attempt_without_an_event_is_covered_by_the_schema() -> Result<()> {
+async fn an_unrecorded_attempt_that_names_no_table_needs_an_administrator() -> Result<()> {
     let mut disclosed = Vec::new();
     for surface in SURFACES {
-        for appended in [false, true] {
-            let what = format!("{surface:?} appended={appended}");
+        for (left, stale) in [
+            (Unfinished::NoEvent, false),
+            (Unfinished::NoEvent, true),
+            (Unfinished::Appended, false),
+            (Unfinished::RecordMissing, false),
+            (Unfinished::RecordMissing, true),
+        ] {
+            let what = format!("{surface:?} {left:?} stale={stale}");
             let fixture = Fixture::with_managers().await?;
             send(&fixture.router, surface, &drop_table(), "drop", Some(ADMIN))
                 .await?
                 .assert_ok(&what);
-            let mut claims = vec![(ControlPlaneTxDomain::Catalog, catalog_key(surface, "drop"))];
-            if surface == Surface::Root {
-                claims.push((ControlPlaneTxDomain::Root, "drop".to_string()));
-            }
-            let mut claimed = None;
-            for (domain, key) in claims {
-                let tx_id = fixture
-                    .rewrite_claim(domain, &key, ClaimState::Unrecorded)
-                    .await?;
-                claimed = Some((domain, tx_id));
-            }
-            let (domain, tx_id) = claimed.context("claim")?;
-            if appended {
-                let path = ControlPlaneTxPaths::record(domain, &tx_id);
-                let mut record: Value =
-                    serde_json::from_slice(&fixture.storage.get_raw(&path).await?)?;
-                record["repairPending"] = Value::Bool(true);
-                fixture.put(&path, serde_json::to_vec(&record)?).await?;
-            }
+            let tx_id = fixture.unfinish(surface, "drop", left, stale).await?;
 
             let before = store_cut(&fixture.backend).await?;
-            let reply = send(
-                &fixture.router,
-                surface,
-                &drop_table(),
-                "drop",
-                Some(SCHEMA_MANAGER),
-            )
-            .await?;
-            if appended {
+            for user in [SCHEMA_MANAGER, USER] {
+                let reply =
+                    send(&fixture.router, surface, &drop_table(), "drop", Some(user)).await?;
                 if let Some(problem) = fixture.not_refused(&reply, &before).await? {
-                    disclosed.push(format!("{what}: {problem}"));
+                    disclosed.push(format!("{what} as {user}: {problem}"));
                 }
+            }
+            if stale {
+                // The administrator takes the key over, for a table that exists.
+                register_table(&fixture.storage, SCHEMA, TABLE, USER).await?;
+            }
+            let reply = send(&fixture.router, surface, &drop_table(), "drop", Some(ADMIN)).await?;
+            if stale {
+                reply.assert_ok(&what);
+                assert!(fixture.table(TABLE).await?.is_none(), "{what}");
             } else {
                 assert_eq!(reply.status, StatusCode::CONFLICT, "{what}");
                 assert!(reply.message().contains(&tx_id), "{what}");
@@ -1314,6 +1356,49 @@ async fn an_attempt_without_an_event_is_covered_by_the_schema() -> Result<()> {
         }
     }
     assert!(disclosed.is_empty(), "{disclosed:#?}");
+    Ok(())
+}
+
+/// A registration names no existing table. Its claim is identified by the hash
+/// of its own request, so `CREATE_TABLE` covers a retry of that registration
+/// and nothing else: neither an update nor a drop on the key, nor a
+/// registration sent on the key of a drop.
+#[tokio::test]
+async fn an_unrecorded_registration_is_covered_only_for_its_own_request() -> Result<()> {
+    for surface in SURFACES {
+        let what = format!("{surface:?}");
+        let fixture = Fixture::with_managers().await?;
+        let schema = format!("default.{SCHEMA}");
+        grant(&fixture.storage, USER, "CREATE_TABLE", ("SCHEMA", &schema)).await?;
+        let register = catalog_request("", "", "created");
+        let first = send(&fixture.router, surface, &register, "register", Some(ADMIN)).await?;
+        first.assert_ok(&what);
+        fixture
+            .damage(surface, "register", Evidence::Intact)
+            .await?;
+        let retry = send(&fixture.router, surface, &register, "register", Some(USER)).await?;
+        retry.assert_ok(&what);
+        assert_eq!(retry.body, first.body, "{what}");
+        for request in [update("changed"), drop_table()] {
+            fixture
+                .assert_refused(surface, &request, "register", Some(USER), CLAIM_DENIED)
+                .await?;
+        }
+
+        send(&fixture.router, surface, &drop_table(), "drop", Some(ADMIN))
+            .await?
+            .assert_ok(&what);
+        fixture
+            .unfinish(surface, "drop", Unfinished::RecordMissing, true)
+            .await?;
+        // The table that the drop removed, and another one.
+        for table in [TABLE, "another"] {
+            let register = catalog_request("", "", table);
+            fixture
+                .assert_refused(surface, &register, "drop", Some(USER), CLAIM_DENIED)
+                .await?;
+        }
+    }
     Ok(())
 }
 

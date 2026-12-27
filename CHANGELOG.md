@@ -163,6 +163,9 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   **Upgrade note:** the rule is enforced completely only once every older server
   replica is drained. An older replica does not check these grants, and does not
   record or preserve the `catalogScope` that new idempotency claims carry.
+  An update or drop that an older version claimed, and whose table its recorded
+  event does not identify, can be retried on that key only by a metastore
+  administrator. Other callers use a new key.
 - **Breaking Rust API:** `BackfillController::reconcile` now takes
   `LedgerFreshness`, and `BackfillController::with_defaults` no longer accepts
   a compaction-lag argument. Update callers to supply the ledger-cut witness.

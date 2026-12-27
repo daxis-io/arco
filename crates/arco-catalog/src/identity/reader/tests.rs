@@ -138,6 +138,46 @@ async fn one_pin_for_multiple_sessions_even_at_the_caller_limit() {
     assert_eq!([bounded, range, get, head, put], [2, 0, 0, 0, 0]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn readiness_lookups_share_capacity_and_bound_warm_misses() {
+    let f = Fixture::new().await;
+    let cut = f.read().await.unwrap();
+    let operation = Uuid::new_v4();
+    let admins = ["alice".to_owned()];
+    let misses = vec!["missing".to_owned(); MAX_CHECKPOINT_ROWS + 1];
+    f.backend.counts.reset();
+    let mut oversized = Box::pin(cut.active_administrator(&misses, "issuer", "sub"));
+    assert!(matches!(
+        poll!(&mut oversized),
+        std::task::Poll::Ready(Err(_))
+    ));
+    let mut warm =
+        Box::pin(cut.active_administrator(&misses[..MAX_CHECKPOINT_ROWS], "issuer", "sub"));
+    assert!(poll!(&mut warm).is_pending());
+    tokio::time::advance(MAX_WAIT).await;
+    assert!(warm.await.is_err());
+    assert_eq!(f.backend.counts.snapshot(), [0; 7]);
+
+    let gate = f.backend.gate.lock().await;
+    let callers = [ALICE; MAX_CALLERS];
+    let mut full = Box::pin(f.reader.read(f.reader.ticket(), &callers));
+    assert!(poll!(&mut full).is_pending());
+    assert!(cut.registered("m", operation).await.is_err());
+    assert!(
+        cut.active_administrator(&admins, "issuer", "sub")
+            .await
+            .is_err()
+    );
+    drop(full);
+    drop(gate);
+    assert!(!cut.registered("m", operation).await.unwrap());
+    assert!(
+        cut.active_administrator(&admins, "issuer", "sub")
+            .await
+            .unwrap()
+    );
+}
+
 #[tokio::test]
 async fn unknown_disabled_and_wrong_issuer_or_claim_never_resolve() {
     let f = Fixture::new().await;

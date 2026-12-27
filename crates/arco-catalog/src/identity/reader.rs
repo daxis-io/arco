@@ -24,6 +24,7 @@ use super::records::{
 };
 use super::setup::verify_setup;
 use crate::metastore::events::{LifecycleState, PrincipalKind};
+use crate::metastore::ledger::permission_state::MAX_CHECKPOINT_ROWS;
 use crate::storage_allocation::AllocatedTenantIdentity;
 
 const MAX_CALLERS: usize = 256;
@@ -190,7 +191,7 @@ impl IdentityReader {
                 return Err(TenantIdentityUnavailable);
             }
             Ok(IdentityCut {
-                authority: self.shared.authority.clone(),
+                shared: Arc::clone(&self.shared),
                 pin,
                 principals,
             })
@@ -234,7 +235,7 @@ impl IdentityReader {
 
 /// Immutable, verified selection. No identity operation on the cut repins HEAD.
 pub struct IdentityCut {
-    authority: Authority,
+    shared: Arc<Shared>,
     pin: Arc<CapturedRevision>,
     principals: Vec<Option<Principal>>,
 }
@@ -253,6 +254,15 @@ impl IdentityCut {
         self.principals.get(index)?.as_ref()
     }
 
+    // A shared cut can have concurrent readiness checks even after the
+    // original read has returned. Charge them to the same caller budget.
+    fn admit_lookup(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        self.shared
+            .callers
+            .try_acquire()
+            .map_err(|_| TenantIdentityUnavailable)
+    }
+
     /// Check the immutable registration against the exact metastore allocation.
     ///
     /// # Errors
@@ -262,6 +272,7 @@ impl IdentityCut {
         if !valid_metastore(id) || operation_id.is_nil() {
             return Err(TenantIdentityUnavailable);
         }
+        let _admitted = self.admit_lookup()?;
         bounded(async {
             let row = point(&mut self.pin.new_session(), &metastore_key(id)).await?;
             let Some(bytes) = row else {
@@ -280,16 +291,25 @@ impl IdentityCut {
     /// reciprocal reservation at the configured issuer and claim?
     ///
     /// # Errors
-    /// Refuses an invalid principal ID, inconsistent reservation or lookup
-    /// that fails or exceeds the deadline.
+    /// Refuses lists larger than the bounded permission projection, invalid
+    /// IDs, inconsistent reservations and exhausted caller or time budgets.
     pub async fn active_administrator(
         &self,
         ids: &[String],
         issuer: &str,
         claim: &str,
     ) -> Result<bool> {
+        if ids.len() > MAX_CHECKPOINT_ROWS {
+            return Err(TenantIdentityUnavailable);
+        }
+        let _admitted = self.admit_lookup()?;
         bounded(async {
-            for batch in ids.chunks(SESSION_CALLERS) {
+            for (index, batch) in ids.chunks(SESSION_CALLERS).enumerate() {
+                // A warm page may never suspend. Give the deadline a chance
+                // to fire between sessions even on all-cache hits.
+                if index != 0 {
+                    tokio::task::yield_now().await;
+                }
                 let mut session = self.pin.new_session();
                 for id in batch {
                     if self
@@ -335,7 +355,7 @@ impl IdentityCut {
             .ok_or(TenantIdentityUnavailable)?;
         let binding = Subject::decode(&row)?;
         let digest = subject_digest(
-            &self.authority,
+            &self.shared.authority,
             &binding.issuer,
             &binding.claim,
             &binding.subject,

@@ -291,22 +291,73 @@ impl CapturedRevision {
         &self.session.work
     }
 
+    fn start_lookup(&mut self, count: usize) -> Result<()> {
+        if let Some(remaining) = &mut self.remaining_keys {
+            // Charge before the first await. Failed or cancelled reads may have
+            // populated the retained page, pack index and whole pack caches.
+            *remaining = remaining
+                .checked_sub(count)
+                .ok_or(Error::Limit("keys of one identity session"))?;
+        } else {
+            // Whole packs serve one call in a long-lived catalog capture.
+            self.session.forget_packs();
+        }
+        Ok(())
+    }
+
+    /// Returns a permanent identity record and its original commit ID.
+    /// Proves both the original cell and its unchanged generation, bytes and
+    /// absence of expiry at this selection, using only the captured history.
+    /// Charges one key per distinct revision before any I/O.
+    pub async fn permanent_identity_record(
+        &mut self,
+        key: &str,
+        revision: u64,
+    ) -> Result<(Vec<u8>, String)> {
+        check_keys(&[key])?;
+        if !self.authority.is_identity()
+            || tree_of(key) != RECORDS
+            || revision == 0
+            || revision > self.selected.revision()
+        {
+            return Err(invalid("identity record scope or revision"));
+        }
+        let same = revision == self.selected.revision();
+        self.start_lookup(if same { 1 } else { 2 })?;
+        self.authority
+            .check_token(&self.selected, &mut self.session)
+            .await?;
+        let source = self
+            .authority
+            .root_at(revision, Need::Pages, &mut self.session)
+            .await?;
+        let original = self
+            .authority
+            .cell(&source.records, key, &mut self.session)
+            .await?
+            .ok_or_else(|| invalid("missing original identity record"))?;
+        if original.generation != revision || original.expires_at_ms.is_some() {
+            return Err(invalid("identity record generation or expiry"));
+        }
+        if !same {
+            let current = self
+                .authority
+                .cell(&self.selected.root.records, key, &mut self.session)
+                .await?;
+            if current.as_ref() != Some(&original) {
+                return Err(invalid("permanent identity record changed"));
+            }
+        }
+        Ok((inline(original)?, source.commit_id))
+    }
+
     /// Reads 1..=32 keys in order under this frozen selection and session budget.
     /// Tenant identity counts 32 keys across all calls, including duplicates.
     /// Use [`Self::new_session`] for the next group on the same selection.
     /// It never consults live HEAD or creates retention protection.
     pub async fn get_many(&mut self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
         check_keys(keys)?;
-        if let Some(remaining) = &mut self.remaining_keys {
-            // Charge before the first await. Failed or cancelled reads may have
-            // populated the retained page, pack index and whole pack caches.
-            *remaining = remaining
-                .checked_sub(keys.len())
-                .ok_or(Error::Limit("keys of one identity session"))?;
-        } else {
-            // Whole packs serve one call in a long-lived catalog capture.
-            self.session.forget_packs();
-        }
+        self.start_lookup(keys.len())?;
         let token = self.token().clone();
         self.authority
             .check_token(&token, &mut self.session)

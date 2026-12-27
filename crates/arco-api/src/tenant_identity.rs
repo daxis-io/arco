@@ -34,7 +34,7 @@ fn read_request(file: impl Read) -> Result<IdentityRequest> {
 }
 
 /// Read an optional, non-empty UTF-8 deployment setting.
-pub(super) fn setting(name: &str) -> Result<Option<String>> {
+pub fn setting(name: &str) -> Result<Option<String>> {
     match std::env::var(name) {
         Ok(value) if !value.trim().is_empty() => Ok(Some(value.trim().to_owned())),
         Err(std::env::VarError::NotPresent) => Ok(None),
@@ -43,7 +43,7 @@ pub(super) fn setting(name: &str) -> Result<Option<String>> {
 }
 
 /// Reject obvious aliases while keeping actual bucket separation an operator duty.
-pub(super) fn bucket_name(value: &str) -> &str {
+pub fn bucket_name(value: &str) -> &str {
     let name = value.split_once("://").map_or(value, |(_, name)| name);
     name.split_once('/').map_or(name, |(bucket, _)| bucket)
 }

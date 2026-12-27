@@ -3368,50 +3368,9 @@ impl CatalogWriter {
         identity: &CatalogTransactionIdentity,
         request_id: Option<String>,
     ) -> Result<Option<CatalogTransactionCommit>> {
-        self.recover_catalog_transaction_expecting(
-            identity,
-            request_id,
-            &TableExpectation::Unchecked,
-        )
-        .await
-    }
-
-    /// The ID of the existing table that the event intent stored for `tx_id`
-    /// changes, or `None` when there is no intent or it changes none.
-    ///
-    /// A caller uses this to find the table to authorize a retry on. It proves
-    /// no outcome: [`Self::recover_catalog_transaction_expecting`] validates
-    /// the intent and binds the authorized table to it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the intent cannot be read or decoded.
-    pub async fn catalog_transaction_intent_table(&self, tx_id: &str) -> Result<Option<String>> {
-        self.tier1.catalog_transaction_intent_table(tx_id).await
-    }
-
-    /// Recovers an interrupted catalog transaction event only if the table it
-    /// changes is the one `expect` was authorized on. The check precedes any
-    /// adoption, repair or publication of the event.
-    ///
-    /// # Errors
-    ///
-    /// Returns `PreconditionFailed` when the event changes another table, and
-    /// the same errors as [`Self::recover_catalog_transaction`].
-    pub async fn recover_catalog_transaction_expecting(
-        &self,
-        identity: &CatalogTransactionIdentity,
-        request_id: Option<String>,
-        expect: &TableExpectation,
-    ) -> Result<Option<CatalogTransactionCommit>> {
         self.validate_catalog_transaction_recovery_request(identity, request_id.as_deref())?;
         if !self.tier1.has_catalog_transaction_intent(identity).await? {
             return Ok(None);
-        }
-        if *expect != TableExpectation::Unchecked {
-            // A reissued event keeps its payload, so this holds for the loop.
-            let table = self.tier1.frozen_transaction_table(identity).await?;
-            expect.admit_replay(table.as_deref())?;
         }
         let compactor = self.sync_compactor()?;
         for _ in 0..8 {
@@ -9203,86 +9162,6 @@ mod tests {
                 .is_empty(),
             "rejected syntax must not publish a transaction intent"
         );
-    }
-
-    #[tokio::test]
-    async fn frozen_recovery_binds_the_table_its_event_changed() {
-        let writer = setup();
-        writer.initialize().await.expect("initialize");
-        writer
-            .create_namespace("sales", None, WriteOptions::default())
-            .await
-            .expect("create schema");
-        let register = || RegisterTableInSchemaRequest {
-            name: "orders".to_string(),
-            description: None,
-            location: None,
-            format: None,
-            table_type: None,
-            properties: None,
-            columns: Vec::new(),
-        };
-        let dropped = writer
-            .register_table_in_schema("default", "sales", register(), WriteOptions::default())
-            .await
-            .expect("register table")
-            .id;
-        let request = CatalogTransactionRequest::DropTable {
-            catalog: "default".to_string(),
-            schema: "sales".to_string(),
-            table: "orders".to_string(),
-        };
-        let identity = test_catalog_identity(Ulid::new().to_string(), &request);
-        let commit = writer
-            .drop_table_in_schema_transaction_expecting(
-                "default",
-                "sales",
-                "orders",
-                &TableExpectation::Existing(dropped.clone()),
-                test_catalog_options(&identity),
-            )
-            .await
-            .expect("frozen drop");
-        let replacement = writer
-            .register_table_in_schema("default", "sales", register(), WriteOptions::default())
-            .await
-            .expect("register replacement")
-            .id;
-
-        assert_eq!(
-            writer
-                .catalog_transaction_intent_table(&identity.tx_id)
-                .await
-                .expect("read intent table"),
-            Some(dropped.clone())
-        );
-        for expect in [
-            TableExpectation::Existing(replacement),
-            TableExpectation::Absent,
-        ] {
-            let error = writer
-                .recover_catalog_transaction_expecting(
-                    &identity,
-                    Some(identity.request_id.clone()),
-                    &expect,
-                )
-                .await
-                .expect_err("the event changed another table");
-            assert!(
-                matches!(error, CatalogError::PreconditionFailed { .. }),
-                "{expect:?}: {error}"
-            );
-        }
-        let recovered = writer
-            .recover_catalog_transaction_expecting(
-                &identity,
-                Some(identity.request_id.clone()),
-                &TableExpectation::Existing(dropped),
-            )
-            .await
-            .expect("recover the drop")
-            .expect("published drop");
-        assert_eq!(recovered.event_id, commit.event_id);
     }
 
     #[tokio::test]

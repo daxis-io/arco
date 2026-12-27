@@ -34,8 +34,8 @@ mod support;
 mod transaction_runs;
 
 use support::catalog_grants::{
-    grant, grant_again, register_table, revoke, seed_metastore_admin, seed_principal,
-    seed_table_fixture, store_cut,
+    grant, grant_again, register_table, revoke, seed_metastore_admin, seed_principal, seed_schema,
+    seed_securable, seed_table_fixture, store_cut,
 };
 use support::{
     SCHEMA, USER, catalog_create_catalog_request, catalog_create_schema_request,
@@ -353,7 +353,7 @@ async fn a_refused_catalog_operation_stops_the_whole_root() -> Result<()> {
 }
 
 /// Replaying another principal's applied request, key and all, gives an
-/// unauthorized caller the answer an unused key gives.
+/// unauthorized caller the one refusal for a used key.
 #[tokio::test]
 async fn an_unauthorized_replay_does_not_disclose_the_outcome() -> Result<()> {
     for surface in SURFACES {
@@ -370,22 +370,25 @@ async fn an_unauthorized_replay_does_not_disclose_the_outcome() -> Result<()> {
             .await?
             .assert_ok(case.prefix);
 
+            for user in [Some(USER), None] {
+                fixture
+                    .assert_refused(surface, &case.request, "applied", user, CLAIM_DENIED)
+                    .await?;
+            }
             // An applied drop leaves only the schema to authorize on.
             let unmet = if case.prefix == "drop_table_denied" {
                 "drop_table_denied:authz_absence_of_allow:requires_MANAGE_on_SCHEMA".to_string()
             } else {
                 case.unmet()
             };
-            for key in ["applied", "unused"] {
-                fixture
-                    .assert_refused(surface, &case.request, key, Some(USER), &unmet)
-                    .await?;
-            }
+            fixture
+                .assert_refused(surface, &case.request, "unused", Some(USER), &unmet)
+                .await?;
             fixture
                 .assert_refused(
                     surface,
                     &case.request,
-                    "applied",
+                    "unused",
                     None,
                     &format!("{}:unauthenticated_principal", case.prefix),
                 )
@@ -458,7 +461,7 @@ async fn a_drop_retry_is_authorized_on_the_table_it_dropped() -> Result<()> {
             &drop_table(),
             "drop",
             Some(NEWCOMER),
-            UNMANAGED_DROP,
+            CLAIM_DENIED,
         )
         .await?;
     assert_eq!(
@@ -469,7 +472,8 @@ async fn a_drop_retry_is_authorized_on_the_table_it_dropped() -> Result<()> {
 }
 
 const NEWCOMER: &str = "newcomer";
-const UNMANAGED_DROP: &str = "drop_table_denied:authz_absence_of_allow:requires_MANAGE_on_TABLE";
+/// The refusal for a used key whose claim the caller may not learn about.
+const CLAIM_DENIED: &str = "idempotency_key_denied:authz_absence_of_allow";
 
 /// A principal who may manage only `table_id`.
 async fn seed_newcomer(storage: &ScopedStorage, table_id: &str) -> Result<()> {
@@ -499,7 +503,7 @@ enum ClaimState {
     Visible,
     InProgress,
     RepairPending,
-    /// In progress, from a version that did not record the table.
+    /// In progress, from a version that did not record what it was authorized on.
     Unrecorded,
     Malformed,
 }
@@ -539,7 +543,7 @@ impl Fixture {
             claim.visible_at = None;
             claim.tx_record = None;
             if state == ClaimState::Unrecorded {
-                claim.authorized_table_id = None;
+                claim.catalog_scope = None;
             }
             self.put(&claim_path, serde_json::to_vec(&claim)?).await?;
         }
@@ -549,7 +553,7 @@ impl Fixture {
 
 /// A caller who may manage only the replacement of a dropped table gets one
 /// refusal for the used key, whatever state the claim is in. Callers who may
-/// not manage the replacement either get the answer an unused key gives.
+/// not manage the replacement either get the same one.
 #[tokio::test]
 async fn a_claim_on_another_table_discloses_no_state() -> Result<()> {
     for surface in SURFACES {
@@ -576,34 +580,23 @@ async fn a_claim_on_another_table_discloses_no_state() -> Result<()> {
                 .await?;
 
             fixture
-                .assert_refused(
-                    surface,
-                    &drop_table(),
-                    "drop",
-                    Some(NEWCOMER),
-                    UNMANAGED_DROP,
-                )
+                .assert_refused(surface, &drop_table(), "drop", Some(NEWCOMER), CLAIM_DENIED)
                 .await?;
-            for key in ["drop", "unused"] {
-                for (user, reason) in [
-                    (None, "unauthenticated_principal"),
-                    (
-                        Some("stranger"),
-                        "authz_absence_of_allow:requires_USE_CATALOG_on_CATALOG",
-                    ),
-                    (
-                        Some(USER),
-                        "authz_absence_of_allow:requires_MANAGE_on_TABLE",
-                    ),
-                ] {
+            for (user, reason) in [
+                (None, "unauthenticated_principal"),
+                (
+                    Some("stranger"),
+                    "authz_absence_of_allow:requires_USE_CATALOG_on_CATALOG",
+                ),
+                (
+                    Some(USER),
+                    "authz_absence_of_allow:requires_MANAGE_on_TABLE",
+                ),
+            ] {
+                let unused = format!("drop_table_denied:{reason}");
+                for (key, message) in [("drop", CLAIM_DENIED), ("unused", unused.as_str())] {
                     fixture
-                        .assert_refused(
-                            surface,
-                            &drop_table(),
-                            key,
-                            user,
-                            &format!("drop_table_denied:{reason}"),
-                        )
+                        .assert_refused(surface, &drop_table(), key, user, message)
                         .await?;
                 }
             }
@@ -632,8 +625,6 @@ async fn a_claim_on_another_table_discloses_no_state() -> Result<()> {
 /// the conflict.
 #[tokio::test]
 async fn a_refused_key_does_not_tell_whether_the_body_matches() -> Result<()> {
-    const UNMANAGED_UPDATE: &str =
-        "update_table_denied:authz_absence_of_allow:requires_MANAGE_on_TABLE";
     for surface in SURFACES {
         for state in [
             ClaimState::Visible,
@@ -668,23 +659,11 @@ async fn a_refused_key_does_not_tell_whether_the_body_matches() -> Result<()> {
 
             for body in ["changed", "different"] {
                 fixture
-                    .assert_refused(
-                        surface,
-                        &update(body),
-                        "used",
-                        Some(NEWCOMER),
-                        UNMANAGED_UPDATE,
-                    )
+                    .assert_refused(surface, &update(body), "used", Some(NEWCOMER), CLAIM_DENIED)
                     .await?;
             }
             fixture
-                .assert_refused(
-                    surface,
-                    &drop_table(),
-                    "used",
-                    Some(NEWCOMER),
-                    UNMANAGED_DROP,
-                )
+                .assert_refused(surface, &drop_table(), "used", Some(NEWCOMER), CLAIM_DENIED)
                 .await?;
             if state != ClaimState::Malformed {
                 let reply = send(
@@ -701,6 +680,268 @@ async fn a_refused_key_does_not_tell_whether_the_body_matches() -> Result<()> {
                     "Idempotency-Key already used with different request body",
                     "{what}"
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn catalog_mutation(request: &ApplyCatalogDdlRequest) -> DomainMutation {
+    DomainMutation {
+        kind: request.ddl.clone().map(domain_mutation::Kind::Catalog),
+    }
+}
+
+/// The orchestration participant of a root, which needs no catalog grant.
+fn cancel_run(run: &str) -> DomainMutation {
+    root_request("", "", "unused", run)
+        .mutations
+        .pop()
+        .expect("orchestration participant")
+}
+
+const BODY_CONFLICT: &str = "Idempotency-Key already used with different request body";
+
+async fn assert_body_conflict(
+    fixture: &Fixture,
+    mutations: Vec<DomainMutation>,
+    key: &str,
+    user: &str,
+    what: &str,
+) -> Result<()> {
+    let root = CommitRootTransactionRequest { mutations };
+    let reply = post(&fixture.router, ROOT, &root, key, Some(user)).await?;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{what} as {user}");
+    assert_eq!(reply.message(), BODY_CONFLICT, "{what} as {user}");
+    Ok(())
+}
+
+/// The key of a root with a catalog operation gives a caller who may not manage
+/// its table one refusal, whether the request is that root, another catalog
+/// operation, or has no catalog operation at all.
+#[tokio::test]
+async fn a_catalog_root_key_refuses_every_uncovered_request_alike() -> Result<()> {
+    for state in [
+        ClaimState::Visible,
+        ClaimState::InProgress,
+        ClaimState::RepairPending,
+        ClaimState::Unrecorded,
+        ClaimState::Malformed,
+    ] {
+        let what = format!("{state:?}");
+        let fixture = Fixture::new().await?;
+        transaction_runs::seed_runs(&fixture.storage, &["run-root", "run-other"]).await?;
+        let matching = vec![catalog_mutation(&update("changed")), cancel_run("run-root")];
+        let root = CommitRootTransactionRequest {
+            mutations: matching.clone(),
+        };
+        post(&fixture.router, ROOT, &root, "used", Some(ADMIN))
+            .await?
+            .assert_ok(&what);
+        send(
+            &fixture.router,
+            Surface::Apply,
+            &drop_table(),
+            "drop",
+            Some(ADMIN),
+        )
+        .await?
+        .assert_ok(&what);
+        let replacement = register_table(&fixture.storage, SCHEMA, TABLE, USER).await?;
+        seed_newcomer(&fixture.storage, &replacement).await?;
+        fixture
+            .rewrite_claim(ControlPlaneTxDomain::Root, "used", state)
+            .await?;
+
+        let before = store_cut(&fixture.backend).await?;
+        for (user, mutations) in [
+            (NEWCOMER, matching),
+            (NEWCOMER, vec![catalog_mutation(&update("changed"))]),
+            (NEWCOMER, vec![catalog_mutation(&drop_table())]),
+            (NEWCOMER, vec![cancel_run("run-root")]),
+            (NEWCOMER, vec![cancel_run("run-other")]),
+            ("stranger", vec![cancel_run("run-root")]),
+            ("stranger", vec![catalog_mutation(&update("changed"))]),
+        ] {
+            let root = CommitRootTransactionRequest { mutations };
+            post(&fixture.router, ROOT, &root, "used", Some(user))
+                .await?
+                .assert_forbidden(CLAIM_DENIED, &format!("{what} as {user}"));
+            assert_eq!(store_cut(&fixture.backend).await?, before, "{what} wrote");
+        }
+        if state != ClaimState::Malformed {
+            let other = vec![cancel_run("run-other")];
+            assert_body_conflict(&fixture, other, "used", ADMIN, &what).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A root without a catalog operation needs no catalog grant to be retried or
+/// to report a conflict, also when an earlier version wrote its claim.
+#[tokio::test]
+async fn a_key_without_a_catalog_operation_keeps_its_replies() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    transaction_runs::seed_runs(&fixture.storage, &["run-root", "run-other"]).await?;
+    seed_newcomer(&fixture.storage, &fixture.table_id).await?;
+    let root = CommitRootTransactionRequest {
+        mutations: vec![cancel_run("run-root")],
+    };
+    for recorded in [true, false] {
+        let what = format!("recorded={recorded}");
+        if !recorded {
+            let mut claim = load_idempotency_record(
+                fixture.backend.clone(),
+                ControlPlaneTxDomain::Root,
+                "cancel",
+            )
+            .await?;
+            assert!(claim.catalog_scope.take().is_some());
+            let path = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Root, "cancel");
+            fixture.put(&path, serde_json::to_vec(&claim)?).await?;
+        }
+        for _ in 0..2 {
+            post(&fixture.router, ROOT, &root, "cancel", Some("stranger"))
+                .await?
+                .assert_ok(&what);
+        }
+        for (user, mutation) in [
+            ("stranger", cancel_run("run-other")),
+            (NEWCOMER, catalog_mutation(&update("changed"))),
+        ] {
+            assert_body_conflict(&fixture, vec![mutation], "cancel", user, &what).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The key of a registration is covered by `CREATE_TABLE` on its schema, not by
+/// what the caller may do with the operation they send.
+#[tokio::test]
+async fn a_registration_key_needs_the_registration_grant() -> Result<()> {
+    for surface in SURFACES {
+        let what = format!("{surface:?}");
+        let fixture = Fixture::new().await?;
+        seed_newcomer(&fixture.storage, &fixture.table_id).await?;
+        let register = catalog_request("", "", "created");
+        send(&fixture.router, surface, &register, "used", Some(ADMIN))
+            .await?
+            .assert_ok(&what);
+        fixture
+            .assert_refused(
+                surface,
+                &update("changed"),
+                "used",
+                Some(NEWCOMER),
+                CLAIM_DENIED,
+            )
+            .await?;
+        let schema = format!("default.{SCHEMA}");
+        grant(
+            &fixture.storage,
+            NEWCOMER,
+            "CREATE_TABLE",
+            ("SCHEMA", &schema),
+        )
+        .await?;
+        let reply = send(
+            &fixture.router,
+            surface,
+            &update("changed"),
+            "used",
+            Some(NEWCOMER),
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{what}");
+        assert_eq!(reply.message(), BODY_CONFLICT, "{what}");
+    }
+    Ok(())
+}
+
+/// `MANAGE` on a claim's table covers the claim only with usage on that table's
+/// own schema. Naming a schema the caller may use does not stand in for it.
+#[tokio::test]
+async fn a_claim_is_covered_on_its_own_schema() -> Result<()> {
+    const OTHER: &str = "other";
+    for surface in SURFACES {
+        for recorded in [true, false] {
+            let what = format!("{surface:?} recorded={recorded}");
+            let fixture = Fixture::new().await?;
+            let storage = &fixture.storage;
+            seed_schema(storage, OTHER).await?;
+            seed_securable(storage, "SCHEMA", "default.other").await?;
+            let elsewhere = register_table(storage, OTHER, TABLE, USER).await?;
+            seed_principal(storage, NEWCOMER).await?;
+            for (privilege, object) in [
+                ("USE_CATALOG", ("CATALOG", "default")),
+                ("USE_SCHEMA", ("SCHEMA", "default.other")),
+                ("MANAGE", ("TABLE", elsewhere.as_str())),
+                ("MANAGE", ("TABLE", fixture.table_id.as_str())),
+            ] {
+                grant(storage, NEWCOMER, privilege, object).await?;
+            }
+            send(
+                &fixture.router,
+                surface,
+                &update("changed"),
+                "used",
+                Some(ADMIN),
+            )
+            .await?
+            .assert_ok(&what);
+            if !recorded {
+                let mut keys = vec![(ControlPlaneTxDomain::Catalog, catalog_key(surface, "used"))];
+                if surface == Surface::Root {
+                    keys.push((ControlPlaneTxDomain::Root, "used".to_string()));
+                }
+                for (domain, key) in keys {
+                    let mut claim =
+                        load_idempotency_record(fixture.backend.clone(), domain, &key).await?;
+                    claim.catalog_scope = None;
+                    let path = ControlPlaneTxPaths::idempotency(domain, &key);
+                    fixture.put(&path, serde_json::to_vec(&claim)?).await?;
+                }
+            }
+
+            let mismatch =
+                catalog_update_table_request("", "", OTHER, TABLE, Some("another table"));
+            fixture
+                .assert_refused(surface, &mismatch, "used", Some(NEWCOMER), CLAIM_DENIED)
+                .await?;
+            for (key, message) in [
+                ("used", CLAIM_DENIED),
+                (
+                    "unused",
+                    "update_table_denied:authz_absence_of_allow:requires_USE_SCHEMA_on_SCHEMA",
+                ),
+            ] {
+                fixture
+                    .assert_refused(surface, &update("changed"), key, Some(NEWCOMER), message)
+                    .await?;
+            }
+
+            let schema = format!("default.{SCHEMA}");
+            grant(storage, NEWCOMER, "USE_SCHEMA", ("SCHEMA", &schema)).await?;
+            send(
+                &fixture.router,
+                surface,
+                &update("changed"),
+                "used",
+                Some(NEWCOMER),
+            )
+            .await?
+            .assert_ok(&what);
+            if recorded {
+                let reply = send(&fixture.router, surface, &mismatch, "used", Some(NEWCOMER));
+                let reply = reply.await?;
+                assert_eq!(reply.status, StatusCode::CONFLICT, "{what}");
+                assert_eq!(reply.message(), BODY_CONFLICT, "{what}");
+            } else {
+                // Nothing says which schema this claim is in, so telling another
+                // request about it takes a metastore administrator.
+                fixture
+                    .assert_refused(surface, &mismatch, "used", Some(NEWCOMER), CLAIM_DENIED)
+                    .await?;
             }
         }
     }
@@ -741,7 +982,7 @@ async fn a_root_claim_without_a_catalog_claim_discloses_no_state() -> Result<()>
                 &drop_table(),
                 "drop",
                 Some(NEWCOMER),
-                UNMANAGED_DROP,
+                CLAIM_DENIED,
             )
             .await?;
         let reply = send(

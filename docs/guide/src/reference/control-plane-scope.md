@@ -87,16 +87,29 @@ refers to another table at commit, the request gets `412`
 
 A retry is authorized again, on the table the earlier attempt was for. A caller
 who may manage that table gets the recorded outcome, even after the name was
-dropped or reused. A caller who may manage only a later table of the same name
-gets the same `403` whatever state the earlier transaction is in, and whether or
-not the request body matches it. If a claim from an earlier version does not
-record its table, the retry needs `MANAGE` on the schema, and an update or drop
-that reuses the key with a different body needs metastore `MANAGE` to be told of
-the conflict.
+dropped or reused.
+
+A used idempotency key records what its catalog operation was authorized on: the
+table and its catalog and schema, or the schema alone. A caller who does not hold
+that authority gets one `403`, `idempotency_key_denied:authz_absence_of_allow`,
+whatever state the earlier transaction is in and whatever the request contains.
+(An operation that is refused for every caller is refused before the key is read.)
+A root without a catalog operation is held to this too when its key was used by a
+root with one. A key used without a catalog operation needs no catalog grant.
+
+A claim from an earlier version does not record this. The same request is then
+authorized on the table its event names, or with `MANAGE` on the schema if no
+event is recorded. A different request needs metastore `MANAGE` to be told of the
+conflict, unless the claim is for a completed root without a catalog operation.
 
 These rules are enforced completely only once every older server replica is
 drained. An older replica does not check these grants, and does not record or
-preserve the `authorizedTableId` that new idempotency claims carry.
+preserve the `catalogScope` that new idempotency claims carry.
+
+Durable transaction handles, which no route exposes, refuse catalog operations
+until they have a permission model and a caller. A stored handle that already
+holds one can be read, but not staged to, prepared, committed, recovered, aborted
+or expired.
 
 Grants are read when a request is authorized, as on the native table routes, so
 revoking one does not stop a request that already passed the check. Transactions

@@ -1075,14 +1075,48 @@ pub struct ControlPlaneIdempotencyRecord {
     /// request hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<crate::ReplayBinding>,
-    /// Stable ID of the existing table a catalog update or drop, or a root that
-    /// contains one, was authorized on.
+    /// What the catalog operation of the claiming request was authorized on.
     ///
-    /// A retry is authorized on this table before it learns anything about the
-    /// claim. Absent on claims that change no existing table and on claims
-    /// written before this field.
+    /// A later request learns nothing about the claim unless its caller holds
+    /// the same authority. Absent on orchestration claims and on claims written
+    /// before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authorized_table_id: Option<String>,
+    pub catalog_scope: Option<ClaimCatalogScope>,
+}
+
+/// The catalog object that authorizes the catalog operation of a claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ClaimCatalogScope {
+    /// A root without a catalog operation.
+    NoCatalogOperation,
+    /// A table registered in this schema.
+    NewTable {
+        /// Catalog name.
+        catalog: String,
+        /// Schema name.
+        schema: String,
+    },
+    /// An update or drop whose name did not resolve in this schema.
+    Schema {
+        /// Catalog name.
+        catalog: String,
+        /// Schema name.
+        schema: String,
+    },
+    /// An update or drop of this table.
+    Table {
+        /// Catalog name.
+        catalog: String,
+        /// Schema name.
+        schema: String,
+        /// Stable table ID.
+        table_id: String,
+    },
 }
 
 /// Type alias for catalog transaction records.

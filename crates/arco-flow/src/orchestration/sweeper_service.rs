@@ -588,22 +588,21 @@ async fn run_handler(
     }
 
     let compactor_url = state.orch_compactor_url.as_ref().map(Redacted::expose_str);
-    if !events.is_empty() {
-        // These repairs publish whether or not a cancellation joins them.
-        repairs_created += requests.len();
-        events.append(&mut requests);
+    if requests.is_empty() {
         append_events_and_compact(&state.ledger, compactor_url, events).await?;
-    } else if !requests.is_empty() {
+    } else {
+        // The other repairs are recorded even if the cancellations must wait.
         let requested = requests.len();
-        let published = publish_unless_hiding(
+        let admitted = publish_unless_hiding(
             &state.ledger,
             &state.compactor,
             compactor_url,
+            events,
             requests,
             |fold| can_settle_on_stale_ledger(fold, lease_expiry_supported),
         )
         .await?;
-        if published {
+        if admitted {
             repairs_created += requested;
         } else {
             skipped_due_to_lag += requested_tasks;

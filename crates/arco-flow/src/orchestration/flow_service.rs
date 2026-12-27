@@ -350,35 +350,52 @@ pub(super) async fn load_repaired_cut(
         return Ok((manifest, state, freshness_from_witness(witness), false));
     }
 
-    let published =
-        publish_unless_hiding(ledger, compactor, orch_compactor_url, Vec::new(), needs_cut).await?;
+    let published = publish_unless_hiding(
+        ledger,
+        compactor,
+        orch_compactor_url,
+        Vec::new(),
+        Vec::new(),
+        needs_cut,
+    )
+    .await?;
     (manifest, state) = compactor.load_state_for_legacy_effects().await?;
     witness = ledger_freshness_witness(&storage, &manifest).await;
     let repaired = published && witness.is_ok();
     Ok((manifest, state, freshness_from_witness(witness), repaired))
 }
 
-/// Publishes `events`, or an empty compaction, unless that would hide an
-/// unpublished append that `may_hide` does not allow. Returns whether it
-/// published.
+/// Publishes `guarded`, or an empty compaction, unless that would hide an
+/// unpublished append that `may_hide` does not allow. Returns whether it was
+/// admitted.
+///
+/// `repairs` are appended whatever the check says, ahead of `guarded` in the
+/// same batch. They cannot vouch for it: a repair that another writer already
+/// recorded folds to nothing and publishes nothing, so `guarded` alone would
+/// close the epoch. One that does change the state publishes either way.
 ///
 /// A check made before taking the lock proves nothing about what is published
-/// under it: another writer can publish and then lose an append in between. No
-/// other writer can publish while this holds the lock, so it decides on the
-/// manifest it reads there:
+/// under it: another writer can publish and then lose an append in between. So
+/// this decides on the manifest it reads under the lock. That excludes every
+/// writer whose lease is still valid. It does not exclude an unclaimed publisher
+/// that paused after its last lock check and outlived its lease: that one can
+/// still win the pointer write if the pointer has not changed. The same is true
+/// of every unclaimed publish.
 ///
 /// - The fence follows the published epoch directly. Every earlier acquisition
 ///   has published, so there is no unpublished epoch to hide.
 /// - Otherwise an earlier acquisition did not publish here, and `may_hide`
 ///   decides on the state this publish would build on.
 ///
-/// Declining releases the lock without publishing. That happens only when an
-/// epoch is already open, so it never makes a current workspace stale.
+/// Declining with no `repairs` releases the lock without publishing. That
+/// happens only when an epoch is already open, so it never makes a current
+/// workspace stale.
 pub(super) async fn publish_unless_hiding(
     ledger: &LedgerWriter,
     compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
-    events: Vec<OrchestrationEvent>,
+    repairs: Vec<OrchestrationEvent>,
+    guarded: Vec<OrchestrationEvent>,
     may_hide: impl Fn(&FoldState) -> bool + Send + Sync,
 ) -> Result<bool> {
     let storage = ledger.storage();
@@ -399,7 +416,12 @@ pub(super) async fn publish_unless_hiding(
         ))
     }
     .await;
-    if matches!(admitted, Ok(true)) {
+    let publishes_guarded = matches!(admitted, Ok(true));
+    let mut events = repairs;
+    if publishes_guarded {
+        events.extend(guarded);
+    }
+    if publishes_guarded || !events.is_empty() {
         append_with_guard(ledger, orch_compactor_url, events, guard, compactor).await?;
     } else if let Err(error) = guard.release().await {
         tracing::warn!(%error, "failed to release compaction lock after declining to publish");

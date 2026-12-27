@@ -1841,7 +1841,7 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     FLOW_SERVICE,
-                    Item::Fn("load_repaired_cut"),
+                    Item::Fn("publish_unless_hiding"),
                     "let guard = orchestration_compaction_lock(&storage)",
                 ),
                 caller(

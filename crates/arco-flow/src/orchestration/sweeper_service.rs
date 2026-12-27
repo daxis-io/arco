@@ -30,7 +30,7 @@ use crate::orchestration::events::{
 };
 use crate::orchestration::flow_service::{
     append_checked_events_and_compact, append_events_and_compact, load_repaired_cut,
-    orchestration_ledger_freshness, refresh_lease_expiry_support,
+    orchestration_ledger_freshness, publish_unless_hiding, refresh_lease_expiry_support,
 };
 use crate::orchestration::ids::{cloud_task_id, deterministic_attempt_id};
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
@@ -320,6 +320,7 @@ async fn run_handler(
     let mut skipped_due_to_lag = 0;
     let mut settlements: BTreeMap<String, CancelSettlement> = BTreeMap::new();
     // The settlement publishes too, so it needs the same condition as the repair.
+    // Its append checks again under the lock.
     if sweeper.withholds_for_lag(&manifest.watermarks, settlement_freshness, now)
         || (settlement_freshness != LedgerFreshness::Current
             && !can_settle_on_stale_ledger(&fold_state, lease_expiry_supported))
@@ -575,21 +576,38 @@ async fn run_handler(
     }
 
     // Minted last, so the fold applies each one after this pass's expiries.
+    let mut requests = Vec::new();
+    let mut requested_tasks = 0;
     for (run_id, settlement) in settlements {
+        let observed = settlement.observed.len();
         if let Some(event) = settlement.into_event(&state, &fold_state, &run_id) {
             tracing::info!(%run_id, "finishing a requested run cancellation");
-            events.push(event);
-            repairs_created += 1;
+            requests.push(event);
+            requested_tasks += observed;
         }
     }
 
+    let compactor_url = state.orch_compactor_url.as_ref().map(Redacted::expose_str);
     if !events.is_empty() {
-        append_events_and_compact(
+        // These repairs publish whether or not a cancellation joins them.
+        repairs_created += requests.len();
+        events.append(&mut requests);
+        append_events_and_compact(&state.ledger, compactor_url, events).await?;
+    } else if !requests.is_empty() {
+        let requested = requests.len();
+        let published = publish_unless_hiding(
             &state.ledger,
-            state.orch_compactor_url.as_ref().map(Redacted::expose_str),
-            events,
+            &state.compactor,
+            compactor_url,
+            requests,
+            |fold| can_settle_on_stale_ledger(fold, lease_expiry_supported),
         )
         .await?;
+        if published {
+            repairs_created += requested;
+        } else {
+            skipped_due_to_lag += requested_tasks;
+        }
     }
 
     let mut summary = RunSummary {
@@ -630,22 +648,31 @@ fn awaits_cancellation(fold: &FoldState, task: &TaskRow) -> bool {
 /// Whether a cancellation waits that may be settled while an append could be
 /// unpublished.
 ///
-/// That append may be the completion or heartbeat of a task that still looks
-/// RUNNING. Any publish hides it: the epoch then matches and the watermark is
-/// recent, so this sweep or a later one could fail the task for good with an
-/// unconditional expiry. Without checked expiry, wait until no task is RUNNING
-/// or something else publishes. A lease that has not expired yet counts too,
-/// because it can expire before the lost append is retried. Checked expiry acts
-/// on a stale projection anyway, so a publish exposes nothing more.
+/// That append may hold the start, heartbeat or completion of an attempt that
+/// is out with a worker. Any publish hides it: the epoch then matches and the
+/// watermark is recent, so this sweep or a later one could act on the attempt.
+/// Wait while a task may have such an attempt, until something else publishes:
+///
+/// - DISPATCHED: its start may be hidden, and it could be delivered again. A
+///   cancelled run's own task does not count. It is not redispatched, and
+///   cancelling it is the point of the settlement.
+/// - RUNNING without checked expiry: its completion may be hidden, and an
+///   unconditional expiry could fail it for good. A lease that has not expired
+///   yet counts too, because it can expire before the lost append is retried.
+///   Checked expiry acts on a stale projection anyway, so a publish exposes
+///   nothing more.
 fn can_settle_on_stale_ledger(fold: &FoldState, lease_expiry_supported: bool) -> bool {
-    fold.tasks
-        .values()
-        .any(|task| awaits_cancellation(fold, task))
-        && (lease_expiry_supported
-            || fold
-                .tasks
-                .values()
-                .all(|task| task.state != TaskState::Running))
+    let mut waits = false;
+    for task in fold.tasks.values() {
+        if awaits_cancellation(fold, task) {
+            waits = true;
+        } else if task.state == TaskState::Dispatched
+            || (task.state == TaskState::Running && !lease_expiry_supported)
+        {
+            return false;
+        }
+    }
+    waits
 }
 
 /// Closes an append epoch that never published, so a waiting cancellation can

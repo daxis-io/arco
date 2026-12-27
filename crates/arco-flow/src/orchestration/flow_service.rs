@@ -322,9 +322,10 @@ pub async fn load_backfill_cut(
 /// the caller cannot list the ledger to find it. No push writer reports success
 /// before its batch is visible, but it may still be waiting, may have crashed,
 /// or may retry the same paths later. Like any other publish here, this makes
-/// later sweeps read the workspace as current, so a legacy lease expiry can beat
-/// a completion in the lost batch. The sweeper's `needs_cut` rules that out;
-/// backfill planning accepts it.
+/// later sweeps read the workspace as current, so they can expire or redispatch
+/// an attempt whose events are in the lost batch. The sweeper's `needs_cut`
+/// rules that out; backfill planning accepts it. The repair evaluates
+/// `needs_cut` again under the lock, see [`publish_unless_hiding`].
 pub(super) async fn load_repaired_cut(
     ledger: &LedgerWriter,
     compactor: &MicroCompactor,
@@ -349,14 +350,61 @@ pub(super) async fn load_repaired_cut(
         return Ok((manifest, state, freshness_from_witness(witness), false));
     }
 
+    let published =
+        publish_unless_hiding(ledger, compactor, orch_compactor_url, Vec::new(), needs_cut).await?;
+    (manifest, state) = compactor.load_state_for_legacy_effects().await?;
+    witness = ledger_freshness_witness(&storage, &manifest).await;
+    let repaired = published && witness.is_ok();
+    Ok((manifest, state, freshness_from_witness(witness), repaired))
+}
+
+/// Publishes `events`, or an empty compaction, unless that would hide an
+/// unpublished append that `may_hide` does not allow. Returns whether it
+/// published.
+///
+/// A check made before taking the lock proves nothing about what is published
+/// under it: another writer can publish and then lose an append in between. No
+/// other writer can publish while this holds the lock, so it decides on the
+/// manifest it reads there:
+///
+/// - The fence follows the published epoch directly. Every earlier acquisition
+///   has published, so there is no unpublished epoch to hide.
+/// - Otherwise an earlier acquisition did not publish here, and `may_hide`
+///   decides on the state this publish would build on.
+///
+/// Declining releases the lock without publishing. That happens only when an
+/// epoch is already open, so it never makes a current workspace stale.
+pub(super) async fn publish_unless_hiding(
+    ledger: &LedgerWriter,
+    compactor: &MicroCompactor,
+    orch_compactor_url: Option<&str>,
+    events: Vec<OrchestrationEvent>,
+    may_hide: impl Fn(&FoldState) -> bool,
+) -> Result<bool> {
+    let storage = ledger.storage();
     let guard = orchestration_compaction_lock(&storage)
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
-    append_with_guard(ledger, orch_compactor_url, Vec::new(), guard, compactor).await?;
-    (manifest, state) = compactor.load_state_for_legacy_effects().await?;
-    witness = ledger_freshness_witness(&storage, &manifest).await;
-    let repaired = witness.is_ok();
-    Ok((manifest, state, freshness_from_witness(witness), repaired))
+    let fence = guard.fencing_token().sequence();
+    let admitted: Result<bool> = async {
+        let manifest = compactor.load_current_manifest_only().await?;
+        let watermarks = &manifest.watermarks;
+        if manifest.epoch.checked_add(1) == Some(fence)
+            && watermarks.last_committed_event_id == watermarks.last_visible_event_id
+        {
+            return Ok(true);
+        }
+        Ok(may_hide(
+            &compactor.load_manifest_projection(&manifest).await?,
+        ))
+    }
+    .await;
+    if matches!(admitted, Ok(true)) {
+        append_with_guard(ledger, orch_compactor_url, events, guard, compactor).await?;
+    } else if let Err(error) = guard.release().await {
+        tracing::warn!(%error, "failed to release compaction lock after declining to publish");
+    }
+    admitted
 }
 
 fn repairable_unpublished_cut(

@@ -240,7 +240,7 @@ fn most_outstanding(run: &Run) -> usize {
         let arrived = run
             .commands
             .partition_point(|command| command.at <= turn.end);
-        most = most.max(turn.waiting.min(arrived));
+        most = most.max(arrived - settled);
         if turn.group.outcome != Outcome::Conflict {
             settled += turn.group.taken;
         }
@@ -252,17 +252,13 @@ pub fn report(run: &Run, load: &Load, log: &[Request]) -> Value {
     let (mut finished, mut unfinished) = (Vec::new(), Vec::new());
     let (mut refused, mut unknown) = (Vec::new(), Vec::new());
     let mut failed = BTreeMap::<_, usize>::new();
-    let (mut late_saved, late_unknown, mut never) = (0, 0, 0);
+    let (mut late_saved, mut late_unknown, mut never) = (0, 0, 0);
     let mut late_failed = BTreeMap::<_, usize>::new();
     for (command, fate) in run.commands.iter().zip(&run.fates) {
         let until = |end: Duration| (end - command.at).as_millis() as u64;
         match fate {
             Fate::Saved(at) if *at <= load.window => finished.push(until(*at)),
-            Fate::Unknown(at) if *at <= load.window => {
-                unknown.clear();
-                refused.push(until(*at));
-                *failed.entry("outcome unknown").or_default() += 1;
-            }
+            Fate::Unknown(at) if *at <= load.window => unknown.push(until(*at)),
             Fate::Failed(at, reason) if *at <= load.window => {
                 refused.push(until(*at));
                 *failed.entry(*reason).or_default() += 1;
@@ -271,8 +267,9 @@ pub fn report(run: &Run, load: &Load, log: &[Request]) -> Value {
                 unfinished.push(until(load.window));
                 match late {
                     Fate::Saved(_) => late_saved += 1,
-                    Fate::Unknown(_) => *late_failed.entry("outcome unknown").or_default() += 1,
-                    Fate::Failed(..) | Fate::Unfinished => never += 1,
+                    Fate::Unknown(_) => late_unknown += 1,
+                    Fate::Failed(_, reason) => *late_failed.entry(*reason).or_default() += 1,
+                    Fate::Unfinished => never += 1,
                 }
             }
         }
@@ -291,7 +288,7 @@ pub fn report(run: &Run, load: &Load, log: &[Request]) -> Value {
     let mut other = log.len();
     for (name, kind, path) in [
         ("head_get", Kind::RangeGet, "/indexed/head"),
-        ("pack_get", Kind::RangeGet, "/indexed/"),
+        ("pack_get", Kind::RangeGet, "/indexed/packs/"),
         ("checkpoint_get", Kind::RangeGet, "/indexed/checkpoints/"),
         ("head_put", Kind::ConditionalPut, "/indexed/head"),
         ("pack_put", Kind::CreatePut, "/indexed/packs/"),
@@ -303,9 +300,9 @@ pub fn report(run: &Run, load: &Load, log: &[Request]) -> Value {
         };
         let total = matching().count();
         let inside = matching().filter(|request| request.start < load.window);
-        other = other.saturating_sub(total);
+        other -= total;
         let counts = json!({"total": total, "started_inside_window": inside.count(),
-            "per_saved_commit": each(total, commits), "per_saved_change": each(total, finished.len())});
+            "per_saved_commit": each(total, commits), "per_saved_change": each(total, changes)});
         requests.insert(name, counts);
     }
     let packs = log.iter().filter(|request| {

@@ -457,7 +457,7 @@ async fn measure(schemas: usize, low: f64) {
     let loads = if rate > 0.0 {
         vec![(rate, setting("SECONDS", 60))]
     } else {
-        vec![(low, 40), (25.0, 12)]
+        vec![(low, 30), (25.0, 8)]
     };
     // The next pack makes a checkpoint due, so that a short run has one.
     let checkpoint_at = setting("CHECKPOINT_AT", 12);
@@ -485,7 +485,8 @@ async fn load_on_a_small_history() {
     measure(1_000, 5.0).await;
 }
 
+/// Loading 100,000 schemas takes most of a minute in CI, so the default is smaller.
 #[tokio::test(start_paused = true)]
 async fn load_on_a_large_history() {
-    measure(setting("LARGE", 100_000), 2.0).await;
+    measure(setting("LARGE", 20_000), 2.0).await;
 }

@@ -18,8 +18,8 @@ use arco_indexed_state::{Allocation, Authority, PointTxn};
 use serde::Serialize;
 use serde_json::value::RawValue;
 
-use super::indexed_commit::{Command, Create, Publisher};
-use super::indexed_commit::{begin_points, pin};
+use super::indexed_commit::{Command, Create, Publisher, pin};
+use super::indexed_identity::Admission;
 use super::indexed_permissions::pinned_permissions;
 use super::indexed_records::{
     Allow, Answer, CatalogBody, Request, check_caller, current_owner, engine_error, stage_guard,
@@ -130,8 +130,9 @@ impl IndexedCatalog {
             id: Uuid::now_v7().to_string(),
             name,
         };
-        let command = Command::freeze(
+        let command = Command::for_caller(
             &self.authority,
+            Some(&self.immutable_reads),
             caller,
             Create::Catalog(command),
             Some(idempotency_key),
@@ -185,10 +186,43 @@ impl IndexedCatalog {
     {
         let not_found = || catalog_not_found(name);
         validate_name(name, "catalog").map_err(|_| not_found())?;
-        let mut txn = begin_points(&self.authority, Some(&self.immutable_reads)).await?;
+        let gate = self.immutable_reads.tenant.as_deref();
+        let (mut before, mut txn) = self.start_read().await?;
+        let verified = caller;
         for _ in 0..3 {
-            let Some(authorizer) = admitted_permissions(&txn, caller, &load).await? else {
+            let permissions = admitted_permissions(&txn, caller, &load);
+            let (policy, identity) = if let Some((gate, known)) = gate.zip(before) {
+                let subjects = [verified.principal_id()];
+                let (policy, cut) = tokio::join!(permissions, Box::pin(gate.resolve(&subjects)));
+                (policy, Some((gate, known, cut)))
+            } else {
+                (permissions.await, None)
+            };
+            let Some(authorizer) = policy? else {
                 return Err(not_found());
+            };
+            let resolved;
+            let caller = if let Some((gate, known, cut)) = identity {
+                let Some(cut) = Box::pin(gate.confirm(
+                    known,
+                    &txn,
+                    &self.authority,
+                    &self.immutable_reads,
+                    &authorizer,
+                    cut?,
+                ))
+                .await?
+                else {
+                    (before, txn) = self.start_read().await?;
+                    continue;
+                };
+                let id = gate
+                    .principal(&cut, 0, verified, &authorizer)
+                    .ok_or_else(not_found)?;
+                resolved = verified.resolved(id);
+                &resolved
+            } else {
+                verified
             };
             let found = match self.find_catalog(&mut txn, name, caller).await {
                 Ok(found) => found,
@@ -207,6 +241,7 @@ impl IndexedCatalog {
             if txn.used_pack() {
                 self.immutable_reads.validate().await?;
             }
+            before = gate.map(super::TenantGate::known);
             let current = pin(&self.authority, Some(&self.immutable_reads)).await?;
             if !txn.same_base(&current) && admitted {
                 txn = current;
@@ -215,6 +250,24 @@ impl IndexedCatalog {
             let Some(policy) = admitted_permissions(&current, caller, &load).await? else {
                 return Err(not_found());
             };
+            if let Some((gate, known)) = gate.zip(before) {
+                let Some(cut) = Box::pin(gate.confirm(
+                    known,
+                    &current,
+                    &self.authority,
+                    &self.immutable_reads,
+                    &policy,
+                    Box::pin(gate.resolve(&[verified.principal_id()])).await?,
+                ))
+                .await?
+                else {
+                    (before, txn) = self.start_read().await?;
+                    continue;
+                };
+                if gate.principal(&cut, 0, verified, &policy) != Some(caller.principal_id()) {
+                    return Err(not_found());
+                }
+            }
             check_caller(&self.storage, &self.active_marker, caller).await?;
             if !admitted || !Self::can_read(&current, &policy, caller, found.as_ref())? {
                 return Err(not_found());
@@ -225,6 +278,20 @@ impl IndexedCatalog {
         Err(CatalogError::AmbiguousAuthorityOutcome {
             message: "indexed read could not confirm its selection".into(),
         })
+    }
+
+    // Always sample the identity witness before starting the catalog pin,
+    // including when a moving pair forces admission to restart.
+    async fn start_read(&self) -> Result<(Option<u64>, PointTxn)> {
+        let before = self
+            .immutable_reads
+            .tenant
+            .as_deref()
+            .map(super::TenantGate::known);
+        let txn = Admission::Read
+            .start(&self.authority, &self.immutable_reads)
+            .await?;
+        Ok((before, txn))
     }
 
     fn can_read(

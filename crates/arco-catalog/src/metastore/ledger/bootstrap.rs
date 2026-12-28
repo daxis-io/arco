@@ -1,5 +1,7 @@
 //! Offline metastore administration under ADR-045, sections 5.1–5.5.
 
+#[cfg(feature = "experimental-indexed-capture")]
+mod indexed;
 mod orphan;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +42,7 @@ pub use orphan::{
 
 /// The scope's only bootstrap receipt.
 pub const BOOTSTRAP_RECEIPT_PATH: &str = "admin/metastore-bootstrap/initial.json";
+const MAX_BOOTSTRAP_EVENTS: usize = 64;
 const ADMIN_PRIVILEGES: [Privilege; 2] = [Privilege::Manage, Privilege::CreateCatalog];
 
 /// Authenticated tenant principal authority revision, named by the operator.
@@ -181,9 +184,25 @@ struct Receipt {
     phase: Phase,
     bound: bool,
     batch: Batch,
+    // Legacy bytes are unchanged. A v2 bootstrap can never be replayed as
+    // v1 even when an older decoder omits support for this field.
+    #[cfg(feature = "experimental-indexed-capture")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    indexed_identity: Option<indexed::Registration>,
 }
 
 impl Receipt {
+    fn valid_version(&self) -> bool {
+        #[cfg(feature = "experimental-indexed-capture")]
+        if self.indexed_identity.is_some() {
+            return self.version == 2
+                && self.mode == Mode::Initial
+                && self.bound
+                && self.spec.identity_cut.is_none();
+        }
+        self.version == 1
+    }
+
     /// Refuses a receipt that names no identity configuration. Older commands
     /// could write one. It proves nothing about who the administrator is.
     fn require_identity(&self) -> Result<()> {
@@ -340,6 +359,50 @@ impl MetastoreLedger {
         operator: &str,
         recover: bool,
     ) -> Result<BootstrapReport> {
+        self.bootstrap_legacy(
+            spec,
+            operator,
+            recover,
+            #[cfg(feature = "experimental-indexed-capture")]
+            None,
+        )
+        .await
+    }
+
+    async fn bootstrap_legacy(
+        &self,
+        spec: &BootstrapSpec,
+        operator: &str,
+        recover: bool,
+        #[cfg(feature = "experimental-indexed-capture")] pairing: Option<indexed::Pairing<'_>>,
+    ) -> Result<BootstrapReport> {
+        let (activation, stored, bind) = self.begin_bootstrap(spec, operator, recover).await?;
+        #[cfg(feature = "experimental-indexed-capture")]
+        if self.published_by_caller && stored.is_none() {
+            self.require_unregistered(pairing).await?;
+        }
+        self.run_bootstrap(
+            BOOTSTRAP_RECEIPT_PATH,
+            stored,
+            BootstrapRun {
+                activation: &activation,
+                spec,
+                operator,
+                mode: &Mode::Initial,
+                bind,
+                #[cfg(feature = "experimental-indexed-capture")]
+                indexed: None,
+            },
+        )
+        .await
+    }
+
+    async fn begin_bootstrap(
+        &self,
+        spec: &BootstrapSpec,
+        operator: &str,
+        recover: bool,
+    ) -> Result<(LedgerProtocolActivationV1, Option<Stored<Receipt>>, bool)> {
         self.require_publication().await?;
         if self.orphan_recovery_pending().await?
             || self
@@ -365,18 +428,7 @@ impl MetastoreLedger {
         let bind = stored
             .as_ref()
             .map_or_else(|| gate.is_active(), |stored| stored.record.bound);
-        self.run_bootstrap(
-            BOOTSTRAP_RECEIPT_PATH,
-            stored,
-            BootstrapRun {
-                activation: &activation,
-                spec,
-                operator,
-                mode: &Mode::Initial,
-                bind,
-            },
-        )
-        .await
+        Ok((activation, stored, bind))
     }
 
     /// Replays the ledger up to `head` for enforcing authorization.
@@ -393,7 +445,10 @@ impl MetastoreLedger {
     /// identity-free bootstrap receipt, and a prefix that cannot be proven.
     /// Only a failed storage request returns [`CatalogError::Storage`].
     pub async fn enforcing_state(&self, head: &MetastoreLedgerWatermark) -> Result<MetastoreState> {
-        let activation = self.enforcing_bootstrap(head, usize::MAX).await?;
+        let (activation, registration) = self.enforcing_bootstrap(head, usize::MAX).await?;
+        if registration.is_some() && self.expected_tenant_identity.is_none() {
+            return Err(refusal("bootstrap_tenant_identity_mismatch"));
+        }
         let scope = MetastoreEventScope::from_control_plane_scope(&self.exact_scope()?);
         let exact = ExactPrefix {
             scope: &scope,
@@ -406,15 +461,32 @@ impl MetastoreLedger {
         &self,
         head: &MetastoreLedgerWatermark,
         max_events: usize,
-    ) -> Result<LedgerProtocolActivationV1> {
+    ) -> Result<(LedgerProtocolActivationV1, Option<uuid::Uuid>)> {
         let activation = require_ledger_protocol(&self.storage).await?;
         let receipt = self
             .read_record::<Receipt>(BOOTSTRAP_RECEIPT_PATH)
             .await?
             .ok_or_else(|| refusal("bootstrap_required"))?
             .record;
-        if receipt.version != 1 || !receipt.scope.is(self.storage.scope()) {
+        if !receipt.valid_version() || !receipt.scope.is(self.storage.scope()) {
             return Err(refusal("bootstrap_receipt_mismatch"));
+        }
+        #[cfg(feature = "experimental-indexed-capture")]
+        let (setup, operation) = receipt
+            .indexed_identity
+            .as_ref()
+            .map_or((None, None), |bound| {
+                (Some(bound.setup_key), Some(bound.metastore_operation))
+            });
+        #[cfg(not(feature = "experimental-indexed-capture"))]
+        let (setup, operation) = (None, None);
+        if ((!self.published_by_caller || self.expected_tenant_identity.is_some())
+            && setup != self.expected_tenant_identity)
+            || (setup.is_some()
+                && (receipt.activation_id != activation.activation_id
+                    || receipt.deployment_id != activation.deployment_id))
+        {
+            return Err(refusal("bootstrap_tenant_identity_mismatch"));
         }
         if receipt.batch.events.len() > max_events {
             return Err(refusal("bootstrap_batch_exceeds_indexed_limit"));
@@ -432,7 +504,7 @@ impl MetastoreLedger {
         {
             return Err(refusal("ledger_watermark_mismatch"));
         }
-        Ok(activation)
+        Ok((activation, operation))
     }
 
     /// Fold exact slots in order with bounded read-ahead. The first slot of
@@ -443,9 +515,10 @@ impl MetastoreLedger {
         base: Option<(&MetastoreLedgerWatermark, MetastoreState)>,
         head: &MetastoreLedgerWatermark,
         previous: Option<&MetastoreLedgerWatermark>,
+        allocation: uuid::Uuid,
+        certifying: bool,
     ) -> Result<MetastoreState> {
         use super::permission_state::{check_size, compact};
-        const MAX_BOOTSTRAP_EVENTS: usize = 64;
 
         let (anchor, mut state) = match base {
             Some((position, state)) => (Some(position), state),
@@ -457,9 +530,18 @@ impl MetastoreLedger {
         {
             return Err(refusal("ledger_position_moved_back"));
         }
-        let activation = self
+        let (activation, registered) = self
             .enforcing_bootstrap(anchor.unwrap_or(head), MAX_BOOTSTRAP_EVENTS)
             .await?;
+        if registered.is_some_and(|id| id != allocation) {
+            return Err(refusal("bootstrap_registration_mismatch"));
+        }
+        // A handle that can publish permissions is not necessarily an
+        // identity-aware reader. Only administrative certification may
+        // fold the bound ledger without a serving setup key.
+        if registered.is_some() && !certifying && self.expected_tenant_identity.is_none() {
+            return Err(refusal("bootstrap_tenant_identity_mismatch"));
+        }
         let scope = MetastoreEventScope::from_control_plane_scope(&self.exact_scope()?);
         let exact = ExactPrefix {
             scope: &scope,
@@ -564,6 +646,7 @@ impl MetastoreLedger {
             operator,
             mode,
             bind,
+            ..
         } = run;
         if stored
             .as_ref()
@@ -572,10 +655,6 @@ impl MetastoreLedger {
             self.require_bootstrap_format(&run).await?;
         }
         let mut stored = if let Some(stored) = stored {
-            self.check_receipt(&stored.record, activation, mode, spec, operator)?;
-            if stored.record.bound != bind {
-                return Err(refusal("bootstrap_receipt_binding_mismatch"));
-            }
             stored
         } else {
             let identity = self.bootstrap_identity(spec).await?;
@@ -599,8 +678,12 @@ impl MetastoreLedger {
             require_fresh_ledger(&run, next)?;
             identity.admit(&state, spec)?;
             let batch = self.plan_bootstrap(&state, next, &identity, &run)?;
+            #[cfg(feature = "experimental-indexed-capture")]
+            let version = if run.indexed.is_some() { 2 } else { 1 };
+            #[cfg(not(feature = "experimental-indexed-capture"))]
+            let version = 1;
             let receipt = Receipt {
-                version: 1,
+                version,
                 scope: BoundScope::from_authority_scope(self.storage.scope())?,
                 activation_id: activation.activation_id.clone(),
                 deployment_id: activation.deployment_id.clone(),
@@ -612,11 +695,20 @@ impl MetastoreLedger {
                 phase: Phase::Prepared,
                 bound: bind,
                 batch,
+                #[cfg(feature = "experimental-indexed-capture")]
+                indexed_identity: run.indexed.map(|i| i.registration.clone()),
             };
             self.create_record(path, &receipt).await?
         };
 
         self.check_receipt(&stored.record, activation, mode, spec, operator)?;
+        #[cfg(feature = "experimental-indexed-capture")]
+        if stored.record.indexed_identity.as_ref() != run.indexed.map(|i| &i.registration) {
+            return Err(refusal("bootstrap_tenant_identity_mismatch"));
+        }
+        if stored.record.bound != bind {
+            return Err(refusal("bootstrap_receipt_binding_mismatch"));
+        }
         let attempt = self
             .resume_audit(
                 &stored.record.attempt,
@@ -662,7 +754,7 @@ impl MetastoreLedger {
         {
             return Err(super::slots::ledger_reservation_unresolved());
         }
-        self.verify_bootstrap(&stored.record, run.bind).await?;
+        self.verify_bootstrap(&stored.record, run).await?;
         if stored.record.phase == Phase::EventsCommitted {
             if audited {
                 load_published_storage_governance(&self.storage).await?;
@@ -670,6 +762,14 @@ impl MetastoreLedger {
                 self.publish_bootstrap_projection().await?;
                 self.complete_audit(attempt).await?;
             }
+        }
+        // This fresh pin is after registration and after all projection
+        // and audit work. Only the final receipt CAS enables publication.
+        #[cfg(feature = "experimental-indexed-capture")]
+        if let Some(indexed) = run.indexed {
+            indexed.recheck(self.metastore_id(), run.spec).await?;
+        }
+        if stored.record.phase == Phase::EventsCommitted {
             stored.record.phase = Phase::Committed;
             self.save_record(path, stored).await?;
         }
@@ -688,7 +788,7 @@ impl MetastoreLedger {
         if receipt.spec.principal != spec.principal {
             return Err(refusal("bootstrap_principal_mismatch"));
         }
-        if receipt.version != 1
+        if !receipt.valid_version()
             || !receipt.scope.is(self.storage.scope())
             || receipt.activation_id != activation.activation_id
             || receipt.deployment_id != activation.deployment_id
@@ -844,10 +944,18 @@ impl MetastoreLedger {
         let spec = run.spec;
         for id in spec.principals() {
             if matches!(identity, Identity::Pilot) && !state.principals.contains_key(id) {
+                #[cfg(feature = "experimental-indexed-capture")]
+                let principal_kind = run
+                    .indexed
+                    .map(|i| i.kind(id))
+                    .transpose()?
+                    .unwrap_or(PrincipalKind::User);
+                #[cfg(not(feature = "experimental-indexed-capture"))]
+                let principal_kind = PrincipalKind::User;
                 mutations.push(MetastoreMutation::PrincipalUpserted(PrincipalRecord {
                     principal_id: id.into(),
                     name: id.into(),
-                    principal_kind: PrincipalKind::User,
+                    principal_kind,
                     owner: run.operator.into(),
                     lifecycle_state: LifecycleState::Active,
                     updated_at_ms: now,
@@ -1104,7 +1212,8 @@ impl MetastoreLedger {
         Ok(())
     }
 
-    async fn verify_bootstrap(&self, receipt: &Receipt, bind: bool) -> Result<()> {
+    async fn verify_bootstrap(&self, receipt: &Receipt, run: &BootstrapRun<'_>) -> Result<()> {
+        let bind = run.bind;
         self.verify_batch(&receipt.batch, true).await?;
         let (state, _) = self.bootstrap_view(false).await?;
         let identity = self.bootstrap_identity(&receipt.spec).await?;
@@ -1119,6 +1228,10 @@ impl MetastoreLedger {
             Self::verify_prefix_state(&receipt.batch, &state)?;
         }
         identity.admit(&state, &receipt.spec)?;
+        #[cfg(feature = "experimental-indexed-capture")]
+        if let Some(indexed) = run.indexed {
+            indexed.check_kinds(&state)?;
+        }
         for id in receipt.spec.admins() {
             if !identity.active(&state, id)
                 || ADMIN_PRIVILEGES
@@ -1315,6 +1428,8 @@ struct BootstrapRun<'a> {
     operator: &'a str,
     mode: &'a Mode,
     bind: bool,
+    #[cfg(feature = "experimental-indexed-capture")]
+    indexed: Option<&'a indexed::Preparation>,
 }
 
 /// A first bootstrap that binds identities must start the ledger. Otherwise it

@@ -12,7 +12,7 @@ use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -56,6 +56,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+#[path = "indexed_catalog_http/tenant_identity.rs"]
+mod tenant_identity;
 
 const TENANT: &str = "acme";
 const WORKSPACE: &str = "analytics";
@@ -156,6 +159,9 @@ struct Backend {
     /// A pause in the first read after a request pinned HEAD.
     after_pin: Mutex<Option<Pause>>,
     after_head: Mutex<Option<Pause>>,
+    after_identity_head: Mutex<Option<Pause>>,
+    after_identity_binding: Mutex<Option<Pause>>,
+    identity_heads: AtomicU32,
     after_checkpoint: Mutex<Option<Pause>>,
     fail_next_head: AtomicBool,
     steps: Arc<Steps>,
@@ -209,6 +215,13 @@ impl Backend {
             self.after_pin.lock().unwrap().take()
         } else if path.contains(PERMISSION_CHECKPOINTS) {
             self.after_checkpoint.lock().unwrap().take()
+        } else if path.contains("/identity/")
+            && (path.ends_with(IDENTITY_CLAIM) || path.ends_with(ALLOCATION_RECORD))
+        {
+            self.after_identity_binding.lock().unwrap().take()
+        } else if path.ends_with("/identity/indexed/head") {
+            self.identity_heads.fetch_add(1, Ordering::Relaxed);
+            self.after_identity_head.lock().unwrap().take()
         } else if path.ends_with(HEAD) {
             self.after_head.lock().unwrap().take()
         } else {
@@ -3613,7 +3626,7 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         // Upper bounds include both backends. Never trade a physical GET
         // for a hidden probe, or hide serial work by counting only requests.
         let budgets = match case {
-            "warm" => [(11, 6), (8, 3), (8, 4)],
+            "warm" => [(11, 5), (8, 3), (8, 4)],
             "cold" => [(48, 31), (45, 28), (45, 29)],
             "packed" => [(53, 36), (53, 32), (57, 35)],
             _ => unreachable!(),

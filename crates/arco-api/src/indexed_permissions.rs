@@ -20,6 +20,10 @@ type Catalog = std::convert::Infallible;
 /// The indexed metastore whose permission position a command publishes.
 pub struct PermissionPublisher {
     catalog: Catalog,
+    #[cfg(feature = "experimental-indexed-catalog")]
+    binding: IndexedCatalogConfig,
+    #[cfg(feature = "experimental-indexed-catalog")]
+    registry: Arc<dyn StorageBackend>,
 }
 
 impl PermissionPublisher {
@@ -63,10 +67,26 @@ impl PermissionPublisher {
         registry: Arc<dyn StorageBackend>,
         data: Arc<dyn StorageBackend>,
     ) -> Result<Self> {
-        let opened =
-            crate::routes::indexed_catalog::open_catalog(binding, bucket, registry, data, None);
+        let opened = crate::routes::indexed_catalog::open_catalog(
+            binding,
+            bucket,
+            Arc::clone(&registry),
+            data,
+            None,
+        );
         let (_, catalog) = opened.await?;
-        Ok(Self { catalog })
+        Ok(Self {
+            catalog,
+            binding: binding.clone(),
+            registry,
+        })
+    }
+
+    /// Borrow the exact metastore allocation and registry opened by this command.
+    /// This keeps offline registration and publication on the same configuration.
+    #[cfg(feature = "experimental-indexed-catalog")]
+    pub fn allocation(&self) -> (&IndexedCatalogConfig, Arc<dyn StorageBackend>) {
+        (&self.binding, Arc::clone(&self.registry))
     }
 
     /// Opens the allocation of `binding`, whose data is in `bucket`.

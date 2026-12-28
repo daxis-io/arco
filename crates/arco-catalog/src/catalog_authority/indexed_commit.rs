@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::indexed_catalog::{self, IndexedCatalog, NewCatalog, catalog_create_forbidden};
+use super::indexed_identity::Admission;
 use super::indexed_permissions::pinned_permissions;
 use super::indexed_records::{
     Allow, CatalogBody, Request, SchemaBody, Source, check_caller, current_owner, engine_error,
@@ -62,7 +63,12 @@ pub(super) enum Create<'a> {
 
 /// The request, generated object ID and first resolved parent survive every CAS retry.
 pub(super) struct Command<'a> {
-    request: Request,
+    request: Option<Request>,
+    // Only for tenant-bound serving. Retain the verified subject independently
+    // of the pinned principal and never retarget a retry to a different ID.
+    subject: Option<String>,
+    key: Option<String>,
+    admitted: bool,
     caller: CatalogCaller,
     create: Create<'a>,
     parent: Option<String>,
@@ -127,20 +133,87 @@ impl<'a> Command<'a> {
         create: Create<'a>,
         key: Option<&str>,
     ) -> Result<Self> {
-        let request = match &create {
-            Create::Catalog(input) => {
-                Request::freeze(authority, "create_catalog", input, &caller, key)?
-            }
-            Create::Schema(input) => {
-                Request::freeze(authority, "create_schema", input, &caller, key)?
-            }
-        };
+        let request = Self::request_for(authority, &caller, &create, key)?;
         Ok(Self {
-            request,
+            request: Some(request),
+            subject: None,
+            key: None,
+            admitted: true,
             caller,
             create,
             parent: None,
         })
+    }
+
+    pub(super) fn for_caller(
+        authority: &Authority,
+        reads: Option<&IndexedReads>,
+        caller: CatalogCaller,
+        create: Create<'a>,
+        key: Option<&str>,
+    ) -> Result<Self> {
+        if reads.is_none_or(|r| r.tenant.is_none()) {
+            return Self::freeze(authority, caller, create, key);
+        }
+        if let Some(key) = key {
+            super::validate_uuidv7(key).map_err(|error| CatalogError::Validation {
+                message: error.to_string(),
+            })?;
+        }
+        Ok(Self {
+            request: None,
+            subject: Some(caller.principal_id().to_owned()),
+            key: key.map(str::to_owned),
+            admitted: false,
+            caller,
+            create,
+            parent: None,
+        })
+    }
+
+    fn request_for(
+        authority: &Authority,
+        caller: &CatalogCaller,
+        create: &Create<'_>,
+        key: Option<&str>,
+    ) -> Result<Request> {
+        match create {
+            Create::Catalog(input) => {
+                Request::freeze(authority, "create_catalog", input, caller, key)
+            }
+            Create::Schema(input) => {
+                Request::freeze(authority, "create_schema", input, caller, key)
+            }
+        }
+    }
+
+    fn admit(
+        &mut self,
+        authority: &Authority,
+        principal: Option<&str>,
+        revision: u64,
+    ) -> Result<()> {
+        self.admitted = false;
+        let Some(id) = principal else {
+            return Ok(());
+        };
+        if self.subject.is_none() {
+            return Err(invalid("missing verified subject"));
+        }
+        if let Some(request) = &mut self.request {
+            if request.principal != id {
+                return Ok(());
+            }
+            request.identity_revision = Some(revision);
+        } else {
+            self.caller = self.caller.resolved(id);
+            let mut request =
+                Self::request_for(authority, &self.caller, &self.create, self.key.as_deref())?;
+            request.identity_revision = Some(revision);
+            self.request = Some(request);
+        }
+        self.admitted = true;
+        Ok(())
     }
 
     fn denied(&self) -> CatalogError {
@@ -194,19 +267,19 @@ impl<'a> Command<'a> {
     }
 
     async fn stage(&mut self, txn: &mut PointTxn, policy: &CatalogAuthorizer) -> Result<Saved> {
+        let request = self
+            .request
+            .as_ref()
+            .ok_or_else(|| invalid("missing admitted request"))?;
         // The catalog decision needs no private lookup. For a schema, inspect
         // the receipt privately to learn the immutable target before deciding.
         let (admitted, original, kind) = match &self.create {
             Create::Catalog(_) => {
                 let admitted = self.authorize(txn, policy).await?;
-                (
-                    admitted,
-                    self.request.original(txn).await?,
-                    CatalogBody::TYPE,
-                )
+                (admitted, request.original(txn).await?, CatalogBody::TYPE)
             }
             Create::Schema(command) => {
-                let original = self.request.original(txn).await?;
+                let original = request.original(txn).await?;
                 if let Some(target) = original.as_ref().and_then(|r| r.replay_target()) {
                     self.parent = Some(
                         target
@@ -236,17 +309,17 @@ impl<'a> Command<'a> {
                 response,
             });
         }
-        self.request.check_key_window()?;
+        request.check_key_window()?;
         let answer = match &self.create {
             Create::Catalog(command) => {
-                indexed_catalog::stage_create(txn, &self.request, command).await?
+                indexed_catalog::stage_create(txn, request, command).await?
             }
             Create::Schema(command) => {
                 let id = self.parent.as_deref().ok_or_else(indexed_schema::refused)?;
-                indexed_schema::stage_create(txn, &self.request, command, id).await?
+                indexed_schema::stage_create(txn, request, command, id).await?
             }
         };
-        self.request
+        request
             .stage_records(
                 txn,
                 &admitted.allow.decision.securable,
@@ -350,6 +423,10 @@ impl<'a> Publisher<'a> {
         let mut roots_checked = !self.deferred_roots;
         let count = commands.len();
         for (index, command) in commands.iter_mut().enumerate() {
+            if !command.admitted {
+                results.push(Err(command.denied()));
+                continue;
+            }
             if !roots_checked {
                 // Catalog admission never needs a tree. Keep the physical HEAD
                 // witness, but do not fetch even the packed root on denial.
@@ -440,21 +517,34 @@ impl<'a> Publisher<'a> {
                 .ok_or_else(|| invalid("empty indexed group"))?;
             // Independent reads. No authorization, result or write can
             // proceed until both the physical pin and its binding succeeded.
+            let gate = self
+                .root
+                .reads
+                .and_then(|r| r.tenant.as_deref().map(|g| (r, g, g.known())));
             let txn = if let Some(reads) = self.root.reads {
-                let (checked, txn) =
-                    tokio::join!(reads.binding(), pin(self.root.authority, self.root.reads));
-                checked?;
-                txn?
+                Admission::Command.start(self.root.authority, reads).await?
             } else {
                 pin(self.root.authority, None).await?
             };
             // Check the schema adapter's marker before invoking the external
             // loader. A subsequent root replacement must fail PUT preflight
             // definitively, before there is a publication to settle.
-            if matches!(first.create, Create::Schema(_)) {
+            if gate.is_none() && matches!(first.create, Create::Schema(_)) {
                 check_caller(self.storage, self.marker, &first.caller).await?;
             }
-            let policy = match pinned_permissions(&txn, &first.caller, load).await {
+            let permissions = pinned_permissions(&txn, &first.caller, load);
+            let (policy, identity) = if let Some((reads, gate, before)) = gate {
+                let subjects = subjects(
+                    commands
+                        .get(..limit)
+                        .ok_or_else(|| invalid("indexed prefix exceeds input"))?,
+                )?;
+                let (policy, cut) = tokio::join!(permissions, Box::pin(gate.resolve(&subjects)));
+                (policy, Some((reads, gate, before, cut)))
+            } else {
+                (permissions.await, None)
+            };
+            let policy = match policy {
                 Ok(policy) => policy,
                 Err(error @ CatalogError::Storage { .. }) => return Err(error),
                 Err(error) if matches!(first.create, Create::Catalog(_)) => {
@@ -466,6 +556,19 @@ impl<'a> Publisher<'a> {
             let prefix = commands
                 .get_mut(..limit)
                 .ok_or_else(|| invalid("indexed prefix exceeds input"))?;
+            if let Some((reads, gate, before, cut)) = identity {
+                let Some(cut) =
+                    Box::pin(gate.confirm(before, &txn, self.root.authority, reads, &policy, cut?))
+                        .await?
+                else {
+                    wait_for_retry("indexed_catalog", started, attempts).await?;
+                    continue;
+                };
+                for (index, command) in prefix.iter_mut().enumerate() {
+                    let principal = gate.principal(&cut, index, &command.caller, &policy);
+                    command.admit(self.root.authority, principal, cut.revision())?;
+                }
+            }
             let PreparedPrefix {
                 txn,
                 results,
@@ -505,6 +608,18 @@ impl<'a> Publisher<'a> {
     }
 }
 
+fn subjects<'a>(commands: &'a [Command<'_>]) -> Result<Vec<&'a str>> {
+    commands
+        .iter()
+        .map(|command| {
+            command
+                .subject
+                .as_deref()
+                .ok_or_else(|| invalid("missing verified subject"))
+        })
+        .collect()
+}
+
 /// The write may already be settled even when the caller must receive Unknown.
 enum Disclosure {
     Full,
@@ -529,11 +644,42 @@ impl Publisher<'_> {
         // This pin must start *after* publication is settled. In particular a
         // revoke may have landed while an earlier pin was proving the outcome.
         for _ in 0..3 {
+            let gate = self
+                .root
+                .reads
+                .and_then(|r| r.tenant.as_deref().map(|g| (r, g, g.known())));
             let mut txn = pin(self.root.authority, self.root.reads).await?;
             let policy = pinned_permissions(&txn, &first.caller, load).await?;
+            let observed = if let Some((reads, gate, before)) = gate {
+                let subjects = subjects(commands)?;
+                let Some(cut) = Box::pin(gate.confirm(
+                    before,
+                    &txn,
+                    self.root.authority,
+                    reads,
+                    &policy,
+                    Box::pin(gate.resolve(&subjects)).await?,
+                ))
+                .await?
+                else {
+                    continue;
+                };
+                Some((gate, cut))
+            } else {
+                None
+            };
             let mut checked = Vec::with_capacity(commands.len());
             let mut roots_checked = !self.deferred_roots;
-            for (command, result) in commands.iter().zip(results) {
+            for (index, (command, result)) in commands.iter().zip(results).enumerate() {
+                if !command.admitted
+                    || observed.as_ref().is_some_and(|(gate, cut)| {
+                        gate.principal(cut, index, &command.caller, &policy)
+                            != Some(command.caller.principal_id())
+                    })
+                {
+                    checked.push(Ok(Disclosure::Denied));
+                    continue;
+                }
                 if !roots_checked {
                     if matches!(command.create, Create::Catalog(_))
                         && IndexedCatalog::allows_create(
@@ -582,6 +728,9 @@ impl Publisher<'_> {
                 if !same {
                     continue;
                 }
+            }
+            if let Some((_, cut)) = observed {
+                cut.ensure_current().map_err(|_| unknown())?;
             }
             return Ok(checked);
         }

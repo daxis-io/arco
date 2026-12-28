@@ -60,6 +60,16 @@ pub struct CatalogCaller {
 }
 
 impl CatalogCaller {
+    /// Keep the authenticated binding and server request ID when resolving
+    /// the verified claim value to the tenant's stable principal ID.
+    #[cfg(feature = "experimental-indexed-capture")]
+    pub(crate) fn resolved(&self, principal: &str) -> Self {
+        Self {
+            principal_id: principal.to_owned(),
+            ..self.clone()
+        }
+    }
+
     /// Creates a caller for a verified principal. The request record ID is
     /// server-issued here; a client-supplied request ID is kept only for
     /// correlation ([`Self::with_client_request_id`]).

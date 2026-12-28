@@ -250,6 +250,7 @@ pub(crate) fn permission_view_failure_reason(error: &CatalogError) -> &'static s
 /// state of the request scope, keyed and invalidated by that scope's ledger
 /// watermark. See the module docs for the refresh lifecycle.
 pub struct MetastorePermissionSource {
+    tenant_setup: Option<uuid::Uuid>,
     storage: Arc<dyn StorageBackend>,
     cached: RwLock<BTreeMap<ScopeKey, CachedPermissionView>>,
     refreshing: Mutex<BTreeMap<RefreshKey, Weak<watch::Sender<RefreshView>>>>,
@@ -402,10 +403,20 @@ impl std::fmt::Debug for MetastorePermissionSource {
 }
 
 impl MetastorePermissionSource {
+    /// A new isolated cache for a server bound to a checked tenant allocation.
+    #[must_use]
+    pub fn for_tenant_identity(storage: Arc<dyn StorageBackend>, setup: uuid::Uuid) -> Self {
+        Self {
+            tenant_setup: Some(setup),
+            ..Self::new(storage)
+        }
+    }
+
     /// Creates a permission source over a storage backend.
     #[must_use]
     pub fn new(storage: Arc<dyn StorageBackend>) -> Self {
         Self {
+            tenant_setup: None,
             storage,
             cached: RwLock::new(BTreeMap::new()),
             refreshing: Mutex::new(BTreeMap::new()),
@@ -636,7 +647,10 @@ impl MetastorePermissionSource {
         {
             return Err(enforcement_unavailable("the scope has no format marker"));
         }
-        let ledger = MetastoreLedger::new(storage)?;
+        let mut ledger = MetastoreLedger::new(storage)?;
+        if let Some(setup) = self.tenant_setup {
+            ledger = ledger.expect_tenant_identity(setup);
+        }
         let pin = indexed.map(|(_, pin)| pin);
         let ledger = if pin.is_some() {
             ledger.with_bounded_evidence()

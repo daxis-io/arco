@@ -4,7 +4,8 @@ This supplement to the [indexed catalog format](indexed-catalog-format-v1.md)
 covers the engine, allocation, record codecs, operator commands and reader
 under `experimental-indexed-capture`. See the
 [offline administration guide](../guide/src/reference/tenant-identity.md).
-Metastore bootstrap and catalog serving still use their existing paths.
+Indexed tenant binding is opt-in at bootstrap and serving. See the
+[server configuration](../guide/src/reference/configuration.md#experimental-indexed-catalog-server).
 
 ## Allocation and HEAD
 
@@ -116,8 +117,9 @@ A definite conflict restarts validation on a fresh base. A lost acknowledgement
 requires proof of the attempted commit on the same authority before any
 retry. An inconclusive proof stops the command. Even on replay, the caller
 receives the selected revision only after a separate pin confirms the receipt.
-Ordinary receipts expire after 24 hours. A UUIDv7 without an available
-receipt may start new work only from five minutes before its timestamp
+Ordinary receipts become eligible for cleanup after 24 hours. A retained
+receipt remains replayable. Without a receipt, a UUIDv7 may start new work
+only from five minutes before its timestamp
 through 23 hours after it. A matching setup reservation may resume at any age.
 
 ## Reader bounds and costs
@@ -149,5 +151,58 @@ On a snapshot-capable backend a warm checked pin issues **three parallel
 reads** for registry, claim and HEAD. Cold packed pages and ancestry proofs
 can add range reads. The [allocation tests](../../crates/arco-catalog/src/storage_allocation/identity_tests.rs)
 count both stores. The [reader tests](../../crates/arco-catalog/src/identity/reader/tests.rs)
-cover sharing, cancellation and rollback. These costs apply to the library
-reader alone. The catalog HTTP path does not yet call it.
+cover sharing, cancellation and rollback. These costs apply to the standalone reader.
+
+## Tenant-bound serving
+
+A request validates the immutable tenant registry record and local claim
+alongside the metastore binding. Admission and disclosure each require a
+fresh tenant HEAD observation after their own metastore pin. Both reads
+use the physical version witness opened for the allocation. Missing evidence,
+a stale permission view or a mismatched registration cannot authorize a
+request. A changed identity revision requires confirmation of the exact
+metastore selection. If that selection also changed, retry from a fresh
+pair within the existing retry budget.
+
+These observations establish overlapping cuts. They do not make the
+tenant and metastore HEADs one atomic transaction. A disablement ordered
+after admission may race a successful metastore CAS. Settle that attempt
+before checking identity again. If the caller is no longer eligible,
+withhold the response and report an uncertain outcome for a newly selected
+write. Do not resubmit that mutation to recover a response. An established
+replay remains subject to current authorization. The audit field records the
+decimal identity revision used at admission. A retry cannot change the
+principal ID that owns the operation.
+
+### Request bounds
+
+An isolated warm request on an inline root checks two additional binding
+objects and makes two fresh tenant HEAD observations. The counts below
+include the registry, workspace marker, legacy layout probes and data store.
+Rounds count sequential storage dependencies in the mounted HTTP fixture.
+
+| Operation | Pilot requests | Pilot rounds | Tenant-bound requests | Tenant-bound rounds |
+|---|---:|---:|---:|---:|
+| Create | 11 | 5 | 15 | 6 |
+| Get | 8 | 3 | 12 | 4 |
+| Replay | 8 | 4 | 12 | 5 |
+
+Admission starts permission loading and tenant resolution together after the
+catalog pin. A failed check prevents admission even when the other succeeds.
+Inline CAS preflight reads both metastore binding objects and all three
+layout markers in parallel, then still requires an exact version match.
+
+On the same server binding, concurrent reads may share their initial four
+binding checks and three layout probes. Commands may share the four binding
+checks in a separate batch. The first caller yields once to runnable peers,
+then closes enrollment before starting any shared probe. A caller arriving
+during I/O must start or join a newer batch. No result carries forward to
+the next batch. Each batch holds at most 256 participants. Followers wait at
+most two seconds for the shared checks and fail closed on cancellation of
+the leader before it reports success. No lock spans a storage request.
+
+Each participant still pins the catalog independently and obtains tenant
+HEAD observations under the ticket rule. Publication preflight, packed
+revalidation, settlement and disclosure never reuse the admission checks.
+Packed pages, an identity change, a lost reply or a conflict can require
+additional reads. No background polling is required.

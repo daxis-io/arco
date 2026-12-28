@@ -92,6 +92,20 @@ pub(super) struct NewSchema<'a> {
 }
 
 impl IndexedSchemaWriter {
+    /// Use the same checked identity as the catalog server for this allocation.
+    /// The caller supplies the verified claim value, as in indexed HTTP.
+    ///
+    /// # Errors
+    /// Refuses an unrelated or unbound catalog and an unchecked writer.
+    pub fn with_tenant_identity(mut self, catalog: &super::IndexedCatalog) -> Result<Self> {
+        let reads = self.immutable_reads.as_mut().ok_or_else(refused)?;
+        if !reads.same_allocation(&catalog.immutable_reads) {
+            return Err(refused());
+        }
+        reads.tenant = Some(catalog.immutable_reads.tenant.clone().ok_or_else(refused)?);
+        Ok(self)
+    }
+
     pub(crate) fn new(
         storage: ScopedStorage,
         immutable_reads: Option<IndexedReads>,
@@ -162,8 +176,9 @@ impl IndexedSchemaWriter {
             name,
         };
         let key = opts.idempotency_key.as_ref().map(IdempotencyKey::as_str);
-        let command = Command::freeze(
+        let command = Command::for_caller(
             &self.authority,
+            self.immutable_reads.as_ref(),
             caller.clone(),
             Create::Schema(command),
             key,

@@ -226,7 +226,8 @@ impl MetastoreLedger {
             ));
         }
         let base = self.restore(pin).await?;
-        self.fold_permissions(base, pin.position(), None).await
+        self.fold_permissions(base, pin.position(), None, pin.allocation, false)
+            .await
     }
 }
 
@@ -281,7 +282,13 @@ mod publication {
                 None => None,
             };
             let state = self
-                .fold_permissions(base, head, prior.map(PermissionPin::position))
+                .fold_permissions(
+                    base,
+                    head,
+                    prior.map(PermissionPin::position),
+                    allocation.operation_id(),
+                    true,
+                )
                 .await?;
             if head.sequence <= MAX_PERMISSION_TAIL + 1 {
                 return Ok(None);

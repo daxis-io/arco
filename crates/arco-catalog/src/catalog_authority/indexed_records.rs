@@ -25,7 +25,7 @@ use crate::authz::enforce::{
 };
 use crate::authz::formats::{FormatAccess, FormatGate, load_required_format_gate};
 
-/// `identity` of an audit row while no tenant identity is read. A server that
+/// `identity` of an audit row on an unbound legacy pilot. A server that
 /// still writes it must not become the default.
 const UNCHECKED_IDENTITY: &str = "unchecked";
 
@@ -238,6 +238,7 @@ pub(super) async fn current_owner(
 
 /// One request, frozen before its first attempt.
 pub(super) struct Request {
+    pub(super) identity_revision: Option<u64>,
     pub(super) family: &'static str,
     /// Covers the family and every input. It has neither the caller nor the key.
     pub(super) digest: String,
@@ -279,6 +280,7 @@ impl Request {
         };
         let digested = encode_json(&Digested { family, input }, "request")?;
         Ok(Self {
+            identity_revision: None,
             family,
             digest: authority.record_digest(RecordDigest::Request, &digested),
             operation_id,
@@ -419,6 +421,7 @@ impl Request {
             ("the allow path", &decision.allow_via, MAX_CODE),
             ("the decision reason", &decision.reason, MAX_LABEL),
         ])?;
+        let identity = self.identity_revision.map(|revision| revision.to_string());
         let row = AuditRow {
             version: RECORD_VERSION,
             commit_id: &source.commit_id,
@@ -432,7 +435,7 @@ impl Request {
             request_id: &self.record_id,
             request_digest: &self.digest,
             occurred_at_ms: self.occurred_at_ms,
-            identity: UNCHECKED_IDENTITY,
+            identity: identity.as_deref().unwrap_or(UNCHECKED_IDENTITY),
             permissions: &allow.permissions,
             decisions: [decision],
         };

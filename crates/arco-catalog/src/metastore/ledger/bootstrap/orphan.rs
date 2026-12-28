@@ -258,6 +258,8 @@ impl MetastoreLedger {
             operator,
             mode: &mode,
             bind: false,
+            #[cfg(feature = "experimental-indexed-capture")]
+            indexed: None,
         };
 
         self.resume_recovery_steps(&mut stored, &run, &filler)
@@ -839,7 +841,7 @@ impl MetastoreLedger {
         }
         let filler: MetastoreEvent = decode(receipt.filler.as_bytes())?;
         verify_contiguous(&bootstrap.batch, filler.sequence)?;
-        self.verify_bootstrap(&bootstrap, false).await?;
+        self.verify_bootstrap(&bootstrap, run).await?;
         Ok(bootstrap)
     }
 

@@ -244,7 +244,7 @@ impl FromRequestParts<Arc<AppState>> for VerifiedCaller {
 /// The identity configuration tokens are verified with. Token extraction
 /// requires the token's issuer to equal the configured one, so the configured
 /// issuer is the verified issuer.
-fn identity_configuration(
+pub(crate) fn identity_configuration(
     config: &crate::config::Config,
 ) -> Option<arco_catalog::authz::decision::IdentityBinding> {
     use arco_catalog::authz::decision::IdentityBinding;

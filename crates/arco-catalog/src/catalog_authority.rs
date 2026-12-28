@@ -3011,6 +3011,18 @@ impl ControlCatalogAuthority {
         schema: &str,
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Table>> {
+        let (page, _) = self
+            .list_tables_page_with_reader(catalog, schema, request)
+            .await?;
+        Ok(page)
+    }
+
+    async fn list_tables_page_with_reader(
+        &self,
+        catalog: &str,
+        schema: &str,
+        request: CatalogListRequest,
+    ) -> Result<(CatalogListPage<Table>, Box<dyn ArcoStateReader>)> {
         let continuation = self.decode_scan_continuation(&request, None)?;
         let schema_record = match continuation.as_ref() {
             Some(continuation) => {
@@ -3045,10 +3057,11 @@ impl ControlCatalogAuthority {
                 })?;
             items.push(Table::from(decode_table(&bytes)?));
         }
-        Ok(CatalogListPage {
+        let tables = CatalogListPage {
             items,
             next_page_token: encode_scan_page_token(&page, &self.continuation_key, None)?,
-        })
+        };
+        Ok((tables, reader))
     }
 
     async fn scan_name_index_page(
@@ -3203,12 +3216,12 @@ impl ControlCatalogAuthority {
             .map(|(table, _)| table))
     }
 
-    async fn get_table_with_reader(
-        &self,
+    async fn get_table_with_reader<'a>(
+        &'a self,
         catalog: &str,
         schema: &str,
         table: &str,
-    ) -> Result<Option<(Table, impl ArcoStateReader)>> {
+    ) -> Result<Option<(Table, impl ArcoStateReader + use<'a>)>> {
         let Some(reader) = self.store.read_current().await? else {
             return Ok(None);
         };
@@ -3435,6 +3448,39 @@ impl LegacyTableSnapshot {
     #[must_use]
     pub fn get_columns(&self, table_id: &str) -> Vec<Column> {
         self.model.get_columns(table_id)
+    }
+}
+
+/// Column access bound to the exact table lookup or list revision.
+///
+/// The native API checks visibility using the selected table IDs before it
+/// fetches any columns. The reader remains request-local, even for cursors.
+pub struct NativeTableColumns<'a>(TableColumnSource<'a>);
+
+enum TableColumnSource<'a> {
+    Legacy(LegacyTableSnapshot),
+    ControlV1(Box<dyn ArcoStateReader + 'a>),
+}
+
+impl From<LegacyTableSnapshot> for NativeTableColumns<'_> {
+    fn from(snapshot: LegacyTableSnapshot) -> Self {
+        Self(TableColumnSource::Legacy(snapshot))
+    }
+}
+
+impl NativeTableColumns<'_> {
+    /// Gets ordered columns at the selected revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error reading or decoding the selected column records.
+    pub async fn get_columns(&self, table_id: &str) -> Result<Vec<Column>> {
+        match &self.0 {
+            TableColumnSource::Legacy(snapshot) => Ok(snapshot.get_columns(table_id)),
+            TableColumnSource::ControlV1(reader) => {
+                get_columns_from_reader(reader.as_ref(), table_id).await
+            }
+        }
     }
 }
 
@@ -3907,16 +3953,73 @@ impl CatalogAuthority {
         namespace: &str,
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Table>> {
+        let (page, _) = self
+            .list_native_tables_page_with_reader(namespace, request)
+            .await?;
+        Ok(page)
+    }
+
+    /// Lists a native page and retains its revision for authorized column reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns pagination, snapshot or selected-authority read errors.
+    pub async fn list_native_tables_page_with_reader(
+        &self,
+        namespace: &str,
+        request: CatalogListRequest,
+    ) -> Result<(CatalogListPage<Table>, NativeTableColumns<'_>)> {
         match self {
             Self::Legacy { reader, .. } => {
-                legacy_catalog_page(reader.list_tables(namespace).await?, &request, |item| {
-                    &item.name
-                })
+                let snapshot = LegacyTableSnapshot {
+                    model: reader.current_catalog_snapshot().await?,
+                };
+                let page =
+                    legacy_catalog_page(snapshot.list_tables(namespace)?, &request, |t| &t.name)?;
+                Ok((page, snapshot.into()))
             }
             Self::ControlV1(authority) => {
-                authority
-                    .list_tables_page("default", namespace, request)
-                    .await
+                let (page, reader) = authority
+                    .list_tables_page_with_reader("default", namespace, request)
+                    .await?;
+                Ok((
+                    page,
+                    NativeTableColumns(TableColumnSource::ControlV1(reader)),
+                ))
+            }
+        }
+    }
+
+    /// Gets a native table and retains its revision for authorized column reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns snapshot or selected-authority read errors.
+    pub async fn get_native_table_with_reader(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<(Table, NativeTableColumns<'_>)>> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                let snapshot = LegacyTableSnapshot {
+                    model: reader.current_catalog_snapshot().await?,
+                };
+                Ok(snapshot
+                    .get_table(namespace, name)?
+                    .map(|table| (table, snapshot.into())))
+            }
+            Self::ControlV1(authority) => {
+                let Some((table, reader)) = authority
+                    .get_table_with_reader("default", namespace, name)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    table,
+                    NativeTableColumns(TableColumnSource::ControlV1(Box::new(reader))),
+                )))
             }
         }
     }

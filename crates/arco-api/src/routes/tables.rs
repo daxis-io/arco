@@ -255,6 +255,9 @@ pub(crate) async fn register_table(
 /// List tables in a namespace.
 ///
 /// GET /api/v1/namespaces/{namespace}/tables
+///
+/// Each table and its columns come from the same catalog revision. A control/v1
+/// cursor retains that revision across pages. Each request checks permissions.
 #[utoipa::path(
     get,
     path = "/api/v1/namespaces/{namespace}/tables",
@@ -295,19 +298,21 @@ pub(crate) async fn list_tables(
         .await
         .map_err(ApiError::from)?;
 
-    let (tables, next_cursor) = if let Some(snapshot) = &snapshot {
-        page_by_key(
+    let (tables, next_cursor, columns) = if let Some(snapshot) = snapshot {
+        // Keep the legacy name cursor format. Control cursors carry their own revision.
+        let (items, next) = page_by_key(
             snapshot.list_tables(&namespace).map_err(ApiError::from)?,
             &query,
             |table| &table.name,
-        )?
+        )?;
+        (items, next, snapshot.into())
     } else {
-        let page = reader
-            .list_native_tables_page(&namespace, catalog_list_request(&query)?)
+        let (page, columns) = reader
+            .list_native_tables_page_with_reader(&namespace, catalog_list_request(&query)?)
             .await
             .map_err(ApiError::from)?;
         let next = page.next_page_token().map(str::to_string);
-        (page.into_items(), next)
+        (page.into_items(), next, columns)
     };
 
     if !view.may_list(catalog_authz::NATIVE_CATALOG, &namespace) {
@@ -323,13 +328,10 @@ pub(crate) async fn list_tables(
 
     let mut responses = Vec::new();
     for table in tables {
-        let cols = match &snapshot {
-            Some(snapshot) => snapshot.get_columns(&table.id),
-            None => reader
-                .get_columns(&table.id)
-                .await
-                .map_err(ApiError::from)?,
-        };
+        let cols = columns
+            .get_columns(&table.id)
+            .await
+            .map_err(ApiError::from)?;
 
         responses.push(TableResponse {
             id: table.id,
@@ -362,6 +364,9 @@ pub(crate) async fn list_tables(
 /// Get a table by name.
 ///
 /// GET /api/v1/namespaces/{namespace}/tables/{name}
+///
+/// The table and its columns come from the same catalog revision, even if a
+/// concurrent write changes the table during the request.
 #[utoipa::path(
     get,
     path = "/api/v1/namespaces/{namespace}/tables/{name}",
@@ -396,17 +401,11 @@ pub(crate) async fn get_table(
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
-    let snapshot = reader
-        .legacy_table_snapshot()
+    let (table, columns) = reader
+        .get_native_table_with_reader(&namespace, &name)
         .await
-        .map_err(ApiError::from)?;
-
-    let table = match &snapshot {
-        Some(snapshot) => snapshot.get_table(&namespace, &name),
-        None => reader.get_native_table(&namespace, &name).await,
-    }
-    .map_err(ApiError::from)?
-    .ok_or_else(|| ApiError::not_found(format!("Table not found: {namespace}.{name}")))?;
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Table not found: {namespace}.{name}")))?;
     // A hidden table answers the same not-found as a missing one.
     if !view.table_visible(catalog_authz::NATIVE_CATALOG, &namespace, &table.id) {
         return Err(ApiError::not_found(format!(
@@ -414,13 +413,10 @@ pub(crate) async fn get_table(
         )));
     }
 
-    let cols = match &snapshot {
-        Some(snapshot) => snapshot.get_columns(&table.id),
-        None => reader
-            .get_columns(&table.id)
-            .await
-            .map_err(ApiError::from)?,
-    };
+    let cols = columns
+        .get_columns(&table.id)
+        .await
+        .map_err(ApiError::from)?;
 
     let response = TableResponse {
         id: table.id,

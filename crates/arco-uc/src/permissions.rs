@@ -509,6 +509,7 @@ impl MetastorePermissionSource {
                 message: "permission refresh leader is missing".into(),
             })?;
         pending.checking_receipt = true;
+        drop(refreshing);
         Ok(())
     }
 

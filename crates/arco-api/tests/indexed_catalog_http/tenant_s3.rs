@@ -47,10 +47,31 @@ fn bucket(name: &str) -> String {
     value
 }
 
+fn fixture_setting(name: &str, loopback: bool) -> bool {
+    match name {
+        "AWS_REGION"
+        | "AWS_ACCESS_KEY_ID"
+        | "AWS_SECRET_ACCESS_KEY"
+        | "AWS_EC2_METADATA_DISABLED"
+        | "AWS_CONFIG_FILE"
+        | "AWS_SHARED_CREDENTIALS_FILE" => true,
+        "AWS_ENDPOINT" | "AWS_ALLOW_HTTP" => loopback,
+        "AWS_SESSION_TOKEN" => !loopback,
+        _ => !name.starts_with("AWS_") && !name.ends_with("PROXY"),
+    }
+}
+
 impl Target {
     fn admit() -> &'static Self {
         let mode = env::var("ARCO_INDEXED_TENANT_BENCH").unwrap();
         let region = env::var("AWS_REGION").unwrap();
+        assert!(env::vars_os().all(|(key, _)| {
+            let name = key.to_string_lossy();
+            // Do not permit case-folded overrides of the checked AWS inputs.
+            let upper = name.to_ascii_uppercase();
+            (!upper.starts_with("AWS_") || name == upper)
+                && fixture_setting(&upper, mode == "loopback")
+        }));
         let (host, data, registry) = if mode == "loopback" {
             assert_eq!(env::var("AWS_ENDPOINT").unwrap(), "http://127.0.0.1:9000");
             assert_eq!(region, "us-east-1");
@@ -82,21 +103,6 @@ impl Target {
             ] {
                 assert!(env::var(key).is_ok_and(|v| !v.is_empty()));
             }
-            assert!(!env::vars_os().any(|(key, _)| {
-                let name = key.to_string_lossy().to_ascii_uppercase();
-                name.ends_with("PROXY")
-                    || (name.starts_with("AWS_")
-                        && !matches!(
-                            name.as_str(),
-                            "AWS_REGION"
-                                | "AWS_ACCESS_KEY_ID"
-                                | "AWS_SECRET_ACCESS_KEY"
-                                | "AWS_SESSION_TOKEN"
-                                | "AWS_EC2_METADATA_DISABLED"
-                                | "AWS_CONFIG_FILE"
-                                | "AWS_SHARED_CREDENTIALS_FILE"
-                        ))
-            }));
             (
                 host,
                 bucket("ARCO_INDEXED_TENANT_DATA_BUCKET"),

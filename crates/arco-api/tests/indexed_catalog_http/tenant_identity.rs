@@ -430,13 +430,29 @@ async fn serving_requires_the_exact_tenant_setup_bootstrap_and_credential_config
     let legacy = Metastore::ready().await;
     assert!(Box::pin(legacy.open(legacy.tenant_config())).await.is_err());
     legacy.setup_tenant().await;
-    legacy
-        .change_identity(IdentityCommand::RegisterMetastore {
+    let registration = IdentityRequest {
+        tenant: TENANT.into(),
+        operator: "operator".into(),
+        issuer: ISSUER.into(),
+        claim: "sub".into(),
+        key: Uuid::now_v7(),
+        command: IdentityCommand::RegisterMetastore {
             id: WORKSPACE.into(),
             operation_id: legacy.operation_id,
-        })
-        .await;
-    // A valid tenant registration cannot retroactively bind a legacy receipt.
+        },
+    };
+    // Registration must refuse a legacy receipt before it can leave a
+    // permanent entry that no future disable can fence.
+    assert!(
+        Box::pin(execute(
+            legacy.registry.clone(),
+            legacy.data.clone(),
+            BUCKET,
+            &registration
+        ))
+        .await
+        .is_err()
+    );
     assert!(Box::pin(legacy.open(legacy.tenant_config())).await.is_err());
 
     let store = Metastore::registered(true).await;

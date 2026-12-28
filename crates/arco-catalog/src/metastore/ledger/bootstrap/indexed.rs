@@ -11,12 +11,17 @@ use arco_core::{AuthorityRoot, IdentityStorage, RootStorage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::super::{
+    METASTORE_LEDGER_LATEST_WATERMARK, METASTORE_LEDGER_PENDING_WATERMARK, METASTORE_LEDGER_PREFIX,
+    METASTORE_LEDGER_SEQUENCE_PREFIX,
+};
 use super::{
     BOOTSTRAP_RECEIPT_PATH, BootstrapReport, BootstrapRun, BootstrapSpec, IdentityBinding,
     MetastoreLedger, MetastoreState, Mode, Phase, PrincipalKind, Receipt, Result, refusal,
 };
 use crate::identity::commands::{IdentityCommand, IdentityRequest, execute};
 use crate::identity::reader::{IdentityCut, IdentityReader};
+use crate::metastore::slot_intent::METASTORE_SLOT_INTENT_PREFIX;
 use crate::storage_allocation::{
     ALLOCATION_RECORD, AllocatedTenantIdentity, CatalogStorageProvisioner, IDENTITY_CLAIM,
     TenantIdentityProvisioner,
@@ -143,6 +148,36 @@ pub(super) struct Pairing<'a> {
 }
 
 impl MetastoreLedger {
+    // Called only before the first tenant registration, under the same
+    // deployment fence as bootstrap. An absent watermark alone does not
+    // exclude an existing event, reservation or unapplied slot intent.
+    pub(crate) async fn require_fresh_registration(&self) -> Result<()> {
+        let (receipt, recovery, latest, pending) = tokio::try_join!(
+            self.storage.head_raw(BOOTSTRAP_RECEIPT_PATH),
+            self.storage.head_raw(super::ORPHAN_RECOVERY_RECEIPT_PATH),
+            self.storage.head_raw(METASTORE_LEDGER_LATEST_WATERMARK),
+            self.storage.head_raw(METASTORE_LEDGER_PENDING_WATERMARK),
+        )?;
+        if receipt.is_some() || recovery.is_some() || latest.is_some() || pending.is_some() {
+            return Err(refusal("bound_bootstrap_requires_empty_ledger"));
+        }
+        let (events, reservations, intents) = tokio::try_join!(
+            self.storage
+                .list_page_meta(METASTORE_LEDGER_PREFIX, None, 1),
+            self.storage
+                .list_page_meta(METASTORE_LEDGER_SEQUENCE_PREFIX, None, 1),
+            self.storage
+                .list_page_meta(METASTORE_SLOT_INTENT_PREFIX, None, 1),
+        )?;
+        if [events, reservations, intents]
+            .iter()
+            .any(|page| !page.objects.is_empty() || page.next_start_after.is_some())
+        {
+            return Err(refusal("bound_bootstrap_requires_empty_ledger"));
+        }
+        Ok(())
+    }
+
     /// Bootstrap an indexed pilot without tenant identity. A new receipt
     /// needs proof that this metastore has no existing tenant registration.
     ///
@@ -234,16 +269,6 @@ impl MetastoreLedger {
         let binding = checked_binding(spec)?;
         let data = self.storage.backend();
         let tenant = self.storage.tenant_id();
-        // Verify the physical pairing before an irrevocable registration.
-        CatalogStorageProvisioner::new_indexed_metastore(
-            Arc::clone(&registry),
-            Arc::clone(data),
-            &self.exact_scope()?,
-            bucket,
-            operation_id,
-        )?
-        .open()
-        .await?;
         let root = TenantIdentityProvisioner::open_ready(
             Arc::clone(&registry),
             Arc::clone(data),
@@ -256,7 +281,7 @@ impl MetastoreLedger {
             .map_err(|_| refusal("identity_authority_required"))?;
         let cut = fresh_cut(&reader).await?;
         let kinds = eligible_kinds(spec, &cut).await?;
-        let registration = if let Some(stored) = &stored {
+        let existing = if let Some(stored) = &stored {
             self.check_receipt(&stored.record, &activation, &Mode::Initial, spec, operator)?;
             let registration = stored
                 .record
@@ -264,7 +289,7 @@ impl MetastoreLedger {
                 .clone()
                 .ok_or_else(|| refusal("bootstrap_registration_required"))?;
             registration.verify(self.metastore_id(), &cut).await?;
-            registration
+            Some(registration)
         } else if cut
             .registered(self.metastore_id(), operation_id)
             .await
@@ -272,12 +297,28 @@ impl MetastoreLedger {
         {
             // A previous attempt may have registered successfully but never
             // reached the receipt PUT. Reuse the exact row without a new commit.
-            Registration {
+            Some(Registration {
                 setup_key: root.operation_id(),
                 setup_digest: root.setup_digest().to_owned(),
                 metastore_operation: operation_id,
                 revision: cut.revision(),
-            }
+            })
+        } else {
+            None
+        };
+        let registration = if let Some(existing) = existing {
+            // New registrations perform this same check inside their tenant
+            // command. A resumed bootstrap still needs an allocation proof.
+            CatalogStorageProvisioner::new_indexed_metastore(
+                Arc::clone(&registry),
+                Arc::clone(data),
+                &self.exact_scope()?,
+                bucket,
+                operation_id,
+            )?
+            .open()
+            .await?;
+            existing
         } else {
             let request = IdentityRequest {
                 tenant: tenant.to_owned(),

@@ -10,7 +10,8 @@ use crate::identity::records::{
 use crate::identity::setup::Audit;
 use crate::metastore::events::LifecycleState;
 use crate::state_store::indexed_capture::test_support::Backend;
-use crate::storage_allocation::{ALLOCATION_RECORD, IDENTITY_CLAIM};
+use crate::storage_allocation::{ALLOCATION_RECORD, CatalogStorageProvisioner, IDENTITY_CLAIM};
+use arco_core::{ControlPlaneScope, ScopedStorage, WritePrecondition};
 use arco_indexed_state::HEAD;
 
 const OLD: Uuid = Uuid::from_u128(0x018f0000_0000_7000_8000_00000000000a);
@@ -88,6 +89,20 @@ impl Fixture {
 
     async fn at(&self, key: &str) -> Option<Vec<u8>> {
         self.pin().await.get(key).await.unwrap().map(|(v, _)| v)
+    }
+
+    async fn provision(&self, id: &str, operation: Uuid) -> ScopedStorage {
+        let scope = ControlPlaneScope::workspace_alias("acme", id).unwrap();
+        let owner = CatalogStorageProvisioner::new_indexed_metastore(
+            self.registry.clone(),
+            self.data.clone(),
+            &scope,
+            "bucket",
+            operation,
+        )
+        .unwrap();
+        Box::pin(owner.provision()).await.unwrap();
+        ScopedStorage::new(self.data.clone(), "acme", id).unwrap()
     }
 
     async fn admins(&self) -> Vec<String> {
@@ -363,7 +378,14 @@ async fn metastore_registration_does_not_move_and_workloads_cannot_administer() 
         })
     };
     let op = Uuid::now_v7();
-    let first = f.run(&register(op)).await.unwrap();
+    let before = f.pin().await.base_token().revision();
+    assert!(f.run(&register(op)).await.is_err());
+    f.provision("store", op).await;
+    assert!(f.run(&register(Uuid::now_v7())).await.is_err());
+    assert_eq!(f.pin().await.base_token().revision(), before);
+    let request = register(op);
+    let first = f.run(&request).await.unwrap();
+    assert!(f.run(&request).await.unwrap().replayed);
     let key = metastore_key("store");
     let original = f.pin().await.get(&key).await.unwrap();
     let next = f.run(&register(op)).await.unwrap();
@@ -373,6 +395,48 @@ async fn metastore_registration_does_not_move_and_workloads_cannot_administer() 
     let reader = IdentityReader::open(&f.root().await).await.unwrap();
     let cut = reader.read(reader.ticket(), &[]).await.unwrap();
     assert!(cut.registered("store", op).await.unwrap());
+}
+
+#[tokio::test]
+async fn new_registration_requires_empty_ledger_and_bootstrap_proof() {
+    use crate::metastore::ledger::bootstrap::{
+        BOOTSTRAP_RECEIPT_PATH, ORPHAN_RECOVERY_RECEIPT_PATH,
+    };
+    use std::sync::atomic::Ordering;
+    let f = Fixture::initialized().await;
+    let operation_id = Uuid::now_v7();
+    let workspace = f.provision("store", operation_id).await;
+    let request = input(IdentityCommand::RegisterMetastore {
+        id: "store".into(),
+        operation_id,
+    });
+    let before = f.pin().await.base_token().revision();
+    for path in [
+        BOOTSTRAP_RECEIPT_PATH,
+        ORPHAN_RECOVERY_RECEIPT_PATH,
+        "ledger/metastore-latest/watermark.json",
+        "ledger/metastore-latest/pending.json",
+        "ledger/metastore/event.json",
+        "ledger/metastore-sequences/00000000000000000003.event_id",
+        "ledger/metastore-intents/00000000000000000003.json",
+    ] {
+        workspace
+            .put_raw(
+                path,
+                bytes::Bytes::from_static(br#"{"version":1}"#),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        assert!(f.run(&request).await.is_err(), "{path}");
+        workspace.delete(path).await.unwrap();
+    }
+    f.data.fail_list.store(true, Ordering::SeqCst);
+    assert!(f.run(&request).await.is_err());
+    assert_eq!(f.pin().await.base_token().revision(), before);
+    assert!(f.at(&metastore_key("store")).await.is_none());
+    f.data.fail_list.store(false, Ordering::SeqCst);
+    assert!(!f.run(&request).await.unwrap().replayed);
 }
 
 #[tokio::test]

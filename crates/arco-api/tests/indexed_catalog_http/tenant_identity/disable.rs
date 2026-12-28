@@ -29,6 +29,28 @@ async fn submit(
     .await
 }
 
+async fn register_before_receipt(store: &Metastore, name: &str) {
+    let operation_id = Uuid::new_v4();
+    let scope = ControlPlaneScope::workspace_alias(TENANT, name).unwrap();
+    CatalogStorageProvisioner::new_indexed_metastore(
+        store.registry.clone(),
+        store.data.clone(),
+        &scope,
+        BUCKET,
+        operation_id,
+    )
+    .unwrap()
+    .provision()
+    .await
+    .unwrap();
+    store
+        .change_identity(IdentityCommand::RegisterMetastore {
+            id: name.into(),
+            operation_id,
+        })
+        .await;
+}
+
 async fn add_second(store: &Metastore, name: &str) {
     let scope = ControlPlaneScope::workspace_alias(TENANT, name).unwrap();
     let operation = Uuid::new_v4();
@@ -89,14 +111,9 @@ async fn original_membership_prefix_cursor_and_historical_step_receipts() {
     let before = store.data.inner.get(&path).await.unwrap();
     let first = store.head_version().await;
     let revision = store.disable().await;
-    // This registration has no allocation. Reading latest membership instead
+    // This registration has no bootstrap receipt. Reading latest membership instead
     // of the disable revision would make completion impossible.
-    store
-        .change_identity(IdentityCommand::RegisterMetastore {
-            id: "zzz".into(),
-            operation_id: Uuid::new_v4(),
-        })
-        .await;
+    register_before_receipt(&store, "zzz").await;
     let step = advance(revision);
     store.data.arm(Fault::LostAnswer);
     let result = submit(&store, &step).await.unwrap();
@@ -150,14 +167,9 @@ async fn crash_between_barrier_and_cursor_resumes_without_another_metastore_writ
 }
 
 #[tokio::test]
-async fn missing_member_or_wrong_disable_proof_cannot_release_an_enable() {
+async fn missing_receipt_or_wrong_disable_proof_cannot_release_an_enable() {
     let store = Metastore::registered(true).await;
-    store
-        .change_identity(IdentityCommand::RegisterMetastore {
-            id: "aaa".into(),
-            operation_id: Uuid::new_v4(),
-        })
-        .await;
+    register_before_receipt(&store, "aaa").await;
     let revision = store.disable().await;
     let before = store.head_version().await;
     let mut wrong = advance(revision);

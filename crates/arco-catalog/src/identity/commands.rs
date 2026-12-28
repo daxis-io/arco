@@ -319,7 +319,9 @@ impl<'a> Frozen<'a> {
             if let IdentityCommand::AdvanceDisable { id, revision } = &self.request.command {
                 Box::pin(deployment.advance(self.request, root, txn, id, *revision)).await?
             } else {
-                self.request.apply(root.authority(), txn).await?;
+                self.request
+                    .apply(root.authority(), txn, deployment)
+                    .await?;
                 self.request.command.pending()
             };
         self.stage_records(root, txn, pending).await?;
@@ -330,8 +332,9 @@ impl<'a> Frozen<'a> {
 /// Execute one offline command against the tenant's checked identity root.
 ///
 /// The caller supplies trusted operator and binding configuration and holds
-/// the deployment fence during setup. A failure after an attempted publication
-/// may leave its effect selected. Retry with identical input and key.
+/// the deployment fence during setup and metastore registration. A failure
+/// after publication may leave the effect selected. Retry with identical
+/// input and key.
 ///
 /// # Errors
 /// Refuses invalid requests, unacknowledged audit, conflicting reservations,

@@ -79,7 +79,7 @@ configured issuer and claim.
 | `disable` | `id` | Disable login, remove tenant administration and select a pending change |
 | `advance_disable` | `id`, `revision` | Fence up to one registered metastore and record progress |
 | `enable` | `id` | After disable completion, enable login without restoring tenant administration |
-| `register_metastore` | `id`, `operation_id` | Register the exact metastore allocation named by `ARCO_INDEXED_CATALOG` |
+| `register_metastore` | `id`, `operation_id` | Register a provisioned, fresh metastore with the exact allocation named by `ARCO_INDEXED_CATALOG` |
 
 At least one of up to eight tenant administrators must remain active and
 bound to the configured issuer and claim. Set up a second administrator
@@ -121,8 +121,14 @@ The deployment's registry and data buckets must cover every registration.
 There is no background runner.
 
 An interrupted bootstrap needs the exact tenant-bound receipt and registration.
-If either is missing or inconsistent, reconcile the original bootstrap
-before retrying. Never skip a registration or edit the cursor. Table or
+If registration succeeded before the first receipt was written, stop the
+old bootstrap process and confirm the original allocation, absence of a
+receipt and an empty ledger. Run initial bootstrap on that same allocation
+with an eligible active administrator. If a receipt exists, its original
+configuration is fixed. Resume that bootstrap with its exact inputs.
+Reconcile any inconsistent evidence before retrying the step.
+
+Never skip a registration or edit the cursor. Table or
 format-owner evidence also blocks progress. Completion covers indexed
 catalog publication only. It cannot settle an outstanding Delta reservation,
 invalidate an Iceberg pointer or withdraw storage credentials.

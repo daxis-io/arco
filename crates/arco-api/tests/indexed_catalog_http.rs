@@ -383,6 +383,16 @@ impl StorageBackend for Backend {
         self.inner.list(prefix).await
     }
 
+    async fn list_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> arco_core::Result<arco_core::storage::ListPage> {
+        self.count(|counts| counts.list += 1);
+        self.inner.list_page(prefix, start_after, limit).await
+    }
+
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
         self.count(|counts| counts.head += 1);
         if path.ends_with("ready-check") && self.fail_readiness.load(Ordering::Relaxed) {

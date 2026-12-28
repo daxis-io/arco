@@ -161,15 +161,16 @@ impl MetastoreLedger {
         if receipt.is_some() || recovery.is_some() || latest.is_some() || pending.is_some() {
             return Err(refusal("bound_bootstrap_requires_empty_ledger"));
         }
-        let (events, reservations, intents) = tokio::try_join!(
+        let pages: [_; 3] = tokio::try_join!(
             self.storage
                 .list_page_meta(METASTORE_LEDGER_PREFIX, None, 1),
             self.storage
                 .list_page_meta(METASTORE_LEDGER_SEQUENCE_PREFIX, None, 1),
             self.storage
                 .list_page_meta(METASTORE_SLOT_INTENT_PREFIX, None, 1),
-        )?;
-        if [events, reservations, intents]
+        )?
+        .into();
+        if pages
             .iter()
             .any(|page| !page.objects.is_empty() || page.next_start_after.is_some())
         {

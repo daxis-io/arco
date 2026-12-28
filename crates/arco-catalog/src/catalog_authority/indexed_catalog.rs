@@ -125,28 +125,101 @@ impl IndexedCatalog {
         Load: Fn(ControlPlaneScope, PermissionPin) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
+        let command = self.catalog_command(name, caller, idempotency_key)?;
+        let (saved, _) = self.publisher().single(command, &load).await?;
+        Ok(saved.response)
+    }
+
+    fn catalog_command<'a>(
+        &self,
+        name: &'a str,
+        caller: CatalogCaller,
+        idempotency_key: &str,
+    ) -> Result<Command<'a>> {
         validate_name(name, "catalog")?;
-        let command = NewCatalog {
-            id: Uuid::now_v7().to_string(),
-            name,
-        };
-        let command = Command::for_caller(
+        Command::for_caller(
             &self.authority,
             Some(&self.immutable_reads),
             caller,
-            Create::Catalog(command),
+            Create::Catalog(NewCatalog {
+                id: Uuid::now_v7().to_string(),
+                name,
+            }),
             Some(idempotency_key),
-        )?;
-        let (saved, _) = Publisher::new(
+        )
+    }
+
+    fn publisher(&self) -> Publisher<'_> {
+        Publisher::new(
             &self.authority,
             &self.storage,
             Some(&self.immutable_reads),
             &self.active_marker,
             true,
         )
-        .single(command, &load)
-        .await?;
-        Ok(saved.response)
+    }
+
+    /// Exercise a preassembled burst through the real indexed publisher.
+    ///
+    /// Only for qualification with verified test callers on one tenant-bound
+    /// catalog. No production queue, scheduling window or cross-request state.
+    /// A full revision leaves its frozen suffix first in line.
+    ///
+    /// # Errors
+    /// Fails the sample on invalid input or a publisher failure. If a later
+    /// suffix fails, earlier revisions may already be durable.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn benchmark_catalog_group<Load, LoadFuture>(
+        &self,
+        inputs: Vec<(&str, CatalogCaller, &str)>,
+        load: Load,
+    ) -> Result<Vec<Result<Box<RawValue>>>>
+    where
+        Load: Fn(ControlPlaneScope, PermissionPin) -> LoadFuture + Send + Sync,
+        LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
+    {
+        if self.immutable_reads.tenant.is_none() || !(1..=16).contains(&inputs.len()) {
+            return Err(CatalogError::Validation {
+                message: "expected 1 to 16 tenant-bound catalog creates".into(),
+            });
+        }
+        let mut commands = inputs
+            .into_iter()
+            .map(|(name, caller, key)| self.catalog_command(name, caller, key))
+            .collect::<Result<Vec<_>>>()?;
+        let mut publisher = self.publisher();
+        let mut results = Vec::with_capacity(commands.len());
+        while !commands.is_empty() {
+            let count = commands.len();
+            let group = match publisher.commit(commands, &load).await {
+                Ok(group) => group,
+                // Only the outstanding commands lost their retry budget.
+                // Keep any earlier, already settled prefix in the sample.
+                Err(CatalogError::ConflictBudgetExhausted { message }) => {
+                    results.extend((0..count).map(|_| {
+                        Err(CatalogError::ConflictBudgetExhausted {
+                            message: message.clone(),
+                        })
+                    }));
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            if group.outcomes.is_empty() || group.outcomes.len() + group.not_taken.len() != count {
+                return Err(CatalogError::InvariantViolation {
+                    message: "publisher did not return an ordered prefix".into(),
+                });
+            }
+            results.extend(
+                group
+                    .outcomes
+                    .into_iter()
+                    .map(|item| item.map(|done| done.response)),
+            );
+            commands = group.not_taken;
+        }
+        Ok(results)
     }
 
     /// Reads one catalog by name from a single pinned revision. Visibility

@@ -98,3 +98,42 @@ bounded concurrency and restart diagnostic. It cannot establish sustained
 throughput, a production tail-latency guarantee, or multi-process capacity.
 The router runs in-process, so the timings exclude external HTTP ingress.
 Loopback results cannot qualify regional S3.
+
+## Compare direct and grouped publication
+
+The ignored `tenant_s3::indexed_publication_s3` test uses the same binary,
+fixture guards and fresh prefix per trial. Run each trial alone. With the
+regional environment above, this example submits eight distinct creates
+as one group. Repeat it for each mode.
+
+```sh
+"$actor" --ignored --list | grep -Fx 'tenant_s3::indexed_publication_s3: test'
+ARCO_PUBLICATION_MODE=grouped ARCO_PUBLICATION_WIDTH=8 \
+  "$actor" --ignored --exact tenant_s3::indexed_publication_s3 --nocapture
+```
+
+For loopback, put both `ARCO_PUBLICATION_*` assignments **inside** the
+`env -i` command above and change the exact test name. Width is the total
+number of creates per trial. Choose `1`, `2`, `4`, `8` or `16`.
+
+| Mode | Publication pattern |
+| --- | --- |
+| `direct` | Start all single-command creates concurrently. |
+| `serial` | Run the same single-command creates one at a time. |
+| `grouped` | Submit one preassembled group. |
+| `split` | Start two equal groups concurrently. Requires an even width of at least two. |
+
+After one seed create, all writers share one catalog binding, S3 client
+pair and permission source. Timings run from a common burst start to
+completion at the catalog library boundary. Serial timings include waiting
+for earlier creates. Every member of a group shares its completion time.
+The write measurement excludes HTTP, JWT verification and queue formation.
+
+After the burst, the test opens a fresh JWT router and new S3 clients.
+It checks acknowledged catalogs by name with HTTP GETs, then replays
+their creates with the original keys using the same router and clients.
+Keep the report and exit status for each trial.
+An exhausted contention budget causes a nonzero exit even when all
+acknowledged writes survive reopening. Compare completions and storage
+attempts together. These short bursts cannot establish sustained throughput
+or the cost of routing between independent servers.

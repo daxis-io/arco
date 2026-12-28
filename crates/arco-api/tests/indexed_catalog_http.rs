@@ -57,6 +57,8 @@ use tokio::sync::oneshot;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "indexed_catalog_http/publication.rs"]
+mod publication;
 #[path = "indexed_catalog_http/tenant_identity.rs"]
 mod tenant_identity;
 #[path = "indexed_catalog_http/tenant_s3.rs"]
@@ -164,6 +166,7 @@ struct Backend {
     after_identity_head: Mutex<Option<Pause>>,
     after_identity_binding: Mutex<Option<Pause>>,
     identity_heads: AtomicU32,
+    put_bytes: std::sync::atomic::AtomicUsize,
     after_checkpoint: Mutex<Option<Pause>>,
     fail_next_head: AtomicBool,
     steps: Arc<Steps>,
@@ -317,6 +320,7 @@ impl StorageBackend for Backend {
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
         self.count(|counts| counts.put += 1);
+        self.put_bytes.fetch_add(data.len(), Ordering::Relaxed);
         if path.contains(PERMISSION_CHECKPOINTS) {
             assert!(matches!(precondition, WritePrecondition::DoesNotExist));
             let fault = self.checkpoint_fault.lock().unwrap().take();

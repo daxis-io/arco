@@ -8,6 +8,23 @@ use arco_catalog::identity::commands::{
 
 #[path = "tenant_identity/disable.rs"]
 mod disable;
+#[path = "tenant_identity/groups.rs"]
+mod groups;
+
+async fn publication(
+    store: &Metastore,
+) -> (
+    arco_catalog::catalog_authority::IndexedCatalog,
+    arco_uc::MetastorePermissionSource,
+) {
+    Box::pin(publication::open(
+        store.registry.clone(),
+        store.data.clone(),
+        BUCKET,
+        store.operation_id,
+    ))
+    .await
+}
 
 const SUBJECT: &str = "external-login";
 const TENANT_ADMIN: &str = "tenant-admin";

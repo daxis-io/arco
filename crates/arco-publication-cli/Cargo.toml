@@ -1,0 +1,28 @@
+[package]
+name = "arco-publication-cli"
+description = "Local two-table analytical publication owner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "arco_publication"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+# Keep this target separate from the catalog's administrative feature set.
+# An all-features build of this executable must only select runtime capabilities.
+[dependencies]
+arco-catalog = { path = "../arco-catalog" }
+arco-core = { path = "../arco-core", default-features = false }
+async-trait.workspace = true
+bytes.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true

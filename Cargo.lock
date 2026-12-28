@@ -535,6 +535,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "arco-publication-cli"
+version = "0.3.0"
+dependencies = [
+ "arco-catalog",
+ "arco-core",
+ "async-trait",
+ "bytes",
+ "hex",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "arco-storage"
 version = "0.3.0"
 dependencies = [

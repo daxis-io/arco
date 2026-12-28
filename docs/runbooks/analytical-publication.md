@@ -14,7 +14,7 @@ local publications there. The caller authenticates and authorizes every
 operation, establishes the PostgreSQL snapshot and attests its digest.
 
 ```sh
-cargo build --locked -p arco-catalog --bin arco_publication
+cargo build --locked -p arco-publication-cli --bin arco_publication
 target/debug/arco_publication --root "$PRIVATE_PUBLICATION_DIR"
 ```
 

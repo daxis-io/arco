@@ -201,16 +201,16 @@ async fn measure(app: &Router, backend: &ObservedReads, uri: &str) -> (Value, Co
     (body, cost)
 }
 
-/// Permission watermark (3 HEAD, 2 GET), format gate (1 HEAD), catalog pointer
+/// Permission watermark and receipt (1 HEAD, 3 GET), format gate (1 HEAD), catalog pointer
 /// and manifest (2 GET), then four concurrent snapshot files. Tables and columns
 /// share that snapshot, so the cost does not depend on the rows returned.
 const fn legacy_cost() -> Cost {
     Cost {
-        head: 4,
-        get: 8,
+        head: 2,
+        get: 9,
         other: 0,
         peak: 4,
-        round_trips: 9,
+        round_trips: 8,
     }
 }
 
@@ -416,8 +416,8 @@ async fn control_v1_table_reads_storage_cost_is_unchanged() {
             }
             let direct = backend.cost_since(started);
             if warm {
-                assert_eq!(http.head, direct.head + 4, "{uri}");
-                assert_eq!(http.get, direct.get + 2, "{uri}");
+                assert_eq!(http.head, direct.head + 2, "{uri}");
+                assert_eq!(http.get, direct.get + 3, "{uri}");
                 assert_eq!(http.other, direct.other, "{uri}");
             }
         }

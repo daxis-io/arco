@@ -339,6 +339,7 @@ impl MetastoreLedger {
 
     /// Verify the allocation for an identity fence, including a closed
     /// metastore whose bootstrap has a durable registration and receipt.
+    ///
     /// This is never serving authority. Recovery rechecks a fresh identity
     /// cut before changing the receipt to committed.
     ///

@@ -610,6 +610,7 @@ impl MetastoreLedger {
     }
 
     /// Check a cached legacy permission view against the live ledger.
+    ///
     /// Settled reads need only marker values and proof the event exists.
     /// A pending append goes through normal settlement, which obtains its
     /// own versions and timestamps before attempting any write.

@@ -65,6 +65,7 @@ pub(super) async fn resolve_read(
 }
 
 /// A selected Delta publication does not consult a permission source.
+///
 /// Its caller checked the receipt. Pair that with the same read activation
 /// check in one bounded marker read on capable backends.
 pub(super) async fn resolve_delta_resume(

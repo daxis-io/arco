@@ -407,7 +407,9 @@ pub async fn load_required_format_gate(
 }
 
 /// Check the format marker on a legacy surface that must also verify the
-/// bootstrap receipt. A versioned bounded GET saves the extra metadata probe
+/// bootstrap receipt.
+///
+/// A versioned bounded GET saves the extra metadata probe
 /// on marked scopes. Older adapters retain the normal HEAD and GET check.
 ///
 /// # Errors

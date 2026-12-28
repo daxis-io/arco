@@ -77,15 +77,55 @@ configured issuer and claim.
 | `administrator_add` | `id` | Add an active user or service principal to the tenant administrators |
 | `administrator_remove` | `id` | Remove tenant administration |
 | `disable` | `id` | Disable login, remove tenant administration and select a pending change |
-| `enable` | `id` | Enable login without restoring tenant administration |
+| `advance_disable` | `id`, `revision` | Fence up to one registered metastore and record progress |
+| `enable` | `id` | After disable completion, enable login without restoring tenant administration |
 | `register_metastore` | `id`, `operation_id` | Register the exact metastore allocation named by `ARCO_INDEXED_CATALOG` |
 
 At least one of up to eight tenant administrators must remain active and
 bound to the configured issuer and claim. Set up a second administrator
 before disabling the first. A disable can leave a metastore with no active
-administrator. Identity-aware serving must refuse the affected metastore
-until recovery. A result with `pending: true` records the selected disable.
-It does not certify completion across all metastores or external table writers.
+administrator. Identity-aware serving then closes for that metastore. The
+offline operator can still finish the disable.
+
+## Finish a disable
+
+Upgrade all tenant command runners before starting. Older binaries could
+enable a principal without checking completion. Stop them and keep legacy
+and external writers stopped for these scopes. The operator needs to read the
+registered allocation, bootstrap and permission evidence for each metastore,
+conditionally update its indexed HEAD and create immutable packs and checkpoints.
+
+1. Run `disable` and save its result. If the principal is already disabled
+   with a pending change, use the original result. New admissions are
+   blocked immediately. An earlier catalog write can still commit during the walk.
+2. Replace the request's `command` with the example below, substituting the
+   principal and the **original disable revision**. Generate a fresh UUIDv7
+   for this step and run `arco-api tenant-identity --config request.json`.
+
+   ```json
+   {"action":"advance_disable","id":"alice","revision":42}
+   ```
+
+3. While a confirmed step returns `pending: true`, repeat with a new key,
+   keeping `revision` fixed at 42 in this example. On uncertainty, retry
+   the identical step and key. Keep each request and its result. A replay
+   reports that step's original progress, even after another step finished.
+4. Stop at `pending: false`. A new step after completion is refused. Until
+   completion, both `enable` and a second `disable` for this principal fail.
+   Enabling can restore access through existing metastore grants.
+
+Even with no registered metastores, one step must confirm exhaustion.
+Membership comes from the tenant revision that selected the disable.
+The deployment's registry and data buckets must cover every registration.
+`ARCO_INDEXED_CATALOG` does not restrict the walk to a single metastore.
+There is no background runner.
+
+An interrupted bootstrap needs the exact tenant-bound receipt and registration.
+If either is missing or inconsistent, reconcile the original bootstrap
+before retrying. Never skip a registration or edit the cursor. Table or
+format-owner evidence also blocks progress. Completion covers indexed
+catalog publication only. It cannot settle an outstanding Delta reservation,
+invalidate an Iceberg pointer or withdraw storage credentials.
 
 ## Retry and recovery
 
@@ -115,8 +155,8 @@ activation. Tenant administration and metastore grants are separate.
 Start each replica with the same registry and data buckets. A server requires
 an active metastore administrator whose principal kind, credentials and
 identity binding agree with tenant identity. If the last such administrator
-is disabled, the scope closes. Re-enable a matching administrator through
-the offline command to resume serving. Removing the environment flag does
+is disabled, the scope closes. Finish the disable before re-enabling a
+matching administrator to resume serving. Removing the environment flag does
 not grant access to a metastore bootstrapped with tenant identity.
 
 The claim is a **subject**, which can differ from the stable principal ID.

@@ -286,7 +286,12 @@ async fn concurrent_disables_recheck_the_last_administrator_on_the_winning_base(
         root.authority(),
         async |txn: &mut PointTxn| {
             admissions.push(txn.base_token().revision());
-            let prepared = frozen.prepare(&root, txn).await?;
+            let deployment = disable::Deployment {
+                registry: f.registry.clone(),
+                data: f.data.clone(),
+                bucket: "bucket",
+            };
+            let prepared = frozen.prepare(&root, txn, &deployment).await?;
             // The other command wins after the first read and before publication.
             f.run(&contender).await?;
             Ok(prepared)
@@ -302,9 +307,16 @@ async fn concurrent_disables_recheck_the_last_administrator_on_the_winning_base(
     assert_eq!(change.state, ChangeState::Pending);
     assert!(change.cursor.is_none());
     assert!(f.at(&change_key(5, 0)).await.is_none());
-    f.run(&input(IdentityCommand::Enable { id: "bob".into() }))
-        .await
-        .unwrap();
+    let enable = input(IdentityCommand::Enable { id: "bob".into() });
+    assert!(f.run(&enable).await.is_err());
+    assert!(f.run(&disable("bob")).await.is_err());
+    let step = input(IdentityCommand::AdvanceDisable {
+        id: "bob".into(),
+        revision: 4,
+    });
+    assert!(!f.run(&step).await.unwrap().pending);
+    assert!(f.run(&step).await.unwrap().replayed);
+    f.run(&enable).await.unwrap();
     assert_eq!(f.admins().await, ["alice"]);
     assert!(f.run(&contender).await.unwrap().pending);
     let bob = Principal::decode(&f.at("principal/bob").await.unwrap()).unwrap();
@@ -436,4 +448,37 @@ async fn unresolved_submission_fails_without_creating_a_second_effect() {
     assert_eq!(selected.revision, 2);
     assert!(f.run(&request).await.unwrap().replayed);
     assert_eq!(f.pin().await.base_token().revision(), 2);
+}
+
+#[tokio::test]
+async fn progress_requires_the_current_disable_and_its_permanent_audit_after_packing() {
+    for key in ["principal/bob", "audit/00000000000000000003/00"] {
+        let f = Fixture::initialized().await;
+        f.run(&onboard("bob")).await.unwrap();
+        let revision = f.run(&disable("bob")).await.unwrap().revision;
+        assert_eq!(revision, 3);
+        let step = input(IdentityCommand::AdvanceDisable {
+            id: "bob".into(),
+            revision,
+        });
+        let mut wrong = step.clone();
+        wrong.issuer = "other-issuer".into();
+        assert!(f.run(&wrong).await.is_err());
+        // Same bytes, wrong generation. Neither an older pending request nor
+        // a rewritten audit is proof of the disable we are about to complete.
+        let mut txn = f.pin().await;
+        let bytes = txn.get(key).await.unwrap().unwrap().0;
+        txn.put(key, bytes).await.unwrap();
+        txn.publish().await.unwrap();
+        f.root()
+            .await
+            .authority()
+            .pack_with_checkpoint()
+            .await
+            .unwrap();
+        assert!(f.run(&step).await.is_err());
+        assert_eq!(f.pin().await.base_token().revision(), 4);
+        let change = Change::decode(&f.at(&change_key(3, 0)).await.unwrap()).unwrap();
+        assert_eq!(change.state, ChangeState::Pending);
+    }
 }

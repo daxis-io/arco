@@ -98,13 +98,16 @@ async fn fresh_cut(reader: &IdentityReader) -> Result<IdentityCut> {
         .map_err(|_| refusal("identity_authority_required"))
 }
 
-fn checked_binding(spec: &BootstrapSpec) -> Result<&IdentityBinding> {
+fn indexed_event_count(spec: &BootstrapSpec) -> usize {
     // One event per principal, one binding plus the grants per admin,
-    // then one event per starter grant. Refuse oversize before registration.
-    let events = spec.principals().count()
+    // then one event per starter grant. Bound bootstraps start an empty ledger.
+    spec.principals().count()
         + (1 + super::ADMIN_PRIVILEGES.len()) * spec.admins().count()
-        + spec.starter_grants.len();
-    if events > super::MAX_BOOTSTRAP_EVENTS {
+        + spec.starter_grants.len()
+}
+
+fn checked_binding(spec: &BootstrapSpec) -> Result<&IdentityBinding> {
+    if indexed_event_count(spec) > super::MAX_BOOTSTRAP_EVENTS {
         return Err(refusal("bootstrap_batch_exceeds_indexed_limit"));
     }
     spec.binding
@@ -329,6 +332,63 @@ impl MetastoreLedger {
         operation_id: Uuid,
         binding: &IdentityBinding,
     ) -> Result<()> {
+        self.verified_identity_receipt(root, cut, operation_id, binding, &[Phase::Committed])
+            .await?;
+        Ok(())
+    }
+
+    /// Verify the allocation for an identity fence, including a closed
+    /// metastore whose bootstrap has a durable registration and receipt.
+    /// This is never serving authority. Recovery rechecks a fresh identity
+    /// cut before changing the receipt to committed.
+    ///
+    /// # Errors
+    /// Refuses a missing or unbound receipt, another allocation or protocol
+    /// activation, or an identity cut that cannot prove the registration.
+    pub async fn verify_fence_identity(
+        &self,
+        root: &AllocatedTenantIdentity,
+        cut: &IdentityCut,
+        operation_id: Uuid,
+        binding: &IdentityBinding,
+    ) -> Result<()> {
+        let receipt = self
+            .verified_identity_receipt(
+                root,
+                cut,
+                operation_id,
+                binding,
+                &[Phase::Prepared, Phase::EventsCommitted, Phase::Committed],
+            )
+            .await?;
+        // Only the registration is needed for a fence. Recovery separately
+        // proves each applied event before it can ever open this scope.
+        receipt.spec.validate()?;
+        let count = indexed_event_count(&receipt.spec);
+        if count > super::MAX_BOOTSTRAP_EVENTS
+            || receipt.batch.events.len() != count
+            || receipt.batch.applied > count
+            || (receipt.phase != Phase::Prepared && receipt.batch.applied != count)
+        {
+            return Err(refusal("bootstrap_batch_checkpoint_invalid"));
+        }
+        let activation = super::require_ledger_protocol(&self.storage).await?;
+        if receipt.activation_id != activation.activation_id
+            || receipt.deployment_id != activation.deployment_id
+        {
+            return Err(refusal("bootstrap_tenant_identity_mismatch"));
+        }
+        Ok(())
+    }
+
+    async fn verified_identity_receipt(
+        &self,
+        root: &AllocatedTenantIdentity,
+        cut: &IdentityCut,
+        operation_id: Uuid,
+        binding: &IdentityBinding,
+        allowed_phases: &[Phase],
+    ) -> Result<Receipt> {
         if !matches!(self.storage.scope().root(), AuthorityRoot::Workspace { .. })
             || root.tenant_id() != self.storage.tenant_id()
             || !cut.matches_root(root)
@@ -343,7 +403,7 @@ impl MetastoreLedger {
             .ok_or_else(|| refusal("bootstrap_required"))?
             .record;
         if !receipt.valid_version()
-            || receipt.phase != Phase::Committed
+            || !allowed_phases.contains(&receipt.phase)
             || !receipt.scope.is(self.storage.scope())
             || receipt.spec.binding.as_ref() != Some(binding)
         {
@@ -351,9 +411,11 @@ impl MetastoreLedger {
         }
         let registration = receipt
             .indexed_identity
+            .as_ref()
             .ok_or_else(|| refusal("bootstrap_registration_required"))?;
         registration.check(root, operation_id)?;
-        registration.verify(self.metastore_id(), cut).await
+        registration.verify(self.metastore_id(), cut).await?;
+        Ok(receipt)
     }
 }
 

@@ -336,6 +336,13 @@ a matching tenant setup and registration for this metastore allocation.
 A legacy receipt cannot enable this mode. Clearing the option on an
 identity-bound metastore does not authorize access using the legacy path.
 
+Upgrade all replicas and offline command runners together. Drain old
+writers before binding a workspace. Updated legacy permission reads,
+including cached reads, Delta resume and Iceberg authority checks refuse a
+tenant-bound bootstrap receipt. They can add a receipt read on those legacy
+paths. A request already past that check can still publish. Keep separate
+table writers and direct storage writers off this deployment.
+
 The metastore must already be provisioned with this operation ID in
 `ARCO_STORAGE_BUCKET`. The metastore ID must equal the workspace ID. The server
 also needs `ARCO_JWT_ISSUER`, `ARCO_JWT_AUDIENCE` and one token verification
@@ -409,6 +416,10 @@ Know these limits:
   The server checks current identity again before disclosing a result, even
   on replay or recovery after a lost reply. A disablement can overlap a
   successful write. Retry an uncertain create with the same key and body.
+  The operator must [finish the disable](tenant-identity.md#finish-a-disable)
+  with `advance_disable` before re-enabling the principal. The offline
+  barrier consumes the prior catalog write condition without changing the
+  permission position or adding requests to indexed serving.
 - The older pilot records `unchecked` and checks only metastore permissions.
   It cannot enforce tenant-wide disablement.
 - Who may see a catalog depends on its current owner in a separate guard record.

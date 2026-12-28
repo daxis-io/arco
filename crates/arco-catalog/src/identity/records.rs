@@ -98,6 +98,8 @@ pub enum ChangeKind {
 pub enum ChangeState {
     /// The change is visible at the tenant root and the walk is incomplete.
     Pending,
+    /// Every registered metastore at selection has confirmed its barrier.
+    Complete,
 }
 
 /// Work selected atomically with the principal mutation.

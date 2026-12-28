@@ -26,6 +26,7 @@ use crate::metastore::events::PrincipalKind;
 use crate::storage_allocation::{AllocatedTenantIdentity, TenantIdentityProvisioner};
 use crate::{CatalogError, Result};
 
+mod disable;
 mod effects;
 mod evidence;
 #[cfg(test)]
@@ -76,7 +77,14 @@ pub enum IdentityCommand {
         /// Principal to disable.
         id: String,
     },
-    /// Enable the principal. No administrator rights are restored.
+    /// Advance one metastore in the membership selected by a disable.
+    AdvanceDisable {
+        /// Stable principal named by the disable.
+        id: String,
+        /// Tenant revision of the original disable, not a progress revision.
+        revision: u64,
+    },
+    /// Enable after completed disablement. No administrator rights are restored.
     Enable {
         /// Principal to enable.
         id: String,
@@ -149,6 +157,9 @@ impl IdentityRequest {
                     && (matches!(kind, PrincipalKind::User | PrincipalKind::ServicePrincipal)
                         || (*kind == PrincipalKind::Workload && !self.command.is_setup()))
             }
+            IdentityCommand::AdvanceDisable { revision, .. } => {
+                *revision > 1 && valid_principal(id) && valid_provider(&self.issuer, &self.claim)
+            }
             _ => valid_principal(id) && valid_provider(&self.issuer, &self.claim),
         };
         if !allowed
@@ -186,6 +197,7 @@ impl IdentityCommand {
             Self::Setup { id, .. } => ("setup", id),
             Self::Onboard { id, .. } => ("onboard", id),
             Self::Disable { id } => ("disable", id),
+            Self::AdvanceDisable { id, .. } => ("advance_disable", id),
             Self::Enable { id } => ("enable", id),
             Self::AdministratorAdd { id } => ("administrator_add", id),
             Self::AdministratorRemove { id } => ("administrator_remove", id),
@@ -290,9 +302,10 @@ impl<'a> Frozen<'a> {
         &self,
         root: &AllocatedTenantIdentity,
         txn: &mut PointTxn,
-    ) -> Result<((u64, bool), bool)> {
-        if let Some(revision) = self.proven_receipt(root, txn).await? {
-            return Ok(((revision, true), false));
+        deployment: &disable::Deployment<'_>,
+    ) -> Result<((u64, bool, bool), bool)> {
+        if let Some((revision, pending)) = self.proven_receipt(root, txn).await? {
+            return Ok(((revision, true, pending), false));
         }
         if !self.request.command.is_setup()
             && !key_starts_new_work(self.request.key, Utc::now().timestamp_millis())
@@ -302,9 +315,15 @@ impl<'a> Frozen<'a> {
                     .into(),
             });
         }
-        self.request.apply(root.authority(), txn).await?;
-        self.stage_records(root, txn).await?;
-        Ok(((txn.revision(), false), true))
+        let pending =
+            if let IdentityCommand::AdvanceDisable { id, revision } = &self.request.command {
+                Box::pin(deployment.advance(self.request, root, txn, id, *revision)).await?
+            } else {
+                self.request.apply(root.authority(), txn).await?;
+                self.request.command.pending()
+            };
+        self.stage_records(root, txn, pending).await?;
+        Ok(((txn.revision(), false, pending), true))
     }
 }
 
@@ -324,13 +343,18 @@ pub async fn execute(
     request: &IdentityRequest,
 ) -> Result<IdentityOutcome> {
     let frozen = Frozen::acknowledge(request, Arc::clone(&data)).await?;
-    let root = frozen.open(registry, data, bucket).await?;
-    let ((revision, replayed), mut current) = Box::pin(identity_commit(
+    let root = frozen.open(registry.clone(), data.clone(), bucket).await?;
+    let deployment = disable::Deployment {
+        registry,
+        data,
+        bucket,
+    };
+    let ((revision, replayed, pending), mut current) = Box::pin(identity_commit(
         root.authority(),
-        async |txn: &mut PointTxn| frozen.prepare(&root, txn).await,
+        async |txn: &mut PointTxn| frozen.prepare(&root, txn, &deployment).await,
     ))
     .await?;
-    if !matches!(frozen.proven_receipt(&root, &mut current).await, Ok(Some(selected)) if selected == revision)
+    if !matches!(frozen.proven_receipt(&root, &mut current).await, Ok(Some(selected)) if selected == (revision, pending))
     {
         return Err(CatalogError::AmbiguousAuthorityOutcome {
             message: "identity command receipt could not be confirmed".into(),
@@ -344,7 +368,7 @@ pub async fn execute(
         family,
         target: target.into(),
         revision,
-        pending: request.command.pending(),
+        pending,
         replayed,
     })
 }

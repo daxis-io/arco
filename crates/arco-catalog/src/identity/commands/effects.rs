@@ -136,6 +136,9 @@ impl IdentityRequest {
             }
             IdentityCommand::Disable { id } | IdentityCommand::Enable { id } => {
                 let (mut principal, _) = bound(authority, txn, id).await?;
+                if principal.status == LifecycleState::Disabled {
+                    super::disable::require_completed(txn, id).await?;
+                }
                 if self.command.pending() {
                     principal.status = LifecycleState::Disabled;
                     admins.principals.retain(|admin| admin != id);
@@ -153,6 +156,9 @@ impl IdentityRequest {
                 txn.put(&principal_key(id), principal.encode()?)
                     .await
                     .map_err(identity_engine_error)?;
+            }
+            IdentityCommand::AdvanceDisable { .. } => {
+                return Err(refuse("disable progress requires metastore proof"));
             }
             IdentityCommand::AdministratorAdd { id } => {
                 if !admins.principals.contains(id) {

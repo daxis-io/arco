@@ -58,7 +58,7 @@ reproduce the original bytes on re-encoding. Limits include the entire value.
 | `subject/<digest>` | `issuer`, `claim`, `subject`, `principal` | 1,216 |
 | `administrators` | `principals` (1–8 distinct IDs) | 564 |
 | `metastore/<id>` | `id`, `operation_id` (non-nil allocation UUID) | 203 |
-| `change/<revision>/<command>` | `change` (`disable`), `principal`, `state` (`pending`), `cursor` (metastore ID or `null`) | 270 |
+| `change/<revision>/<command>` | `change` (`disable`), `principal`, `state` (`pending` or `complete`), `cursor` (metastore ID or `null`) | 270 |
 
 Principal IDs match `[A-Za-z0-9._-]{1,64}`. Allowed kinds are `user`,
 `service_principal` and `workload`. Status is `active` or `disabled`.
@@ -106,8 +106,8 @@ four keys later. Reading packed history may require additional range reads.
 ## Command publication and recovery
 
 An offline command requires an acknowledged audit attempt before it can
-reserve a root or publish a change. A single conditional HEAD write selects
-all changed records, the receipt and the outcome audit together. The receipt
+reserve a root or publish a change. A single conditional tenant HEAD write
+selects the tenant records, receipt and outcome audit together. The receipt
 key uses the request UUID and the scoped digest of `operator:<id>`. The
 request digest covers the command, issuer and claim. Setup also includes
 the operator and key in the digest to bind the reservation before any
@@ -121,6 +121,48 @@ Ordinary receipts become eligible for cleanup after 24 hours. A retained
 receipt remains replayable. Without a receipt, a UUIDv7 may start new work
 only from five minutes before its timestamp
 through 23 hours after it. A matching setup reservation may resume at any age.
+
+## Disable progress
+
+`disable` at tenant revision D disables the principal, removes tenant
+administration and selects `change/<D>/000` with `pending` and a null cursor.
+New identity reads observe the disable immediately. A catalog publisher
+admitted earlier can still win until its metastore HEAD predicate is consumed.
+While disabled, the principal's record generation identifies the change
+that must be complete before `enable` or another `disable` can commit.
+
+Each `advance_disable` names the original principal and D. It verifies the
+permanent disable audit and request digest, then scans registrations **at D**
+after the saved metastore ID in byte order. At most two rows are requested.
+The second is lookahead. Later registrations must pass their own activation
+checks. An empty, exhausted range permits completion without a metastore CAS.
+
+For the first row, verify the exact current registration, allocation,
+version 2 bootstrap receipt, protocol activation and issuer/claim binding.
+Receipts in `prepared` or `events_committed` can be fenced while serving is closed.
+With no selected permissions, the catalog and guards must be empty. Otherwise
+check the bounded permission projection. Four or five single-row ranges on
+one catalog revision must prove absence of table evidence, including hidden
+creates and restores. See [owner restrictions](indexed-table-commit-fence.md#disable-without-table-owners).
+
+One metastore HEAD CAS adds a permanent records-tree cell at
+`intent/revoke/<setup UUID as 32 lowercase hex digits>.<D as 20 decimal digits>`.
+It leaves the permission position unchanged. The canonical JSON fits in
+2,048 bytes. Its fields in order are `version` (1), `source`, `allocation`, `membership_revision`,
+`membership_commit`, `permissions` (position or null), `revision` and `commit_id`.
+`source` contains `setup`, `setup_digest`, `tenant`, `metastore`, `principal`,
+`disable_revision`, `disable_commit`, `operator`, `request_id` and
+`request_digest` from the original disable and its scope. The membership
+commit immediately precedes the barrier. Retain both roots and the cell.
+
+After publication or replay, a fresh pin must prove the exact cell, generation,
+absence of expiry, both commit IDs and a still-current metastore base. A
+changed revision or permission position requires a new owner check. Only
+then may the tenant CAS advance the cursor and, on proven exhaustion, mark
+the change complete. A crash between the two CASes leaves a reusable barrier.
+A conflict rechecks the winning base. Replaying a retained step returns the
+pending flag at that step's tenant revision, even after later completion.
+No background worker advances this cursor.
 
 ## Reader bounds and costs
 

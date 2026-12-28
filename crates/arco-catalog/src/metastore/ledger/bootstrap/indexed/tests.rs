@@ -280,6 +280,11 @@ async fn disable_after_preparation_stops_activation_until_the_same_bootstrap_can
     let publisher = f.owner().open_indexed_catalog().await.unwrap();
     assert!(Box::pin(publisher.publish_permissions()).await.is_err());
     assert!(f.run(&input, true).await.is_err());
+    f.change(IdentityCommand::AdvanceDisable {
+        id: "service".into(),
+        revision: fresh_cut(&reader).await.unwrap().revision(),
+    })
+    .await;
     f.change(IdentityCommand::Enable {
         id: "service".into(),
     })

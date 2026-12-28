@@ -93,6 +93,13 @@ fn final_encodings_fit_inline_at_their_limits() {
     let bytes = change.encode().unwrap();
     assert_eq!(bytes.len(), 269);
     assert_eq!(Change::decode(&bytes).unwrap(), change);
+    let complete = Change {
+        state: ChangeState::Complete,
+        ..change
+    };
+    let bytes = complete.encode().unwrap();
+    assert_eq!(bytes.len(), 270);
+    assert_eq!(Change::decode(&bytes).unwrap(), complete);
     assert!(change_key(9, 255) < change_key(10, 0));
 }
 

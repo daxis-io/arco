@@ -50,10 +50,9 @@ fn bucket(name: &str) -> String {
 impl Target {
     fn admit() -> &'static Self {
         let mode = env::var("ARCO_INDEXED_TENANT_BENCH").unwrap();
-        let endpoint = env::var("AWS_ENDPOINT").unwrap();
         let region = env::var("AWS_REGION").unwrap();
         let (host, data, registry) = if mode == "loopback" {
-            assert_eq!(endpoint, "http://127.0.0.1:9000");
+            assert_eq!(env::var("AWS_ENDPOINT").unwrap(), "http://127.0.0.1:9000");
             assert_eq!(region, "us-east-1");
             assert_eq!(env::var("AWS_ALLOW_HTTP").unwrap(), "true");
             assert!(env::var("AWS_ACCESS_KEY_ID").is_ok_and(|v| v == "arco-emulator"));
@@ -73,7 +72,9 @@ impl Target {
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             );
             let host = format!("s3.{region}.amazonaws.com");
-            assert!(endpoint == format!("https://{host}"));
+            // Even an explicit override to the regional host changes the
+            // adapter's PUT verification policy and adds readback requests.
+            assert!(env::var_os("AWS_ENDPOINT").is_none());
             for key in [
                 "AWS_ACCESS_KEY_ID",
                 "AWS_SECRET_ACCESS_KEY",
@@ -88,7 +89,6 @@ impl Target {
                         && !matches!(
                             name.as_str(),
                             "AWS_REGION"
-                                | "AWS_ENDPOINT"
                                 | "AWS_ACCESS_KEY_ID"
                                 | "AWS_SECRET_ACCESS_KEY"
                                 | "AWS_SESSION_TOKEN"

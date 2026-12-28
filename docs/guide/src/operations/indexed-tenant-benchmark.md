@@ -62,8 +62,11 @@ including permission to distinguish missing objects from denied reads.
 | `ARCO_INDEXED_TENANT_DATA_BUCKET` | Dedicated general purpose data bucket name |
 | `ARCO_INDEXED_TENANT_REGISTRY_BUCKET` | Distinct dedicated registry bucket name |
 | `AWS_REGION` | Region of both buckets |
-| `AWS_ENDPOINT` | `https://s3.<region>.amazonaws.com` |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Temporary fixture credentials |
+
+Leave endpoint overrides unset. The client derives the regional S3 endpoint
+from `AWS_REGION` and the observer checks that host. An explicit endpoint
+changes signed-body verification and can add immutable object readbacks.
 
 The test accepts plain bucket names with lowercase letters, digits and
 hyphens. It rejects proxies and other AWS environment settings except

@@ -8,7 +8,7 @@ use arco_uc::MetastorePermissionSource;
 use arco_uc::permissions::{CompiledPermissionSource, RequestMarker};
 use std::time::Instant;
 
-pub(super) async fn open(
+pub async fn open(
     registry: Arc<dyn StorageBackend>,
     data: Arc<dyn StorageBackend>,
     bucket: &str,
@@ -48,14 +48,14 @@ pub(super) async fn open(
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Mode {
+pub enum Mode {
     Direct,
     Serial,
     Grouped,
     Split,
 }
 
-pub(super) struct Sample {
+pub struct Sample {
     // In input order. None means definite contention. Any other error,
     // particularly Unknown, invalidates the trial.
     pub responses: Vec<Option<String>>,
@@ -63,7 +63,7 @@ pub(super) struct Sample {
     pub wall_us: u128,
 }
 
-pub(super) async fn execute(
+pub async fn execute(
     catalog: &IndexedCatalog,
     source: &MetastorePermissionSource,
     mode: Mode,

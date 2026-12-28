@@ -195,7 +195,18 @@ async fn disable_fence_forces_readmission_and_releases_the_losing_groups_name() 
     assert_eq!(audit[0]["identity"], fence.revision.to_string());
 }
 
-async fn measure(mode: publication::Mode, width: usize) -> (u32, u32, usize) {
+#[derive(serde::Serialize)]
+struct Cost {
+    mode: publication::Mode,
+    width: usize,
+    calls: u32,
+    steps: u32,
+    identity_heads: u32,
+    puts: u32,
+    put_bytes: usize,
+}
+
+async fn measure(mode: publication::Mode, width: usize) -> Cost {
     use crate::publication::{Mode, execute as submit};
     let store = Metastore::registered(true).await;
     let (catalog, source) = Box::pin(publication(&store)).await;
@@ -213,10 +224,6 @@ async fn measure(mode: publication::Mode, width: usize) -> (u32, u32, usize) {
     let depth = store.data.steps.take();
     let identity = store.data.identity_heads.load(Ordering::Relaxed);
     let bytes = store.data.put_bytes.load(Ordering::Relaxed);
-    println!(
-        "{}",
-        json!({"mode":mode,"width":width,"calls":calls,"steps":depth,"identity_heads":identity,"puts":data.put,"put_bytes":bytes})
-    );
     assert_eq!(registry.put + registry.list + data.list, 0);
     assert_eq!(sample.responses.len(), width);
     assert!(sample.responses.iter().all(Option::is_some));
@@ -233,10 +240,18 @@ async fn measure(mode: publication::Mode, width: usize) -> (u32, u32, usize) {
         let replay = create(&server, SUBJECT, name, name).await;
         assert_eq!(replay.status, StatusCode::CREATED);
         assert_eq!(replay.raw, response.unwrap());
-        assert_eq!(replay.body["name"], name.as_str());
+        assert_eq!(replay.body.get("name").unwrap(), name);
     }
     store.assert_read_only();
-    (calls, data.put, bytes)
+    Cost {
+        mode,
+        width,
+        calls,
+        steps: depth,
+        identity_heads: identity,
+        puts: data.put,
+        put_bytes: bytes,
+    }
 }
 
 #[tokio::test]
@@ -245,8 +260,13 @@ async fn grouped_publication_preserves_singleton_budget_and_amortizes_writes() {
     for width in [1, 2, 4, 8, 16] {
         let serial = Box::pin(measure(Mode::Serial, width)).await;
         let grouped = Box::pin(measure(Mode::Grouped, width)).await;
+        for cost in [&serial, &grouped] {
+            println!("{}", json!(cost));
+        }
         if width > 1 {
-            assert!(grouped.0 < serial.0 && grouped.1 < serial.1 && grouped.2 < serial.2);
+            assert!(grouped.calls < serial.calls);
+            assert!(grouped.puts < serial.puts);
+            assert!(grouped.put_bytes < serial.put_bytes);
         }
     }
 }

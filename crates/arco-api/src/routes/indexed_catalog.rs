@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use arco_catalog::catalog_authority::{
-    CatalogBody, IndexedCatalog, catalog_create_forbidden, catalog_not_found,
+    CatalogBody, IndexedCatalog, IndexedCatalogQueue, catalog_create_forbidden, catalog_not_found,
 };
 use arco_catalog::storage_allocation::CatalogStorageProvisioner;
 use arco_catalog::storage_allocation::TenantIdentityProvisioner;
@@ -29,7 +29,8 @@ use crate::server::AppState;
 /// The one metastore this server serves, chosen by its configuration.
 pub struct IndexedCatalogBinding {
     scope: ControlPlaneScope,
-    catalog: IndexedCatalog,
+    catalog: Arc<IndexedCatalog>,
+    queue: Option<Arc<IndexedCatalogQueue>>,
     pub(crate) permissions: Arc<MetastorePermissionSource>,
 }
 
@@ -90,9 +91,30 @@ impl IndexedCatalogBinding {
                     arco_core::Error::storage_with_source("indexed identity scope_not_ready", err)
                 })?;
         }
+        let catalog = Arc::new(catalog);
+        let queue = if config.indexed_catalog_queue {
+            let source = permissions.clone();
+            Some(
+                IndexedCatalogQueue::new(catalog.clone(), move || {
+                    let source = source.clone();
+                    let marker = Arc::new(arco_uc::permissions::RequestMarker::default());
+                    move |scope, pin| {
+                        let source = source.clone();
+                        let marker = marker.clone();
+                        async move { source.enforcing_for_request(&scope, &pin, &marker).await }
+                    }
+                })
+                .map_err(|e| {
+                    arco_core::Error::storage_with_source("open indexed publication queue", e)
+                })?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             scope,
             catalog,
+            queue,
             permissions,
         })
     }
@@ -162,18 +184,22 @@ async fn create_catalog(
         ApiError::bad_request("an Idempotency-Key header with a UUIDv7 is required")
             .with_request_id(ctx.request_id.clone())
     })?;
-    let permissions = &state.catalog_permissions;
-    let marker = &arco_uc::permissions::RequestMarker::default();
-    // The stored JSON goes out as it is, also for a replay.
-    let stored = binding
-        .catalog
-        .create_catalog_pinned(&request.name, caller, key, |scope, pin| async move {
-            permissions
-                .enforcing_for_request(&scope, &pin, marker)
-                .await
-        })
-        .await
-        .map_err(answer)?;
+    // Both paths return only the caller's stored JSON after disclosure.
+    let stored = if let Some(queue) = &binding.queue {
+        queue.create_catalog(&request.name, caller, key).await
+    } else {
+        let permissions = &state.catalog_permissions;
+        let marker = &arco_uc::permissions::RequestMarker::default();
+        binding
+            .catalog
+            .create_catalog_pinned(&request.name, caller, key, |scope, pin| async move {
+                permissions
+                    .enforcing_for_request(&scope, &pin, marker)
+                    .await
+            })
+            .await
+    }
+    .map_err(answer)?;
     Ok((StatusCode::CREATED, Json(stored)).into_response())
 }
 

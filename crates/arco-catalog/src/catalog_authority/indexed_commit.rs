@@ -1,5 +1,8 @@
 //! Ordered creates on one checked indexed root. Nothing produced by preparation
 //! can be returned until publication (if any) and the separate disclosure check.
+mod queue;
+pub use queue::IndexedCatalogQueue;
+
 use std::future::Future;
 use std::sync::OnceLock;
 

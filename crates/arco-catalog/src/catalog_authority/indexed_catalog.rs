@@ -130,7 +130,7 @@ impl IndexedCatalog {
         Ok(saved.response)
     }
 
-    fn catalog_command<'a>(
+    pub(super) fn catalog_command<'a>(
         &self,
         name: &'a str,
         caller: CatalogCaller,
@@ -149,7 +149,7 @@ impl IndexedCatalog {
         )
     }
 
-    fn publisher(&self) -> Publisher<'_> {
+    pub(super) fn publisher(&self) -> Publisher<'_> {
         Publisher::new(
             &self.authority,
             &self.storage,

@@ -78,6 +78,8 @@ mod indexed_catalog;
 #[cfg(feature = "experimental-indexed-capture")]
 mod indexed_commit;
 #[cfg(feature = "experimental-indexed-capture")]
+pub use indexed_commit::IndexedCatalogQueue;
+#[cfg(feature = "experimental-indexed-capture")]
 pub(crate) use indexed_commit::identity_commit;
 #[cfg(feature = "experimental-indexed-capture")]
 pub(crate) use indexed_records::{

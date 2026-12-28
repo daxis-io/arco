@@ -336,6 +336,29 @@ a matching tenant setup and registration for this metastore allocation.
 A legacy receipt cannot enable this mode. Clearing the option on an
 identity-bound metastore does not authorize access using the legacy path.
 
+Optionally enable `ARCO_INDEXED_CATALOG_QUEUE=true` on a serving replica
+to group catalog creates for its bound metastore. The default is `false`.
+This option requires indexed tenant identity. GETs remain direct. Each
+replica admits up to 64 outstanding creates, including the active group.
+A group closes at 16 commands, 16 KiB of variable request data, or a 5 ms
+formation deadline from the oldest queued arrival. A command too large
+to fit alone is invalid. Waiting behind a previous publication, retrying
+and proving a lost reply can take longer than the formation deadline.
+
+A full queue returns 503 `CATALOG_WRITE_BUSY` before storage work. The
+worker can discard disconnected requests until it seals their group.
+After that it completes the work independently of the HTTP connection.
+The queue is in memory and disappears on process loss. Reuse the original
+key and body after a disconnection. Only selected receipts survive restart.
+
+After an uncertain HEAD PUT, the binding must prove its outcome before
+publishing again. If the original HEAD has not moved, later requests may
+keep getting busy until an independent conditional publication advances
+that HEAD. Keep the original key and reconcile the result against the
+same allocation. Never reset the HEAD to clear the queue. No idle
+poller or distributed lease is installed. See the
+[queue benchmark](../operations/indexed-tenant-benchmark.md#measure-the-optional-create-queue).
+
 Upgrade all replicas and offline command runners together. Drain old
 writers before binding a workspace. Updated legacy permission reads,
 including cached reads, Delta resume and Iceberg authority checks refuse a

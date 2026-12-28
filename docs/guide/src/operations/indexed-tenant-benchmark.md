@@ -137,3 +137,45 @@ An exhausted contention budget causes a nonzero exit even when all
 acknowledged writes survive reopening. Compare completions and storage
 attempts together. These short bursts cannot establish sustained throughput
 or the cost of routing between independent servers.
+
+## Measure the optional create queue
+
+Run the ignored transport test alone in a new process for each mode. It
+uses the same guarded, disposable bucket pair described above. The example
+uses the regional environment. For local MinIO place both assignments
+inside the loopback `env -i` invocation and change the exact test name.
+
+```sh
+"$actor" --ignored --list | grep -Fx 'tenant_s3::sustained::indexed_sustained_s3: test'
+ARCO_SUSTAINED_MODE=queued ARCO_SUSTAINED_SECONDS=10 \
+  "$actor" --ignored --exact tenant_s3::sustained::indexed_sustained_s3 --nocapture
+```
+
+Choose a whole number of seconds from 2 to 60. Each trial uses one warm
+seed and distinct catalog names and keys. The harness offers 25 requests
+per second total, scheduling every 40 ms independently of responses.
+It disables the fixture's HTTP rate limiter and caps the load generator at
+64 outstanding requests. The normal server rate limit is unchanged.
+
+| Mode | Delivery through the in-process JWT router |
+| --- | --- |
+| `direct` | One binding with concurrent independent writers |
+| `queued` | One binding with one on-demand queue |
+| `competing` | Round-robin across three independently opened bindings and queues on one allocation |
+
+A separate test-only writer attempts packing with checkpoint support each
+second, skipping missed ticks. It assumes a fresh allocation with no
+reassignment. Wire counts include maintenance and drain. Setup, reopening
+and verification are separate. A queue can produce multiple revisions
+when the engine reaches a limit. CAS attempts also include conflicts and
+upkeep, so they cannot be used as an exact group count.
+
+Only successes before the fixed deadline count towards throughput.
+Unsubmitted slots, refusals, outstanding requests at the deadline and
+drain time are reported. Successful latency starts at the scheduled
+arrival and includes queueing, retries and late successes. The last offer
+has just 40 ms left in the window. This is a strict finite-window test.
+The test exits nonzero if it misses the target, after checking visibility
+and byte-identical receipt replay on a new router. Retain the JSON and
+exit status on misses. The harness does not simulate network forwarding,
+independent machines or regional latency on loopback.

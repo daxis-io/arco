@@ -25,7 +25,7 @@ pub use native_delta::{
 
 pub use snapshot_read::{ManagedSnapshotRead, SnapshotReadRequest};
 
-pub use wake_delivery::{AcceptedWake, WakeActivation, WakeDelivery};
+pub use wake_delivery::{AcceptedWake, WakeActivation, WakeDelivery, WakeRepairPlan};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -63,6 +63,7 @@ use super::{
 use crate::{error::Error, orchestration_compaction_lock_path};
 
 const MAX_TASKS: usize = 128;
+const TASK_BUDGET_EXHAUSTED: &str = "local workspace task budget exhausted";
 const MAX_PERMITS: usize = 8;
 const MAX_RECEIPTS: usize = 1024;
 const MAX_ADVANCE_ITEMS: usize = 8;
@@ -126,6 +127,12 @@ pub enum PullError {
 }
 
 impl PullError {
+    /// Whether the selected workspace has too little retained task capacity.
+    #[must_use]
+    pub fn task_budget_exhausted(&self) -> bool {
+        matches!(self, Self::Conflict(TASK_BUDGET_EXHAUSTED))
+    }
+
     /// Returns the pointer-loss diagnostic when selected authority is missing.
     #[must_use]
     pub fn missing_manifest_pointer_message(&self) -> Option<String> {
@@ -502,6 +509,12 @@ pub(crate) struct PullState {
 }
 
 impl PullState {
+    fn admitted_tasks(&self) -> usize {
+        self.accepted_runs
+            .values()
+            .fold(0, |total, run| total.saturating_add(run.tasks))
+    }
+
     pub(crate) fn uses_rivers_retry(&self, run_id: &str) -> bool {
         self.accepted_runs
             .get(run_id)
@@ -1033,6 +1046,54 @@ impl WorkerPull {
         }
     }
 
+    /// Checks the pointer and remaining task budget before staging a *fresh* run.
+    ///
+    /// Existing reservations must use their frozen plan, even at capacity. This
+    /// read reserves nothing. Two contenders can both fit this observation, so
+    /// [`Self::accept_plan`] still checks their selected predecessor under the fence.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a missing or incompatible authority and a visibly exhausted budget.
+    /// If this key became selected during planning, retry through reservation lookup.
+    pub async fn preflight_new_run(&self, run_key: &str, tasks: usize) -> PullResult<()> {
+        if !(1..=MAX_TASKS).contains(&tasks) {
+            return Err(PullError::Invalid(
+                "invalid local Flow plan or native output requirement",
+            ));
+        }
+        let manifest = Self::before(Self::invocation_deadline(), async {
+            if self.pointer_claim_enabled {
+                super::compactor::service::refuse_durable_push_journal(&self.storage).await?;
+                self.compactor.load_current_manifest_only().await
+            } else {
+                self.compactor
+                    .load_current_manifest_for_legacy_effects()
+                    .await
+            }
+        })
+        .await??;
+        let Some(state) = manifest.worker_pull else {
+            return Ok(());
+        };
+        if state.config_id != self.config_id {
+            return Err(PullError::Conflict(
+                "worker-pull host configuration changed",
+            ));
+        }
+        if state.admitted_tasks().saturating_add(tasks) > MAX_TASKS {
+            if state
+                .accepted_runs
+                .values()
+                .any(|run| run.key.strip_prefix("run:") == Some(run_key))
+            {
+                return Err(PullError::Retryable("run key selected during planning"));
+            }
+            return Err(PullError::Conflict(TASK_BUDGET_EXHAUSTED));
+        }
+        Ok(())
+    }
+
     /// Validates a plan's worker-pull shape before a caller reserves its run key.
     ///
     /// # Errors
@@ -1130,15 +1191,15 @@ impl WorkerPull {
                 {
                     return Err(PullError::Conflict("run key has a different accepted plan"));
                 }
-                let admitted: usize = state.accepted_runs.values().map(|run| run.tasks).sum();
+                let admitted = state.admitted_tasks();
                 #[cfg(test)]
                 let admitted = admitted + state.promote_pending_admission(key, plan)?;
                 #[cfg(test)]
                 let enforce_existing_budget = !self.fixture_split_history;
                 #[cfg(not(test))]
                 let enforce_existing_budget = true;
-                if enforce_existing_budget && admitted + task_count > MAX_TASKS {
-                    return Err(PullError::Conflict("local workspace task budget exhausted"));
+                if enforce_existing_budget && admitted.saturating_add(task_count) > MAX_TASKS {
+                    return Err(PullError::Conflict(TASK_BUDGET_EXHAUSTED));
                 }
                 state.accepted_runs.insert(
                     run_id.to_owned(),
@@ -1319,16 +1380,7 @@ impl WorkerPull {
             }
             return Ok(Decision::unchanged(true));
         };
-        let assigned: BTreeSet<_> = state
-            .receipts
-            .values()
-            .filter(|receipt| receipt.phase == Phase::Active)
-            .map(|receipt| &receipt.dispatch.dispatch_id)
-            .collect();
-        let candidate = fold
-            .dispatch_outbox
-            .values()
-            .filter(|row| !assigned.contains(&row.dispatch_id) && Self::eligible(fold, row))
+        let candidate = Self::available_dispatches(fold, &state.receipts)
             .min_by(|a, b| (&a.created_at, &a.dispatch_id).cmp(&(&b.created_at, &b.dispatch_id)));
         let Some(dispatch) = candidate else {
             if Self::dispatch_due(fold, now).next().is_some() {
@@ -1373,6 +1425,21 @@ impl WorkerPull {
             },
         );
         Ok(Decision::changed(false, Vec::new(), Some(start_before)))
+    }
+
+    // Demand hints and new claims must agree on eligible, unassigned dispatches.
+    fn available_dispatches<'a>(
+        fold: &'a FoldState,
+        receipts: &BTreeMap<String, Receipt>,
+    ) -> impl Iterator<Item = &'a DispatchOutboxRow> {
+        let assigned: BTreeSet<_> = receipts
+            .values()
+            .filter(|receipt| receipt.phase == Phase::Active)
+            .map(|receipt| &receipt.dispatch.dispatch_id)
+            .collect();
+        fold.dispatch_outbox
+            .values()
+            .filter(move |row| !assigned.contains(&row.dispatch_id) && Self::eligible(fold, row))
     }
 
     fn eligible(fold: &FoldState, row: &DispatchOutboxRow) -> bool {

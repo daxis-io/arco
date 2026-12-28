@@ -66,7 +66,7 @@ impl WorkerPull {
         ))
     }
 
-    fn advance_reply(
+    pub(super) fn advance_reply(
         advanced: usize,
         observed_revision: String,
         fold: &FoldState,

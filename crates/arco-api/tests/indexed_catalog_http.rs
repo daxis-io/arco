@@ -59,6 +59,8 @@ use uuid::Uuid;
 
 #[path = "indexed_catalog_http/tenant_identity.rs"]
 mod tenant_identity;
+#[path = "indexed_catalog_http/tenant_s3.rs"]
+mod tenant_s3;
 
 const TENANT: &str = "acme";
 const WORKSPACE: &str = "analytics";

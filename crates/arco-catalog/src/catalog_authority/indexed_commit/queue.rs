@@ -359,7 +359,7 @@ mod tests {
             running: true,
             ..State::default()
         };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_mins(1);
         let mut receivers = Vec::new();
         let mut push = |bytes| {
             let (reply, receiver) = oneshot::channel();

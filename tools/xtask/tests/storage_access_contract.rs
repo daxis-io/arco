@@ -1104,8 +1104,13 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
                     ),
                     caller(
                         BOOTSTRAP,
-                        Item::Fn("bootstrap_unfinished"),
+                        Item::Fn("check_bootstrap_progress"),
                         ".read_record::<BootstrapProgress>(BOOTSTRAP_RECEIPT_PATH)",
+                    ),
+                    caller(
+                        BOOTSTRAP,
+                        Item::Fn("require_legacy_bootstrap"),
+                        ".get_raw(BOOTSTRAP_RECEIPT_PATH)",
                     ),
                 ],
             ),
@@ -1502,7 +1507,12 @@ fn ledger_families() -> Vec<Family> {
                 caller(
                     UC_PERMISSIONS,
                     Item::Fn("compiled_permissions"),
-                    "let latest = ledger.latest_watermark().await?;",
+                    "ledger.latest_watermark().await?",
+                ),
+                caller(
+                    UC_PERMISSIONS,
+                    Item::Fn("compiled_permissions"),
+                    "ledger.cached_permission_watermark().await?",
                 ),
             ],
             note: "appends create an immutable sequence marker before raising the pending watermark. Settlement can restore reservations that older binaries deleted. Before a latest-watermark marker exists, permission compilation lists reservations to find the watermark. P3a retains the gated API delete grant solely for compatibility while legacy writers that require it can still run or restart. P3d withdraws it only after verifying the drain and preventing all such writers from restarting. Owned writers never delete reservations",

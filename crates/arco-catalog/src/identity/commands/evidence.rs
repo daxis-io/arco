@@ -101,6 +101,7 @@ impl Frozen<'_> {
         &self,
         root: &AllocatedTenantIdentity,
         txn: &mut PointTxn,
+        pending: bool,
     ) -> Result<()> {
         let key = self.receipt_key(root);
         let audit = audit_key(txn.revision());
@@ -131,7 +132,7 @@ impl Frozen<'_> {
             let body = CommandBody {
                 tenant,
                 target,
-                pending: self.request.command.pending(),
+                pending,
             };
             let row = self.receipt(txn, body, Some(expiry));
             txn.put_with_expiry(&key, encode(&row)?, expiry)
@@ -149,7 +150,7 @@ impl Frozen<'_> {
         &self,
         root: &AllocatedTenantIdentity,
         txn: &mut PointTxn,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(u64, bool)>> {
         let setup = self.request.command.is_setup();
         if setup && (root.operation_id() != self.request.key || root.setup_digest() != self.digest)
         {
@@ -172,7 +173,7 @@ impl Frozen<'_> {
                     "setup receipt differs from the requested administrator",
                 ));
             }
-            return Ok(Some(1));
+            return Ok(Some((1, false)));
         }
         if self.request.key == root.operation_id() && reservation.principal == self.actor {
             return Err(refuse("the key belongs to the permanent tenant setup"));
@@ -204,15 +205,27 @@ impl Frozen<'_> {
             || receipt.result.kind != format!("{family}.v1")
             || receipt.result.body.tenant != root.tenant_id()
             || receipt.result.body.target != target
-            || receipt.result.body.pending != self.request.command.pending()
         {
             return Err(refuse("identity receipt differs from its selected result"));
         }
-        txn.source_token(&receipt.commit_id, receipt.revision)
+        let source = txn
+            .source_token(&receipt.commit_id, receipt.revision)
             .await
             .map_err(identity_engine_error)?;
         self.verify_audit(txn, &receipt).await?;
-        Ok(Some(receipt.revision))
+        let pending = match &self.request.command {
+            super::IdentityCommand::AdvanceDisable { id, revision } => {
+                // Replays describe this step even when a later step finished.
+                super::disable::pending_at(root, &source, id, *revision).await?
+            }
+            command => command.pending(),
+        };
+        if pending != receipt.result.body.pending {
+            return Err(refuse(
+                "identity receipt differs from its selected progress",
+            ));
+        }
+        Ok(Some((receipt.revision, pending)))
     }
 
     async fn verify_audit(&self, txn: &mut PointTxn, receipt: &Receipt<CommandBody>) -> Result<()> {

@@ -6064,7 +6064,14 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
-          "item": "fn bootstrap_unfinished",
+          "item": "fn check_bootstrap_progress",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn require_legacy_bootstrap",
           "shows": [
             "caller"
           ]
@@ -6474,7 +6481,14 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
-          "item": "fn bootstrap_unfinished",
+          "item": "fn check_bootstrap_progress",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn require_legacy_bootstrap",
           "shows": [
             "caller"
           ]

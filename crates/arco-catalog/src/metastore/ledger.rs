@@ -609,6 +609,42 @@ impl MetastoreLedger {
         }
     }
 
+    /// Check a cached legacy permission view against the live ledger.
+    ///
+    /// Settled reads need only marker values and proof the event exists.
+    /// A pending append goes through normal settlement, which obtains its
+    /// own versions and timestamps before attempting any write.
+    ///
+    /// # Errors
+    /// Fails closed on an unreadable marker, missing event, or a pending
+    /// sequence that settlement cannot account for.
+    pub async fn cached_permission_watermark(&self) -> Result<Option<MetastoreLedgerWatermark>> {
+        let pending = self
+            .read_watermark_value(METASTORE_LEDGER_PENDING_WATERMARK)
+            .await?;
+        let latest = self
+            .read_watermark_value(METASTORE_LEDGER_LATEST_WATERMARK)
+            .await?;
+        if let Some(target) = pending
+            && latest
+                .as_ref()
+                .is_none_or(|head| target.sequence > head.sequence)
+        {
+            let settled = Box::pin(self.latest_watermark()).await?;
+            if settled
+                .as_ref()
+                .is_none_or(|head| head.sequence < target.sequence)
+            {
+                return Err(watermark_pending());
+            }
+            return Ok(settled);
+        }
+        match latest {
+            Some(head) => self.verified_latest_watermark(head).await,
+            None => self.latest_watermark_from_sequence_markers().await,
+        }
+    }
+
     async fn verified_latest_watermark(
         &self,
         watermark: MetastoreLedgerWatermark,
@@ -849,22 +885,27 @@ impl MetastoreLedger {
         else {
             return Ok(None);
         };
-        let bytes = match self.storage.get_raw(path).await {
-            Ok(bytes) => bytes,
-            Err(Error::NotFound(_)) => return Ok(None),
-            Err(err) => return Err(CatalogError::from(err)),
+        let Some(watermark) = self.read_watermark_value(path).await? else {
+            return Ok(None);
         };
-        let watermark =
-            serde_json::from_slice::<MetastoreLedgerWatermark>(&bytes).map_err(|err| {
-                CatalogError::Serialization {
-                    message: format!("failed to deserialize metastore watermark marker: {err}"),
-                }
-            })?;
         Ok(Some(LatestWatermarkMarker {
             watermark,
             version: meta.version,
             last_modified: meta.last_modified,
         }))
+    }
+
+    async fn read_watermark_value(&self, path: &str) -> Result<Option<MetastoreLedgerWatermark>> {
+        let bytes = match self.storage.get_raw(path).await {
+            Ok(bytes) => bytes,
+            Err(Error::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(CatalogError::from(err)),
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|err| CatalogError::Serialization {
+                message: format!("failed to deserialize metastore watermark marker: {err}"),
+            })
     }
 
     async fn latest_watermark_from_sequence_markers(

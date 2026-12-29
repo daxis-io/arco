@@ -1,5 +1,8 @@
 //! Effects and final administrator invariant on the same transaction base.
 
+use arco_core::{ControlPlaneScope, ScopedStorage};
+
+use super::disable::Deployment;
 use super::{
     Authority, IdentityCommand, IdentityRequest, PointTxn, PrincipalKind, Result,
     identity_engine_error, refuse,
@@ -9,6 +12,8 @@ use crate::identity::records::{
     change_key, metastore_key, principal_key, subject_digest, subject_key,
 };
 use crate::metastore::events::LifecycleState;
+use crate::metastore::ledger::MetastoreLedger;
+use crate::storage_allocation::CatalogStorageProvisioner;
 
 async fn read(txn: &mut PointTxn, key: &str) -> Result<Option<Vec<u8>>> {
     match txn
@@ -52,6 +57,30 @@ async fn bound(
         return Err(refuse("principal does not own the sign-in reservation"));
     }
     Ok((principal, subject))
+}
+
+impl Deployment<'_> {
+    // A registration is permanent. A typo here could leave every subsequent
+    // disable waiting forever for an allocation that cannot prove its identity.
+    async fn check_registration(&self, tenant: &str, row: &Metastore, new: bool) -> Result<()> {
+        let scope = ControlPlaneScope::workspace_alias(tenant, &row.id)?;
+        CatalogStorageProvisioner::new_indexed_metastore(
+            self.registry.clone(),
+            self.data.clone(),
+            &scope,
+            self.bucket,
+            row.operation_id,
+        )?
+        .open()
+        .await?;
+        if new {
+            let workspace = ScopedStorage::new(self.data.clone(), tenant, &row.id)?;
+            MetastoreLedger::new(workspace)?
+                .require_fresh_registration()
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 impl IdentityRequest {
@@ -114,7 +143,12 @@ impl IdentityRequest {
         Ok(())
     }
 
-    pub(super) async fn apply(&self, authority: &Authority, txn: &mut PointTxn) -> Result<()> {
+    pub(super) async fn apply(
+        &self,
+        authority: &Authority,
+        txn: &mut PointTxn,
+        deployment: &Deployment<'_>,
+    ) -> Result<()> {
         let before = if self.command.is_setup() {
             txn.assert_absent(ADMINISTRATORS)
                 .await
@@ -136,6 +170,9 @@ impl IdentityRequest {
             }
             IdentityCommand::Disable { id } | IdentityCommand::Enable { id } => {
                 let (mut principal, _) = bound(authority, txn, id).await?;
+                if principal.status == LifecycleState::Disabled {
+                    super::disable::require_completed(txn, id).await?;
+                }
                 if self.command.pending() {
                     principal.status = LifecycleState::Disabled;
                     admins.principals.retain(|admin| admin != id);
@@ -154,6 +191,9 @@ impl IdentityRequest {
                     .await
                     .map_err(identity_engine_error)?;
             }
+            IdentityCommand::AdvanceDisable { .. } => {
+                return Err(refuse("disable progress requires metastore proof"));
+            }
             IdentityCommand::AdministratorAdd { id } => {
                 if !admins.principals.contains(id) {
                     admins.principals.push(id.clone());
@@ -171,11 +211,19 @@ impl IdentityRequest {
                     id: id.clone(),
                     operation_id: *operation_id,
                 };
-                if let Some(bytes) = read(txn, &key).await? {
-                    if Metastore::decode(&bytes)? != registration {
-                        return Err(refuse("metastore has another allocation"));
-                    }
-                } else {
+                let existing = read(txn, &key).await?;
+                if let Some(bytes) = &existing
+                    && Metastore::decode(bytes)? != registration
+                {
+                    return Err(refuse("metastore has another allocation"));
+                }
+                Box::pin(deployment.check_registration(
+                    &self.tenant,
+                    &registration,
+                    existing.is_none(),
+                ))
+                .await?;
+                if existing.is_none() {
                     txn.put(&key, registration.encode()?)
                         .await
                         .map_err(identity_engine_error)?;

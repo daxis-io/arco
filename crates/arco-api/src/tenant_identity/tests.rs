@@ -183,3 +183,30 @@ async fn setup_envelope_and_replay_report_the_selected_revision_without_credenti
     }
     Ok(())
 }
+
+#[test]
+fn progress_uses_the_original_disable_revision_and_the_tenant_registry() -> Result<()> {
+    let step = request(&json!({"action":"advance_disable", "id":"alice", "revision":42}))?;
+    assert!(matches!(
+        &step.command,
+        IdentityCommand::AdvanceDisable { id, revision: 42 } if id == "alice"
+    ));
+    assert_eq!(
+        checked_registry(
+            &step,
+            "https://issuer",
+            "sub",
+            "data",
+            Some("registry"),
+            None
+        )?,
+        "registry"
+    );
+    for command in [
+        json!({"action":"advance_disable", "id":"alice"}),
+        json!({"action":"advance_disable", "id":"alice", "revision":42, "cursor":"other"}),
+    ] {
+        assert!(request(&command).is_err());
+    }
+    Ok(())
+}

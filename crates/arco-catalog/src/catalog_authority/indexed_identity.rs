@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 mod admission;
+mod fence;
 pub(super) use admission::Admission;
 
 fn closed() -> CatalogError {

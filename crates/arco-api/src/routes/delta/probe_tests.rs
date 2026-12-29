@@ -335,3 +335,37 @@ async fn managed_delta_storage_probe_fails_without_retry_on_corruption_or_provid
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn selected_delta_publication_cannot_resume_under_a_tenant_binding() -> anyhow::Result<()> {
+    use arco_catalog::metastore::ledger::bootstrap::BOOTSTRAP_RECEIPT_PATH;
+
+    let state = AppState::with_memory_storage(Config::default());
+    let ctx = RequestContext {
+        tenant: "tenant1".into(),
+        workspace: "workspace1".into(),
+        user_id: Some("owner".into()),
+        groups: Vec::new(),
+        request_id: "test".into(),
+        idempotency_key: None,
+    };
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    storage
+        .put_raw(
+            BOOTSTRAP_RECEIPT_PATH,
+            Bytes::from_static(br#"{"version":2,"phase":"prepared","indexed_identity":{}}"#),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+    let result = resolve_native_delta_table(
+        &state,
+        &ctx,
+        Uuid::now_v7(),
+        DeltaPublicationAccess::ResumeSelected,
+    )
+    .await;
+    assert!(matches!(
+        result, Err(error) if error.status() == StatusCode::SERVICE_UNAVAILABLE
+    ));
+    Ok(())
+}

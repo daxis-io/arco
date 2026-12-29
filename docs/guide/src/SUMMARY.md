@@ -18,6 +18,7 @@
 
 - [Deploying Arco](./operations/deploying.md)
 - [Running the Live Provider Suites](./operations/live-provider-suites.md)
+- [Measuring Concurrent Indexed Requests on S3](./operations/indexed-tenant-benchmark.md)
 
 # Reference
 

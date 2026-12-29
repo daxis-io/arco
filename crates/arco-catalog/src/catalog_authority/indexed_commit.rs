@@ -861,11 +861,21 @@ async fn wait_for_retry(path: &'static str, started: Instant, attempts: u32) -> 
 /// submission. After publication or proof return only a new disclosure pin.
 pub async fn identity_commit<T>(
     authority: &Authority,
+    prepare: impl AsyncFnMut(&mut PointTxn) -> Result<(T, bool)>,
+) -> Result<(T, PointTxn)> {
+    offline_commit(authority, None, prepare).await
+}
+
+/// Catalog barriers use the same ambiguity gate, with the metastore binding
+/// and layout checked on every attempt, settlement and fresh proof.
+pub(super) async fn offline_commit<T>(
+    authority: &Authority,
+    reads: Option<&IndexedReads>,
     mut prepare: impl AsyncFnMut(&mut PointTxn) -> Result<(T, bool)>,
 ) -> Result<(T, PointTxn)> {
     let mut root = Publication {
         authority,
-        reads: None,
+        reads,
         pending: None,
     };
     let started = Instant::now();
@@ -873,14 +883,19 @@ pub async fn identity_commit<T>(
     let mut packed = false;
     loop {
         attempts = attempts.saturating_add(1);
-        let mut txn = pin(authority, None).await?;
+        let mut txn = begin_points(authority, reads).await?;
         let (value, staged) = prepare(&mut txn).await?;
         if staged {
             let source = Source::open(&txn);
             match root.publish(txn, &source, &mut Work::default()).await {
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    wait_for_retry("indexed_identity", started, attempts).await?;
+                    let path = if reads.is_some() {
+                        "indexed_catalog"
+                    } else {
+                        "indexed_identity"
+                    };
+                    wait_for_retry(path, started, attempts).await?;
                     continue;
                 }
                 Err(CatalogError::MaintenanceBackpressure { .. }) if !packed => {
@@ -895,7 +910,9 @@ pub async fn identity_commit<T>(
                 Err(error) => return Err(error),
             }
         }
-        let fresh = pin(authority, None).await.map_err(|_| unknown())?;
+        let fresh = begin_points(authority, reads)
+            .await
+            .map_err(|_| unknown())?;
         return Ok((value, fresh));
     }
 }

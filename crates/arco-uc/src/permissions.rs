@@ -46,13 +46,10 @@
 //! to requests waiting on the same refresh: the marker may have been published
 //! before they arrived.
 //!
-//! A view is shared only when no later marker or receipt can make it unsafe.
-//! The receipt is read after the watermark, so there are two such cases:
-//!
-//! - There is no receipt. The events up to the watermark are then older than
-//!   any bootstrap, and the first event of a bootstrap changes the watermark.
-//! - The receipt is committed and no orphan recovery is pending. A commit is
-//!   final, and orphan recovery cannot start once this receipt exists.
+//! A tenant-bound receipt requires pinned authorization from preparation
+//! onward, even if the ledger watermark is unchanged. Late waiters and
+//! legacy cache hits check the authority again before returning a view.
+//! Indexed requests use their checked pins directly.
 //!
 //! # Enforcing authorization
 //!
@@ -84,7 +81,7 @@ use arco_catalog::authz::compiler::{
 };
 use arco_catalog::authz::enforce::{CatalogAuthorizer, DecisionMode, PermissionView};
 use arco_catalog::authz::formats::{
-    FormatAccess, load_format_gate, load_format_marker, load_required_format_gate,
+    FormatAccess, load_format_marker, load_legacy_format_gate, load_required_format_gate,
 };
 use arco_catalog::error::{CatalogError, Result};
 use arco_catalog::identity::memberships::IdentitySnapshot;
@@ -253,7 +250,7 @@ pub struct MetastorePermissionSource {
     tenant_setup: Option<uuid::Uuid>,
     storage: Arc<dyn StorageBackend>,
     cached: RwLock<BTreeMap<ScopeKey, CachedPermissionView>>,
-    refreshing: Mutex<BTreeMap<RefreshKey, Weak<watch::Sender<RefreshView>>>>,
+    refreshing: Mutex<BTreeMap<RefreshKey, PendingRefresh>>,
     enforcing: Mutex<BTreeMap<ScopeKey, EnforcingSlot>>,
 }
 
@@ -386,9 +383,17 @@ type ScopeKey = (String, String);
 type RefreshKey = (ScopeKey, Option<(u64, String)>);
 type RefreshView = Option<Arc<CompiledPermissionSet>>;
 
+struct PendingRefresh {
+    leader: Weak<watch::Sender<RefreshView>>,
+    checking_receipt: bool,
+}
+
 enum PermissionRefresh {
     Leader(Arc<watch::Sender<RefreshView>>),
-    Waiter(watch::Receiver<RefreshView>),
+    Waiter {
+        completion: watch::Receiver<RefreshView>,
+        recheck: bool,
+    },
 }
 
 struct CachedPermissionView {
@@ -467,23 +472,88 @@ impl MetastorePermissionSource {
         Ok(slot)
     }
 
-    fn join_refresh(&self, key: RefreshKey) -> Result<PermissionRefresh> {
-        let mut refreshing =
-            self.refreshing
-                .lock()
-                .map_err(|_| CatalogError::InvariantViolation {
-                    message: "permission refresh registry is poisoned".into(),
-                })?;
-        if let Some(leader) = refreshing.get(&key).and_then(Weak::upgrade) {
+    fn join_refresh(&self, key: &RefreshKey) -> Result<PermissionRefresh> {
+        let mut refreshing = self.refreshing.lock().map_err(|_| refresh_poisoned())?;
+        if let Some(pending) = refreshing.get(key)
+            && let Some(leader) = pending.leader.upgrade()
+        {
+            let recheck = pending.checking_receipt;
             drop(refreshing);
-            return Ok(PermissionRefresh::Waiter(leader.subscribe()));
+            return Ok(PermissionRefresh::Waiter {
+                completion: leader.subscribe(),
+                recheck,
+            });
         }
         // Discard completed or cancelled refreshes when registering a new one.
-        refreshing.retain(|_, leader| leader.strong_count() != 0);
+        refreshing.retain(|_, pending| pending.leader.strong_count() != 0);
         let leader = Arc::new(watch::Sender::new(None));
-        refreshing.insert(key, Arc::downgrade(&leader));
+        refreshing.insert(
+            key.clone(),
+            PendingRefresh {
+                leader: Arc::downgrade(&leader),
+                checking_receipt: false,
+            },
+        );
         drop(refreshing);
         Ok(PermissionRefresh::Leader(leader))
+    }
+
+    // Waiters arriving after the leader starts its receipt check may have
+    // arrived after a tenant binding. They may share replay, but need their
+    // own check before using a published result.
+    fn mark_receipt_check(&self, key: &RefreshKey) -> Result<()> {
+        let mut refreshing = self.refreshing.lock().map_err(|_| refresh_poisoned())?;
+        let pending = refreshing
+            .get_mut(key)
+            .ok_or_else(|| CatalogError::InvariantViolation {
+                message: "permission refresh leader is missing".into(),
+            })?;
+        pending.checking_receipt = true;
+        drop(refreshing);
+        Ok(())
+    }
+
+    fn require_unpinned_source(&self) -> Result<()> {
+        if self.tenant_setup.is_some() {
+            return Err(enforcement_unavailable(
+                "tenant identity requires a pinned request",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn refresh_poisoned() -> CatalogError {
+    CatalogError::InvariantViolation {
+        message: "permission refresh registry is poisoned".into(),
+    }
+}
+
+async fn legacy_refresh_shareable(
+    ledger: &MetastoreLedger,
+    storage: &ScopedStorage,
+) -> Result<bool> {
+    match ledger.legacy_bootstrap_unfinished().await {
+        Ok(false) => Ok(true),
+        Ok(true) if load_format_marker(storage).await?.is_none() => Ok(false),
+        Ok(true) => Err(CatalogError::PreconditionFailed {
+            message: "the permission ledger bootstrap has not finished".into(),
+        }),
+        Err(error @ CatalogError::Storage { .. })
+            if load_format_marker(storage).await?.is_none() =>
+        {
+            // A legacy backend may deny HEAD even though GET can prove
+            // absence. Never fall back if GET cannot exclude tenant binding.
+            ledger.require_legacy_bootstrap().await?;
+            tracing::warn!(
+                internal_error = %error,
+                tenant = storage.tenant_id(),
+                workspace = storage.workspace_id(),
+                "bootstrap receipt probe failed, permissions are replayed for every request"
+            );
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -494,6 +564,7 @@ impl CompiledPermissionSource for MetastorePermissionSource {
         tenant: &str,
         workspace: &str,
     ) -> Result<Arc<CompiledPermissionSet>> {
+        self.require_unpinned_source()?;
         let scope = ControlPlaneScope::workspace_alias(tenant, workspace).map_err(|err| {
             CatalogError::Validation {
                 message: err.to_string(),
@@ -506,10 +577,19 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                 }
             })?;
         let ledger = MetastoreLedger::new(storage.clone())?;
-        let latest = ledger.latest_watermark().await?;
-
         let key = (tenant.to_string(), workspace.to_string());
+        let latest = if self
+            .cached
+            .read()
+            .is_ok_and(|cache| cache.contains_key(&key))
+        {
+            ledger.cached_permission_watermark().await?
+        } else {
+            ledger.latest_watermark().await?
+        };
+
         if let Some(cached) = self.cached_at_watermark(&key, latest.as_ref()) {
+            ledger.require_legacy_bootstrap().await?;
             return Ok(cached);
         }
 
@@ -519,9 +599,12 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                 .as_ref()
                 .map(|watermark| (watermark.sequence, watermark.event_id.clone())),
         );
-        let leader = match self.join_refresh(refresh_key)? {
+        let leader = match self.join_refresh(&refresh_key)? {
             PermissionRefresh::Leader(leader) => Some(leader),
-            PermissionRefresh::Waiter(mut completion) => {
+            PermissionRefresh::Waiter {
+                mut completion,
+                recheck,
+            } => {
                 // The channel retains a published view after the leader exits.
                 let published = completion
                     .wait_for(Option::is_some)
@@ -529,6 +612,9 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                     .ok()
                     .and_then(|view| view.clone());
                 if let Some(view) = published {
+                    if recheck {
+                        ledger.require_legacy_bootstrap().await?;
+                    }
                     return Ok(view);
                 }
                 None
@@ -536,6 +622,10 @@ impl CompiledPermissionSource for MetastorePermissionSource {
         };
         let mut shareable = true;
         let compiled = if let Some(cached) = self.cached_at_watermark(&key, latest.as_ref()) {
+            if leader.is_some() {
+                self.mark_receipt_check(&refresh_key)?;
+            }
+            ledger.require_legacy_bootstrap().await?;
             cached
         } else {
             let state = ledger.replay().await?;
@@ -545,22 +635,10 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                     message: "permission ledger changed during replay".into(),
                 });
             }
-            let unfinished = ledger.bootstrap_unfinished().await;
-            shareable = matches!(unfinished, Ok(false));
-            if !shareable && load_format_marker(&storage).await?.is_some() {
-                unfinished?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: "the permission ledger bootstrap has not finished".into(),
-                });
+            if leader.is_some() {
+                self.mark_receipt_check(&refresh_key)?;
             }
-            if let Err(error) = unfinished {
-                tracing::warn!(
-                    internal_error = %error,
-                    tenant,
-                    workspace,
-                    "bootstrap receipt unreadable; permissions are replayed for every request"
-                );
-            }
+            shareable = legacy_refresh_shareable(&ledger, &storage).await?;
             let compiled = Arc::new(compile_scope_permissions(
                 &scope,
                 &state,
@@ -589,6 +667,7 @@ impl CompiledPermissionSource for MetastorePermissionSource {
         scope: &ControlPlaneScope,
         position: &MetastoreLedgerWatermark,
     ) -> Result<CatalogAuthorizer> {
+        self.require_unpinned_source()?;
         self.load_enforcing(scope, position, None).await
     }
 
@@ -641,7 +720,7 @@ impl MetastorePermissionSource {
                     position: position.clone(),
                 });
             }
-        } else if !load_format_gate(&storage, FormatAccess::Read)
+        } else if !load_legacy_format_gate(&storage, FormatAccess::Read)
             .await?
             .is_active()
         {
@@ -676,6 +755,9 @@ impl EnforcingScope {
             (Some(known), Some(data))
                 if known.position == *position && known.pin.as_ref() == pin =>
             {
+                if pin.is_none() {
+                    ledger.require_legacy_bootstrap().await?;
+                }
                 self.asked()?.entries.retain(|asked| asked != position);
                 return Ok(enforce(data.view.clone()));
             }
@@ -694,6 +776,7 @@ impl EnforcingScope {
                 return Ok(enforce(view));
             }
             (Some(known), Some(data)) if known.pin.is_none() && pin.is_none() => {
+                ledger.require_legacy_bootstrap().await?;
                 later = Box::pin(ledger.enforcing_successor(&known.position, position)).await?;
                 let mut state = data.state.clone();
                 for event in &later {
@@ -915,8 +998,12 @@ mod tests {
     use super::*;
     use arco_catalog::authz::privileges::Privilege;
     use arco_catalog::metastore::events::{
-        CatalogObjectRecord, GrantIdentityCut, GrantRecord, PrincipalKind, PrincipalRecord,
+        CatalogObjectRecord, GrantIdentityCut, GrantRecord, MetastoreMutation, PrincipalKind,
+        PrincipalRecord,
     };
+    use arco_catalog::metastore::ledger::bootstrap::BOOTSTRAP_RECEIPT_PATH;
+    use arco_core::storage::{MemoryBackend, WritePrecondition};
+    use bytes::Bytes;
 
     fn scope() -> ControlPlaneScope {
         ControlPlaneScope::workspace_alias("acme", "analytics").expect("scope")
@@ -950,6 +1037,177 @@ mod tests {
             lifecycle_state: LifecycleState::Active,
             updated_at_ms: 0,
             properties: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_bound_receipt_fences_legacy_grants_at_an_unchanged_watermark() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "acme", "analytics").expect("scope");
+        let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+        let scope = scope();
+        let admin = "user_admin";
+        let grant = GrantRecord {
+            grant_id: "grant_admin".into(),
+            object_id: scope.metastore_id().to_owned(),
+            object_type: METASTORE_OBJECT_TYPE.into(),
+            principal_id: admin.into(),
+            privilege: "MANAGE".into(),
+            owner: "owner".into(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 0,
+            properties: BTreeMap::new(),
+            identity_cut: None,
+        };
+        for (id, sequence, mutation) in [
+            (
+                "principal",
+                1,
+                MetastoreMutation::PrincipalUpserted(principal(admin)),
+            ),
+            ("grant", 2, MetastoreMutation::GrantUpserted(grant)),
+        ] {
+            ledger
+                .append_event(&MetastoreEvent::new_scoped(&scope, id, sequence, mutation))
+                .await
+                .expect("event");
+        }
+        let warm = MetastorePermissionSource::new(backend.clone());
+        let legacy = warm
+            .compiled_permissions("acme", "analytics")
+            .await
+            .expect("view");
+        assert_eq!(
+            legacy
+                .rows_for_principal_object_privilege(
+                    admin,
+                    scope.metastore_id(),
+                    METASTORE_OBJECT_TYPE,
+                    Privilege::Manage,
+                )
+                .count(),
+            1
+        );
+        for phase in ["prepared", "events_committed", "committed"] {
+            let receipt = serde_json::json!({"version": 2, "phase": phase, "indexed_identity": {}});
+            storage
+                .put_raw(
+                    BOOTSTRAP_RECEIPT_PATH,
+                    Bytes::from(receipt.to_string()),
+                    WritePrecondition::None,
+                )
+                .await
+                .expect("receipt");
+            let cold = MetastorePermissionSource::new(backend.clone());
+            for source in [&warm, &cold] {
+                assert!(matches!(
+                    source.compiled_permissions("acme", "analytics").await,
+                    Err(CatalogError::PreconditionFailed { message })
+                        if message == "bootstrap_tenant_identity_mismatch"
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn late_waiter_cannot_inherit_a_receipt_check_from_before_tenant_binding() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "acme", "analytics").expect("scope");
+        let source = MetastorePermissionSource::new(backend);
+        let key = (("acme".into(), "analytics".into()), None);
+        let leader = match source.join_refresh(&key).expect("refresh") {
+            PermissionRefresh::Leader(leader) => Some(leader),
+            PermissionRefresh::Waiter { .. } => None,
+        }
+        .expect("first request leads");
+        source.mark_receipt_check(&key).expect("checking receipt");
+        // The leader saw no receipt. It has not yet published its result.
+        storage
+            .put_raw(
+                BOOTSTRAP_RECEIPT_PATH,
+                Bytes::from_static(br#"{"version":2,"phase":"prepared","indexed_identity":{}}"#),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("receipt");
+        let mut waiter = source.compiled_permissions("acme", "analytics");
+        assert!(futures::poll!(&mut waiter).is_pending());
+        assert_eq!(leader.receiver_count(), 1);
+        leader.send_replace(Some(Arc::new(CompiledPermissionSet::new(
+            "",
+            "",
+            true,
+            Vec::new(),
+        ))));
+        assert!(matches!(
+            waiter.await,
+            Err(CatalogError::PreconditionFailed { message })
+                if message == "bootstrap_tenant_identity_mismatch"
+        ));
+    }
+
+    #[tokio::test]
+    async fn tenant_configured_source_requires_a_request_pin_even_without_a_receipt() {
+        let source = MetastorePermissionSource::for_tenant_identity(
+            Arc::new(MemoryBackend::new()),
+            uuid::Uuid::from_u128(7),
+        );
+        let position = MetastoreLedgerWatermark {
+            sequence: 1,
+            event_id: "first".into(),
+        };
+        assert!(
+            source
+                .compiled_permissions("acme", "analytics")
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            source.enforcing_authorizer(&scope(), &position).await,
+            Err(CatalogError::PreconditionFailed { message }) if message.contains("pinned request")
+        ));
+    }
+
+    #[tokio::test]
+    async fn tenant_binding_fences_an_unpinned_proven_view_and_its_successor() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "analytics").expect("scope");
+        let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+        let position = MetastoreLedgerWatermark {
+            sequence: 1,
+            event_id: "first".into(),
+        };
+        let slot = EnforcingScope::default();
+        let state = MetastoreState::empty();
+        let view = compile_enforcing_view(&scope(), &state, &position).expect("view");
+        *slot.proven.lock().await = Some(ProvenView {
+            pin: None,
+            position: position.clone(),
+            projection: ProjectionCache::Legacy(Arc::new(Projection { state, view })),
+        });
+        slot.resolve(&scope(), &ledger, &position, None)
+            .await
+            .expect("legacy hit");
+        storage
+            .put_raw(
+                BOOTSTRAP_RECEIPT_PATH,
+                Bytes::from_static(br#"{"version":2,"phase":"committed","indexed_identity":{}}"#),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("receipt");
+        for requested in [
+            position,
+            MetastoreLedgerWatermark {
+                sequence: 2,
+                event_id: "second".into(),
+            },
+        ] {
+            assert!(matches!(
+                slot.resolve(&scope(), &ledger, &requested, None).await,
+                Err(CatalogError::PreconditionFailed { message })
+                    if message == "bootstrap_tenant_identity_mismatch"
+            ));
         }
     }
 

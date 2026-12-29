@@ -6,6 +6,9 @@ use arco_catalog::identity::commands::{
     IdentityCommand, IdentityOutcome, IdentityRequest, execute,
 };
 
+#[path = "tenant_identity/disable.rs"]
+mod disable;
+
 const SUBJECT: &str = "external-login";
 const TENANT_ADMIN: &str = "tenant-admin";
 const BUCKET: &str = "s3://catalog";
@@ -91,14 +94,22 @@ impl Metastore {
             .test_router()
     }
 
-    async fn disable(&self) {
+    async fn disable(&self) -> u64 {
         let outcome = self
             .change_identity(IdentityCommand::Disable { id: ADMIN.into() })
             .await;
         assert!(outcome.pending);
+        outcome.revision
     }
 
-    async fn enable(&self) {
+    async fn enable(&self, revision: u64) {
+        let progress = self
+            .change_identity(IdentityCommand::AdvanceDisable {
+                id: ADMIN.into(),
+                revision,
+            })
+            .await;
+        assert!(!progress.pending);
         self.change_identity(IdentityCommand::Enable { id: ADMIN.into() })
             .await;
     }
@@ -242,7 +253,7 @@ async fn a_disable_after_commit_withholds_both_success_and_lost_answer_proof() {
         }
         assert_eq!(store.data.identity_heads.swap(0, Ordering::Relaxed), 1);
         let head = store.head_version().await;
-        store.disable().await;
+        let revision = store.disable().await;
         store.take_calls();
         store.data.identity_heads.store(0, Ordering::Relaxed);
         resume.send(()).unwrap();
@@ -257,16 +268,19 @@ async fn a_disable_after_commit_withholds_both_success_and_lost_answer_proof() {
         );
         store.assert_read_only();
 
-        // An enable allows the original receipt to be disclosed. The audit
-        // still describes the admission cut, even after two more revisions.
-        store.enable().await;
+        assert_eq!(store.head_version().await, head);
+        // Completion consumes the pre-disable catalog version. An enable
+        // permits replay but cannot change the original admission evidence.
+        store.enable(revision).await;
+        assert_ne!(store.head_version().await, head);
+        let fenced = store.head_version().await;
         store.take_calls();
         let replay = create(&server, SUBJECT, "k1", "sales").await;
         assert_eq!(replay.status, StatusCode::CREATED, "{}", replay.body);
         assert!(!unknown.raw.contains(replay.body["id"].as_str().unwrap()));
         assert_eq!(get(&server, SUBJECT, "sales").await.raw, replay.raw);
         store.assert_read_only();
-        assert_eq!(store.head_version().await, head);
+        assert_eq!(store.head_version().await, fenced);
         let (audit, receipts) = store.selected().await;
         assert_eq!((audit.len(), receipts), (1, 1));
         assert_eq!(audit[0]["identity"], "3");
@@ -343,7 +357,7 @@ async fn a_disable_after_the_first_identity_snapshot_hides_get_and_replay() {
     let server = store.tenant_server().await;
     let created = create(&server, SUBJECT, "k1", "sales").await;
     assert_eq!(created.status, StatusCode::CREATED);
-    let head = store.head_version().await;
+    let mut head = store.head_version().await;
     for (replay, status) in [
         (false, StatusCode::NOT_FOUND),
         (true, StatusCode::FORBIDDEN),
@@ -363,16 +377,18 @@ async fn a_disable_after_the_first_identity_snapshot_hides_get_and_replay() {
             reached = reached => reached.unwrap(),
             answer = &mut request => panic!("skipped identity admission: {answer:?}"),
         }
-        store.disable().await;
+        let revision = store.disable().await;
         store.take_calls();
         resume.send(()).unwrap();
         let denied = request.await;
         assert_eq!(denied.status, status, "{}", denied.body);
         assert!(!denied.raw.contains(created.body["id"].as_str().unwrap()));
         store.assert_read_only();
-        store.enable().await;
+        assert_eq!(store.head_version().await, head);
+        store.enable(revision).await;
+        assert_ne!(store.head_version().await, head);
+        head = store.head_version().await;
     }
-    assert_eq!(store.head_version().await, head);
 }
 
 #[tokio::test]
@@ -381,7 +397,7 @@ async fn disabling_the_last_metastore_admin_closes_the_scope_until_enable() {
     let server = store.tenant_server().await;
     let created = create(&server, SUBJECT, "k1", "sales").await;
     assert_eq!(created.status, StatusCode::CREATED);
-    store.disable().await;
+    let revision = store.disable().await;
     store.take_calls();
     assert!(Box::pin(store.open(store.tenant_config())).await.is_err());
     for answer in [
@@ -399,7 +415,7 @@ async fn disabling_the_last_metastore_admin_closes_the_scope_until_enable() {
         assert!(answer.retry_after);
     }
     store.assert_read_only();
-    store.enable().await;
+    store.enable(revision).await;
     assert_eq!(create(&server, SUBJECT, "k1", "sales").await, created);
     assert_eq!(
         get(&store.tenant_server().await, SUBJECT, "sales")
@@ -414,13 +430,29 @@ async fn serving_requires_the_exact_tenant_setup_bootstrap_and_credential_config
     let legacy = Metastore::ready().await;
     assert!(Box::pin(legacy.open(legacy.tenant_config())).await.is_err());
     legacy.setup_tenant().await;
-    legacy
-        .change_identity(IdentityCommand::RegisterMetastore {
+    let registration = IdentityRequest {
+        tenant: TENANT.into(),
+        operator: "operator".into(),
+        issuer: ISSUER.into(),
+        claim: "sub".into(),
+        key: Uuid::now_v7(),
+        command: IdentityCommand::RegisterMetastore {
             id: WORKSPACE.into(),
             operation_id: legacy.operation_id,
-        })
-        .await;
-    // A valid tenant registration cannot retroactively bind a legacy receipt.
+        },
+    };
+    // Registration must refuse a legacy receipt before it can leave a
+    // permanent entry that no future disable can fence.
+    assert!(
+        Box::pin(execute(
+            legacy.registry.clone(),
+            legacy.data.clone(),
+            BUCKET,
+            &registration
+        ))
+        .await
+        .is_err()
+    );
     assert!(Box::pin(legacy.open(legacy.tenant_config())).await.is_err());
 
     let store = Metastore::registered(true).await;

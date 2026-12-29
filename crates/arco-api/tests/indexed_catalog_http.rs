@@ -59,6 +59,8 @@ use uuid::Uuid;
 
 #[path = "indexed_catalog_http/tenant_identity.rs"]
 mod tenant_identity;
+#[path = "indexed_catalog_http/tenant_s3.rs"]
+mod tenant_s3;
 
 const TENANT: &str = "acme";
 const WORKSPACE: &str = "analytics";
@@ -379,6 +381,16 @@ impl StorageBackend for Backend {
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
         self.count(|counts| counts.list += 1);
         self.inner.list(prefix).await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> arco_core::Result<arco_core::storage::ListPage> {
+        self.count(|counts| counts.list += 1);
+        self.inner.list_page(prefix, start_after, limit).await
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {

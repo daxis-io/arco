@@ -229,10 +229,22 @@ impl Receipt {
     }
 }
 
-/// The one receipt field that says whether a bootstrap has finished.
+/// Inspect the authority even in binaries built without indexed support.
 #[derive(Deserialize)]
 struct BootstrapProgress {
+    version: u32,
     phase: Phase,
+    #[serde(default)]
+    indexed_identity: Option<serde::de::IgnoredAny>,
+}
+
+impl BootstrapProgress {
+    fn require_legacy(&self) -> Result<()> {
+        if self.version != 1 || self.indexed_identity.is_some() {
+            return Err(refusal("bootstrap_tenant_identity_mismatch"));
+        }
+        Ok(())
+    }
 }
 
 // Exact bytes are persisted before the corresponding slot intent can exist.
@@ -625,13 +637,44 @@ impl MetastoreLedger {
     /// # Errors
     /// Returns an error when a receipt cannot be read.
     pub async fn bootstrap_unfinished(&self) -> Result<bool> {
+        self.check_bootstrap_progress(false).await
+    }
+
+    /// Check progress for a legacy permission replay, refusing tenant-bound
+    /// receipts even before their first ledger event or after commitment.
+    ///
+    /// # Errors
+    /// Refuses an unreadable receipt or one requiring a pinned identity.
+    pub async fn legacy_bootstrap_unfinished(&self) -> Result<bool> {
+        self.check_bootstrap_progress(true).await
+    }
+
+    async fn check_bootstrap_progress(&self, legacy: bool) -> Result<bool> {
         let Some(receipt) = self
             .read_record::<BootstrapProgress>(BOOTSTRAP_RECEIPT_PATH)
             .await?
         else {
             return Ok(false);
         };
+        if legacy {
+            receipt.record.require_legacy()?;
+        }
         Ok(receipt.record.phase != Phase::Committed || self.orphan_recovery_pending().await?)
+    }
+
+    /// Guard a legacy route or cached view that has no tenant identity pin.
+    /// A receipt may appear without advancing the permission watermark.
+    /// This check only selects the authority. It grants no privileges.
+    ///
+    /// # Errors
+    /// Refuses unreadable, tenant-bound or unknown receipts.
+    pub async fn require_legacy_bootstrap(&self) -> Result<()> {
+        // Only the contents of one snapshot matter here, not its CAS token.
+        match self.storage.get_raw(BOOTSTRAP_RECEIPT_PATH).await {
+            Ok(bytes) => decode::<BootstrapProgress>(&bytes)?.require_legacy(),
+            Err(Error::NotFound(_) | Error::ResourceNotFound { .. }) => Ok(()),
+            Err(error) => Err(unreadable_record(BOOTSTRAP_RECEIPT_PATH, error)),
+        }
     }
 
     async fn run_bootstrap(

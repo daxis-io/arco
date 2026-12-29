@@ -18,33 +18,33 @@ const SETUP_AUDIT: &str = "audit/00000000000000000001/00";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Audit {
-    pub(super) version: u32,
-    pub(super) commit_id: String,
-    pub(super) revision: u64,
-    pub(super) command: u8,
-    pub(super) restore_generation: u64,
-    pub(super) receipt: Uuid,
-    pub(super) operation_id: Uuid,
-    pub(super) principal: String,
-    pub(super) family: String,
-    pub(super) request_id: String,
-    pub(super) request_digest: String,
-    pub(super) occurred_at_ms: i64,
-    pub(super) identity: String,
-    pub(super) permissions: (),
-    pub(super) decisions: [Decision; 1],
+pub(crate) struct Audit {
+    pub(crate) version: u32,
+    pub(crate) commit_id: String,
+    pub(crate) revision: u64,
+    pub(crate) command: u8,
+    pub(crate) restore_generation: u64,
+    pub(crate) receipt: Uuid,
+    pub(crate) operation_id: Uuid,
+    pub(crate) principal: String,
+    pub(crate) family: String,
+    pub(crate) request_id: String,
+    pub(crate) request_digest: String,
+    pub(crate) occurred_at_ms: i64,
+    pub(crate) identity: String,
+    pub(crate) permissions: (),
+    pub(crate) decisions: [Decision; 1],
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Decision {
-    pub(super) id: String,
-    pub(super) at_ms: i64,
-    pub(super) securable: String,
-    pub(super) privilege: String,
-    pub(super) allow_via: String,
-    pub(super) reason: String,
+pub(crate) struct Decision {
+    pub(crate) id: String,
+    pub(crate) at_ms: i64,
+    pub(crate) securable: String,
+    pub(crate) privilege: String,
+    pub(crate) allow_via: String,
+    pub(crate) reason: String,
 }
 
 #[derive(Serialize, Deserialize)]

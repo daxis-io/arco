@@ -403,13 +403,55 @@ pub async fn load_required_format_gate(
     storage: &ScopedStorage,
     access: FormatAccess,
 ) -> Result<FormatGate> {
-    let (bytes, meta) = storage
+    read_marker_gate(storage, access, true).await
+}
+
+/// Check the format marker on a legacy surface that must also verify the
+/// bootstrap receipt.
+///
+/// A versioned bounded GET saves the extra metadata probe
+/// on marked scopes. Older adapters retain the normal HEAD and GET check.
+///
+/// # Errors
+/// Refuses invalid or unreadable markers. Only explicit absence selects
+/// compatibility mode. Indexed callers must use [`load_required_format_gate`].
+pub async fn load_legacy_format_gate(
+    storage: &ScopedStorage,
+    access: FormatAccess,
+) -> Result<FormatGate> {
+    read_marker_gate(storage, access, false).await
+}
+
+async fn read_marker_gate(
+    storage: &ScopedStorage,
+    access: FormatAccess,
+    required: bool,
+) -> Result<FormatGate> {
+    let (bytes, meta) = match storage
         .get_bounded_with_meta(FORMAT_MARKER_PATH, MAX_MARKER_BYTES)
         .await
-        .map_err(|error| {
+    {
+        Ok(found) => found,
+        Err(arco_core::Error::UnsupportedOperation { .. }) if !required => {
+            return load_format_gate(storage, access).await;
+        }
+        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. })
+            if !required =>
+        {
+            return Ok(activation_check(
+                None,
+                storage.scope(),
+                BINARY_FORMAT_CAPABILITIES,
+                access,
+            )?);
+        }
+        Err(error) => {
             tracing::warn!(path = FORMAT_MARKER_PATH, %error, "format-capability marker is unreadable");
-            CatalogError::FormatMarkerUnreadable { path: FORMAT_MARKER_PATH.into() }
-        })?;
+            return Err(CatalogError::FormatMarkerUnreadable {
+                path: FORMAT_MARKER_PATH.into(),
+            });
+        }
+    };
     if !(1..=MAX_MARKER_BYTES).contains(&bytes.len()) || bytes.len() as u64 != meta.size {
         return Err(FormatGateError::InvalidMarker("invalid marker length".into()).into());
     }

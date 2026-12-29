@@ -280,6 +280,11 @@ async fn disable_after_preparation_stops_activation_until_the_same_bootstrap_can
     let publisher = f.owner().open_indexed_catalog().await.unwrap();
     assert!(Box::pin(publisher.publish_permissions()).await.is_err());
     assert!(f.run(&input, true).await.is_err());
+    f.change(IdentityCommand::AdvanceDisable {
+        id: "service".into(),
+        revision: fresh_cut(&reader).await.unwrap().revision(),
+    })
+    .await;
     f.change(IdentityCommand::Enable {
         id: "service".into(),
     })
@@ -414,4 +419,57 @@ async fn preexisting_registration_and_lost_receipt_reply_do_not_repeat_identity_
         fresh_cut(&reader).await.unwrap().revision(),
         before.revision()
     );
+}
+
+#[tokio::test]
+async fn a_registration_before_the_first_receipt_must_not_be_skipped_by_disable() {
+    let f = Fixture::new().await;
+    f.change(IdentityCommand::RegisterMetastore {
+        id: NAME.into(),
+        operation_id: f.operation,
+    })
+    .await;
+    f.change(IdentityCommand::Disable {
+        id: "service".into(),
+    })
+    .await;
+    let reader = IdentityReader::open(&f.root().await).await.unwrap();
+    let cut = fresh_cut(&reader).await.unwrap();
+    let request = IdentityRequest {
+        tenant: TENANT.into(),
+        operator: "operator".into(),
+        issuer: "issuer".into(),
+        claim: "sub".into(),
+        key: Uuid::now_v7(),
+        command: IdentityCommand::AdvanceDisable {
+            id: "service".into(),
+            revision: cut.revision(),
+        },
+    };
+    let advance = || {
+        Box::pin(execute(
+            f.registry.clone(),
+            f.data.clone(),
+            BUCKET,
+            &request,
+        ))
+    };
+    assert!(advance().await.is_err());
+    assert!(f.run(&spec(), false).await.is_err());
+    assert_eq!(fresh_cut(&reader).await.unwrap().revision(), cut.revision());
+
+    // With no receipt and no events the initial bootstrap can still name
+    // another eligible principal. It must reuse the original registration.
+    let alternate = BootstrapSpec {
+        principal: "operator-admin".into(),
+        ..spec()
+    };
+    assert!(f.run(&alternate, true).await.is_err());
+    f.run(&alternate, false).await.unwrap();
+    let publisher = f.owner().open_indexed_catalog().await.unwrap();
+    Box::pin(publisher.publish_permissions()).await.unwrap();
+    assert_eq!(fresh_cut(&reader).await.unwrap().revision(), cut.revision());
+    let completed = advance().await.unwrap();
+    assert!(!completed.pending);
+    assert_eq!(completed.revision, cut.revision() + 1);
 }

@@ -403,3 +403,89 @@ async fn indexed_tenant_s3() {
             >= u64::try_from(WIDTH).unwrap()
     );
 }
+
+fn publication_case() -> (publication::Mode, usize) {
+    use crate::publication::Mode;
+    let width = env::var("ARCO_PUBLICATION_WIDTH").unwrap().parse().unwrap();
+    assert!(matches!(width, 1 | 2 | 4 | 8 | 16));
+    let mode = match env::var("ARCO_PUBLICATION_MODE").unwrap().as_str() {
+        "serial" => Mode::Serial,
+        "direct" => Mode::Direct,
+        "grouped" => Mode::Grouped,
+        "split" if width > 1 => Mode::Split,
+        _ => panic!("invalid publication mode or width"),
+    };
+    (mode, width)
+}
+
+#[tokio::test]
+#[ignore = "requires two isolated S3 qualification buckets and explicit mode and width"]
+async fn indexed_publication_s3() {
+    let (mode, width) = publication_case();
+    let names: Vec<_> = (0..width).map(|i| format!("new{i}")).collect();
+    let target = Target::admit();
+    let config = Box::pin(target.setup()).await;
+    let (catalog, source) = Box::pin(publication::open(
+        target.backend(&target.registry),
+        target.backend(&target.data),
+        config.storage.bucket.as_deref().unwrap(),
+        config.indexed_catalog.as_ref().unwrap().operation_id,
+    ))
+    .await;
+    let seed = publication::execute(
+        &catalog,
+        &source,
+        publication::Mode::Direct,
+        &["seed".into()],
+    )
+    .await;
+    assert!(seed.responses.first().unwrap().is_some());
+    let setup = target.take();
+    let sample = publication::execute(&catalog, &source, mode, &names).await;
+    let wire = target.take();
+    drop((catalog, source));
+    assert_eq!(sample.responses.len(), width);
+    assert_eq!(wire.lists, 0);
+    assert!(wire.cas_puts > 0);
+
+    let start = Instant::now();
+    let fresh = Box::pin(target.open(config)).await;
+    let open_us = start.elapsed().as_micros();
+    let open = target.take();
+    let (reads, cold) = burst(&fresh, &names, false).await;
+    let mut accepted = vec![];
+    let mut ids = std::collections::BTreeSet::new();
+    for ((name, created), read) in names.iter().zip(&sample.responses).zip(&reads) {
+        if let Some(raw) = created {
+            assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+            assert_eq!(&read.raw, raw);
+            assert_eq!(read.body["name"], name.as_str());
+            assert!(ids.insert(read.body["id"].as_str().unwrap()));
+            accepted.push(name.clone());
+        } else {
+            assert_eq!(read.status, StatusCode::NOT_FOUND, "{}", read.body);
+        }
+    }
+    assert!(!accepted.is_empty());
+    let (replies, replay) = burst(&fresh, &accepted, true).await;
+    assert_eq!(replies.len(), accepted.len());
+    for (reply, raw) in replies.iter().zip(sample.responses.iter().flatten()) {
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        assert_eq!(&reply.raw, raw);
+    }
+    for phase in [&cold, &replay] {
+        assert!(phase.pointer("/wire/methods/PUT").is_none());
+        assert_eq!(phase.pointer("/wire/lists").unwrap(), 0);
+    }
+    let report = json!({
+        "transport":env::var("ARCO_INDEXED_TENANT_BENCH").unwrap(),
+        "region":env::var("AWS_REGION").unwrap(), "prefix":target.prefix,
+        "mode":mode,"width":width,"setup_wire":setup,
+        "publication":{"wall_us":sample.wall_us,"completion_us":sample.completion_us,
+            "accepted":sample.responses.iter().map(Option::is_some).collect::<Vec<_>>(),
+            "verified":accepted.len(),"contention":width-accepted.len(),"wire":wire},
+        "restart_open_us":open_us,"restart_open_wire":open,"restart_get":cold,"replay":replay,
+    });
+    println!("{report}");
+    assert_eq!(accepted.len(), width, "contention budget exhausted");
+}

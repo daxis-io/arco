@@ -336,7 +336,12 @@ impl PointTxn {
     async fn publish_inner(&mut self) -> Result<(Token, Head, String)> {
         self.ready()?;
         let authority = self.authority.clone();
+        // Publication consumes the transaction. Drop the rollback snapshot
+        // before validation and release all local nodes before encoding HEAD
+        // or waiting for storage. Only the final checked bytes are needed.
+        self.accepted.clear();
         let staged = authority.staged_pages(&self.trees, &self.session)?;
+        self.session.pending.clear();
         let [catalog, records] = self.trees.clone();
         let mut head = self.session.head.clone();
         let previous = head.metadata.current.committed_at_ms;

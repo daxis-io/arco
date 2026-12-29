@@ -170,12 +170,24 @@ impl CompiledPermissionSet {
         object_id: &str,
         object_type: &str,
     ) -> usize {
+        self.candidate_indices(principal_id, object_id, object_type)
+            .len()
+    }
+
+    fn candidate_indices(
+        &self,
+        principal_id: &str,
+        object_id: &str,
+        object_type: &str,
+    ) -> &[usize] {
         let key = (
             principal_id.to_string(),
             object_id.to_string(),
             object_type.to_ascii_uppercase(),
         );
-        self.by_principal_object.get(&key).map_or(0, Vec::len)
+        self.by_principal_object
+            .get(&key)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Iterates rows for principal, object, and privilege.
@@ -186,22 +198,29 @@ impl CompiledPermissionSet {
         object_type: &str,
         privilege: Privilege,
     ) -> impl Iterator<Item = &CompiledPermissionRow> {
-        let key = (
-            principal_id.to_string(),
-            object_id.to_string(),
-            object_type.to_ascii_uppercase(),
-        );
-        self.by_principal_object
-            .get(&key)
-            .into_iter()
-            .flatten()
+        self.matching_candidates(principal_id, object_id, object_type, privilege)
+            .1
+    }
+
+    /// Report the index bucket size for metrics without a second lookup.
+    pub(crate) fn matching_candidates(
+        &self,
+        principal_id: &str,
+        object_id: &str,
+        object_type: &str,
+        privilege: Privilege,
+    ) -> (usize, impl Iterator<Item = &CompiledPermissionRow>) {
+        let indices = self.candidate_indices(principal_id, object_id, object_type);
+        let matches = indices
+            .iter()
             .filter_map(|idx| self.rows.get(*idx))
             .filter(move |row| {
                 row.principal_id == principal_id
                     && row.object_id == object_id
                     && row.object_type.eq_ignore_ascii_case(object_type)
             })
-            .filter(move |row| row.privilege.legacy_implies(privilege))
+            .filter(move |row| row.privilege.legacy_implies(privilege));
+        (indices.len(), matches)
     }
 }
 

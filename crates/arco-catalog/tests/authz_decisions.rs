@@ -131,23 +131,93 @@ fn authorization_index_matches_object_type_case_insensitively() {
     assert_eq!(decision.evidence.grant_ids, vec!["grant_lowercase_table"]);
 }
 
-fn compiled_permissions(fresh: bool) -> CompiledPermissionSet {
-    CompiledPermissionSet::new(
+#[test]
+fn enforcement_checks_the_supplied_view_and_preserves_denial_precedence() {
+    let allowed = compiled_permissions(true);
+    let revoked = CompiledPermissionSet::new("event_005", "groups-rev-7", true, vec![]);
+    let stale = compiled_permissions(false);
+    let request = AuthzRequest::new("user_alice", "table_orders", "TaBlE", Privilege::Select);
+    let mut other = request.clone();
+    other.principal_id = "user_bob".to_owned();
+    let mut schema = request.clone();
+    schema.object_type = "SCHEMA".to_owned();
+    let mut unknown = request.clone();
+    unknown.object_type = "UNKNOWN".to_owned();
+    let mut modify = request.clone();
+    modify.privilege = Privilege::Modify;
+
+    for (check, view, expected) in [
+        (&request, &allowed, None),
+        (&request, &revoked, Some("absence_of_allow")),
+        (&other, &allowed, Some("absence_of_allow")),
+        (&schema, &allowed, Some("absence_of_allow")),
+        (&modify, &allowed, Some("absence_of_allow")),
+        (&unknown, &allowed, Some("unknown_object_type")),
+        (&unknown, &stale, Some("stale_projection")),
+        (&request, &stale, Some("stale_projection")),
+    ] {
+        assert_eq!(AuthzDecision::denial_reason(check, view), expected);
+        let explained = explain_access(check, view).decision;
+        assert_eq!(
+            explained.outcome == DecisionOutcome::Allow,
+            expected.is_none()
+        );
+        if let Some(code) = expected {
+            assert_eq!(explained.reason_code, code);
+        }
+    }
+}
+
+#[test]
+fn enforcement_skips_nonmatches_and_explain_keeps_every_distinct_match() {
+    let unrelated = CompiledPermissionRow {
+        privilege: Privilege::Browse,
+        ..select_row()
+    };
+    let owner = CompiledPermissionRow {
+        privilege: Privilege::Manage,
+        source_grant_id: Some("grant_admin".to_owned()),
+        source_principal_id: "admin".to_owned(),
+        source_object_id: "table_orders".to_owned(),
+        ..select_row()
+    };
+    let view = CompiledPermissionSet::new(
         "event_004",
         "groups-rev-7",
-        fresh,
-        vec![CompiledPermissionRow {
-            principal_id: "user_alice".to_string(),
-            object_id: "table_orders".to_string(),
-            object_type: "TABLE".to_string(),
-            privilege: Privilege::Select,
-            source: "grant".to_string(),
-            source_grant_id: Some("grant_catalog_select".to_string()),
-            source_principal_id: "group_data".to_string(),
-            source_object_id: "catalog_sales".to_string(),
-            inheritance_path: "catalog_sales/schema_retail/table_orders".to_string(),
-            grant_option: false,
-            group_snapshot_version: "groups-rev-7".to_string(),
-        }],
-    )
+        true,
+        vec![unrelated, select_row(), owner.clone(), owner],
+    );
+    let request = AuthzRequest::new("user_alice", "table_orders", "TABLE", Privilege::Select);
+    assert_eq!(
+        view.candidate_row_count("user_alice", "table_orders", "TABLE"),
+        4
+    );
+    assert_eq!(AuthzDecision::denial_reason(&request, &view), None);
+    let evidence = explain_access(&request, &view).decision.evidence;
+    assert_eq!(evidence.grant_ids, ["grant_admin", "grant_catalog_select"]);
+    assert_eq!(evidence.source_principal_ids, ["admin", "group_data"]);
+    assert_eq!(
+        evidence.source_object_ids,
+        ["catalog_sales", "table_orders"]
+    );
+}
+
+fn compiled_permissions(fresh: bool) -> CompiledPermissionSet {
+    CompiledPermissionSet::new("event_004", "groups-rev-7", fresh, vec![select_row()])
+}
+
+fn select_row() -> CompiledPermissionRow {
+    CompiledPermissionRow {
+        principal_id: "user_alice".to_string(),
+        object_id: "table_orders".to_string(),
+        object_type: "TABLE".to_string(),
+        privilege: Privilege::Select,
+        source: "grant".to_string(),
+        source_grant_id: Some("grant_catalog_select".to_string()),
+        source_principal_id: "group_data".to_string(),
+        source_object_id: "catalog_sales".to_string(),
+        inheritance_path: "catalog_sales/schema_retail/table_orders".to_string(),
+        grant_option: false,
+        group_snapshot_version: "groups-rev-7".to_string(),
+    }
 }

@@ -115,22 +115,14 @@ fn ci_runs_deterministic_user_acceptance_uat_after_merge() {
         .iter()
         .take_while(|step| !step_run(step).contains("cargo test"))
         .collect();
-    // The API job may check out another revision, so compare only the action.
-    let (checkout, setup) = setup
-        .split_first()
+    // Both jobs should use the event's default revision.
+    let checkout = setup
+        .first()
         .expect("the acceptance job should start with a checkout");
-    let (api_checkout, api_setup) = api_setup
-        .split_first()
-        .expect("the API job should start with a checkout");
     let action = yaml_str(checkout, "uses");
     assert!(
         action.starts_with("actions/checkout@"),
         "the acceptance job should start with a checkout, not `{action}`"
-    );
-    assert_eq!(
-        action,
-        yaml_str(api_checkout, "uses"),
-        "both jobs should use the same checkout version"
     );
     assert!(
         checkout.get("with").is_none(),
@@ -143,7 +135,7 @@ fn ci_runs_deterministic_user_acceptance_uat_after_merge() {
     assert_eq!(
         setup.iter().collect::<Vec<_>>(),
         api_setup,
-        "the acceptance job should have the API job's setup steps after the checkout, in order"
+        "the acceptance job should have the API job's checkout and setup steps, in order"
     );
 
     for value in [acceptance, step] {
@@ -159,6 +151,53 @@ fn ci_runs_deterministic_user_acceptance_uat_after_merge() {
 }
 
 #[test]
+fn api_suites_and_head_qualifications_run_independently() {
+    let ci = workflow_yaml("ci.yml");
+    let api = workflow_job(&ci, "test-api-flow");
+    let head = workflow_job(&ci, "test-api-head");
+    for job in [api, head] {
+        assert!(job_needs(job).is_empty());
+        assert!(job.get("continue-on-error").is_none());
+        let checkouts = job_steps(job).iter().filter(|step| {
+            step.get("uses")
+                .and_then(serde_yaml::Value::as_str)
+                .is_some_and(|action| action.starts_with("actions/checkout@"))
+        });
+        assert_eq!(checkouts.count(), 1, "keep one revision per runner");
+    }
+    let checkout = job_steps(head).first().expect("head checkout");
+    let inputs = checkout.get("with").expect("head checkout inputs");
+    let revision = yaml_str(inputs, "ref");
+    assert_eq!(
+        yaml_str(checkout, "uses"),
+        yaml_str(job_steps(api).first().expect("API checkout"), "uses")
+    );
+    assert_eq!(
+        revision,
+        "${{ github.event.pull_request.head.sha || github.sha }}"
+    );
+    assert_eq!(
+        inputs
+            .get("persist-credentials")
+            .and_then(serde_yaml::Value::as_bool),
+        Some(false)
+    );
+    assert!(step_running(api, "cargo test -p arco-api --all-features --tests").is_some());
+    assert!(step_running(api, "cargo test -p arco-flow --features test-utils --tests").is_some());
+    for command in [
+        "mounted_s3_table_read_credentials_follow_the_bearer_scope",
+        "catalog_sts_preflight",
+        "worker_pull_terminal_restart_proof.py",
+        "catalog_recovery_s3_wire.py",
+        "--direct-base",
+    ] {
+        let step = step_running(head, command)
+            .unwrap_or_else(|| panic!("missing head qualification: {command}"));
+        assert_eq!(step_env(step, "SOURCE_HEAD"), revision);
+    }
+}
+
+#[test]
 fn ci_test_summary_requires_user_acceptance_on_push() {
     let ci = workflow_yaml("ci.yml");
 
@@ -170,6 +209,7 @@ fn ci_test_summary_requires_user_acceptance_on_push() {
         [
             "test-core",
             "test-api-flow",
+            "test-api-head",
             "test-indexed-http",
             "test-user-acceptance"
         ]
@@ -189,6 +229,7 @@ fn ci_test_summary_requires_user_acceptance_on_push() {
     for (name, expression) in [
         ("CORE_RESULT", "${{ needs.test-core.result }}"),
         ("API_FLOW_RESULT", "${{ needs.test-api-flow.result }}"),
+        ("API_HEAD_RESULT", "${{ needs.test-api-head.result }}"),
         (
             "INDEXED_HTTP_RESULT",
             "${{ needs.test-indexed-http.result }}",
@@ -209,6 +250,7 @@ fn ci_test_summary_requires_user_acceptance_on_push() {
         for name in [
             "CORE_RESULT",
             "API_FLOW_RESULT",
+            "API_HEAD_RESULT",
             "INDEXED_HTTP_RESULT",
             "USER_ACCEPTANCE_RESULT",
         ] {
@@ -228,7 +270,12 @@ fn ci_test_summary_requires_user_acceptance_on_push() {
                 result == "success" || skip_allowed,
                 "acceptance result `{result}` on `{event}`"
             );
-            for required in ["CORE_RESULT", "API_FLOW_RESULT", "INDEXED_HTTP_RESULT"] {
+            for required in [
+                "CORE_RESULT",
+                "API_FLOW_RESULT",
+                "API_HEAD_RESULT",
+                "INDEXED_HTTP_RESULT",
+            ] {
                 assert_eq!(
                     passes(event, required, result),
                     result == "success",

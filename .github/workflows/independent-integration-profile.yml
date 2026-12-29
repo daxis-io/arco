@@ -36,6 +36,11 @@ on:
 permissions:
   contents: read
 
+# Retrying an old commit must not cancel the current PR checks.
+concurrency:
+  group: arco-independent-integration-profile-${{ github.event_name }}-${{ github.run_attempt == '1' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 jobs:
   packaged-http:
     name: Packaged API and HTTP worker recovery

@@ -2885,9 +2885,13 @@ impl ControlCatalogAuthority {
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Catalog>> {
         let continuation = self.decode_scan_continuation(&request, None)?;
-        let page = self
-            .scan_name_index_page(name_index_prefix(CATALOG_KIND, None), request, continuation)
-            .await?;
+        let page = Self::scan_name_index_page(
+            &self.store,
+            name_index_prefix(CATALOG_KIND, None),
+            &request,
+            continuation,
+        )
+        .await?;
         let reader = self.reader_for_page(&page).await?;
         let mut items = Vec::with_capacity(page.entries().len());
         for entry in page.entries() {
@@ -2958,13 +2962,13 @@ impl ControlCatalogAuthority {
             entity: "catalog".to_string(),
             name: catalog.to_string(),
         })?;
-        let page = self
-            .scan_name_index_page(
-                name_index_prefix(SCHEMA_KIND, Some(&catalog_record.id)),
-                request,
-                continuation,
-            )
-            .await?;
+        let page = Self::scan_name_index_page(
+            &self.store,
+            name_index_prefix(SCHEMA_KIND, Some(&catalog_record.id)),
+            &request,
+            continuation,
+        )
+        .await?;
         let reader = self.reader_for_page(&page).await?;
         let mut items = Vec::with_capacity(page.entries().len());
         for entry in page.entries() {
@@ -3026,28 +3030,83 @@ impl ControlCatalogAuthority {
         request: CatalogListRequest,
     ) -> Result<(CatalogListPage<Table>, Box<dyn ArcoStateReader>)> {
         let continuation = self.decode_scan_continuation(&request, None)?;
-        let schema_record = match continuation.as_ref() {
-            Some(continuation) => {
-                let reader = self
-                    .store
-                    .read_at(continuation.observed_token()?.clone())
-                    .await?;
-                get_schema_from_reader(reader.as_ref(), catalog, schema).await?
-            }
-            None => self.get_schema(catalog, schema).await?,
-        }
-        .ok_or_else(|| CatalogError::NotFound {
+        let store = &self.store;
+        // Keep the qualification fixture's format gate and use the same
+        // hydrated cut for the whole current page.
+        #[cfg(feature = "test-utils")]
+        let hydrated = if continuation.is_none()
+            && let Some(fixture) = &self.inline_fixture
+        {
+            load_format_gate(&self.storage, FormatAccess::Read).await?;
+            let (memory, _) = fixture.open(&self.storage, None).await?;
+            Some(self.hydrated_store(memory)?)
+        } else {
+            None
+        };
+        #[cfg(feature = "test-utils")]
+        let store = hydrated.as_ref().unwrap_or(store);
+        let missing = || CatalogError::NotFound {
             entity: "schema".to_string(),
             name: format!("{catalog}.{schema}"),
-        })?;
-        let page = self
-            .scan_name_index_page(
-                name_index_prefix(TABLE_KIND, Some(&schema_record.id)),
-                request,
-                continuation,
+        };
+        let lookup = match &continuation {
+            Some(cursor) => {
+                store
+                    .begin_compound_read_at(cursor.observed_token()?.clone())
+                    .await?
+            }
+            None => store.begin_compound_read().await?.ok_or_else(missing)?,
+        };
+        let provisional = self
+            .resolve_table_page(
+                lookup.reader(),
+                catalog,
+                schema,
+                &request,
+                continuation.as_ref(),
             )
             .await?;
-        let reader = self.reader_for_page(&page).await?;
+        let (reader, valid) = lookup.finish().await;
+        let page = if valid {
+            provisional
+        } else {
+            // The pinned revision is unchanged. Repeat without the memo and
+            // release the previous page before allocating the replacement.
+            drop(provisional);
+            self.resolve_table_page(&reader, catalog, schema, &request, continuation.as_ref())
+                .await?
+        };
+        let (page, token) = page.ok_or_else(missing)?;
+        store.recheck_page_token(&token).await?;
+        Ok((page, Box::new(reader)))
+    }
+
+    async fn resolve_table_page(
+        &self,
+        reader: &dyn ArcoStateReader,
+        catalog: &str,
+        schema: &str,
+        request: &CatalogListRequest,
+        continuation: Option<&ScanContinuation>,
+    ) -> Result<Option<(CatalogListPage<Table>, StateToken)>> {
+        let Some(parent) = get_schema_from_reader(reader, catalog, schema).await? else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        table_lookup_tests::after_page_parent().await;
+        let page = Self::scan_name_index_page(
+            reader,
+            name_index_prefix(TABLE_KIND, Some(&parent.id)),
+            request,
+            continuation.cloned(),
+        )
+        .await?;
+        let token = page
+            .observed_token()
+            .ok_or_else(|| CatalogError::InvariantViolation {
+                message: "catalog authority page has no observed state token".to_string(),
+            })?
+            .clone();
         let mut items = Vec::with_capacity(page.entries().len());
         for entry in page.entries() {
             let id = decode_index_id(entry.value().bytes())?;
@@ -3063,13 +3122,13 @@ impl ControlCatalogAuthority {
             items,
             next_page_token: encode_scan_page_token(&page, &self.continuation_key, None)?,
         };
-        Ok((tables, reader))
+        Ok(Some((tables, token)))
     }
 
     async fn scan_name_index_page(
-        &self,
+        reader: &dyn ArcoStateReader,
         prefix: Vec<u8>,
-        request: CatalogListRequest,
+        request: &CatalogListRequest,
         continuation: Option<ScanContinuation>,
     ) -> Result<crate::state_store::ScanPage> {
         let mut scan = ScanRequest::new(prefix).with_limits(
@@ -3080,7 +3139,7 @@ impl ControlCatalogAuthority {
         if let Some(continuation) = continuation {
             scan = scan.with_token(continuation);
         }
-        self.store.scan(scan).await
+        reader.scan(scan).await
     }
 
     fn decode_scan_continuation(
@@ -3224,14 +3283,37 @@ impl ControlCatalogAuthority {
         schema: &str,
         table: &str,
     ) -> Result<Option<(Table, impl ArcoStateReader + use<'a>)>> {
-        let Some(reader) = self.store.read_current().await? else {
+        let Some(lookup) = self.store.begin_compound_read().await? else {
             return Ok(None);
         };
-        let Some(schema) = get_schema_from_reader(&reader, catalog, schema).await? else {
+        let provisional = Self::resolve_table(lookup.reader(), catalog, schema, table).await?;
+        let (reader, valid) = lookup.finish().await;
+        let record = if valid {
+            provisional
+        } else {
+            Self::resolve_table(&reader, catalog, schema, table).await?
+        };
+        let Some(record) = record else {
             return Ok(None);
         };
-        let Some(id) =
-            lookup_name_from_reader(&reader, TABLE_KIND, Some(&schema.id), table).await?
+        #[cfg(feature = "test-utils")]
+        if let Ok(Some((resolved, resume))) = AFTER_TABLE_RESOLVED.try_with(std::cell::Cell::take) {
+            let _ = resolved.send(record.id.clone());
+            let _ = resume.await;
+        }
+        Ok(Some((Table::from(record), reader)))
+    }
+
+    async fn resolve_table(
+        reader: &dyn ArcoStateReader,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<TableRecordV1>> {
+        let Some(schema) = get_schema_from_reader(reader, catalog, schema).await? else {
+            return Ok(None);
+        };
+        let Some(id) = lookup_name_from_reader(reader, TABLE_KIND, Some(&schema.id), table).await?
         else {
             return Ok(None);
         };
@@ -3249,12 +3331,7 @@ impl ControlCatalogAuthority {
                 message: format!("table name index does not match its object {id}"),
             });
         }
-        #[cfg(feature = "test-utils")]
-        if let Ok(Some((resolved, resume))) = AFTER_TABLE_RESOLVED.try_with(std::cell::Cell::take) {
-            let _ = resolved.send(id);
-            let _ = resume.await;
-        }
-        Ok(Some((Table::from(record), reader)))
+        Ok(Some(record))
     }
 
     /// Lists tables under one exact catalog/schema pair.

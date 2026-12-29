@@ -1031,6 +1031,201 @@ async fn commit_directory_repin_reads_winners_suffix_and_recovers_lost_ack() {
 }
 
 #[tokio::test]
+async fn compound_read_checks_each_reused_version_and_detaches_before_returning() {
+    let (backend, original) = version_store();
+    backend.native_binding.store(true, Ordering::Relaxed);
+    let (id, _) = seed(&original).await;
+    let store = original
+        .with_read_cache_config(ControlMvpReadCacheConfig::default())
+        .unwrap();
+    let index = store.paths.segment_index(&id);
+    let tx = store.paths.tx_object(&id);
+    let expected = Bytes::from(vec![42; 1024]);
+    for cold in [true, false] {
+        let lookup = store.begin_compound_read().await.unwrap().unwrap();
+        backend.take_native_trace();
+        for n in 0..6_u32 {
+            assert_eq!(
+                lookup
+                    .reader()
+                    .get(&n.to_be_bytes())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                expected
+            );
+        }
+        let (reader, valid) = lookup.finish().await;
+        assert!(valid);
+        let trace = backend.take_native_trace();
+        for path in [&index, &tx] {
+            // Lookup and final check on a hit. A cold fill also verifies the
+            // object after fetching its bytes.
+            let count = directory_ops(&trace, path)
+                .into_iter()
+                .filter(|op| *op == "head")
+                .count();
+            assert_eq!(count, if cold { 3 } else { 2 });
+        }
+        assert_eq!(
+            directory_ops(&trace, &store.paths.current_pointer()),
+            ["head"]
+        );
+        for n in 0..2_u32 {
+            assert_eq!(
+                reader.get(&n.to_be_bytes()).await.unwrap().unwrap(),
+                expected
+            );
+            let trace = backend.take_native_trace();
+            for path in [&index, &tx] {
+                assert_eq!(directory_ops(&trace, path), ["head"]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn compound_read_retained_page_shares_checks_and_requires_its_manifest() {
+    use crate::state_store::ScanRequest;
+    let (backend, store) = version_store();
+    backend.native_binding.store(true, Ordering::Relaxed);
+    let (id, token) = seed(&store).await;
+    let request = ScanRequest::new(b"").with_limits(1, 4096, 64);
+    let first = store.scan(request.clone()).await.unwrap();
+    let cursor = first.continuation().unwrap().clone();
+    let pin = store.begin_compound_read_at(token.clone()).await.unwrap();
+    backend.take_native_trace();
+    assert!(
+        pin.reader()
+            .get(&0_u32.to_be_bytes())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let page = pin.reader().scan(request.with_token(cursor)).await.unwrap();
+    assert_eq!(page.observed_token(), Some(&token));
+    assert_eq!(page.entries().len(), 1);
+    assert_eq!(page.entries()[0].key(), &1_u32.to_be_bytes());
+    assert!(
+        pin.reader()
+            .get(page.entries()[0].key())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let (_, valid) = pin.finish().await;
+    assert!(valid);
+    let trace = backend.take_native_trace();
+    for path in [store.paths.segment_index(&id), store.paths.tx_object(&id)] {
+        assert_eq!(directory_ops(&trace, &path), ["head", "head"]);
+    }
+    assert!(directory_ops(&trace, &store.paths.current_pointer()).is_empty());
+    store.recheck_page_token(&token).await.unwrap();
+    store
+        .retention
+        .delete(&store.paths.manifest_object(token.authority_manifest_id()))
+        .await
+        .unwrap();
+    assert!(store.recheck_page_token(&token).await.is_err());
+}
+
+#[tokio::test]
+async fn compound_read_rejects_deleted_and_same_size_corrupt_evidence() {
+    for kind in ["segment", "index", "transaction"] {
+        for replace in [false, true] {
+            let store = store();
+            let (id, _) = seed(&store).await;
+            let lookup = store.begin_compound_read().await.unwrap().unwrap();
+            let key = 0_u32.to_be_bytes();
+            for _ in 0..2 {
+                assert!(lookup.reader().get(&key).await.unwrap().is_some());
+            }
+            let path = match kind {
+                "segment" => store.paths.l0_segment_object(&id),
+                "index" => store.paths.segment_index(&id),
+                _ => store.paths.tx_object(&id),
+            };
+            if replace {
+                let size = store.storage.get(&path).await.unwrap().len();
+                store
+                    .retention
+                    .put_raw(
+                        &path,
+                        Bytes::from(vec![0xff; size]),
+                        arco_core::storage::WritePrecondition::None,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                store.retention.delete(&path).await.unwrap();
+            }
+            let (reader, valid) = lookup.finish().await;
+            assert!(!valid, "{kind} replace={replace}");
+            assert!(reader.get(&key).await.is_err(), "{kind} replace={replace}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn compound_read_rechecks_negative_results_and_keeps_the_original_pin() {
+    for mode in [0, 1, 2, 3] {
+        let (backend, store) = version_store();
+        seed(&store).await;
+        let lookup = store.begin_compound_read().await.unwrap().unwrap();
+        let missing = 100_u32.to_be_bytes();
+        for _ in 0..2 {
+            assert!(lookup.reader().get(&missing).await.unwrap().is_none());
+        }
+        if mode == 0 {
+            let mut writer = store
+                .begin_control_txn(TxnOptions::default())
+                .await
+                .unwrap();
+            writer
+                .put(&missing, Bytes::from_static(b"new"))
+                .await
+                .unwrap();
+            writer.commit().await.unwrap();
+        } else {
+            backend.pointer_mode.store(mode, Ordering::Relaxed);
+        }
+        let (reader, valid) = lookup.finish().await;
+        assert!(!valid, "pointer mode {mode}");
+        assert!(reader.get(&missing).await.unwrap().is_none());
+        if mode == 0 {
+            assert_eq!(
+                store.get(&missing).await.unwrap(),
+                Some(Bytes::from_static(b"new"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn compound_read_falls_back_to_direct_io_for_unversioned_directories() {
+    for mode in [1, 2] {
+        let (backend, store) = version_store();
+        seed(&store).await;
+        backend.mode.store(mode, Ordering::Relaxed);
+        let lookup = store.begin_compound_read().await.unwrap().unwrap();
+        backend.take_index_heads();
+        for n in 0..3_u32 {
+            assert!(
+                lookup
+                    .reader()
+                    .get(&n.to_be_bytes())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let (_, valid) = lookup.finish().await;
+        assert!(valid);
+        assert_eq!(backend.take_index_heads().len(), 3);
+    }
+}
+
+#[tokio::test]
 async fn transaction_reads_reuse_versions_but_new_transactions_probe_again() {
     let (backend, store) = version_store();
     let mut seed = store

@@ -14,6 +14,7 @@ const PERIOD: Duration = Duration::from_secs(1);
 struct Observation {
     slot: u32,
     binding: usize,
+    issuer: u32,
     started_us: u128,
     finished_us: u128,
     latency_us: u128,
@@ -22,14 +23,40 @@ struct Observation {
     answer: Answer,
 }
 
+// Linux reports the high-water mark of resident memory for this actor alone.
+// Read it before the restart scan. This includes setup and all worker threads.
+fn peak_rss_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("VmHWM:")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+fn offset(slot: u32, issuers: u32) -> Duration {
+    Duration::from_millis(u64::from(slot / issuers) * 1_000 / u64::from(RATE))
+}
+
 // Schedule independently of completions. The harness records missed slots
 // separately from server refusals. Never submit new work during the drain.
-async fn drive(servers: &[Router], start: Instant, end: Instant, offers: u32) -> Vec<Observation> {
+async fn drive(
+    servers: &[Router],
+    start: Instant,
+    end: Instant,
+    offers: u32,
+    issuers: u32,
+) -> Vec<Observation> {
     let mut running: JoinSet<Option<Observation>> = JoinSet::new();
     let mut rows: Vec<Observation> = Vec::new();
     for slot in 0..offers {
-        let scheduled = start + Duration::from_millis(u64::from(slot) * 1_000 / u64::from(RATE));
-        sleep_until(scheduled.into()).await;
+        let scheduled = start + offset(slot, issuers);
+        // Dispatch an entire wave before waiting for the next one.
+        if slot.is_multiple_of(issuers) {
+            sleep_until(scheduled.into()).await;
+        }
         while let Some(done) = running.try_join_next() {
             rows.extend(done.unwrap());
         }
@@ -52,6 +79,7 @@ async fn drive(servers: &[Router], start: Instant, end: Instant, offers: u32) ->
             Some(Observation {
                 slot,
                 binding,
+                issuer: slot % issuers,
                 started_us: submitted.duration_since(start).as_micros(),
                 finished_us: finished.duration_since(start).as_micros(),
                 latency_us: finished.duration_since(scheduled).as_micros(),
@@ -180,6 +208,8 @@ async fn indexed_sustained_s3() {
     };
     let seconds: u32 = env::var("ARCO_SUSTAINED_SECONDS").unwrap().parse().unwrap();
     assert!((2..=60).contains(&seconds));
+    let issuers: u32 = env::var("ARCO_SUSTAINED_ISSUERS").map_or(1, |s| s.parse().unwrap());
+    assert!((1..=3).contains(&issuers));
     let target = Target::admit();
     let mut config = Box::pin(target.setup()).await;
     config.indexed_catalog_queue = mode != "direct";
@@ -203,19 +233,21 @@ async fn indexed_sustained_s3() {
         servers.push(server);
     }
     let setup = target.take();
-    let offers = seconds * RATE;
+    let setup_peak_rss_kib = peak_rss_kib();
+    let offers = seconds * RATE * issuers;
     let window = Duration::from_secs(u64::from(seconds));
     let start = Instant::now();
     let end = start + window;
     let (rows, maintenance) = timeout_at((end + Duration::from_secs(90)).into(), async {
         tokio::join!(
-            drive(&servers, start, end, offers),
+            drive(&servers, start, end, offers, issuers),
             upkeep(&engine, start, end)
         )
     })
     .await
     .expect("timed out draining writes and maintenance");
     let drain_us = end.elapsed().as_micros();
+    let load_peak_rss_kib = peak_rss_kib();
     let wire = target.take();
     drop((servers, engine));
 
@@ -227,7 +259,9 @@ async fn indexed_sustained_s3() {
     let report = json!({
         "transport":env::var("ARCO_INDEXED_TENANT_BENCH").unwrap(),
         "region":env::var("AWS_REGION").unwrap(),"prefix":target.prefix,
-        "mode":mode,"bindings":bindings,"seconds":seconds,"rate":RATE,
+        "mode":mode,"bindings":bindings,"seconds":seconds,"rate":RATE * issuers,
+        "issuers":issuers,"rate_per_issuer":RATE,
+        "setup_peak_rss_kib":setup_peak_rss_kib,"load_peak_rss_kib":load_peak_rss_kib,
         "in_flight_limit":MAX_IN_FLIGHT,"maintenance_interval_ms":PERIOD.as_millis(),
         "setup_wire":setup,"load_and_maintenance_wire":wire,"drain_us":drain_us,
         "summary":summary,"maintenance":maintenance,"observations":rows,
@@ -256,6 +290,7 @@ fn fixed_window_excludes_misses_refusals_and_completions_at_the_deadline() {
         Observation {
             slot,
             binding: 0,
+            issuer: 0,
             started_us,
             finished_us,
             latency_us: finished_us - started_us,
@@ -292,4 +327,19 @@ fn fixed_window_excludes_misses_refusals_and_completions_at_the_deadline() {
         summary.pointer("/success_latency_us/p99").unwrap(),
         &920_000
     );
+}
+
+#[test]
+fn simultaneous_issuers_keep_the_whole_window_and_per_issuer_rate() {
+    for issuers in 1..=3 {
+        for tick in 0..RATE {
+            for issuer in 0..issuers {
+                assert_eq!(
+                    offset(tick * issuers + issuer, issuers),
+                    Duration::from_millis(u64::from(tick) * 40)
+                );
+            }
+        }
+        assert_eq!(offset(RATE * issuers, issuers), Duration::from_secs(1));
+    }
 }

@@ -179,3 +179,39 @@ The test exits nonzero if it misses the target, after checking visibility
 and byte-identical receipt replay on a new router. Retain the JSON and
 exit status on misses. The harness does not simulate network forwarding,
 independent machines or regional latency on loopback.
+
+### Run the sustained matrix and measure process memory
+
+Build the release actor above on a clean checkout with Python 3.11 or later.
+Set `CARGO_PROFILE_RELEASE_LTO=false` and
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` before building to match the
+loopback workflow. After building, load the temporary environment for the two
+reserved, versioned buckets described in **Regional qualification**. Reserve
+the pair exclusively for the run and provide retention for both prefixes.
+
+```sh
+python3 tools/indexed-sustained.py regional "$actor" \
+  "regional-$(git rev-parse --short HEAD)-$(date -u +%Y%m%dT%H%M%SZ)" --seconds 10
+```
+
+This runs direct, queued and competing modes separately at 25 creates/s.
+Add `--pressure` to repeat queued and competing with three simultaneous
+issuers at 25 creates/s each. They submit three independent requests per
+40 ms tick through the same authenticated subject. In competing mode each
+issuer consistently targets one of the three independent bindings. The
+64-request limit remains shared. The actor accepts
+`ARCO_SUSTAINED_ISSUERS` from 1 through 3 and defaults to 1.
+
+For the local versioned fixture, use the same command with `loopback` and
+a new output directory. The runner passes only the selected fixture settings
+to each new actor process. Retain the manifest, full per-mode logs and
+`results.jsonl`. Linux `load_peak_rss_kib` is the actor's resident high-water
+mark through drain, including setup, caches, workers and load generation.
+It excludes the restart scan and the MinIO process. The setup peak provides
+context. Neither peak measures the live heap alone.
+
+The default runner exits nonzero after measured misses and stops immediately
+on invalid reports or failed verification. Diagnostic loopback CI uses
+`--observe` to retain misses as warnings and records the original nonzero
+actor status. CI success alone does not qualify a release. The regional
+runner always enforces the requested rate.

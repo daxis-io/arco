@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/indexed-queue-loopback.yml
       - tools/indexed-sustained.py
+      - crates/arco-api/tests/indexed_catalog_http/tenant_s3.rs
+      - crates/arco-indexed-state/src/publish.rs
       - crates/arco-api/tests/indexed_catalog_http/tenant_s3/sustained.rs
       - crates/arco-catalog/src/catalog_authority/indexed_commit/queue.rs
   workflow_dispatch:
@@ -48,7 +50,7 @@ jobs:
       - name: Measure throughput, replay and actor peak RSS
         run: |
           python3 tools/indexed-sustained.py loopback "$(cat "$RUNNER_TEMP/actor")" \
-            "$RUNNER_TEMP/queue-results" --pressure --observe
+            "$RUNNER_TEMP/queue-results" --pressure --checkpoint-pairs 3 --observe
           if grep -q '"met_target": false' "$RUNNER_TEMP/queue-results/results.jsonl"; then
             echo '::warning::One or more loopback windows missed the requested rate. See results.jsonl.'
           fi

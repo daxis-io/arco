@@ -45,9 +45,21 @@ def sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def trial(actor, env, mode, issuers, seconds, output):
+def schedule(pressure, pairs):
+    for mode, issuers in (PROFILES if pressure else PROFILES[:3]):
+        yield mode, issuers, 0, "control"
+    for pair in range(1, pairs + 1):
+        for issuers in (1, 3):
+            arms = ("control", "early")
+            if (pair % 2 == 0) != (issuers == 3):
+                arms = arms[::-1]
+            for arm in arms:
+                yield "queued", issuers, pair, arm
+
+
+def trial(actor, env, mode, issuers, seconds, output, arm):
     settings = dict(env, ARCO_SUSTAINED_MODE=mode, ARCO_SUSTAINED_ISSUERS=str(issuers),
-                    ARCO_SUSTAINED_SECONDS=str(seconds))
+                    ARCO_SUSTAINED_SECONDS=str(seconds), ARCO_SUSTAINED_CHECKPOINT=arm)
     with output.open("xb") as log:
         result = subprocess.run([actor, "--ignored", "--exact", TEST, "--nocapture"],
                                 env=settings, stdout=log, stderr=subprocess.STDOUT,
@@ -62,9 +74,16 @@ def trial(actor, env, mode, issuers, seconds, output):
     if (report["transport"] != env["ARCO_INDEXED_TENANT_BENCH"] or
             report["mode"] != mode or report["issuers"] != issuers or
             report["seconds"] != seconds or report["rate"] != issuers * 25 or
+            report["early_checkpoint"] is not (arm == "early") or
+            report["checkpoint_at"] != 12 or report["sample_interval_ms"] != 250 or
+            report["maintenance_interval_ms"] != 1000 or report["unacknowledged_visible"] != 0 or
             summary["scheduled"] != offered or
             report["verified"] != summary["outcomes"].get("success", 0)):
         raise SystemExit(f"Unexpected workload or verification result in {output.name}")
+    wire = report["load_and_maintenance_wire"]
+    samples = [m for m in report["maintenance"] if m["action"] == "checkpoint_only"]
+    if bool(samples) != (arm == "early"):
+        raise SystemExit(f"Unexpected upkeep schedule in {output.name}")
     missed = summary["completed_in_window"] != offered
     # Only the final throughput assertion is a measurement miss. An invariant
     # failure, panic, or an unexpected successful exit must fail even in CI.
@@ -76,6 +95,11 @@ def trial(actor, env, mode, issuers, seconds, output):
     return {
         "mode": mode, "issuers": issuers, "rate": report["rate"], "seconds": seconds,
         "actor_status": result.returncode, "met_target": not missed, "summary": summary,
+        "arm": arm, "log": output.name, "prefix": report["prefix"],
+        "samples": len(samples), "checkpoints": sum(m["result"]["outcome"] == "checkpointed" for m in samples),
+        "indexed_head_gets": wire["indexed_head_gets"], "cas_puts": wire["cas_puts"],
+        "precondition_failures": wire["statuses"].get("412", 0),
+        "publication_refusals": report["publication_refusals"],
         "drain_us": report["drain_us"], "verified": report["verified"],
         "setup_peak_rss_kib": report["setup_peak_rss_kib"],
         "load_peak_rss_kib": report["load_peak_rss_kib"],
@@ -90,6 +114,8 @@ def main():
     parser.add_argument("--seconds", type=int, choices=range(2, 61), default=10)
     parser.add_argument("--pressure", action="store_true", help="also run three simultaneous issuers")
     parser.add_argument("--observe", action="store_true", help="allow measured misses on loopback only")
+    parser.add_argument("--checkpoint-pairs", type=int, choices=range(7), default=0,
+                        help="additional paired queued trials per rate at 25/s and 75/s")
     args = parser.parse_args()
     if args.observe and args.transport != "loopback":
         parser.error("--observe is for diagnostic loopback runs only")
@@ -100,14 +126,20 @@ def main():
     manifest = {
         "source": source, "actor_sha256": sha256(actor), "lock_sha256": sha256(Path("Cargo.lock")),
         "transport": args.transport, "region": env["AWS_REGION"],
+        "checkpoint_pairs": args.checkpoint_pairs, "seconds": args.seconds, "pressure": args.pressure,
     }
     (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    profiles = PROFILES if args.pressure else PROFILES[:3]
+    prefixes = set()
     misses = 0
     with (args.output / "results.jsonl").open("x") as results:
-        for mode, issuers in profiles:
-            output = args.output / f"{mode}-{issuers}.log"
-            row = trial(actor, env, mode, issuers, args.seconds, output)
+        for mode, issuers, pair, arm in schedule(args.pressure, args.checkpoint_pairs):
+            suffix = f"-pair{pair}-{arm}" if pair else ""
+            output = args.output / f"{mode}-{issuers}{suffix}.log"
+            row = trial(actor, env, mode, issuers, args.seconds, output, arm)
+            row["pair"] = pair
+            if row["prefix"] in prefixes:
+                raise SystemExit("Reused fixture prefix")
+            prefixes.add(row["prefix"])
             print(json.dumps(row), file=results, flush=True)
             print(json.dumps(row), flush=True)
             if not row["met_target"]:

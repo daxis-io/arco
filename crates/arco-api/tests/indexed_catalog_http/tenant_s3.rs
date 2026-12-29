@@ -22,6 +22,7 @@ struct Wire {
     statuses: BTreeMap<u16, usize>,
     retries: usize,
     cas_puts: usize,
+    indexed_head_gets: usize,
     lists: usize,
 }
 
@@ -166,6 +167,8 @@ fn before(method: &str, host: &str, path: &str, list: Option<&str>, matched: boo
     let mut wire = target.wire.lock().unwrap();
     *wire.methods.entry(method.to_owned()).or_default() += 1;
     wire.cas_puts += usize::from(matched);
+    wire.indexed_head_gets +=
+        usize::from(method == "GET" && key.ends_with(arco_indexed_state::HEAD));
     wire.lists += usize::from(list.is_some());
 }
 

@@ -207,8 +207,22 @@ jobs:
           cache-targets: "false"
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+      - &api-disk
+        name: Free disk space
+        run: |
+          # Cargo builds in /mnt. Keep the original cleanup on small runners or a failed probe.
+          set -o pipefail
+          if df -k --output=avail / /mnt | awk '
+            NR > 1 {
+              print (NR == 2 ? "/" : "/mnt"), $1, "KiB available"
+              if (NF != 1 || $1 !~ /^[0-9]+$/ || $1 < 64 * 1024 * 1024) low = 1
+            }
+            END { exit (NR != 3 || low) }
+          '; then
+            echo "At least 64 GiB free on both paths. Skipping cleanup."
+          else
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          fi
       - name: Prepare cargo target dir
         run: |
           sudo mkdir -p /mnt/target
@@ -225,6 +239,10 @@ jobs:
       - run: cargo test -p arco-flow --features test-utils --test orchestration_parity_gates_m1
       - run: cargo test -p arco-flow --features test-utils --test orchestration_parity_gates_m2
       - run: cargo test -p arco-flow --features test-utils --test orchestration_parity_gates_m3
+      - &api-disk-report
+        name: Report remaining disk space
+        if: always()
+        run: df -h / /mnt || echo "Disk usage unavailable"
 
   # Keep the credential, restart and rollback proofs on a single source revision.
   test-api-head:
@@ -249,8 +267,7 @@ jobs:
           cache-targets: "false"
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+      - *api-disk
       - name: Prepare cargo target dir
         run: |
           sudo mkdir -p /mnt/target
@@ -445,6 +462,7 @@ jobs:
             "$CURRENT_BINARY" "$CURRENT_DIGEST" "$FIXTURE_ACTOR" "$root" \
             "conformance/s3/terminal-rollback-base-${{ github.run_id }}-${{ github.run_attempt }}" \
             "$OLD_BINARY" "$OLD_DIGEST" --direct-base
+      - *api-disk-report
 
   # The indexed HTTP tests run only here. Their target sets `test = false`, so
   # the API job's `--tests` run and the lint job's `--all-targets` skip it.
@@ -494,8 +512,7 @@ jobs:
           cache-targets: "false"
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+      - *api-disk
       - name: Prepare cargo target dir
         run: |
           sudo mkdir -p /mnt/target

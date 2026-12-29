@@ -17,7 +17,7 @@ use std::sync::Arc;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::credential_vending::{CredentialOperation, DEFAULT_CREDENTIAL_TTL};
 use arco_catalog::storage_governance::path_normalization::GovernedPath;
-use arco_catalog::{Column, Table};
+use arco_catalog::{CatalogAuthority, Column, Table};
 use arco_core::storage::ObjectMeta;
 use arco_core::{ScopedStorage, TableFormat};
 use axum::Router;
@@ -37,7 +37,9 @@ use sha2::{Digest, Sha256};
 use crate::audit;
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogResult};
-use crate::routes::common::{authoritative_catalog_reader, map_catalog_error, scoped_storage};
+use crate::routes::common::{
+    authoritative_catalog_reader, catalog_reader_available, map_catalog_error, scoped_storage,
+};
 use crate::routes::credentials::{authorize_path_access, authorize_table_access};
 use crate::state::{GovernedCatalogReadConfig, UnityCatalogState};
 
@@ -192,7 +194,8 @@ async fn authorized_table_read(
     // into a table-existence oracle for principals without SELECT.
     let initial_table_authorization =
         authorize_table_access(state, ctx, table_id, Privilege::Select).await?;
-    let (table, columns) = load_table(state, ctx, table_id).await?;
+    let mut catalog = RequestCatalog::new(state, ctx);
+    let (table, columns) = catalog.load_table(table_id).await?;
     let initial_table_fingerprint = table_fingerprint(&table, &columns)?;
     let object = scoped_table_object(state, ctx, &table)?;
     authorize_path_access(
@@ -225,7 +228,7 @@ async fn authorized_table_read(
     // disclosed. The final watermark fence happens after the object fence.
     let final_table_authorization =
         authorize_table_access(state, ctx, table_id, Privilege::Select).await?;
-    let (final_table, final_columns) = load_table(state, ctx, table_id).await?;
+    let (final_table, final_columns) = catalog.load_table(table_id).await?;
     let final_fingerprint = table_fingerprint(&final_table, &final_columns)?;
     let final_object = scoped_table_object(state, ctx, &final_table)?;
     if final_fingerprint != initial_table_fingerprint || final_object != object {
@@ -319,27 +322,67 @@ async fn parse_table_read_request(request: Request) -> UnityCatalogResult<TableR
     Ok(payload)
 }
 
+/// One read operation owns this handle. In particular, never put it in a
+/// prepared Delta binding that can outlive a request. Permissions and path
+/// decisions remain separate and are recomputed at each disclosure fence.
+struct RequestCatalog<'a> {
+    state: &'a UnityCatalogState,
+    ctx: &'a UnityCatalogRequestContext,
+    authority: Option<CatalogAuthority>,
+}
+
+impl<'a> RequestCatalog<'a> {
+    const fn new(state: &'a UnityCatalogState, ctx: &'a UnityCatalogRequestContext) -> Self {
+        Self {
+            state,
+            ctx,
+            authority: None,
+        }
+    }
+
+    async fn reader(&mut self) -> UnityCatalogResult<Option<&CatalogAuthority>> {
+        if self.authority.is_none() {
+            self.authority = authoritative_catalog_reader(self.state, self.ctx).await?;
+        } else if !catalog_reader_available(self.state, self.ctx).await? {
+            self.authority = None;
+        }
+        Ok(self.authority.as_ref())
+    }
+
+    async fn load_table(&mut self, table_id: &str) -> UnityCatalogResult<(Table, Vec<Column>)> {
+        let not_found = || UnityCatalogError::NotFound {
+            message: format!("table not found: {table_id}"),
+        };
+        let authority = self.reader().await?.ok_or_else(not_found)?;
+        // Each call reads the current manifest. The legacy reader reuses its
+        // decoded model only for an identical published snapshot and reads
+        // table and columns together from that single revision.
+        if let CatalogAuthority::Legacy { reader, .. } = authority {
+            return reader
+                .get_table_with_columns_by_id(table_id)
+                .await
+                .map_err(map_catalog_error)?
+                .ok_or_else(not_found);
+        }
+        let table = authority
+            .get_table_by_id(table_id)
+            .await
+            .map_err(map_catalog_error)?
+            .ok_or_else(not_found)?;
+        let columns = authority
+            .get_columns(table_id)
+            .await
+            .map_err(map_catalog_error)?;
+        Ok((table, columns))
+    }
+}
+
 pub(super) async fn load_table(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
     table_id: &str,
 ) -> UnityCatalogResult<(Table, Vec<Column>)> {
-    let not_found = || UnityCatalogError::NotFound {
-        message: format!("table not found: {table_id}"),
-    };
-    let authority = authoritative_catalog_reader(state, ctx)
-        .await?
-        .ok_or_else(not_found)?;
-    let table = authority
-        .get_table_by_id(table_id)
-        .await
-        .map_err(map_catalog_error)?
-        .ok_or_else(not_found)?;
-    let columns = authority
-        .get_columns(table_id)
-        .await
-        .map_err(map_catalog_error)?;
-    Ok((table, columns))
+    RequestCatalog::new(state, ctx).load_table(table_id).await
 }
 
 fn scoped_table_object(
@@ -1074,6 +1117,125 @@ mod tests {
         MAX_TABLE_READ_PARQUET_THRIFT_TOTAL_CONTAINER_ELEMENTS, physical_schema_sha256,
         preflight_parquet_footer,
     };
+
+    fn context(tenant: &str) -> super::UnityCatalogRequestContext {
+        super::UnityCatalogRequestContext {
+            tenant: tenant.into(),
+            workspace: "analytics".into(),
+            request_id: "test-request".into(),
+            user_id: Some("alice".into()),
+            idempotency_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_handle_is_request_local_and_reloads_after_a_drop() {
+        use super::{RequestCatalog, UnityCatalogError, UnityCatalogState, scoped_storage};
+        use arco_catalog::{
+            CatalogAuthority, CatalogWriter, RegisterTableInSchemaRequest, Tier1Compactor,
+            WriteOptions,
+        };
+        use arco_core::storage::MemoryBackend;
+
+        let state = UnityCatalogState::new(Arc::new(MemoryBackend::new()));
+        let ctx = context("acme");
+        let storage = scoped_storage(&state, &ctx).expect("scope");
+        let writer = CatalogWriter::new(storage.clone())
+            .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
+        writer.initialize().await.expect("initialize");
+        writer
+            .create_catalog("main", None, WriteOptions::default())
+            .await
+            .expect("catalog");
+        writer
+            .create_schema("main", "sales", None, WriteOptions::default())
+            .await
+            .expect("schema");
+        let table = writer
+            .register_table_in_schema(
+                "main",
+                "sales",
+                RegisterTableInSchemaRequest {
+                    name: "orders".into(),
+                    description: None,
+                    location: Some("gs://bucket/warehouse/sales/orders".into()),
+                    format: Some("parquet".into()),
+                    table_type: None,
+                    properties: None,
+                    columns: vec![],
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("table");
+        let mut catalog = RequestCatalog::new(&state, &ctx);
+        assert!(catalog.authority.is_none());
+        let (loaded, _) = catalog.load_table(&table.id).await.expect("first lookup");
+        assert_eq!(loaded.id, table.id);
+        let Some(CatalogAuthority::Legacy { reader, .. }) = &catalog.authority else {
+            unreachable!("legacy scope");
+        };
+        let reader = Arc::clone(reader);
+        let mut other = RequestCatalog::new(&state, &ctx);
+        assert!(matches!(other.reader().await.expect("new request"),
+            Some(CatalogAuthority::Legacy { reader: second, .. }) if !Arc::ptr_eq(&reader, second)));
+        assert!(
+            RequestCatalog::new(&state, &context("another"))
+                .reader()
+                .await
+                .expect("other tenant")
+                .is_none()
+        );
+
+        writer
+            .drop_table_in_schema_transaction("main", "sales", "orders", WriteOptions::default())
+            .await
+            .expect("drop");
+        assert!(matches!(
+            catalog.load_table(&table.id).await,
+            Err(UnityCatalogError::NotFound { .. })
+        ));
+        assert!(matches!(&catalog.authority,
+            Some(CatalogAuthority::Legacy { reader: second, .. }) if Arc::ptr_eq(&reader, second)));
+
+        storage
+            .delete(arco_core::CatalogPaths::ROOT_MANIFEST)
+            .await
+            .expect("remove root");
+        assert!(catalog.reader().await.expect("missing root").is_none());
+    }
+
+    #[tokio::test]
+    async fn reused_control_reader_still_checks_the_format_gate() {
+        use super::{RequestCatalog, UnityCatalogState, scoped_storage};
+        use arco_catalog::authz::formats::FORMAT_MARKER_PATH;
+        use arco_catalog::{CatalogAuthority, CatalogAuthorityBinding, CatalogAuthorityBindings};
+        use arco_core::storage::{MemoryBackend, WritePrecondition};
+
+        let ctx = context("acme");
+        let bindings = CatalogAuthorityBindings::new([CatalogAuthorityBinding::control_v1(
+            "acme",
+            "analytics",
+        )])
+        .expect("binding");
+        let state = UnityCatalogState::new(Arc::new(MemoryBackend::new()))
+            .with_catalog_authority_bindings(Arc::new(bindings));
+        let mut catalog = RequestCatalog::new(&state, &ctx);
+        assert!(matches!(
+            catalog.reader().await.expect("control scope"),
+            Some(CatalogAuthority::ControlV1(_))
+        ));
+        scoped_storage(&state, &ctx)
+            .expect("scope")
+            .put_raw(
+                FORMAT_MARKER_PATH,
+                Bytes::from_static(b"bad marker"),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("update format gate");
+        assert!(catalog.reader().await.is_err());
+    }
 
     #[test]
     fn parquet_footer_preflight_accepts_a_valid_footer() {

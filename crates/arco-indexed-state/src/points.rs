@@ -38,7 +38,7 @@ pub struct PointTxn {
     /// Units of all changes of the open command, also repeated ones to one key.
     units: u32,
     /// Pages that the closed commands staged and still need.
-    pub(super) accepted: Pages,
+    pub(super) accepted: StagedPages,
     failed: bool,
 }
 
@@ -141,7 +141,7 @@ impl Authority {
             written: BTreeSet::new(),
             keys: BTreeMap::new(),
             units: 0,
-            accepted: Pages::new(),
+            accepted: StagedPages::new(),
             failed: false,
         })
     }
@@ -213,7 +213,14 @@ impl Authority {
         let (page, bytes) = format::encode_page(self.scope(), &node, revision)?;
         session.work.nodes_hashed += 1;
         session.work.bytes_hashed += page.bytes;
-        session.pending.insert(page.digest.clone(), bytes);
+        session.pending.insert(
+            page.digest.clone(),
+            Arc::new(StagedPage {
+                reference: page.clone(),
+                node: Arc::new(node),
+                bytes,
+            }),
+        );
         Ok(page)
     }
 
@@ -249,22 +256,53 @@ impl Authority {
         }
     }
 
-    /// Pages created by the staged revision that its two trees reach.
+    /// Recheck the final bytes before publishing, even for pages reused by
+    /// several commands. The checked node must describe the edges we followed.
     pub(super) fn staged_pages(&self, trees: &[Ref; 2], session: &Session) -> Result<Pages> {
-        let mut pages = Pages::new();
-        let mut open = trees.to_vec();
+        session.collect_staged(trees, |page| {
+            let node = format::decode_page(self.scope(), &page.reference, &page.bytes)?;
+            if node != *page.node {
+                return Err(invalid("staged node differs from its bytes"));
+            }
+            Ok(page.bytes.clone())
+        })
+    }
+}
+
+impl Session {
+    pub(super) fn staged_page(&self, page: &Ref) -> Result<&Arc<StagedPage>> {
+        let staged = self
+            .pending
+            .get(&page.digest)
+            .ok_or_else(|| invalid("staged page is missing"))?;
+        if staged.reference != *page {
+            return Err(invalid("staged page differs from its reference"));
+        }
+        Ok(staged)
+    }
+
+    /// Follow only the two roots' reachable pages from the open revision.
+    /// Between commands use the immutable nodes checked at encoding, avoiding
+    /// a decode of every page in every prefix of a group.
+    fn collect_staged<T>(
+        &self,
+        trees: &[Ref; 2],
+        mut collect: impl FnMut(&Arc<StagedPage>) -> Result<T>,
+    ) -> Result<BTreeMap<String, T>> {
+        let mut pages = BTreeMap::new();
+        let mut open = Vec::from(trees.each_ref());
         while let Some(page) = open.pop() {
-            if session.staging != Some(page.revision) || pages.contains_key(&page.digest) {
+            if self.staging != Some(page.revision) {
                 continue;
             }
-            let bytes = session
-                .pending
-                .get(&page.digest)
-                .ok_or_else(|| invalid("staged page is missing"))?;
-            if let Node::Branch(children) = format::decode_page(self.scope(), &page, bytes)? {
+            let staged = self.staged_page(page)?;
+            if pages.contains_key(&page.digest) {
+                continue;
+            }
+            if let Node::Branch(children) = staged.node.as_ref() {
                 open.extend(children);
             }
-            pages.insert(page.digest, bytes.clone());
+            pages.insert(page.digest.clone(), collect(staged)?);
         }
         Ok(pages)
     }
@@ -460,6 +498,13 @@ impl PointTxn {
             self.failed = true;
             return Err(Error::Limit("value"));
         }
+        // The node can now outlive this call. Never retain arbitrary spare
+        // capacity from a caller's scratch buffer in a staged page.
+        let value = if value.capacity() > MAX_VALUE {
+            value.into_boxed_slice().into_vec()
+        } else {
+            value
+        };
         let cell = Cell {
             generation: self.revision,
             expires_at_ms: expiry,
@@ -528,9 +573,16 @@ impl PointTxn {
         if self.authority.is_identity() {
             return Err(Error::NextRevision);
         }
-        let staged = self.authority.staged_pages(&self.trees, &self.session)?;
+        let staged = self
+            .session
+            .collect_staged(&self.trees, |page| Ok(page.clone()))?;
         let recent = self.session.head.pages();
-        let bytes: usize = staged.values().chain(recent.values()).map(Bytes::len).sum();
+        let bytes: usize = staged
+            .values()
+            .map(|page| &page.bytes)
+            .chain(recent.values())
+            .map(Bytes::len)
+            .sum();
         if self.commands + 1 >= MAX_COMMANDS
             || bytes > JOIN_BYTES
             || staged.len() + recent.len() > JOIN_PAGES
@@ -591,5 +643,90 @@ impl PointTxn {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::test_support::Backend;
+
+    #[tokio::test]
+    async fn staging_shares_only_exact_references_and_keeps_reachable_children() {
+        let backend = Arc::new(Backend::default());
+        let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
+        authority.initialize_empty().await.unwrap();
+        let mut txn = authority.begin_points().await.unwrap();
+        for i in 0..16 {
+            txn.put(&format!("kv/{i:02}"), vec![i]).await.unwrap();
+        }
+        txn.next_command().unwrap();
+        txn.put("kv/16", vec![16]).await.unwrap();
+        txn.put("receipt/a", vec![17]).await.unwrap();
+        txn.next_command().unwrap();
+
+        let root = txn.trees[CATALOG].clone();
+        assert!(root.level > 0);
+        let node = authority.page(&root, &mut txn.session).await.unwrap();
+        assert!(Arc::ptr_eq(&node, &txn.accepted[&root.digest].node));
+        let mut wrong = root;
+        wrong.count += 1;
+        assert!(authority.page(&wrong, &mut txn.session).await.is_err());
+        assert!(
+            txn.session
+                .collect_staged(&[wrong, txn.trees[RECORDS].clone()], |_| Ok(()))
+                .is_err()
+        );
+
+        txn.put("kv/17", vec![18]).await.unwrap();
+        txn.exclude_command();
+        let (token, _) = txn.publish().await.unwrap();
+        let reader = authority.cold();
+        for i in 0..17 {
+            let (value, _) = reader.get_at(&token, &format!("kv/{i:02}")).await.unwrap();
+            assert_eq!(value, Some(vec![i]));
+        }
+        assert_eq!(
+            reader.get_at(&token, "receipt/a").await.unwrap().0,
+            Some(vec![17])
+        );
+        assert_eq!(reader.get_at(&token, "kv/17").await.unwrap().0, None);
+    }
+
+    #[tokio::test]
+    async fn a_staged_leaf_does_not_retain_unbounded_spare_capacity() {
+        let backend = Arc::new(Backend::default());
+        let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
+        authority.initialize_empty().await.unwrap();
+        let mut txn = authority.begin_points().await.unwrap();
+        let mut value = Vec::with_capacity(4 * MAX_VALUE);
+        value.push(1);
+        txn.put("kv/a", value).await.unwrap();
+        let staged = txn.session.staged_page(&txn.trees[CATALOG]).unwrap();
+        assert!(
+            matches!(staged.node.as_ref(), Node::Leaf(cells) if cells[0].1.value.capacity() <= MAX_VALUE)
+        );
+    }
+
+    #[tokio::test]
+    async fn publication_still_checks_staged_bytes_before_writing() {
+        let backend = Arc::new(Backend::default());
+        let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
+        authority.initialize_empty().await.unwrap();
+        backend.counts.reset();
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put("kv/a", vec![1]).await.unwrap();
+        let staged = txn
+            .session
+            .pending
+            .get_mut(&txn.trees[CATALOG].digest)
+            .unwrap();
+        Arc::get_mut(staged).unwrap().bytes = Bytes::new();
+        assert!(matches!(
+            txn.publish().await,
+            Err(Error::Invalid("page digest"))
+        ));
+        assert_eq!(backend.counts.snapshot()[4], 0);
     }
 }

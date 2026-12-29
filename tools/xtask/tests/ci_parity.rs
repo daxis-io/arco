@@ -151,6 +151,72 @@ fn ci_runs_deterministic_user_acceptance_uat_after_merge() {
 }
 
 #[test]
+fn core_workspace_and_qualifications_run_independently() {
+    let ci = workflow_yaml("ci.yml");
+    let core = workflow_job(&ci, "test-core");
+    let qualifications = workflow_job(&ci, "test-core-qualifications");
+    for job in [core, qualifications] {
+        assert!(job_needs(job).is_empty());
+        assert!(job.get("if").is_none());
+        assert!(job.get("continue-on-error").is_none());
+    }
+    let (workspace, setup) = job_steps(core).split_last().expect("core workspace suite");
+    assert_eq!(
+        step_run(workspace),
+        concat!(
+            "cargo test --workspace --all-features --exclude arco-flow --exclude arco-api ",
+            r#"--config 'profile.test.package."sha2@0.10".opt-level=3'"#
+        )
+    );
+    assert!(workspace.get("if").is_none());
+    assert!(workspace.get("continue-on-error").is_none());
+    let checkout = setup.first().expect("core checkout");
+    assert!(yaml_str(checkout, "uses").starts_with("actions/checkout@"));
+    assert!(
+        checkout.get("with").is_none(),
+        "use the default CI revision"
+    );
+    let cache = setup.last().expect("core dependency cache");
+    assert!(yaml_str(cache, "uses").starts_with("Swatinem/rust-cache@"));
+    let inputs = cache.get("with").expect("core cache inputs");
+    assert_eq!(yaml_str(inputs, "shared-key"), "test-core");
+    assert_eq!(yaml_str(inputs, "cache-workspace-crates"), "false");
+    assert_eq!(
+        yaml_str(inputs, "save-if"),
+        "${{ github.job == 'test-core' && github.ref == 'refs/heads/main' }}"
+    );
+    assert_eq!(core.get("env"), qualifications.get("env"));
+    let steps = job_steps(qualifications);
+    assert!(
+        steps.starts_with(setup),
+        "use the same checkout and build setup"
+    );
+    for command in [
+        "--test storage_allocation_io -- --nocapture",
+        "--test control_cost_smoke --locked",
+        "gate7_s3_loopback.py",
+        "read_bytes_rejects",
+        "arrow-data@54.3.1 --lib",
+    ] {
+        let step = step_running(qualifications, command)
+            .unwrap_or_else(|| panic!("missing core qualification: {command}"));
+        assert!(step.get("if").is_none());
+        assert!(step.get("continue-on-error").is_none());
+    }
+    let upload = steps
+        .iter()
+        .find(|step| {
+            step.get("with")
+                .and_then(|inputs| inputs.get("name"))
+                .and_then(serde_yaml::Value::as_str)
+                == Some("authority8-gc-loopback")
+        })
+        .expect("retain GC rehearsal evidence");
+    assert_eq!(yaml_str(upload, "if"), "always()");
+    assert!(yaml_str(upload, "uses").starts_with("actions/upload-artifact@"));
+}
+
+#[test]
 fn api_suites_and_head_qualifications_run_independently() {
     let ci = workflow_yaml("ci.yml");
     let api = workflow_job(&ci, "test-api-flow");
@@ -208,6 +274,7 @@ fn ci_test_summary_requires_user_acceptance_on_push() {
         job_needs(summary),
         [
             "test-core",
+            "test-core-qualifications",
             "test-api-flow",
             "test-api-head",
             "test-indexed-http",
@@ -228,6 +295,10 @@ fn ci_test_summary_requires_user_acceptance_on_push() {
     );
     for (name, expression) in [
         ("CORE_RESULT", "${{ needs.test-core.result }}"),
+        (
+            "CORE_QUALIFICATIONS_RESULT",
+            "${{ needs.test-core-qualifications.result }}",
+        ),
         ("API_FLOW_RESULT", "${{ needs.test-api-flow.result }}"),
         ("API_HEAD_RESULT", "${{ needs.test-api-head.result }}"),
         (
@@ -249,6 +320,7 @@ fn ci_test_summary_requires_user_acceptance_on_push() {
         command.args(["-e", "-c", step_run(step)]);
         for name in [
             "CORE_RESULT",
+            "CORE_QUALIFICATIONS_RESULT",
             "API_FLOW_RESULT",
             "API_HEAD_RESULT",
             "INDEXED_HTTP_RESULT",
@@ -272,6 +344,7 @@ fn ci_test_summary_requires_user_acceptance_on_push() {
             );
             for required in [
                 "CORE_RESULT",
+                "CORE_QUALIFICATIONS_RESULT",
                 "API_FLOW_RESULT",
                 "API_HEAD_RESULT",
                 "INDEXED_HTTP_RESULT",

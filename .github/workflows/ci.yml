@@ -125,25 +125,30 @@ jobs:
     name: Core Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
+    env: &core-env
       # Prevent ENOSPC during large debug/test links by moving artifacts off /
       CARGO_TARGET_DIR: /mnt/target
       # Reduce disk usage (debuginfo is a major contributor)
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+      - &core-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &core-toolchain
+        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
-      - name: Install protoc
+      - &core-protoc
+        name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Free disk space
+      - &core-disk
+        name: Free disk space
         run: |
           df -h
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
           df -h
-      - name: Prepare cargo target dir
+      - &core-target
+        name: Prepare cargo target dir
         id: cargo-target
         run: |
           sudo mkdir -p "$CARGO_TARGET_DIR"
@@ -151,21 +156,37 @@ jobs:
           # rust-cache resolves its target path relative to the workspace.
           relative="$(realpath --relative-to="$GITHUB_WORKSPACE" "$CARGO_TARGET_DIR")"
           echo "relative=$relative" >> "$GITHUB_OUTPUT"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - &core-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: core-deps-v1
+          shared-key: test-core
           workspaces: ". -> ${{ steps.cargo-target.outputs.relative }}"
           cache-targets: "true"
           cache-workspace-crates: "false"
-          # Pull requests reuse the default branch cache without saving per-PR copies.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Catalog enrollment, restore advance, and request trace
-        run: cargo test --locked -p arco-catalog --all-features --test storage_allocation_io -- --nocapture
+          # Both jobs restore the same dependencies. Only the workspace job on main saves.
+          save-if: ${{ github.job == 'test-core' && github.ref == 'refs/heads/main' }}
       # Restore tests repeatedly checksum 40–64 MiB values. Optimize only the
       # catalog's sha2 dependency and keep the workspace tests in debug mode.
       - run: >-
           cargo test --workspace --all-features --exclude arco-flow --exclude arco-api
           --config 'profile.test.package."sha2@0.10".opt-level=3'
+
+  # These checks use standalone Cargo feature sets and can run alongside the workspace.
+  test-core-qualifications:
+    name: Core Qualifications
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: *core-env
+    steps:
+      - *core-checkout
+      - *core-toolchain
+      - *core-protoc
+      - *core-disk
+      - *core-target
+      - *core-cache
+      - name: Catalog enrollment, restore advance, and request trace
+        run: cargo test --locked -p arco-catalog --all-features --test storage_allocation_io -- --nocapture
       - name: Control state operation-cost smoke (no latency thresholds)
         run: cargo test -p arco-catalog --test control_cost_smoke --locked
       - name: Authority-8 GC transport and process-restart rehearsal
@@ -505,20 +526,22 @@ jobs:
   test:
     name: Test
     if: always()
-    needs: [test-core, test-api-flow, test-api-head, test-indexed-http, test-user-acceptance]
+    needs: [test-core, test-core-qualifications, test-api-flow, test-api-head, test-indexed-http, test-user-acceptance]
     runs-on: ubuntu-latest
     steps:
       - name: Require the Rust suites
         env:
           CORE_RESULT: ${{ needs.test-core.result }}
+          CORE_QUALIFICATIONS_RESULT: ${{ needs.test-core-qualifications.result }}
           API_FLOW_RESULT: ${{ needs.test-api-flow.result }}
           API_HEAD_RESULT: ${{ needs.test-api-head.result }}
           INDEXED_HTTP_RESULT: ${{ needs.test-indexed-http.result }}
           USER_ACCEPTANCE_RESULT: ${{ needs.test-user-acceptance.result }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          test "$CORE_RESULT" = success && test "$API_FLOW_RESULT" = success &&
-            test "$API_HEAD_RESULT" = success && test "$INDEXED_HTTP_RESULT" = success &&
+          test "$CORE_RESULT" = success && test "$CORE_QUALIFICATIONS_RESULT" = success &&
+            test "$API_FLOW_RESULT" = success && test "$API_HEAD_RESULT" = success &&
+            test "$INDEXED_HTTP_RESULT" = success &&
             { test "$USER_ACCEPTANCE_RESULT" = success ||
               { test "$USER_ACCEPTANCE_RESULT" = skipped && test "$EVENT_NAME" != push; }; }
 

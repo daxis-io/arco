@@ -163,7 +163,10 @@ fn core_workspace_and_qualifications_run_independently() {
     let (workspace, setup) = job_steps(core).split_last().expect("core workspace suite");
     assert_eq!(
         step_run(workspace),
-        "cargo test --workspace --all-features --exclude arco-flow --exclude arco-api"
+        concat!(
+            "cargo test --workspace --all-features --exclude arco-flow --exclude arco-api ",
+            r#"--config 'profile.test.package."sha2@0.10".opt-level=3'"#
+        )
     );
     assert!(workspace.get("if").is_none());
     assert!(workspace.get("continue-on-error").is_none());
@@ -172,6 +175,15 @@ fn core_workspace_and_qualifications_run_independently() {
     assert!(
         checkout.get("with").is_none(),
         "use the default CI revision"
+    );
+    let cache = setup.last().expect("core dependency cache");
+    assert!(yaml_str(cache, "uses").starts_with("Swatinem/rust-cache@"));
+    let inputs = cache.get("with").expect("core cache inputs");
+    assert_eq!(yaml_str(inputs, "shared-key"), "test-core");
+    assert_eq!(yaml_str(inputs, "cache-workspace-crates"), "false");
+    assert_eq!(
+        yaml_str(inputs, "save-if"),
+        "${{ github.job == 'test-core' && github.ref == 'refs/heads/main' }}"
     );
     assert_eq!(core.get("env"), qualifications.get("env"));
     let steps = job_steps(qualifications);

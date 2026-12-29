@@ -138,10 +138,6 @@ jobs:
         uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
-      - &core-cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          cache-targets: "false"
       - &core-protoc
         name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
@@ -153,10 +149,28 @@ jobs:
           df -h
       - &core-target
         name: Prepare cargo target dir
+        id: cargo-target
         run: |
-          sudo mkdir -p /mnt/target
-          sudo chown -R "$(id -u):$(id -g)" /mnt/target
-      - run: cargo test --workspace --all-features --exclude arco-flow --exclude arco-api
+          sudo mkdir -p "$CARGO_TARGET_DIR"
+          sudo chown -R "$(id -u):$(id -g)" "$CARGO_TARGET_DIR"
+          # rust-cache resolves its target path relative to the workspace.
+          relative="$(realpath --relative-to="$GITHUB_WORKSPACE" "$CARGO_TARGET_DIR")"
+          echo "relative=$relative" >> "$GITHUB_OUTPUT"
+      - &core-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: core-deps-v1
+          shared-key: test-core
+          workspaces: ". -> ${{ steps.cargo-target.outputs.relative }}"
+          cache-targets: "true"
+          cache-workspace-crates: "false"
+          # Both jobs restore the same dependencies. Only the workspace job on main saves.
+          save-if: ${{ github.job == 'test-core' && github.ref == 'refs/heads/main' }}
+      # Restore tests repeatedly checksum 40–64 MiB values. Optimize only the
+      # catalog's sha2 dependency and keep the workspace tests in debug mode.
+      - run: >-
+          cargo test --workspace --all-features --exclude arco-flow --exclude arco-api
+          --config 'profile.test.package."sha2@0.10".opt-level=3'
 
   # These checks use standalone Cargo feature sets and can run alongside the workspace.
   test-core-qualifications:
@@ -167,10 +181,10 @@ jobs:
     steps:
       - *core-checkout
       - *core-toolchain
-      - *core-cache
       - *core-protoc
       - *core-disk
       - *core-target
+      - *core-cache
       - name: Catalog enrollment, restore advance, and request trace
         run: cargo test --locked -p arco-catalog --all-features --test storage_allocation_io -- --nocapture
       - name: Control state operation-cost smoke (no latency thresholds)

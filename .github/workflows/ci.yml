@@ -244,8 +244,8 @@ jobs:
           workspaces: ". -> ${{ steps.cargo-target.outputs.relative }}"
           cache-targets: "true"
           cache-workspace-crates: "false"
-          # Seed this draft only. The final revision will restrict saves to main.
-          save-if: ${{ github.job == 'test-api-head' && github.head_ref == 'codex/api-shared-deps' && github.event.pull_request.draft }}
+          # The API, Flow and acceptance suites reuse the main branch archive.
+          save-if: ${{ github.job == 'test-api-head' && github.ref == 'refs/heads/main' }}
       - name: Verify enrollment restore and trace backend calls through the namespace API
         run: cargo test --locked -p arco-api --all-features --test storage_allocation_http_io -- --nocapture
       - run: cargo test -p arco-api --all-features --tests -- --skip parity_m1_ --skip parity_m2_ --skip parity_m3_

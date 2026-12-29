@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arco_catalog::authz::compiler::CompiledPermissionSet;
-use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest, DecisionOutcome};
+use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest};
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::publish::publish_storage_governance_projection as publish_governance;
@@ -367,12 +367,8 @@ pub(crate) fn authz_denial_reason_for_watermark(
         privilege,
     )
     .with_request_id(&ctx.request_id);
-    let decision = AuthzDecision::evaluate(&request, compiled_permissions);
-    if decision.outcome == DecisionOutcome::Allow {
-        None
-    } else {
-        Some(format!("authz_{}", decision.reason_code))
-    }
+    AuthzDecision::denial_reason(&request, compiled_permissions)
+        .map(|reason| format!("authz_{reason}"))
 }
 
 /// Authorizes a privilege on a securable, resolving the request scope's

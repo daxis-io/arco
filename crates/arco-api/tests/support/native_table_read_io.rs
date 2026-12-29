@@ -3,6 +3,7 @@
 //! Counts, peak concurrency and sequential round trips come from an in-memory
 //! backend with a fixed virtual delay per call. They are not S3 latency.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use arco_api::config::{Config, ControlV1CatalogRootConfig, ControlV1CursorKeyConfig};
 use arco_api::server::Server;
+use arco_catalog::catalog_authority::AFTER_TABLE_RESOLVED;
 use arco_catalog::{CatalogAuthority, CatalogListRequest, StateScope};
 use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use arco_test_utils::{StorageOp, TracingMemoryBackend};
@@ -354,11 +356,8 @@ async fn legacy_table_reads_keep_authorization_and_error_precedence() {
     }
 }
 
-/// `control/v1` still costs one authority page or point read plus one column
-/// scan per table, on top of the same permission and format checks.
-#[tokio::test]
-async fn control_v1_table_reads_storage_cost_is_unchanged() {
-    let config = Config {
+fn control_config() -> Config {
+    Config {
         debug: true,
         catalog_control_v1_root: Some(ControlV1CatalogRootConfig {
             tenant_id: TENANT.to_string(),
@@ -368,15 +367,122 @@ async fn control_v1_table_reads_storage_cost_is_unchanged() {
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         )),
         ..Config::default()
-    };
+    }
+}
+
+async fn control_tables() -> (Router, Arc<MemoryBackend>, Vec<Value>) {
+    let config = control_config();
     let source = Arc::new(MemoryBackend::new());
     seed_scope(&source, TENANT).await;
-    let seed = Server::with_storage_backend(config.clone(), source.clone()).test_router();
+    let seed = Server::with_storage_backend(config, source.clone()).test_router();
     create(&seed, "/api/v1/catalogs", json!({ "name": "default" })).await;
     let schemas = "/api/v1/catalogs/default/schemas";
     create(&seed, schemas, json!({ "name": "sales" })).await;
-    create_tables(&seed, 3).await;
+    let created = create_tables(&seed, 3).await;
+    (seed, source, created)
+}
 
+#[tokio::test]
+async fn control_v1_cursor_keeps_original_columns_after_drop_and_recreate() {
+    let (app, source, created) = control_tables().await;
+    let original = created.get(1).expect("second table");
+    let (status, first) = get(&app, &format!("{TABLES}?limit=1"), Some(ADMIN)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(names(&first), ["table_000"]);
+    let cursor = first["next_cursor"].as_str().expect("continuation");
+    let next = format!("{TABLES}?limit=1&cursor={cursor}");
+
+    let point = format!("{TABLES}/table_001");
+    let (status, body) = send(&app, "DELETE", &point, TENANT, Some(ADMIN), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let replacement = create(
+        &app,
+        TABLES,
+        json!({
+            "name": "table_001",
+            "format": "delta",
+            "columns": [{"name": "replacement", "data_type": "STRING"}],
+        }),
+    )
+    .await;
+    assert_ne!(original["id"], replacement["id"]);
+
+    // Use a fresh server to rule out a request or response cache. The cursor
+    // selects a catalog revision, never a previous request's permissions.
+    let fresh = Server::with_storage_backend(control_config(), source).test_router();
+    assert_eq!(get(&fresh, &next, None).await.0, StatusCode::FORBIDDEN);
+    let (status, second) = get(&fresh, &next, Some(ADMIN)).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["tables"], json!([original]));
+    let (status, current) = get(&fresh, &point, Some(ADMIN)).await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    assert_eq!(current, replacement);
+}
+
+#[tokio::test]
+async fn control_v1_cursor_rechecks_table_access_after_revocation() {
+    let (app, source, created) = control_tables().await;
+    let storage = ScopedStorage::new(source, TENANT, WORKSPACE).expect("storage");
+    grant_usage(&storage, READER).await;
+    for table in &created {
+        let id = table["id"].as_str().expect("table ID");
+        seed_securable(&storage, id, "TABLE").await;
+        grant(&storage, id, "TABLE", READER, "SELECT").await;
+    }
+
+    let (status, first) = get(&app, &format!("{TABLES}?limit=1"), Some(READER)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(names(&first), ["table_000"]);
+    let cursor = first["next_cursor"].as_str().expect("continuation");
+    let next = format!("{TABLES}?limit=1&cursor={cursor}");
+    let (status, before) = get(&app, &next, Some(READER)).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(names(&before), ["table_001"]);
+
+    let id = before["tables"][0]["id"].as_str().expect("table ID");
+    revoke(&storage, id, "TABLE", READER, "SELECT").await;
+    let (status, after) = get(&app, &next, Some(READER)).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["tables"], json!([]));
+    let point = format!("{TABLES}/table_001");
+    assert_eq!(
+        get(&app, &point, Some(READER)).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn control_v1_point_keeps_original_columns_during_drop() {
+    let (app, _, created) = control_tables().await;
+    let original = created.get(1).expect("second table");
+    let point = format!("{TABLES}/table_001");
+    let (resolved, captured) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    let read = AFTER_TABLE_RESOLVED.scope(
+        Cell::new(Some((resolved, wait))),
+        get(&app, &point, Some(ADMIN)),
+    );
+    let write = async {
+        let id = captured.await.expect("table resolved");
+        assert_eq!(id, original["id"].as_str().expect("table ID"));
+        let (status, body) = send(&app, "DELETE", &point, TENANT, Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        resume.send(()).expect("request is paused");
+    };
+    let ((status, during), ()) = tokio::join!(read, write);
+    assert_eq!(status, StatusCode::OK, "{during}");
+    assert_eq!(&during, original);
+    assert_eq!(
+        get(&app, &point, Some(ADMIN)).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// The native API adds permission and format checks to the pinned lookup.
+#[tokio::test]
+async fn control_v1_table_reads_cost_one_pinned_lookup_plus_authorization() {
+    let config = control_config();
+    let (_, source, _) = control_tables().await;
     let backend = ObservedReads::copy_of(&source, TracingMemoryBackend::new()).await;
     let bindings = config.catalog_authority_bindings().expect("bindings");
     let app = Server::with_storage_backend(config, backend.clone()).test_router();
@@ -402,16 +508,23 @@ async fn control_v1_table_reads_storage_cost_is_unchanged() {
             let authority =
                 CatalogAuthority::control_v1_bound(storage.clone(), scope.clone(), &bindings)
                     .expect("authority");
-            let tables = if let Some(rows) = limit {
+            let (tables, reader) = if let Some(rows) = limit {
                 let request = CatalogListRequest::new(rows).expect("page request");
-                let page = authority.list_native_tables_page("sales", request).await;
-                page.expect("authority page").into_items()
+                let (page, reader) = authority
+                    .list_native_tables_page_with_reader("sales", request)
+                    .await
+                    .expect("authority page");
+                (page.into_items(), reader)
             } else {
-                let table = authority.get_native_table("sales", "table_001").await;
-                vec![table.expect("authority read").expect("table")]
+                let (table, reader) = authority
+                    .get_native_table_with_reader("sales", "table_001")
+                    .await
+                    .expect("authority read")
+                    .expect("table");
+                (vec![table], reader)
             };
             for table in tables {
-                let columns = authority.get_columns(&table.id).await.expect("columns");
+                let columns = reader.get_columns(&table.id).await.expect("columns");
                 assert_eq!(columns.len(), 2);
             }
             let direct = backend.cost_since(started);

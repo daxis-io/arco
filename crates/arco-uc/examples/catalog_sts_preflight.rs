@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use arco_uc::s3_table_read::S3TableReadBinding;
+use arco_uc::s3_table_read::{S3TableReadBinding, S3TableReadProvider};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -122,7 +122,10 @@ fn preflight(
     let binding: S3TableReadBinding =
         serde_json::from_slice(binding_bytes).map_err(|_| "invalid_binding")?;
     binding.validate().map_err(|_| "invalid_binding")?;
-    if binding.role_arn != approval.approved_reader_role_arn {
+    let S3TableReadProvider::Aws { role_arn, region } = binding.provider else {
+        return Err("invalid_binding");
+    };
+    if role_arn != approval.approved_reader_role_arn {
         return Err("reader_role_mismatch");
     }
     let fixture = approval.fixture;
@@ -153,7 +156,7 @@ fn preflight(
             "workspace": binding.workspace,
             "table_id": binding.table_id,
             "url": binding.url,
-            "region": binding.region,
+            "region": region,
         },
         "expected_read": {
             "delta_version": fixture.expected_delta_version,

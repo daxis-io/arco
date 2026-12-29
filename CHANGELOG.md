@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The authenticated Unity Catalog table READ flow can issue locally signed,
+  prefix-scoped Cloudflare R2 credentials for an explicitly bound external
+  Delta table. R2 issuance defaults off and requires dev posture while R2
+  listing isolation remains unqualified.
+
 - A build with the default-off `experimental-indexed-catalog` feature can serve
   catalog create and get from one indexed metastore. See
   [configuration](docs/guide/src/reference/configuration.md#experimental-indexed-catalog-server).

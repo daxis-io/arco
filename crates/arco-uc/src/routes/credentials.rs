@@ -322,6 +322,10 @@ async fn vend_path_credentials(
     observed_storage_governance: Option<ObservedStorageGovernance>,
     requested_ttl: std::time::Duration,
 ) -> UnityCatalogResult<(StatusCode, Json<serde_json::Value>)> {
+    let table_read = operation == CredentialOperation::Read
+        && authz_target
+            .as_ref()
+            .is_some_and(|target| target.object_type == "TABLE");
     let authorization = authorize_path_access(
         state,
         ctx,
@@ -332,6 +336,18 @@ async fn vend_path_credentials(
         requested_ttl,
     )
     .await?;
+
+    if table_read
+        && authorization.decision.provider.as_deref() == Some("r2")
+        && state
+            .s3_table_read
+            .as_ref()
+            .is_some_and(|vending| vending.binding.provider.is_r2())
+    {
+        let reason = "s3_table_read_binding_mismatch";
+        audit::emit_credentials_deny(state, ctx, &requested_path, reason);
+        return Err(credential_scope_denied(reason, None));
+    }
 
     // Post-mint fence: freshness was an observation taken before the cache
     // identity check, the authorization checks, and the decision. Re-read the

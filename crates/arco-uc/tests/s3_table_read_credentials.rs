@@ -28,16 +28,19 @@ use arco_core::storage::{
 use arco_core::{ControlPlaneScope, Result as CoreResult, ScopedStorage};
 use arco_uc::context::UnityCatalogRequestContext;
 use arco_uc::s3_table_read::{
-    S3TableReadBinding, S3TableReadIssueError, S3TableReadIssueRequest, S3TableReadIssuer,
+    R2Jurisdiction, R2TableReadIssuer, R2TableReadTarget, S3TableReadBinding,
+    S3TableReadIssueError, S3TableReadIssueRequest, S3TableReadIssuer, S3TableReadProvider,
     S3TableReadSession, S3TableReadVending,
 };
 use arco_uc::{MetastorePermissionSource, UnityCatalogState, unity_catalog_router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
+use base64::{Engine, engine::general_purpose};
 use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
@@ -57,6 +60,7 @@ struct Issuer {
     calls: Mutex<Vec<(String, String, i32)>>,
     expiration_ms: AtomicI64,
     reply: Reply,
+    r2: Option<R2TableReadIssuer>,
     pause: bool,
     called: Notify,
     resume: Notify,
@@ -64,14 +68,28 @@ struct Issuer {
 
 impl Issuer {
     fn new(reply: Reply, pause: bool) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::fixture(reply, pause, None))
+    }
+
+    fn r2(binding: &S3TableReadBinding, pause: bool) -> Arc<Self> {
+        let S3TableReadProvider::R2(target) = &binding.provider else {
+            unreachable!("expected R2 binding");
+        };
+        let signer =
+            R2TableReadIssuer::new(target.clone(), R2_KEY_ID.into(), R2_SECRET.into()).unwrap();
+        Arc::new(Self::fixture(Reply::Valid, pause, Some(signer)))
+    }
+
+    fn fixture(reply: Reply, pause: bool, r2: Option<R2TableReadIssuer>) -> Self {
+        Self {
             calls: Mutex::default(),
             expiration_ms: AtomicI64::default(),
             reply,
+            r2,
             pause,
             called: Notify::new(),
             resume: Notify::new(),
-        })
+        }
     }
 }
 
@@ -81,13 +99,21 @@ impl S3TableReadIssuer for Issuer {
         &self,
         request: S3TableReadIssueRequest<'_>,
     ) -> Result<S3TableReadSession, S3TableReadIssueError> {
+        let (target, scope, duration) = match &request {
+            S3TableReadIssueRequest::Aws {
+                role_arn,
+                policy,
+                duration_seconds,
+            } => (*role_arn, *policy, *duration_seconds),
+            S3TableReadIssueRequest::R2 {
+                target,
+                prefix,
+                duration_seconds,
+            } => (target.account_id.as_str(), *prefix, *duration_seconds),
+        };
         let sequence = {
             let mut calls = self.calls.lock().unwrap();
-            calls.push((
-                request.role_arn.into(),
-                request.policy.into(),
-                request.duration_seconds,
-            ));
+            calls.push((target.into(), scope.into(), duration));
             calls.len()
         };
         self.called.notify_one();
@@ -95,12 +121,16 @@ impl S3TableReadIssuer for Issuer {
             self.resume.notified().await;
         }
 
+        if let Some(signer) = &self.r2 {
+            return signer.issue(request).await;
+        }
+
         let expires_at = Utc::now()
             + TimeDelta::seconds(match self.reply {
                 Reply::Failed => return Err(S3TableReadIssueError),
                 Reply::Expired => -1,
-                Reply::Overlong => i64::from(request.duration_seconds) + 1,
-                _ => i64::from(request.duration_seconds),
+                Reply::Overlong => i64::from(duration) + 1,
+                _ => i64::from(duration),
             });
         self.expiration_ms
             .store(expires_at.timestamp_millis(), Ordering::Relaxed);
@@ -156,8 +186,10 @@ impl Fixture {
                 url: DIRECTORY.into(),
                 external_location_id: "orders-location".into(),
                 storage_credential_id: "orders-credential".into(),
-                role_arn: ROLE.into(),
-                region: "us-east-2".into(),
+                provider: S3TableReadProvider::Aws {
+                    role_arn: ROLE.into(),
+                    region: "us-east-2".into(),
+                },
                 max_ttl_seconds: 1200,
             },
         };
@@ -1182,4 +1214,547 @@ async fn dropped_uuid_cannot_vend_with_or_without_a_replacement() {
         assert!(body.get("aws_temp_credentials").is_none());
         assert!(issuer.calls.lock().unwrap().is_empty());
     }
+}
+
+const R2_ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+const R2_KEY_ID: &str = "synthetic-r2-parent-key-id";
+const R2_SECRET: &str = "synthetic-r2-parent-secret";
+
+impl Fixture {
+    async fn r2(location: &str, cloud: &str) -> Self {
+        let mut fixture = Self::new(location, "EXTERNAL", cloud, true, true).await;
+        fixture.binding.provider = S3TableReadProvider::R2(R2TableReadTarget {
+            account_id: R2_ACCOUNT.into(),
+            bucket: "example-bucket".into(),
+            jurisdiction: Some(R2Jurisdiction::Eu),
+        });
+        fixture
+    }
+}
+
+fn r2_jwt(body: &Value) -> (String, Value) {
+    let session = &body["aws_temp_credentials"];
+    assert!(session["access_key_id"] == R2_KEY_ID);
+    let token = general_purpose::STANDARD
+        .decode(session["session_token"].as_str().unwrap())
+        .unwrap();
+    let jwt = String::from_utf8(token).unwrap();
+    let jwt = jwt.strip_prefix("jwt/").unwrap();
+    let payload = jwt.split('.').nth(1).unwrap();
+    let claims =
+        serde_json::from_slice(&general_purpose::URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+    assert!(session["secret_access_key"] == hex::encode(Sha256::digest(jwt.as_bytes())));
+    (jwt.to_owned(), claims)
+}
+
+fn assert_no_session(body: &Value) {
+    assert!(body.get("aws_temp_credentials").is_none());
+    assert!(body.get("expiration_time").is_none());
+    assert!(!body.to_string().contains(R2_SECRET));
+}
+
+#[tokio::test]
+async fn r2_read_scopes_object_keys_and_reports_jwt_expiry() {
+    let fixture = Fixture::r2(DIRECTORY, "r2").await;
+    // The sibling differs by a suffix and would match a prefix missing its final slash.
+    register(
+        &fixture.writer,
+        "sibling",
+        "s3://example-bucket/warehouse/orders-archive/",
+        "EXTERNAL",
+    )
+    .await;
+    let issuer = Issuer::r2(&fixture.binding, false);
+    let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
+    let (status, _, body) = request(
+        router.clone(),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        899,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_no_session(&body);
+    assert!(issuer.calls.lock().unwrap().is_empty());
+
+    for (requested, ttl) in [(900, 900), (7200, 1200)] {
+        let request_started_at = Utc::now().timestamp_millis();
+        let (status, headers, body) = request(
+            router.clone(),
+            fixture.binding.table_id,
+            "workspace",
+            "READ",
+            requested,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(body["url"], DIRECTORY);
+        assert_eq!(body.as_object().unwrap().len(), 3);
+        let (_, claims) = r2_jwt(&body);
+        assert_eq!(claims["sub"], R2_ACCOUNT);
+        assert_eq!(
+            claims["aud"],
+            format!("{R2_ACCOUNT}.eu.r2.cloudflarestorage.com")
+        );
+        assert_eq!(claims["bucket"], "example-bucket");
+        assert_eq!(
+            claims["actions"],
+            json!(["GetObject", "HeadObject", "ListObjectsV2"])
+        );
+        assert_eq!(
+            claims["paths"],
+            json!({"prefixPaths": ["warehouse/orders/"], "objectPaths": []})
+        );
+        let prefix = claims["paths"]["prefixPaths"][0].as_str().unwrap();
+        assert!("warehouse/orders/_delta_log/000.json".starts_with(prefix));
+        assert!(!"warehouse/orders-archive/file".starts_with(prefix));
+        let expiration = claims["exp"].as_i64().unwrap();
+        assert_eq!(expiration - claims["iat"].as_i64().unwrap(), ttl);
+        assert_eq!(body["expiration_time"], expiration * 1000);
+        assert!(expiration * 1000 <= request_started_at + 3_600_000);
+    }
+    assert_eq!(issuer.calls.lock().unwrap().len(), 2);
+
+    let mut binding = fixture.binding.clone();
+    binding.max_ttl_seconds = 3600;
+    let request_started_at = Utc::now().timestamp_millis();
+    let (status, _, body) = request(
+        fixture.router(Some((binding, issuer.clone()))),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        7200,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, claims) = r2_jwt(&body);
+    let expiration = claims["exp"].as_i64().unwrap();
+    assert!((900..=3590).contains(&(expiration - claims["iat"].as_i64().unwrap())));
+    assert!(expiration * 1000 <= request_started_at + 3_600_000);
+}
+
+#[tokio::test]
+async fn r2_wrong_bucket_https_identity_and_cloud_crossover_do_not_issue() {
+    for (url, cloud) in [
+        ("s3://other-bucket/warehouse/orders/", "r2"),
+        (
+            "https://ffffffffffffffffffffffffffffffff.eu.r2.cloudflarestorage.com/example-bucket/warehouse/orders/",
+            "r2",
+        ),
+        (DIRECTORY, "aws"),
+        (DIRECTORY, "s3"),
+        (DIRECTORY, "R2"),
+    ] {
+        let fixture = Fixture::r2(url, cloud).await;
+        let issuer = Issuer::r2(&fixture.binding, false);
+        let (status, _, body) = request(
+            fixture.router(Some((fixture.binding.clone(), issuer.clone()))),
+            fixture.binding.table_id,
+            "workspace",
+            "READ",
+            1200,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{url} {cloud}");
+        assert_no_session(&body);
+        assert!(issuer.calls.lock().unwrap().is_empty());
+    }
+
+    let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "r2", true, true).await;
+    let issuer = Issuer::new(Reply::Valid, false);
+    let (status, _, body) = request(
+        fixture.router(Some((fixture.binding.clone(), issuer.clone()))),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        1200,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_no_session(&body);
+    assert!(issuer.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn r2_uri_overlap_blocks_only_the_r2_provider() {
+    let alias = "r2://example-bucket/warehouse/orders/day=1";
+    let fixture = Fixture::r2(DIRECTORY, "r2").await;
+    let issuer = Issuer::r2(&fixture.binding, false);
+    register_parquet(&fixture, "overlap", alias, None).await;
+    let (status, _, body) = request(
+        fixture.router(Some((fixture.binding.clone(), issuer.clone()))),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        900,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body["error"]["message"],
+        "credential_scope_denied:s3_table_read_binding_mismatch"
+    );
+    assert_no_session(&body);
+    assert!(issuer.calls.lock().unwrap().is_empty());
+
+    let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
+    let issuer = Issuer::new(Reply::Valid, false);
+    register_parquet(&fixture, "unrelated", alias, None).await;
+    let (status, _, body) = request(
+        fixture.router(Some((fixture.binding.clone(), issuer.clone()))),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        900,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("aws_temp_credentials").is_some());
+    assert_eq!(issuer.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn r2_overlapping_https_aliases_block_issuance() {
+    let fixture = Fixture::r2(DIRECTORY, "r2").await;
+    let issuer = Issuer::r2(&fixture.binding, false);
+    let read = || {
+        request(
+            fixture.router(Some((fixture.binding.clone(), issuer.clone()))),
+            fixture.binding.table_id,
+            "workspace",
+            "READ",
+            900,
+        )
+    };
+    let hosts = [
+        format!("{R2_ACCOUNT}.r2.cloudflarestorage.com"),
+        format!("{R2_ACCOUNT}.eu.r2.cloudflarestorage.com"),
+        format!("{R2_ACCOUNT}.fedramp.r2.cloudflarestorage.com"),
+        format!("{R2_ACCOUNT}.us.r2.cloudflarestorage.com"),
+        format!(
+            "{}.EU.R2.CLOUDFLARESTORAGE.COM",
+            R2_ACCOUNT.to_ascii_uppercase()
+        ),
+        format!("{R2_ACCOUNT}.eu.r2.cloudflarestorage.com:443"),
+        format!("{R2_ACCOUNT}.eu.r2.cloudflarestorage.com."),
+    ];
+
+    for (index, host) in hosts.iter().enumerate() {
+        register_parquet(
+            &fixture,
+            &format!("sibling{index}"),
+            &format!("https://{host}/example-bucket/warehouse/orders-archive/"),
+            None,
+        )
+        .await;
+    }
+    let (status, _, body) = read().await;
+    assert_eq!(status, StatusCode::OK);
+    r2_jwt(&body);
+    assert_eq!(issuer.calls.lock().unwrap().len(), 1);
+
+    let overlaps = hosts
+        .iter()
+        .map(|host| format!("https://{host}/example-bucket/warehouse/orders/day=1"));
+    let ambiguous = [
+        format!(
+            "https://{R2_ACCOUNT}.eu.r2.cloudflarestorage.com/example-bucket/warehouse/%6frders/day=1"
+        ),
+        format!(
+            "https://example-bucket.{R2_ACCOUNT}.eu.r2.cloudflarestorage.com/warehouse/orders/day=1"
+        ),
+    ];
+    for alias in overlaps.chain(ambiguous) {
+        register_parquet(&fixture, "overlap", &alias, None).await;
+        let (status, _, body) = read().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{alias}");
+        assert_eq!(
+            body["error"]["message"],
+            "credential_scope_denied:s3_table_read_binding_mismatch"
+        );
+        assert_no_session(&body);
+        fixture
+            .writer
+            .drop_table_in_schema_transaction(
+                "analytics",
+                "sales",
+                "overlap",
+                WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        fixture.publish().await;
+    }
+    assert_eq!(issuer.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn r2_revoke_before_or_during_issue_and_regrant() {
+    let fixture = Fixture::r2(DIRECTORY, "r2").await;
+    let issuer = Issuer::r2(&fixture.binding, false);
+    let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
+    let read = |router| request(router, fixture.binding.table_id, "workspace", "READ", 900);
+
+    let (status, _, first) = read(router.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (first_jwt, _) = r2_jwt(&first);
+
+    fixture
+        .append(fixture.grant(LifecycleState::Disabled))
+        .await;
+    fixture.publish().await;
+    let (status, _, body) = read(router.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_no_session(&body);
+    assert_eq!(issuer.calls.lock().unwrap().len(), 1);
+
+    fixture.append(fixture.grant(LifecycleState::Active)).await;
+    fixture.publish().await;
+    let paused = Issuer::r2(&fixture.binding, true);
+    let paused_router = fixture.router(Some((fixture.binding.clone(), paused.clone())));
+    let pending = tokio::spawn(request(
+        paused_router,
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        900,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), paused.called.notified())
+        .await
+        .unwrap();
+    fixture
+        .append(fixture.grant(LifecycleState::Disabled))
+        .await;
+    fixture.publish().await;
+    paused.resume.notify_one();
+    let (status, _, body) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_no_session(&body);
+    assert_eq!(paused.calls.lock().unwrap().len(), 1);
+
+    fixture.append(fixture.grant(LifecycleState::Active)).await;
+    fixture.publish().await;
+    let (status, _, renewed) = read(router).await;
+    assert_eq!(status, StatusCode::OK);
+    let (renewed_jwt, _) = r2_jwt(&renewed);
+    assert!(first_jwt != renewed_jwt);
+    assert_eq!(issuer.calls.lock().unwrap().len(), 2);
+
+    let audit = fixture.audit.events();
+    assert_eq!(
+        audit.iter().map(|event| event.action).collect::<Vec<_>>(),
+        [
+            AuditAction::CredVendAllow,
+            AuditAction::CredVendDeny,
+            AuditAction::CredVendDeny,
+            AuditAction::CredVendAllow
+        ],
+    );
+    let sink = DurableAuditSink::new(fixture.storage.backend().clone());
+    let scope = DecisionAuditScope::new(fixture.storage.scope());
+    let mut records = Vec::new();
+    for folder in ["attempts", "outcomes"] {
+        let prefix = format!("decision-audit/v1/{folder}/");
+        let objects = fixture.storage.list(&prefix).await.unwrap();
+        assert_eq!(objects.len(), 3);
+        for object in objects {
+            let key = object.as_str();
+            if folder == "attempts" {
+                let id = key
+                    .strip_prefix(&prefix)
+                    .unwrap()
+                    .strip_suffix(".json")
+                    .unwrap();
+                let attempt = sink.load_attempt(&scope, id).await.unwrap();
+                assert_eq!(
+                    attempt.fields().securable,
+                    format!("TABLE:{}", fixture.binding.table_id)
+                );
+                assert_eq!(
+                    sink.attempt_outcome(&attempt).await.unwrap(),
+                    Some(DecisionAuditOutcome::Committed)
+                );
+            }
+            records
+                .push(String::from_utf8(fixture.storage.get(key).await.unwrap().to_vec()).unwrap());
+        }
+    }
+    records.push(format!("{audit:?}"));
+    let first_token = first["aws_temp_credentials"]["session_token"]
+        .as_str()
+        .unwrap();
+    for sensitive in [R2_SECRET, R2_KEY_ID, &first_jwt, &renewed_jwt, first_token] {
+        assert!(records.iter().all(|record| !record.contains(sensitive)));
+    }
+}
+
+#[tokio::test]
+async fn r2_audit_attempt_and_outcome_failures_withhold_credentials() {
+    for on_outcome in [false, true] {
+        let fixture = Fixture::r2(DIRECTORY, "r2").await;
+        let issuer = Issuer::r2(&fixture.binding, false);
+        let audit = Arc::new(AuditWrites {
+            storage: fixture.storage.backend().clone(),
+            fail: true,
+            on_outcome,
+            entered: Notify::new(),
+            resume: Notify::new(),
+        });
+        let state = fixture
+            .state(Some((fixture.binding.clone(), issuer.clone())))
+            .with_durable_audit(Arc::new(DurableAuditSink::new(audit)));
+        let (status, _, body) = request(
+            unity_catalog_router(state),
+            fixture.binding.table_id,
+            "workspace",
+            "READ",
+            900,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["message"], "audit_unavailable");
+        assert_no_session(&body);
+        assert!(!body.to_string().contains("audit-backend-sentinel"));
+        assert_eq!(issuer.calls.lock().unwrap().len(), usize::from(on_outcome));
+        assert_eq!(
+            fixture.audit.events().pop().unwrap().action,
+            AuditAction::CredVendDeny
+        );
+    }
+}
+
+#[tokio::test]
+async fn r2_same_named_table_in_another_schema_cannot_use_binding() {
+    let fixture = Fixture::r2(DIRECTORY, "r2").await;
+    fixture
+        .writer
+        .create_schema("analytics", "other", None, WriteOptions::default())
+        .await
+        .unwrap();
+    let other = fixture
+        .writer
+        .register_table_in_schema(
+            "analytics",
+            "other",
+            RegisterTableInSchemaRequest {
+                name: "orders".into(),
+                description: None,
+                location: Some("s3://example-bucket/warehouse/other-orders/".into()),
+                format: Some("delta".into()),
+                table_type: Some("EXTERNAL".into()),
+                properties: None,
+                columns: vec![],
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    fixture
+        .append(MetastoreMutation::CatalogObjectUpserted(
+            CatalogObjectRecord {
+                object_id: other.id.clone(),
+                object_type: "TABLE".into(),
+                qualified_name: "analytics.other.orders".into(),
+                owner: "operator".into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: 1,
+                properties: BTreeMap::new(),
+            },
+        ))
+        .await;
+    let MetastoreMutation::GrantUpserted(mut grant) = fixture.grant(LifecycleState::Active) else {
+        panic!("expected SELECT grant fixture");
+    };
+    grant.grant_id = "other-orders-select".into();
+    grant.object_id = other.id.clone();
+    fixture
+        .append(MetastoreMutation::GrantUpserted(grant))
+        .await;
+    fixture.publish().await;
+
+    let issuer = Issuer::r2(&fixture.binding, false);
+    let (status, _, body) = request(
+        fixture.router(Some((fixture.binding.clone(), issuer.clone()))),
+        other.id,
+        "workspace",
+        "READ",
+        900,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body["error"]["message"],
+        "credential_scope_denied:s3_table_read_binding_mismatch"
+    );
+    assert_no_session(&body);
+    assert!(issuer.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn r2_revoke_during_attempt_audit_records_failed_outcome_without_signing() {
+    let fixture = Fixture::r2(DIRECTORY, "r2").await;
+    let issuer = Issuer::r2(&fixture.binding, false);
+    let audit = Arc::new(AuditWrites {
+        storage: fixture.storage.backend().clone(),
+        fail: false,
+        on_outcome: false,
+        entered: Notify::new(),
+        resume: Notify::new(),
+    });
+    let state = fixture
+        .state(Some((fixture.binding.clone(), issuer.clone())))
+        .with_durable_audit(Arc::new(DurableAuditSink::new(audit.clone())));
+    let pending = tokio::spawn(request(
+        unity_catalog_router(state),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        900,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), audit.entered.notified())
+        .await
+        .unwrap();
+    fixture
+        .append(fixture.grant(LifecycleState::Disabled))
+        .await;
+    fixture.publish().await;
+    audit.resume.notify_one();
+    let (status, _, body) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_no_session(&body);
+    assert!(issuer.calls.lock().unwrap().is_empty());
+
+    let outcomes = fixture
+        .storage
+        .list("decision-audit/v1/outcomes/")
+        .await
+        .unwrap();
+    let [outcome] = outcomes.as_slice() else {
+        panic!("expected one linked mint outcome");
+    };
+    let id = outcome
+        .as_str()
+        .strip_prefix("decision-audit/v1/outcomes/")
+        .unwrap()
+        .strip_suffix(".json")
+        .unwrap();
+    let sink = DurableAuditSink::new(fixture.storage.backend().clone());
+    let attempt = sink
+        .load_attempt(&DecisionAuditScope::new(fixture.storage.scope()), id)
+        .await
+        .unwrap();
+    assert_eq!(
+        attempt.fields().securable,
+        format!("TABLE:{}", fixture.binding.table_id)
+    );
+    assert_eq!(
+        sink.attempt_outcome(&attempt).await.unwrap(),
+        Some(DecisionAuditOutcome::Failed)
+    );
+    assert_eq!(
+        fixture.audit.events().pop().unwrap().action,
+        AuditAction::CredVendDeny
+    );
 }

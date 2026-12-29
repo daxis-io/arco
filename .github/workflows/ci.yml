@@ -157,6 +157,8 @@ jobs:
           workspaces: ". -> ${{ steps.cargo-target.outputs.relative }}"
           cache-targets: "true"
           cache-workspace-crates: "false"
+          # Pull requests reuse the default branch cache without saving per-PR copies.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Catalog enrollment, restore advance, and request trace
         run: cargo test --locked -p arco-catalog --all-features --test storage_allocation_io -- --nocapture
       - run: cargo test --workspace --all-features --exclude arco-flow --exclude arco-api

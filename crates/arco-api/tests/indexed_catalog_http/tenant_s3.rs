@@ -9,6 +9,9 @@ use std::env;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+#[path = "tenant_s3/sustained.rs"]
+mod sustained;
+
 const SUBJECT: &str = "external-login";
 const WIDTH: usize = 8;
 static TARGET: OnceLock<Target> = OnceLock::new();

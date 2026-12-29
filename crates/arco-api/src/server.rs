@@ -960,6 +960,7 @@ impl Server {
             )))
         };
         let config = &self.config;
+        config.validate_indexed_flags()?;
         let Some(binding) = &config.indexed_catalog else {
             return Ok(());
         };
@@ -1085,6 +1086,7 @@ impl Server {
     /// A configured binding must be open, so it can never fall back to the
     /// legacy routes.
     fn require_open_indexed_catalog(&self) -> Result<()> {
+        self.config.validate_indexed_flags()?;
         #[cfg(feature = "experimental-indexed-catalog")]
         let open = self.indexed_catalog.is_some();
         #[cfg(not(feature = "experimental-indexed-catalog"))]
@@ -2245,6 +2247,37 @@ mod tests {
         .await?;
         assert_eq!(objects.len(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn indexed_catalog_queue_requires_a_tenant_bound_metastore() {
+        let mut config = Config {
+            indexed_catalog_queue: true,
+            ..Config::default()
+        };
+        let binding = crate::config::IndexedCatalogConfig {
+            tenant_id: "tenant".into(),
+            workspace_id: "workspace".into(),
+            metastore_id: "workspace".into(),
+            registry_bucket: "s3://registry".into(),
+            operation_id: uuid::Uuid::new_v4(),
+        };
+        for (identity, catalog) in [(false, None), (false, Some(binding)), (true, None)] {
+            config.indexed_tenant_identity = identity;
+            config.indexed_catalog = catalog;
+            let server = Server::new(config.clone());
+            let expected = if identity {
+                "requires ARCO_INDEXED_CATALOG"
+            } else {
+                "requires ARCO_INDEXED_TENANT_IDENTITY=true"
+            };
+            for validation in [
+                server.validate_indexed_catalog(),
+                server.require_open_indexed_catalog(),
+            ] {
+                assert!(validation.unwrap_err().to_string().contains(expected));
+            }
+        }
     }
 
     #[test]

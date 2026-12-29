@@ -10,6 +10,8 @@ use arco_catalog::identity::commands::{
 mod disable;
 #[path = "tenant_identity/groups.rs"]
 mod groups;
+#[path = "tenant_identity/queue.rs"]
+mod queue;
 
 async fn publication(
     store: &Metastore,

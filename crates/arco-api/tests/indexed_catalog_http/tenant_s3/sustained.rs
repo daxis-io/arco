@@ -249,6 +249,18 @@ async fn verify(server: &Router, rows: &[Observation]) -> (usize, usize) {
     (verified, ids.len() - verified)
 }
 
+fn early_checkpoint() -> bool {
+    match env::var("ARCO_SUSTAINED_CHECKPOINT") {
+        Ok(value) => match value.as_str() {
+            "control" => false,
+            "early" => true,
+            _ => panic!("invalid checkpoint arm"),
+        },
+        Err(env::VarError::NotPresent) => false,
+        Err(error) => panic!("invalid checkpoint setting: {error}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated S3 buckets, explicit mode and a fixed duration"]
 async fn indexed_sustained_s3() {
@@ -262,15 +274,7 @@ async fn indexed_sustained_s3() {
     assert!((2..=60).contains(&seconds));
     let issuers: u32 = env::var("ARCO_SUSTAINED_ISSUERS").map_or(1, |s| s.parse().unwrap());
     assert!((1..=3).contains(&issuers));
-    let early = match env::var("ARCO_SUSTAINED_CHECKPOINT") {
-        Ok(value) => match value.as_str() {
-            "control" => false,
-            "early" => true,
-            _ => panic!("invalid checkpoint arm"),
-        },
-        Err(env::VarError::NotPresent) => false,
-        Err(error) => panic!("invalid checkpoint setting: {error}"),
-    };
+    let early = early_checkpoint();
     let target = Target::admit();
     let mut config = Box::pin(target.setup()).await;
     config.indexed_catalog_queue = mode != "direct";

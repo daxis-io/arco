@@ -177,7 +177,8 @@ async fn a_repair_fills_a_slot_while_no_position_is_published_or_no_root_exists(
 
 /// A publisher proved the revoke before its objects were lost, and moves HEAD
 /// after the repair looked at it. Only the operating rule prevents this. The
-/// repair must at least not report success.
+/// repair must at least not report success. The filler stays in the slot, so this
+/// says nothing about access before the original objects are restored.
 #[tokio::test]
 async fn a_repair_that_head_overtakes_fails_and_names_the_slot() {
     let metastore = Arc::new(Metastore::ready().await);

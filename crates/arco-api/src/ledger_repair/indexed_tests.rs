@@ -4,6 +4,7 @@ use super::*;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arco_api::config::IndexedCatalogConfig;
@@ -16,6 +17,7 @@ use arco_catalog::metastore::events::{
 };
 use arco_catalog::metastore::ledger::bootstrap::BootstrapSpec;
 use arco_catalog::metastore::ledger::protocol::{LedgerDrainAttestation, activate_ledger_protocol};
+use arco_catalog::metastore::ledger::{MetastoreLedgerRepairAction, MetastoreLedgerRepairKind};
 use arco_catalog::storage_allocation::CatalogStorageProvisioner;
 use arco_core::MemoryBackend;
 use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
@@ -26,16 +28,24 @@ use uuid::Uuid;
 
 const LEDGER: &str = "tenant=acme/workspace=ws/ledger/";
 
+/// The event of the slot that [`Fixture::reserve`] leaves unresolved.
+const FILLED_EVENT: &str = "/metastore/unresolved.json";
+const LATEST: &str = "metastore-latest/watermark.json";
+
 type Objects = BTreeMap<String, Bytes>;
 
 /// The storage of the repair or of the publisher, which share their objects.
 /// The ledger can be replaced by another one before the next read, or as soon as
-/// the filler of the reserved slot is stored.
+/// a chosen object is stored.
 #[derive(Default)]
 struct FaultBackend {
     inner: Arc<MemoryBackend>,
     rollback: Mutex<Option<Objects>>,
-    after_fill: Mutex<Option<Objects>>,
+    /// The end of the path of an object, and the ledger that follows its write.
+    after_put: Mutex<Option<(&'static str, Objects)>>,
+    /// The write in `after_put` lands and its reply is lost. The ledger is then
+    /// replaced after the object was read back, not before.
+    lose_reply: AtomicBool,
 }
 
 impl FaultBackend {
@@ -45,6 +55,22 @@ impl FaultBackend {
             put_back(&self.inner, &objects).await?;
         }
         Ok(())
+    }
+
+    async fn replace_after(&self, path: &str) -> arco_core::Result<()> {
+        let mut armed = self.after_put.lock().await;
+        let objects = armed
+            .take_if(|(end, _)| path.ends_with(*end))
+            .map(|(_, objects)| objects);
+        drop(armed);
+        if let Some(objects) = objects {
+            put_back(&self.inner, &objects).await?;
+        }
+        Ok(())
+    }
+
+    async fn is_armed(&self) -> bool {
+        self.after_put.lock().await.is_some()
     }
 }
 
@@ -79,7 +105,11 @@ impl StorageBackend for FaultBackend {
 
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         self.before_read().await?;
-        self.inner.get(path).await
+        let bytes = self.inner.get(path).await?;
+        if self.lose_reply.load(Ordering::Relaxed) && path.ends_with(FILLED_EVENT) {
+            self.replace_after(path).await?;
+        }
+        Ok(bytes)
     }
 
     async fn get_bounded_with_meta(
@@ -103,12 +133,10 @@ impl StorageBackend for FaultBackend {
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
         let result = self.inner.put(path, data, precondition).await?;
-        if path.ends_with("/metastore/unresolved.json") {
-            let objects = self.after_fill.lock().await.take();
-            if let Some(objects) = objects {
-                put_back(&self.inner, &objects).await?;
-            }
+        if self.lose_reply.load(Ordering::Relaxed) && path.ends_with(FILLED_EVENT) {
+            return Err(arco_core::Error::storage("injected: lost reply"));
         }
+        self.replace_after(path).await?;
         Ok(result)
     }
 
@@ -319,36 +347,97 @@ async fn a_rollback_before_the_first_proof_fails_the_repair() -> Result<()> {
     Ok(())
 }
 
-/// The ledger is replaced as soon as the filler is stored. The repair goes on
-/// with the other ledger, which is whole, and ends at or after the slot.
-#[tokio::test]
-async fn a_replaced_ledger_after_a_fill_fails_the_repair() -> Result<()> {
+/// When the ledger is replaced.
+#[derive(Clone, Copy, Debug)]
+enum Replaced {
+    /// As soon as the filler is stored.
+    AfterFill,
+    /// The same, but the reply of that write is lost and the filler is read back.
+    AfterLostReply,
+    /// An earlier run stored the filler. This run only moves the watermark over it.
+    AfterSettlement,
+}
+
+/// The repair goes on with another ledger, which is whole and ends before, at or
+/// after the slot that it decided.
+async fn assert_replaced_ledger_fails(replaced: Replaced) -> Result<()> {
     for later_entries in [0, 1, 2, 3] {
         // The other ledger as it settled, and as a reader still has to settle it.
         for settled in [true, false] {
+            let label = format!("{replaced:?}, {later_entries} later entries, settled {settled}");
             let fixture = Fixture::new().await?;
             let position = fixture.position().await?;
             let older = contents(&fixture.data.inner).await?;
+            let latest = format!("{LEDGER}{LATEST}");
+            let marker = older.get(&latest).context("watermark")?.clone();
             for entry in 0..later_entries {
                 fixture.append(&format!("other-{entry}")).await?;
             }
             let mut other = contents(&fixture.data.inner).await?;
             if !settled {
-                let latest = format!("{LEDGER}metastore-latest/watermark.json");
-                let marker = older.get(&latest).context("watermark")?.clone();
-                other.insert(latest, marker);
+                other.insert(latest.clone(), marker.clone());
             }
             put_back(&fixture.data.inner, &older).await?;
             fixture.reserve().await?;
-            *fixture.repair.after_fill.lock().await = Some(other);
+            let end = match replaced {
+                Replaced::AfterFill => FILLED_EVENT,
+                Replaced::AfterLostReply => {
+                    fixture.repair.lose_reply.store(true, Ordering::Relaxed);
+                    FILLED_EVENT
+                }
+                Replaced::AfterSettlement => {
+                    fixture.ledger.repair_slots("operator").await?;
+                    let mut interrupted = contents(&fixture.data.inner).await?;
+                    interrupted.insert(latest, marker);
+                    put_back(&fixture.data.inner, &interrupted).await?;
+                    LATEST
+                }
+            };
+            *fixture.repair.after_put.lock().await = Some((end, other));
 
             let repaired = fixture.repair().await;
-            assert!(fixture.repair.after_fill.lock().await.is_none(), "no fill");
+            assert!(!fixture.repair.is_armed().await, "{label}: not replaced");
             if repaired.is_ok() {
-                bail!("{later_entries} later entries, settled {settled}: success");
+                bail!("{label}: success without the repaired slot");
             }
-            assert_eq!(fixture.position().await?, position);
+            assert_eq!(fixture.position().await?, position, "{label}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replaced_ledger_after_a_fill_fails_the_repair() -> Result<()> {
+    assert_replaced_ledger_fails(Replaced::AfterFill).await
+}
+
+#[tokio::test]
+async fn a_replaced_ledger_after_a_fill_with_a_lost_reply_fails_the_repair() -> Result<()> {
+    assert_replaced_ledger_fails(Replaced::AfterLostReply).await
+}
+
+#[tokio::test]
+async fn a_replaced_ledger_after_an_old_filler_settled_fails_the_repair() -> Result<()> {
+    assert_replaced_ledger_fails(Replaced::AfterSettlement).await
+}
+
+/// A lost reply alone is no reason to fail, and the report names the filler.
+#[tokio::test]
+async fn a_repair_records_a_filler_whose_reply_was_lost() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let sequence = fixture.reserve().await?;
+    fixture.repair.lose_reply.store(true, Ordering::Relaxed);
+    let report = fixture.ledger.repair_slots("operator").await?;
+    let filled = MetastoreLedgerRepairAction {
+        action: MetastoreLedgerRepairKind::Filled,
+        sequence,
+        event_id: "unresolved".into(),
+    };
+    assert_eq!(report.actions, [filled]);
+    assert_eq!(fixture.repair().await?, ExitCode::SUCCESS);
+    assert_eq!(
+        fixture.position().await?,
+        Some((sequence, "unresolved".into()))
+    );
     Ok(())
 }

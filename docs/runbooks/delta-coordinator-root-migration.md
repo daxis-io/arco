@@ -48,12 +48,14 @@ that pinned reads depend on, and their Unity Catalog preview commits write under
 2. Let reservations that 0.3.0 left behind expire: the coordinator's reservation
    time to live is 300 seconds. The migration refuses a live reservation with
    `delta_root_migration_inflight_live`.
-3. If the deployment ever ran with `ARCO_UNITY_CATALOG_ENABLED=true`, complete
-   the inventory of [unfinished reservations](#unfinished-reservations). Go on
-   only when it exits 0 for every workspace and the state counts match, or when a
-   reviewed plan says how to go on.
+3. Run the inventory of [unfinished reservations](#unfinished-reservations) if
+   Unity Catalog was ever enabled (`ARCO_UNITY_CATALOG_ENABLED=true`) or you
+   cannot establish whether it was. Go on only when it exits 0 for every
+   workspace and the state counts match, or when a reviewed plan says how to go
+   on. Only deployments known never to have enabled it may skip the inventory and
+   use the normal migration, which can finalize expired native reservations.
 4. Route traffic to the new revision only once no 0.3.0 replica is serving and
-   step 3 is complete.
+   step 3 is complete or may be skipped.
 5. Migrate each affected table (sections 3 to 7).
 
 If a 0.3.0 replica serves a table after you migrate it, for example after a
@@ -121,21 +123,26 @@ Once it expires, a later native commit or a migration apply can publish Arco's
 object as that version. In the tested case, the native commit that triggered
 this got a 409 for its stale `read_version`.
 
-Do this inventory before you upgrade any deployment that ever enabled the route,
-also when its tables are already bound. Searching published logs for `tableUri`
-does not find a reservation that has no log yet.
+Run this inventory before you upgrade if Unity Catalog was ever enabled or you
+cannot establish whether it was, also when the tables are already bound. In both
+cases this runbook calls the inventory needed. Only deployments known never to
+have enabled it may skip it and use the normal migration, which can finalize
+expired native reservations. Searching published logs for `tableUri` does not
+find a reservation that has no log yet.
 
-After the drain, every unfinished reservation is a reason to stop, whoever made
-it. A reservation that a native writer left also stops the upgrade. This is
-intended: the inventory does not judge who made a reservation. The reviewed plan
-decides what happens to it, and nothing in this runbook resolves it.
+When the inventory is needed, every reservation that is still unfinished after
+the drain is a reason to stop, whoever made it. A reservation that a native
+writer left also stops the upgrade. This is intended: the inventory does not
+judge who made a reservation. The reviewed plan decides what happens to it, and
+nothing in this runbook resolves it.
 
 1. Pause native and preview writes, migration applies and engine backfills in
    every workspace you check, and wait 300 seconds.
 2. Write down how many coordinator states you expect in each workspace: one for
    each Delta table that was ever written, including event-stream and Usage
-   tables. A table that was never written has no state, and a dropped table can
-   still have one.
+   tables. Also count tables that never committed but whose state was created by
+   staging or root binding (`latest_version` -1). A table that nothing ever
+   touched has no state, and a dropped table can still have one.
 3. Run the read-only inventory from the repository root, once per workspace
    root. Give it two small executables for your storage provider, one that lists
    keys and one that reads an object. Each must exit nonzero on any failure, so
@@ -239,9 +246,9 @@ MIGRATION_URL="${ARCO_API_URL}/internal/delta/tables/${TABLE_ID}/root-migration"
 ## 6) Dry run, then apply
 
 Stop first if the [reservation inventory](#unfinished-reservations) reported the
-table, as a reservation or as unresolved, or if that inventory was needed and was
-never completed. Nothing below applies to such a table: preserve every object and
-get a reviewed plan.
+table, as a reservation or as unresolved, or if it was never completed and Unity
+Catalog was ever enabled or you cannot establish whether it was. Nothing below
+applies to such a table: preserve every object and get a reviewed plan.
 
 A dry run verifies the history and reports what an apply would do. It writes
 nothing:

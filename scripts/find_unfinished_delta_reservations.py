@@ -27,9 +27,16 @@ import shlex
 import subprocess
 import sys
 
-STATE_KEY = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json")
+HYPHENATED = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+STATE_KEY = re.compile(rf"({HYPHENATED})\.json")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+# The spellings that Rust's Uuid parser accepts.
+UUID = re.compile(
+    rf"[0-9a-f]{{32}}|(?:urn:uuid:)?{HYPHENATED}|\{{{HYPHENATED}\}}", re.ASCII | re.IGNORECASE
+)
 I64_MAX = 2**63 - 1
+# MAX_PINNED_DELTA_VERSION + 1 in crates/arco-core/src/managed_delta_snapshot.rs.
+MAX_DIGESTS = 16
 
 
 class Unresolved(Exception):
@@ -65,6 +72,7 @@ def parse_state(data: bytes) -> dict:
             object_pairs_hook=unique_members,
             parse_constant=reject_constant,
         )
+        json.dumps(state, ensure_ascii=False).encode()  # Fails on an unpaired surrogate.
     except (ValueError, RecursionError) as error:
         raise Unresolved("coordinator state is not valid JSON") from error
     if not isinstance(state, dict):
@@ -96,15 +104,16 @@ def check_optional_fields(state: dict, latest: int) -> None:
     if (
         not isinstance(digests, list)
         or not all(isinstance(digest, str) and SHA256.fullmatch(digest) for digest in digests)
-        or len(digests) > latest + 1 + (state["inflight"] is not None)
+        or len(digests) > min(latest + 1 + (state["inflight"] is not None), MAX_DIGESTS)
     ):
         raise Unresolved("canonical_log_sha256 is invalid")
     batch = state.get("owner_append_batch")
     if batch is not None and not (
         isinstance(batch, dict)
         and isinstance(batch.get("event_ids"), list)
-        and all(isinstance(event_id, str) for event_id in batch["event_ids"])
+        and all(isinstance(item, str) and UUID.fullmatch(item) for item in batch["event_ids"])
         and isinstance(batch.get("log_sha256"), str)
+        and SHA256.fullmatch(batch["log_sha256"])
     ):
         raise Unresolved("owner_append_batch is invalid")
 

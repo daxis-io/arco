@@ -18,6 +18,7 @@ KEY = "0190f5d4-6a2b-7c3d-8e4f-00000000000a"
 PREVIEW_PATH = f"delta/staging/{TABLE}/{KEY}.json"
 NATIVE_PATH = f"delta/staging/{TABLE}/01ARZ3NDEKTSV4RRFFQ69G5FAV.json"
 OWNER_PATH = f"delta/staging/owner-batches/{TABLE}/{KEY}.json"
+BATCH = {"event_ids": [KEY], "log_sha256": "b" * 64}
 ABSENT = object()
 
 # argv: mode, storage directory, key. A mode can fail the way a real tool does.
@@ -129,7 +130,31 @@ class FindUnfinishedDeltaReservationsTest(unittest.TestCase):
         self.assert_reservation(reserved(staged_path=NATIVE_PATH), NATIVE_PATH, hint=False)
 
     def test_owner_batch_reservation(self) -> None:
-        self.assert_reservation(reserved(staged_path=OWNER_PATH), OWNER_PATH, hint=False)
+        value = {**reserved(staged_path=OWNER_PATH), "owner_append_batch": BATCH}
+        self.assert_reservation(value, OWNER_PATH, hint=False)
+
+    def test_owner_batch_uuid_spellings(self) -> None:
+        for event_id in (KEY.upper(), KEY.replace("-", ""), f"{{{KEY}}}", f"urn:uuid:{KEY}"):
+            with self.subTest(event_id):
+                self.put_state(state(owner_append_batch={**BATCH, "event_ids": [event_id]}))
+                self.assertEqual(self.scan(0, "COMPLETE"), [])
+
+    def test_digest_limit(self) -> None:
+        digests = ["a" * 64] * 17
+        self.put_state(state(latest_version=20, canonical_log_sha256=digests[:16]))
+        self.assertEqual(self.scan(0, "COMPLETE"), [])
+        self.assert_unresolved(
+            state(latest_version=20, canonical_log_sha256=digests), "canonical_log_sha256"
+        )
+        # The reservation of version 15 owns the last digest that can exist.
+        for latest in (14, 15):
+            value = reserved(version=latest + 1, read_version=latest)
+            value.update(latest_version=latest, canonical_log_sha256=digests[:16])
+            with self.subTest(latest=latest):
+                self.put_state(value)
+                self.assertEqual(len(self.scan(3, "RESERVATIONS")), 1)
+                value["canonical_log_sha256"] = digests
+                self.assert_unresolved(value, "canonical_log_sha256")
 
     def test_live_reservation(self) -> None:
         self.assert_reservation(reserved(expires_at_ms=2**53), PREVIEW_PATH, hint=True)
@@ -163,7 +188,7 @@ class FindUnfinishedDeltaReservationsTest(unittest.TestCase):
 
     def test_malformed_state(self) -> None:
         nested = b'{"latest_version":0,"inflight":null,"x":' + b"[" * 200_000
-        for value in (b'{"latest_version": 0, "inflight"', b"", b"\xff", b'{"x":NaN}', nested):
+        for value in (b'{"latest_version": 0, "inflight"', b"", b"\xff", b'{"x":NaN}', b'{"x":"\\ud800"}', nested):
             with self.subTest(value[:40]):
                 self.assert_unresolved(value, "not valid JSON")
         self.assert_unresolved(b"[]", "not a JSON object")
@@ -192,6 +217,9 @@ class FindUnfinishedDeltaReservationsTest(unittest.TestCase):
             ("canonical_log_sha256", ["x"]),
             ("canonical_log_sha256", ["a" * 64] * 2),
             ("owner_append_batch", []),
+            ("owner_append_batch", {**BATCH, "event_ids": ["not-a-uuid"]}),
+            ("owner_append_batch", {**BATCH, "event_ids": [f"{{{KEY.replace('-', '')}}}"]}),
+            ("owner_append_batch", {**BATCH, "log_sha256": "b" * 63}),
             ("inflight_request_fingerprint", 1),
         ):
             with self.subTest(name=name, value=value):

@@ -410,10 +410,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `GET` are unchanged. Use the native Delta commit API to publish file actions.
   Log versions already written this way are not repaired: each is one JSON line
   with a top-level `tableUri` key (#894).
-  **Upgrade impact:** if a deployment ever enabled the Unity Catalog facade,
-  pause writes and check it for unfinished commit reservations before you
-  upgrade. A later native commit or root migration can publish Arco's own object
-  for a reservation of this route, and a search of published logs can miss it.
+  **Upgrade impact:** if Unity Catalog was ever enabled or you cannot establish
+  whether it was, pause writes and check for unfinished commit reservations
+  before you upgrade. Only deployments known never to have enabled it may skip
+  this and use the normal migration, which can finalize expired native
+  reservations. A later native commit or root migration can publish Arco's own
+  object for a reservation of this route, and a search of published logs can
+  miss it.
   `scripts/find_unfinished_delta_reservations.py` lists every reservation,
   including those of native writers. Do not upgrade without a reviewed plan when
   it finds one or is incomplete. See

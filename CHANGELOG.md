@@ -159,10 +159,11 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `404` instead of `400`, and a record that cannot be decoded returns `404`
   instead of `500`. `GetCatalogTransaction` and `GetRootTransaction` return
   `404` (`NOT_FOUND`) without a principal or the required grants. For catalog
-  attempts, and root attempts without a receipt, callers without metastore
-  `MANAGE` receive `404` if the claim is missing, lacks a recorded scope or
-  has been replaced by a retry. This includes aborted orchestration-only
-  roots whose claims were replaced and unfinished roots with legacy claims.
+  attempts, roots with a catalog operation, and root attempts without a
+  receipt, callers without metastore `MANAGE` receive `404` if the claim is
+  missing, lacks a recorded scope or has been replaced by a retry. This
+  includes aborted orchestration-only roots whose claims were replaced and
+  unfinished roots with legacy claims.
   An unavailable permission view returns `503` (`UNAVAILABLE`) for valid IDs
   with a principal, including missing transactions. Native and transaction
   update and drop denials and Unity Catalog table delete denials preserve the

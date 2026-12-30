@@ -128,10 +128,11 @@ an unavailable permission view returns `503` (`UNAVAILABLE`) whether or not
 the transaction exists. A root whose receipt or matching claim establishes
 that it has no catalog operation requires no catalog grant.
 
-For catalog attempts, and root attempts without a receipt, only a caller
-with metastore `MANAGE` can read the attempt if its claim is missing, lacks
-a recorded scope or has been replaced by a retry. Other callers receive
-`404` even if they initiated the attempt. This includes orchestration-only
+For catalog attempts, roots with a catalog operation, and root attempts
+without a receipt, only a caller with metastore `MANAGE` can read the attempt
+if its claim is missing, lacks a recorded scope or has been replaced by a
+retry. Other callers receive `404` even if they initiated the attempt. This
+includes orchestration-only
 roots that aborted and were replaced, and unfinished roots claimed by an
 older version without a recorded scope. A claim that cannot be decoded
 returns `404` for everyone.

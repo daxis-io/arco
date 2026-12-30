@@ -85,6 +85,11 @@ An update or drop applies only to the table ID it was authorized on; if the name
 refers to another table at commit, the request gets `412`
 (`FAILED_PRECONDITION`).
 
+Update and drop use the same denial message for an existing name and a
+missing name. A principal with the required catalog usage and schema
+`MANAGE` can learn that a name is missing (`404`). That principal still gets
+`403` for an existing table without the required table rights.
+
 There is one exception to a refusal storing nothing. If another request claims
 the key of a root's catalog participant after the root was authorized, the root is
 refused when it reaches that participant. It leaves its own claim, an aborted
@@ -112,9 +117,17 @@ registration needs its usual grants. A different request needs metastore `MANAGE
 to be told of the conflict, unless the claim is for a completed root without a
 catalog operation.
 
-These rules are enforced completely only once every older server replica is
-drained. An older replica does not check these grants, and does not record or
-preserve the `catalogScope` that new idempotency claims carry.
+`GetCatalogTransaction` and `GetRootTransaction` check current grants against
+the matching claim's recorded scope. Hidden and missing transactions both
+return `404` (`NOT_FOUND`). A catalog lookup without a matching claim is
+hidden even from an administrator. A lookup has no operation body to identify
+a legacy scope, so it requires metastore `MANAGE` when that scope is absent.
+An unavailable permission view returns `503` (`UNAVAILABLE`). Roots known to
+have no catalog operation remain readable without a catalog grant.
+
+Drain all older replicas before relying on these rules. After a rollback, older
+binaries can read the new records but do not enforce these grants or preserve
+`catalogScope`.
 
 Durable transaction handles, which no route exposes, refuse catalog operations
 until they have a permission model and a caller. A stored handle that already
@@ -122,8 +135,10 @@ holds one can be read, but not staged to, prepared, committed, recovered, aborte
 or expired.
 
 Grants are read when a request is authorized, as on the native table routes, so
-revoking one does not stop a request that already passed the check. Transactions
-on a `control/v1` scope are still refused with `503`.
+revoking one does not stop a request that already passed the check. For a root,
+this window includes lock waits and the time spent applying earlier participants.
+The catalog participant uses the original decision. Transactions on a
+`control/v1` scope are still refused with `503`.
 
 ## Current thesis
 

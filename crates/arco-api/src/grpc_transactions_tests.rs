@@ -736,7 +736,7 @@ async fn grpc_drop_retry_succeeds_after_a_lost_reply() -> Result<()> {
         ..Default::default()
     };
     let mut state = AppState::new(config, backend.clone());
-    state.sync_compactor = Some(compactor.clone());
+    state.set_sync_compactor(compactor.clone());
     let (mut client, handle) = spawn_grpc_client_with_state(state).await?;
 
     send_catalog(
@@ -1103,5 +1103,105 @@ async fn grpc_accepts_bearer_jwt_in_production_mode() -> Result<()> {
     assert!(!receipt.tx_id.is_empty());
 
     handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn grpc_disclosure_lookup_checks_current_grants() -> Result<()> {
+    use arco_core::control_plane_transactions::ControlPlaneIdempotencyRecord;
+    for (root, domain) in [
+        (false, ControlPlaneTxDomain::Catalog),
+        (true, ControlPlaneTxDomain::Root),
+    ] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let storage = scoped_storage(backend.clone());
+        catalog_grants::seed_table_fixture(&storage, SCHEMA, TEST_USER_ID).await?;
+        catalog_grants::seed_metastore_admin(&storage, "admin").await?;
+        let schema = format!("default.{SCHEMA}");
+        let object = ("SCHEMA", schema.as_str());
+        catalog_grants::grant(&storage, TEST_USER_ID, "CREATE_TABLE", object).await?;
+        let (mut client, handle) = spawn_grpc_client(backend.clone()).await?;
+        send_catalog(
+            &mut client,
+            root,
+            catalog_request("", "", "created").ddl,
+            "lookup",
+            Some(TEST_USER_ID),
+        )
+        .await?;
+        let path = ControlPlaneTxPaths::idempotency(domain, "lookup");
+        let mut claim: ControlPlaneIdempotencyRecord =
+            serde_json::from_slice(&storage.get_raw(&path).await?)?;
+        macro_rules! lookup {
+            ($id:expr, $user:expr) => {{
+                let tx_id = $id;
+                if root {
+                    client
+                        .get_root_transaction(as_user(
+                            GetRootTransactionRequest { tx_id },
+                            "lookup",
+                            Some($user),
+                        ))
+                        .await
+                        .map(|_| ())
+                } else {
+                    client
+                        .get_catalog_transaction(as_user(
+                            GetCatalogTransactionRequest { tx_id },
+                            "lookup",
+                            Some($user),
+                        ))
+                        .await
+                        .map(|_| ())
+                }
+            }};
+        }
+        lookup!(claim.tx_id.clone(), TEST_USER_ID)?;
+        let missing = lookup!(ulid::Ulid::new().to_string(), TEST_USER_ID).expect_err("missing");
+        assert_eq!(missing.code(), Code::NotFound);
+        catalog_grants::revoke(&storage, TEST_USER_ID, "CREATE_TABLE", object).await?;
+        for user in [TEST_USER_ID, "stranger"] {
+            let denied = lookup!(claim.tx_id.clone(), user).expect_err("hidden");
+            assert_eq!(
+                (denied.code(), denied.message()),
+                (missing.code(), missing.message())
+            );
+        }
+        claim.catalog_scope = None;
+        storage
+            .put_raw(
+                &path,
+                serde_json::to_vec(&claim)?.into(),
+                arco_core::storage::WritePrecondition::None,
+            )
+            .await?;
+        lookup!(claim.tx_id.clone(), "admin")?;
+        assert_eq!(
+            lookup!(claim.tx_id.clone(), TEST_USER_ID)
+                .expect_err("legacy")
+                .code(),
+            Code::NotFound
+        );
+        for path in catalog_grants::store_cut(&backend)
+            .await?
+            .keys()
+            .filter(|key| key.contains("watermark"))
+        {
+            backend
+                .put(
+                    path,
+                    bytes::Bytes::from_static(b"not json"),
+                    arco_core::storage::WritePrecondition::None,
+                )
+                .await?;
+        }
+        assert_eq!(
+            lookup!(claim.tx_id, "admin")
+                .expect_err("unavailable")
+                .code(),
+            Code::Unavailable
+        );
+        handle.abort();
+    }
     Ok(())
 }

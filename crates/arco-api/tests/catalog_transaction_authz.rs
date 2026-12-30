@@ -66,6 +66,7 @@ enum Surface {
 
 const SURFACES: [Surface; 2] = [Surface::Apply, Surface::Root];
 
+#[derive(Debug, PartialEq, Eq)]
 struct Reply {
     status: StatusCode,
     body: Vec<u8>,
@@ -262,6 +263,9 @@ struct Case {
 
 impl Case {
     fn unmet(&self) -> String {
+        if self.object_type == "TABLE" {
+            return format!("{}:authz_absence_of_allow", self.prefix);
+        }
         format!(
             "{}:authz_absence_of_allow:requires_{}_on_{}",
             self.prefix, self.privilege, self.object_type
@@ -318,10 +322,11 @@ async fn table_operations_need_their_grant() -> Result<()> {
                     &case.request,
                     key,
                     Some("stranger"),
-                    &format!(
-                        "{}:authz_absence_of_allow:requires_USE_CATALOG_on_CATALOG",
-                        case.prefix
-                    ),
+                    if case.object_type == "TABLE" {
+                        &unmet
+                    } else {
+                        "create_table_denied:authz_absence_of_allow:requires_USE_CATALOG_on_CATALOG"
+                    },
                 )
                 .await?;
             // SELECT and the usage privileges only.
@@ -445,12 +450,7 @@ async fn an_unauthorized_replay_does_not_disclose_the_outcome() -> Result<()> {
                     .assert_refused(surface, &case.request, "applied", user, CLAIM_DENIED)
                     .await?;
             }
-            // An applied drop leaves only the schema to authorize on.
-            let unmet = if case.prefix == "drop_table_denied" {
-                "drop_table_denied:authz_absence_of_allow:requires_MANAGE_on_SCHEMA".to_string()
-            } else {
-                case.unmet()
-            };
+            let unmet = case.unmet();
             fixture
                 .assert_refused(surface, &case.request, "unused", Some(USER), &unmet)
                 .await?;
@@ -650,14 +650,8 @@ async fn a_claim_on_another_table_discloses_no_state() -> Result<()> {
                 .await?;
             for (user, reason) in [
                 (None, "unauthenticated_principal"),
-                (
-                    Some("stranger"),
-                    "authz_absence_of_allow:requires_USE_CATALOG_on_CATALOG",
-                ),
-                (
-                    Some(USER),
-                    "authz_absence_of_allow:requires_MANAGE_on_TABLE",
-                ),
+                (Some("stranger"), "authz_absence_of_allow"),
+                (Some(USER), "authz_absence_of_allow"),
             ] {
                 let unused = format!("drop_table_denied:{reason}");
                 for (key, message) in [("drop", CLAIM_DENIED), ("unused", unused.as_str())] {
@@ -871,6 +865,15 @@ async fn a_key_without_a_catalog_operation_keeps_its_replies() -> Result<()> {
                 .await?
                 .assert_ok(&what);
         }
+        let claim = load_idempotency_record(
+            fixture.backend.clone(),
+            ControlPlaneTxDomain::Root,
+            "cancel",
+        )
+        .await?;
+        lookup(&fixture, Surface::Root, &claim.tx_id, "stranger")
+            .await?
+            .assert_ok("non-catalog root");
         for (user, mutation) in [
             ("stranger", cancel_run("run-other")),
             (NEWCOMER, catalog_mutation(&update("changed"))),
@@ -976,10 +979,7 @@ async fn a_claim_is_covered_on_its_own_schema() -> Result<()> {
                 .await?;
             for (key, message) in [
                 ("used", CLAIM_DENIED),
-                (
-                    "unused",
-                    "update_table_denied:authz_absence_of_allow:requires_USE_SCHEMA_on_SCHEMA",
-                ),
+                ("unused", "update_table_denied:authz_absence_of_allow"),
             ] {
                 fixture
                     .assert_refused(surface, &update("changed"), key, Some(NEWCOMER), message)
@@ -1564,6 +1564,23 @@ async fn a_late_claim_is_covered_before_it_is_decoded_or_fenced() -> Result<()> 
 #[tokio::test]
 async fn an_unreadable_permission_ledger_refuses_every_table_operation() -> Result<()> {
     let fixture = Fixture::new().await?;
+    let mut lookups = Vec::new();
+    for (surface, domain) in [
+        (Surface::Apply, ControlPlaneTxDomain::Catalog),
+        (Surface::Root, ControlPlaneTxDomain::Root),
+    ] {
+        send(
+            &fixture.router,
+            surface,
+            &update("updated"),
+            "status",
+            Some(ADMIN),
+        )
+        .await?
+        .assert_ok("seed");
+        let claim = load_idempotency_record(fixture.backend.clone(), domain, "status").await?;
+        lookups.push((surface, claim.tx_id));
+    }
     let cut = store_cut(&fixture.backend).await?;
     let mut damaged = 0;
     for path in cut.keys().filter(|path| path.contains("watermark")) {
@@ -1578,6 +1595,12 @@ async fn an_unreadable_permission_ledger_refuses_every_table_operation() -> Resu
         damaged += 1;
     }
     assert!(damaged > 0, "the fixture ledger has watermark markers");
+    for (surface, id) in lookups {
+        assert_eq!(
+            lookup(&fixture, surface, &id, ADMIN).await?.status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
     for surface in SURFACES {
         for case in cases(&fixture.table_id) {
             fixture
@@ -1652,4 +1675,155 @@ mod replaced_during_the_request {
         }
         Ok(())
     }
+}
+
+async fn lookup(f: &Fixture, surface: Surface, id: &str, user: &str) -> Result<Reply> {
+    use arco_proto::arco::controlplane::v1::{
+        GetCatalogTransactionRequest, GetRootTransactionRequest,
+    };
+    let tx_id = id.to_owned();
+    match surface {
+        Surface::Apply => {
+            post(
+                &f.router,
+                "/api/v1/transactions/getCatalogTransaction",
+                &GetCatalogTransactionRequest { tx_id },
+                "lookup",
+                Some(user),
+            )
+            .await
+        }
+        Surface::Root => {
+            post(
+                &f.router,
+                "/api/v1/transactions/getRootTransaction",
+                &GetRootTransactionRequest { tx_id },
+                "lookup",
+                Some(user),
+            )
+            .await
+        }
+    }
+}
+
+#[tokio::test]
+async fn disclosure_lookup_requires_the_current_grant_and_matching_claim() -> Result<()> {
+    for (surface, domain) in [
+        (Surface::Apply, ControlPlaneTxDomain::Catalog),
+        (Surface::Root, ControlPlaneTxDomain::Root),
+    ] {
+        let f = Fixture::new().await?;
+        let object = ("TABLE", f.table_id.as_str());
+        grant(&f.storage, USER, "MANAGE", object).await?;
+        send(&f.router, surface, &drop_table(), "lookup", Some(USER))
+            .await?
+            .assert_ok("drop");
+        let mut claim = load_idempotency_record(f.backend.clone(), domain, "lookup").await?;
+        let id = claim.tx_id.clone();
+        let path = ControlPlaneTxPaths::idempotency(domain, "lookup");
+        let missing = lookup(&f, surface, &ulid::Ulid::new().to_string(), USER).await?;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        lookup(&f, surface, &id, USER)
+            .await?
+            .assert_ok("recorded table");
+        revoke(&f.storage, USER, "MANAGE", object).await?;
+        for user in [USER, "stranger"] {
+            assert_eq!(lookup(&f, surface, &id, user).await?, missing);
+        }
+        grant_again(&f.storage, USER, "MANAGE", object, "restore").await?;
+        claim.catalog_scope = None;
+        f.put(&path, serde_json::to_vec(&claim)?).await?;
+        assert_eq!(lookup(&f, surface, &id, USER).await?, missing);
+        lookup(&f, surface, &id, ADMIN)
+            .await?
+            .assert_ok("legacy admin");
+        claim.tx_id = ulid::Ulid::new().to_string();
+        f.put(&path, serde_json::to_vec(&claim)?).await?;
+        assert_eq!(lookup(&f, surface, &id, ADMIN).await?, missing);
+        f.storage.delete(&path).await?;
+        assert_eq!(lookup(&f, surface, &id, ADMIN).await?, missing);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn disclosure_absent_and_existing_table_refusals_match() -> Result<()> {
+    let f = Fixture::new().await?;
+    for surface in SURFACES {
+        for (existing, absent) in [
+            (
+                update("changed"),
+                catalog_update_table_request("", "", SCHEMA, "absent", Some("changed")),
+            ),
+            (
+                drop_table(),
+                catalog_drop_table_request("", "", SCHEMA, "absent"),
+            ),
+        ] {
+            let refused = send(&f.router, surface, &existing, "compare", Some(USER)).await?;
+            assert_eq!(refused.status, StatusCode::FORBIDDEN);
+            assert_eq!(
+                refused,
+                send(&f.router, surface, &absent, "compare", Some(USER)).await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn disclosure_refused_root_does_not_reserve_a_handle_key() -> Result<()> {
+    let f = Fixture::new().await?;
+    let handle = format!("hdl_{}", ulid::Ulid::new());
+    let key = format!("handle:{handle}:mutation:{:020}", 1);
+    send(
+        &f.router,
+        Surface::Root,
+        &update("changed"),
+        &key,
+        Some(ADMIN),
+    )
+    .await?
+    .assert_ok("seed root");
+    // Model an existing claim from before identity reservations.
+    f.storage
+        .delete(&ControlPlaneTxPaths::handle_identity_authority(&handle, 1)?)
+        .await?;
+    let before = store_cut(&f.backend).await?;
+    let root = CommitRootTransactionRequest {
+        mutations: vec![cancel_run("run-root")],
+    };
+    post(&f.router, ROOT, &root, &key, Some(USER))
+        .await?
+        .assert_forbidden(CLAIM_DENIED, "root");
+    assert!(
+        before == store_cut(&f.backend).await?,
+        "refusal wrote a reservation"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_manager_can_distinguish_an_absent_name_but_cannot_manage_the_table() -> Result<()> {
+    let f = Fixture::with_managers().await?;
+    let absent = catalog_drop_table_request("", "", SCHEMA, "absent");
+    for surface in SURFACES {
+        let existing = send(
+            &f.router,
+            surface,
+            &drop_table(),
+            "existing",
+            Some(SCHEMA_MANAGER),
+        )
+        .await?;
+        assert_eq!(existing.status, StatusCode::FORBIDDEN);
+        let missing = send(&f.router, surface, &absent, "absent", Some(SCHEMA_MANAGER)).await?;
+        assert_eq!(
+            missing.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            missing.message()
+        );
+    }
+    Ok(())
 }

@@ -274,6 +274,37 @@ impl ControlPlaneTransactionService<'_> {
         Ok(None)
     }
 
+    /// Only an unfinished root needs the claim to tell us whether it has a catalog participant.
+    pub(super) async fn may_read_transaction<T>(
+        &self,
+        domain: ControlPlaneTxDomain,
+        record: &ControlPlaneTxRecord<T>,
+        known_catalog: bool,
+    ) -> Result<bool, ApiError> {
+        if record.idempotency_key.is_empty() {
+            return Ok(false);
+        }
+        let path = ControlPlaneTxPaths::idempotency(domain, &record.idempotency_key);
+        let Some(claim) = self
+            .load_json_required::<ControlPlaneIdempotencyRecord>(&path)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if !super::idempotency_marker_matches_transaction(&claim, record) {
+            return Ok(false);
+        }
+        // A lookup has no request body to establish a legacy claim's subject.
+        let Some(access) = required_access(claim.catalog_scope.as_ref()) else {
+            return Ok(!known_catalog);
+        };
+        if self.ctx.user_id.as_deref().is_none_or(str::is_empty) {
+            return Ok(false);
+        }
+        let view = catalog_authz::TableReadView::resolve(self.state, &self.ctx).await?;
+        Ok(view.allows(&access, &self.ctx.request_id))
+    }
+
     /// Refuses a stored catalog or root claim the principal may not learn
     /// about, and an earlier attempt of this request on a table other than the
     /// authorized one.

@@ -915,6 +915,10 @@ struct ParsedHandleOwnedIdentity {
     child_domain: Option<ControlPlaneTxDomain>,
 }
 
+pub(super) fn is_handle_identity(value: &str) -> bool {
+    parse_handle_owned_identity(value).is_some()
+}
+
 fn parse_handle_owned_identity(value: &str) -> Option<ParsedHandleOwnedIdentity> {
     fn direct(value: &str) -> Option<(String, u64)> {
         let value = value.strip_prefix("handle:")?;

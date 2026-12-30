@@ -144,7 +144,7 @@ pub struct AppState {
     /// Rate limiting state (shared across tenants).
     rate_limit: Arc<RateLimitState>,
     /// Sync compaction client (Tier-1 DDL).
-    pub(crate) sync_compactor: Option<Arc<dyn SyncCompactor>>,
+    sync_compactor: Option<Arc<dyn SyncCompactor>>,
     /// Sensor evaluator used by manual sensor evaluate.
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     /// Audit event emitter for security decision logging.
@@ -205,6 +205,11 @@ impl std::fmt::Debug for AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(crate) fn set_sync_compactor(&mut self, compactor: Arc<dyn SyncCompactor>) {
+        self.sync_compactor = Some(compactor);
+    }
+
     /// Creates new application state with the given storage backend.
     #[must_use]
     pub fn new(config: Config, storage: Arc<dyn arco_core::storage::StorageBackend>) -> Self {

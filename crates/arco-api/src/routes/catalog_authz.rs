@@ -57,7 +57,11 @@ pub async fn require(
             scope.metastore_id(),
             &ctx.request_id,
         )
-        .map_err(|denial| denied(&denial.reason()))
+        .map_err(|denial| match operation {
+            // The unmet requirement depends on whether the name resolved.
+            "update_table_denied" | "drop_table_denied" => denied("authz_absence_of_allow"),
+            _ => denied(&denial.reason()),
+        })
 }
 
 /// The permission view a table read or listing is evaluated on.
@@ -98,6 +102,17 @@ impl TableReadView {
             }),
             _ => Err(ApiError::table_authorization_unavailable()),
         }
+    }
+
+    pub(crate) fn allows(&self, access: &CatalogAccess, request_id: &str) -> bool {
+        access
+            .evaluate(
+                &self.permissions,
+                &self.principal,
+                &self.metastore_id,
+                request_id,
+            )
+            .is_ok()
     }
 
     fn visibility(&self) -> TableVisibility<'_> {

@@ -155,14 +155,18 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   gRPC), and a catalog operation without a principal is refused. An update or
   drop binds the table ID it was authorized on, and gets `412`
   (`FAILED_PRECONDITION`) if the name refers to another table at commit.
+  `GetCatalogTransaction` and `GetRootTransaction` check current grants for
+  catalog operations. Hidden and missing transactions both return `404`
+  (`NOT_FOUND`). An unavailable permission view returns `503` (`UNAVAILABLE`).
+  Native and transaction update and drop denials now use a uniform reason.
   Creating catalogs and schemas and renaming tables have no privilege on these
   routes yet, so they are refused for every caller. A `control/v1` scope keeps
   its existing `503`, which a root with a catalog operation now returns before it
   claims its key. Durable transaction handles, which no route exposes, refuse
   catalog operations until they have a permission model and a caller.
   **Upgrade note:** the rule is enforced completely only once every older server
-  replica is drained. An older replica does not check these grants, and does not
-  record or preserve the `catalogScope` that new idempotency claims carry.
+  replica is drained. After a rollback, older binaries can read the new records
+  but do not enforce these grants or preserve `catalogScope`.
   An update or drop that an older version claimed, and whose table its recorded
   event does not identify, can be retried on that key only by a metastore
   administrator. Other callers use a new key.

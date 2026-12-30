@@ -173,6 +173,11 @@ fn api_error_to_status(error: ApiError) -> Status {
         axum::http::StatusCode::UNAUTHORIZED => Code::Unauthenticated,
         axum::http::StatusCode::FORBIDDEN => Code::PermissionDenied,
         axum::http::StatusCode::NOT_FOUND => Code::NotFound,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+            if error.code() == "TABLE_AUTHORIZATION_UNAVAILABLE" =>
+        {
+            Code::Unavailable
+        }
         axum::http::StatusCode::CONFLICT => Code::Aborted,
         axum::http::StatusCode::PRECONDITION_FAILED | axum::http::StatusCode::NOT_ACCEPTABLE => {
             Code::FailedPrecondition

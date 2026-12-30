@@ -242,12 +242,16 @@ impl<'a> ControlPlaneTransactionService<'a> {
             return Err(ApiError::bad_request("tx_id is required"));
         }
 
+        let missing = || ApiError::not_found("catalog transaction not found");
+        let domain = ControlPlaneTxDomain::Catalog;
         let record = self
-            .load_record::<CatalogTxReceipt>(ControlPlaneTxDomain::Catalog, request.tx_id.as_str())
+            .load_record::<CatalogTxReceipt>(domain, &request.tx_id)
             .await?
-            .ok_or_else(|| {
-                ApiError::not_found(format!("catalog transaction not found: {}", request.tx_id))
-            })?;
+            .filter(|record| record.tx_id == request.tx_id)
+            .ok_or_else(missing)?;
+        if !self.may_read_transaction(domain, &record, true).await? {
+            return Err(missing());
+        }
 
         Ok(GetCatalogTransactionResponse {
             status: Some(catalog_status_to_proto(&record)),
@@ -1018,12 +1022,24 @@ impl<'a> ControlPlaneTransactionService<'a> {
             return Err(ApiError::bad_request("tx_id is required"));
         }
 
+        let missing = || ApiError::not_found("root transaction not found");
+        let domain = ControlPlaneTxDomain::Root;
         let record = self
-            .load_record::<RootTxReceipt>(ControlPlaneTxDomain::Root, request.tx_id.as_str())
+            .load_record::<RootTxReceipt>(domain, &request.tx_id)
             .await?
-            .ok_or_else(|| {
-                ApiError::not_found(format!("root transaction not found: {}", request.tx_id))
-            })?;
+            .filter(|record| record.tx_id == request.tx_id)
+            .ok_or_else(missing)?;
+        if record.result.as_ref().is_none_or(|receipt| {
+            receipt
+                .domain_commits
+                .iter()
+                .any(|commit| commit.domain == ControlPlaneTxDomain::Catalog)
+        }) && !self
+            .may_read_transaction(domain, &record, record.result.is_some())
+            .await?
+        {
+            return Err(missing());
+        }
 
         Ok(GetRootTransactionResponse {
             status: Some(root_status_to_proto(&record)),
@@ -2443,22 +2459,23 @@ impl<'a> ControlPlaneTransactionService<'a> {
         // Check a new public cancellation before reserving any identities. An
         // exact replay may itself be what made the run terminal.
         let mut existing_claim = policy.expected_tx_id().is_some();
-        if !existing_claim && let Some(batch) = admission {
+        let legacy = matches!(policy, IdempotencyClaimPolicy::LegacyReplaceRetryable);
+        if !existing_claim
+            && (admission.is_some()
+                || (legacy && guarded && handles::is_handle_identity(&meta.idempotency_key)))
+        {
             existing_claim = self.load_claim(&path, guarded).await?.is_some();
-            if !existing_claim {
+            if !existing_claim && let Some(batch) = admission {
                 batch.validate_event_ids(Utc::now(), &self.state.config)?;
                 validate_cancellable_runs(self.storage.clone(), &batch.events).await?;
             }
         }
 
-        if matches!(policy, IdempotencyClaimPolicy::LegacyReplaceRetryable) {
-            handles::guard_legacy_handle_identity(
-                self,
-                domain,
-                kind,
-                meta.idempotency_key.as_str(),
-            )
-            .await?;
+        // Reserve before creating a claim, but only after admitting an existing one.
+        let reserve =
+            || handles::guard_legacy_handle_identity(self, domain, kind, &meta.idempotency_key);
+        if legacy && !(guarded && existing_claim) {
+            reserve().await?;
         }
         for _ in 0..4 {
             let claim = ControlPlaneIdempotencyRecord {
@@ -2525,6 +2542,9 @@ impl<'a> ControlPlaneTransactionService<'a> {
                         ));
                     }
                     admit_bound_claim(&existing.value, replay_bindings.request.as_ref())?;
+                    if legacy && guarded && existing_claim {
+                        reserve().await?;
+                    }
                     match self
                         .classify_existing_idempotency(domain, &existing.value, policy)
                         .await?

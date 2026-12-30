@@ -2,7 +2,7 @@
 //!
 //! These routes list the versions finalized in Delta coordinator state and
 //! record backfill progress. They do not publish commits: a request that
-//! carries `commit_info` gets `501` and writes nothing, because Arco does not
+//! carries a `commit_info` object gets `501` and writes nothing, because Arco does not
 //! read, validate and publish the commit file that the client registers. The
 //! native Delta commit API publishes the client's own payload.
 
@@ -58,7 +58,8 @@ pub(crate) struct DeltaCommitRequestBody {
     pub table_id: String,
     /// Target table URI (opaque storage location).
     pub table_uri: String,
-    /// Commit to register. Not supported: a request with this field returns `501`.
+    /// Commit to register. Not supported: a request with this object returns
+    /// `501`. `null` counts as absent.
     pub commit_info: Option<DeltaCommitInfo>,
     /// Latest version that has been backfilled into the Delta log.
     pub latest_backfilled_version: Option<i64>,
@@ -693,13 +694,15 @@ async fn handle_backfill_registration(
 
 /// Records backfill progress for callers with table `MODIFY`.
 ///
-/// Commit registration is not supported. A request with `commit_info` returns
-/// `501` and writes nothing, whatever its file name and idempotency key. Use
+/// Commit registration is not supported. A request with a `commit_info`
+/// object returns `501` and writes nothing, whatever its file name and
+/// idempotency key. A `null` counts as absent. Some Delta clients treat `501` as
+/// retryable and retry a limited number of times before they report it. Use
 /// the native Delta commit API to publish `add` and `remove` actions.
 ///
 /// # Errors
 ///
-/// Returns an error if the request is invalid or carries `commit_info`, preview
+/// Returns an error if the request is invalid or carries a `commit_info` object, preview
 /// state cannot be read or written, or the referenced table does not exist.
 #[utoipa::path(
     post,
@@ -707,7 +710,7 @@ async fn handle_backfill_registration(
     tag = "DeltaCommits",
     request_body = DeltaCommitRequestBody,
     responses(
-        (status = 200, description = "Backfill progress recorded. Never returned for a request with commit_info."),
+        (status = 200, description = "Backfill progress recorded. Never returned for a request with a commit_info object."),
         (status = 400, description = "Bad request.", body = UnityCatalogErrorResponse),
         (status = 401, description = "Unauthorized.", body = UnityCatalogErrorResponse),
         (status = 403, description = "Forbidden.", body = UnityCatalogErrorResponse),
@@ -715,7 +718,7 @@ async fn handle_backfill_registration(
         (status = 409, description = "Conflict.", body = UnityCatalogErrorResponse),
         (status = 429, description = "Too many requests. Part of the pinned contract; this route does not return it.", body = UnityCatalogErrorResponse),
         (status = 500, description = "Internal server error.", body = UnityCatalogErrorResponse),
-        (status = 501, description = "Commit registration is not supported. The request carried commit_info and nothing was written.", body = UnityCatalogErrorResponse),
+        (status = 501, description = "Commit registration is not supported. The request carried a commit_info object and nothing was written.", body = UnityCatalogErrorResponse),
     )
 )]
 pub(crate) async fn post_delta_preview_commits(

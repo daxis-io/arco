@@ -560,6 +560,125 @@ async fn crash_after_reservation_before_delta_log_write_replays_same_version_and
     assert_eq!(replay_again.delta_log_path, replay.delta_log_path);
 }
 
+/// Characterizes today's behaviour, which is not the wanted end state. The old
+/// Unity Catalog preview route staged an object that Arco built, without the
+/// client's file actions. If it stopped after the reservation, an unrelated
+/// native commit still publishes that object. The native writer gets a conflict
+/// and loses nothing. Follow-up in #894: inventory unfinished legacy
+/// reservations and decide how to retire them.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_native_commit_publishes_an_expired_legacy_preview_reservation() {
+    let backend = Arc::new(FailOnceBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scoped storage");
+    let table_id = Uuid::now_v7();
+    let coordinator = DeltaCommitCoordinator::new(storage.clone(), table_id);
+    let now = Utc::now();
+    let reserved_at = now - chrono::Duration::minutes(10);
+
+    let first_payload = Bytes::from_static(b"{\"commitInfo\":{\"ts\":0}}\n");
+    let first = coordinator
+        .stage_commit_payload(first_payload.clone())
+        .await
+        .expect("stage version 0");
+    coordinator
+        .commit(
+            CommitDeltaRequest {
+                read_version: -1,
+                staged_path: first.staged_path,
+                staged_version: first.staged_version,
+                idempotency_key: Uuid::now_v7().to_string(),
+            },
+            reserved_at,
+        )
+        .await
+        .expect("commit version 0");
+
+    // The old route's envelope, staged under its idempotency key.
+    let legacy_key = Uuid::now_v7().to_string();
+    let legacy_path = format!("delta/staging/{table_id}/{legacy_key}.json");
+    let envelope = serde_json::json!({
+        "commitInfo": {
+            "version": 1, "timestamp": 1, "file_name": "00000000000000000001.json",
+            "file_size": 42, "file_modification_timestamp": 1
+        },
+        "tableUri": format!("tables/{table_id}")
+    });
+    let envelope = Bytes::from(format!("{envelope}\n"));
+    let WriteResult::Success { version } = storage
+        .put_raw(
+            &legacy_path,
+            envelope.clone(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("stage legacy envelope")
+    else {
+        panic!("legacy envelope already staged");
+    };
+    let log_v1 = delta_log_relative_path(table_id, 1);
+    backend.fail_next_put_on_exact_path(&scoped_path(&log_v1));
+    coordinator
+        .commit(
+            CommitDeltaRequest {
+                read_version: 0,
+                staged_path: legacy_path,
+                staged_version: version,
+                idempotency_key: legacy_key.clone(),
+            },
+            reserved_at,
+        )
+        .await
+        .expect_err("the old process stops before the log write");
+    assert!(storage.head_raw(&log_v1).await.expect("head").is_none());
+    let state_path = coordinator_state_relative_path(table_id);
+    let state: DeltaCoordinatorState =
+        serde_json::from_slice(&storage.get_raw(&state_path).await.expect("state"))
+            .expect("decode state");
+    let inflight = state.inflight.expect("unfinished legacy reservation");
+    assert_eq!((inflight.commit_id, inflight.version), (legacy_key, 1));
+    assert!(inflight.expires_at_ms <= now.timestamp_millis());
+
+    let native_payload = Bytes::from_static(b"{\"add\":{\"path\":\"native.parquet\"}}\n");
+    let native = coordinator
+        .stage_commit_payload(native_payload.clone())
+        .await
+        .expect("stage native payload");
+    let mut request = CommitDeltaRequest {
+        read_version: 0,
+        staged_path: native.staged_path,
+        staged_version: native.staged_version,
+        idempotency_key: Uuid::now_v7().to_string(),
+    };
+    let refused = coordinator
+        .commit(request.clone(), now)
+        .await
+        .expect_err("recovery moves the head past the native read version");
+    assert!(
+        matches!(&refused, DeltaError::Conflict { message } if message.starts_with("stale read_version")),
+        "{refused}"
+    );
+    // Today's behaviour: the table gains a version without any file action.
+    assert_eq!(storage.get_raw(&log_v1).await.expect("version 1"), envelope);
+
+    // The native writer's own bytes land on the new head. Nothing is replaced.
+    request.read_version = 1;
+    let committed = coordinator
+        .commit(request, now)
+        .await
+        .expect("native retry on the new head");
+    assert_eq!(committed.version, 2);
+    for (version, expected) in [(0, first_payload), (1, envelope), (2, native_payload)] {
+        assert_eq!(
+            storage
+                .get_raw(&delta_log_relative_path(table_id, version))
+                .await
+                .expect("published log"),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn crash_after_delta_log_write_before_idempotency_replays_same_version_and_path() {
     let backend = Arc::new(FailOnceBackend::new());

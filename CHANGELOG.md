@@ -402,7 +402,7 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Fixed
 - **Breaking for Unity Catalog Delta clients:** `POST /api/2.1/unity-catalog/delta/preview/commits`
-  with `commit_info` returns 501 `delta_preview_commit_unsupported` and writes
+  with a `commit_info` object returns 501 `delta_preview_commit_unsupported` and writes
   nothing. It used to return 200 after publishing a log version that Arco built
   itself, without the client's `add` and `remove` actions, and it rejected the
   UUID-based file names of the pinned contract. Retries of commits that
@@ -410,6 +410,12 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `GET` are unchanged. Use the native Delta commit API to publish file actions.
   Log versions already written this way are not repaired: each is one JSON line
   with a top-level `tableUri` key (#894).
+  **Upgrade impact:** if a deployment ever enabled the Unity Catalog facade,
+  check it for unfinished reservations of this route before you upgrade. When a
+  process stopped between reserving a version and writing its log, the next
+  native commit or root migration still publishes Arco's own object as that
+  version. A search of published logs does not find these reservations. See
+  [the runbook](docs/runbooks/delta-coordinator-root-migration.md#unfinished-unity-catalog-preview-reservations).
 - Automated and explicit legacy catalog repair retain superseded snapshots,
   including versions outside the former ten-version window (#925). A signed
   URL can still be live when an old file's snapshot was replaced recently.

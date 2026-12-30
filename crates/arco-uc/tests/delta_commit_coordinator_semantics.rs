@@ -269,7 +269,11 @@ async fn normal_delta_preview_operations_need_no_unbounded_log_listing() -> Resu
         &harness.router,
         Method::POST,
         "/delta/preview/commits",
-        json!({"table_id": id, "table_uri": location, "latest_backfilled_version": 0}),
+        // A null commit_info counts as absent, so this is a plain backfill report.
+        json!({
+            "table_id": id, "table_uri": location,
+            "commit_info": null, "latest_backfilled_version": 0
+        }),
         None,
         None,
     )

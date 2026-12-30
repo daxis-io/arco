@@ -47,7 +47,10 @@ that pinned reads depend on, and their Unity Catalog preview commits write under
 3. Let reservations that 0.3.0 left behind expire: the coordinator's reservation
    time to live is 300 seconds. The migration refuses a live reservation with
    `delta_root_migration_inflight_live`.
-4. Migrate each affected table (sections 3 to 7).
+4. If the deployment ever ran with `ARCO_UNITY_CATALOG_ENABLED=true`, check for
+   [unfinished preview reservations](#unfinished-unity-catalog-preview-reservations)
+   and decide what to do with each before a new replica serves.
+5. Migrate each affected table (sections 3 to 7).
 
 If a 0.3.0 replica serves a table after you migrate it, for example after a
 rollback to 0.3.0 or from a replica that was not drained, it erases the binding
@@ -103,6 +106,58 @@ request adopts the table while an apply verifies it, the apply reports
 report `ready`, and an apply after the adoption reports `already_bound` or
 `recovered` without verifying the history. Either way, check the table as
 [Identify foreign objects](#identify-foreign-objects) describes.
+
+### Unfinished Unity Catalog preview reservations
+
+Earlier releases accepted `POST /delta/preview/commits` with a `commit_info`
+object. They reserved a version and then published a JSON object that Arco built,
+without the client's `add` and `remove` actions. The new release refuses these
+requests, but it does not cancel a reservation that an earlier process left
+unfinished. Once the reservation expires, the next native commit or root
+migration apply publishes that object as the reserved version. A native commit
+that triggers this gets a 409 for its stale `read_version` and must be retried
+on the new head.
+
+Do this check before you upgrade any deployment that ever enabled the route,
+also when its tables are already bound. Searching the published logs for
+`tableUri` is not enough: an unfinished reservation has no published log yet.
+
+1. Stop the route on every replica (`ARCO_UNITY_CATALOG_ENABLED=false`, or the
+   drained cutover in section 1), and stop native commits to the tables you
+   check. Wait 300 seconds so that open reservations expire.
+2. List the reservations whose staged object is one JSON object with a top-level
+   `tableUri`. The staged object is in the same workspace root:
+
+   ```bash
+   list_keys "${WORKSPACE_ROOT}/delta/coordinator/" | while read -r key; do
+     state="$(read_object "${key}")"
+     staged="$(jq -r '.inflight.staged_path // empty' <<<"${state}")"
+     case "${staged}" in delta/staging/*) ;; *) continue ;; esac
+     if ! payload="$(read_object "${WORKSPACE_ROOT}/${staged}")"; then
+       echo "unreadable staged object: ${key} ${staged}" >&2
+       continue
+     fi
+     if jq -se 'length == 1 and (.[0] | type == "object" and has("tableUri"))' \
+       <<<"${payload}" >/dev/null 2>&1; then
+       jq -c --arg key "${key}" '{key: $key, table_root, latest_version, inflight}' \
+         <<<"${state}"
+     fi
+   done
+   ```
+
+3. For each table listed, check whether the log of `inflight.version` exists,
+   under the registered root and under `tables/{table_id}`, and decide with the
+   table's owner:
+
+| Situation | Decision |
+|---|---|
+| The log exists and equals the staged object | The bad version is already published. Recovery only finalizes it. |
+| The log exists and differs | It may be the client's own commit with its real file actions. Do not remove it as a foreign file, although other sections of this runbook say so for a differing file: recovery would then publish Arco's object in its place. Commits stay blocked with a 409. Get a reviewed plan. |
+| No log, and a version without the client's changes is acceptable | Let recovery publish it. The table accepts commits again. Pinned reads fail from that version on, and other Delta readers were not tested. The client must submit its changes again through the native API, on the new head. |
+| No log, that is not acceptable, and the state has no `table_root` | Confirm that no receipt exists for `inflight.commit_id`. Archive the staged object outside `delta/staging/`, then remove it. After the upgrade, migrate the table with `abandon_unrecoverable_inflight` (section 6). The version stays free. |
+| No log, that is not acceptable, and the state has a `table_root` | There is no supported way to abandon a bound reservation. Keep native commits and migration applies away from the table and get a reviewed plan. Do not remove the staged object: every later commit would then fail. |
+
+Do not edit the coordinator state by hand in any of these cases.
 
 ## 4) Enable the operator route
 
@@ -416,6 +471,10 @@ this order, whether the table is bound or not:
    version file since step 2, a commit reached it meanwhile and its writer may
    have received an error for a commit that will land: treat the table as
    blocked, as described below.
+
+If the reservation came from the Unity Catalog preview route, do not remove a
+differing file at `inflight.version`. It may be the client's own commit: see
+[unfinished preview reservations](#unfinished-unity-catalog-preview-reservations).
 
 A foreign version file blocks a bound table when its commits reach that version:
 the commit of that version, and every commit after it, fails. Native Delta

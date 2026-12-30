@@ -244,7 +244,7 @@ const REGISTRY: &[UcOperationSupport] = &[
         "/delta/preview/commits",
         "DeltaCommits",
         "Delta commit coordinator state and per-table backfill records",
-        "records backfill progress only; commit registration (`commit_info`) returns 501 without writes because Arco does not publish the registered commit file",
+        "records backfill progress only; a request with a `commit_info` object returns 501 without writes because Arco does not publish the registered commit file",
         true,
     ),
     known_unsupported(

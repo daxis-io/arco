@@ -223,8 +223,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - &api-protoc
+        name: Install protoc
+        shell: bash
+        run: |
+          # Match Ubuntu's libprotoc 3.21.12 without refreshing apt on every runner.
+          root="$(mktemp -d "$RUNNER_TEMP/protoc.XXXXXX")"
+          url=https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protoc-21.12-linux-x86_64.zip
+          sha256=3a4c1e5f2516c639d3079b1586e703fc7bcfa2136d58bda24d1d54f949c315e8
+          if curl -fsSL --proto '=https' --connect-timeout 5 --max-time 15 --retry 1 "$url" -o "$root/protoc.zip"; then
+            echo "$sha256  $root/protoc.zip" | sha256sum --check
+            # Keep the standard .proto imports alongside bin/ for both source trees.
+            unzip -q "$root/protoc.zip" -d "$root"
+            "$root/bin/protoc" --version
+            echo "$root/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::Protoc download failed, falling back to Ubuntu packages"
+            sudo apt-get update
+            sudo apt-get install -y protobuf-compiler
+            protoc --version
+          fi
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
       - name: Prepare cargo target dir
@@ -277,8 +295,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - *api-protoc
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
       - name: Prepare cargo target dir
@@ -519,8 +536,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - *api-protoc
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
       - name: Prepare cargo target dir

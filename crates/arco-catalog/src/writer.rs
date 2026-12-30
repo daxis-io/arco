@@ -9165,6 +9165,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn frozen_catalog_authorization_rejects_corrupt_handle_and_mismatched_binding() {
+        let writer = setup();
+        let handle = "hdl_00000000000000000000000000";
+        let key = format!("handle:{handle}:mutation:{:020}", 1);
+        let tx = Ulid::new().to_string();
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let path = ControlPlaneTxPaths::handle_record(handle).unwrap();
+        writer
+            .storage
+            .put_raw(
+                &path,
+                Bytes::from_static(b"{}"),
+                arco_core::storage::WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        for (id, request, expected) in [
+            (
+                tx.as_str(),
+                key.as_str(),
+                "frozen transaction handle is corrupt",
+            ),
+            ("invalid", key.as_str(), "non-canonical"),
+            (tx.as_str(), "unrelated", "identities diverge"),
+        ] {
+            let error = writer
+                .authorize_frozen_catalog_transaction(id, &hash, request, &key)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn failed_frozen_catalog_recovery_releases_its_lock() {
         let writer = setup();
         writer.initialize().await.expect("initialize");

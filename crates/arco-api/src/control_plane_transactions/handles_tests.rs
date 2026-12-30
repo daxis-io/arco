@@ -9256,7 +9256,7 @@ async fn store_catalog_handle(
     let mut authority: serde_json::Value =
         serde_json::from_slice(&storage.get_raw(&authority_path).await.expect("authority"))
             .expect("decode authority");
-    claims.sort_by(|left, right| left.2.cmp(&right.2));
+    claims.sort_by_key(|claim| claim.0);
     authority["handle_intent"]["mutation_ref"]["kind"] = staged["kind"].clone();
     authority["handle_intent"]["claim_identities"] = claims
         .iter()
@@ -9389,4 +9389,147 @@ async fn an_unreadable_staged_root_stops_prepare_before_it_writes() {
         .prepare_handle(id, token, now)
         .await
         .expect("prepare once the root can be read");
+}
+
+#[tokio::test]
+async fn frozen_catalog_child_rejects_invalid_receipts_and_unproven_publication() {
+    use arco_core::catalog_paths::{CatalogDomain, CatalogPaths};
+    use arco_core::control_plane_transactions::CatalogTxReceipt;
+    let now = instant(1_784_002_100);
+    let backend = Arc::new(NoListFaultBackend::new());
+    let (state, mut ctx) = service(backend.clone());
+    let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone()).unwrap();
+    let (handle, _) = store_catalog_handle(
+        &backend,
+        &handles,
+        true,
+        ControlPlaneHandleStatus::Committing,
+        now,
+    )
+    .await;
+    let participant = &handle.participants[0];
+    ctx.request_id.clone_from(&participant.request_id);
+    ctx.idempotency_key = Some(participant.idempotency_key.clone());
+    let service = ControlPlaneTransactionService::new(&state, ctx).unwrap();
+    let meta = service.resolve_commit_metadata().unwrap();
+    let domain = ControlPlaneTxDomain::Catalog;
+    let child = service.root_participant_metadata(&meta, domain);
+    let command = super::CatalogMutation::from_proto(&create_catalog("held")).unwrap();
+    let id = ulid::Ulid::new().to_string();
+    let marker = ControlPlaneIdempotencyRecord {
+        tx_id: id.clone(),
+        kind: ControlPlaneTxKind::CatalogDdl,
+        request_id: child.request_id,
+        idempotency_key: child.idempotency_key,
+        request_hash: command.request_hash().unwrap(),
+        created_at: now,
+        visible_at: None,
+        tx_record: None,
+        binding: None,
+        catalog_scope: None,
+    };
+    let path = ControlPlaneTxPaths::idempotency(domain, &marker.idempotency_key);
+    service
+        .storage
+        .put_raw(
+            &path,
+            serde_json::to_vec(&marker).unwrap().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    let mutations = [super::RootMutation::Catalog(command)];
+    let manifest = "00000000000000000001";
+    let mut record = ControlPlaneTxRecord {
+        tx_id: id.clone(),
+        kind: marker.kind,
+        status: ControlPlaneTxStatus::Visible,
+        repair_pending: false,
+        request_id: marker.request_id.clone(),
+        idempotency_key: marker.idempotency_key.clone(),
+        request_hash: marker.request_hash.clone(),
+        lock_path: CatalogPaths::domain_lock(CatalogDomain::Catalog),
+        fencing_token: 1,
+        prepared_at: now,
+        visible_at: Some(now),
+        durable_append: None,
+        result: Some(CatalogTxReceipt {
+            tx_id: id.clone(),
+            event_id: ulid::Ulid::new().to_string(),
+            commit_id: ulid::Ulid::new().to_string(),
+            manifest_id: manifest.to_owned(),
+            snapshot_version: 1,
+            pointer_version: "v1".into(),
+            read_token: format!("catalog:{manifest}"),
+            visible_at: now,
+        }),
+    };
+    let exact = ControlPlaneTxPaths::record(domain, &id);
+    for (sequence, token) in [
+        ("18446744073709551616", "catalog:18446744073709551616"),
+        (manifest, "catalog:wrong"),
+    ] {
+        let receipt = record.result.as_mut().unwrap();
+        receipt.manifest_id = sequence.into();
+        receipt.read_token = token.into();
+        service
+            .storage
+            .put_raw(
+                &exact,
+                serde_json::to_vec(&record).unwrap().into(),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let error = service
+            .preflight_root_recovery_children(&meta, &mutations)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "visible catalog receipt has non-canonical authority"
+        );
+    }
+    record.result.as_mut().unwrap().read_token = format!("catalog:{manifest}");
+    service
+        .storage
+        .put_raw(
+            &exact,
+            serde_json::to_vec(&record).unwrap().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    let before = stored_objects(&backend).await;
+    let writer = service.catalog_writer().unwrap();
+    writer
+        .authorize_frozen_catalog_transaction(
+            &id,
+            &marker.request_hash,
+            &marker.request_id,
+            &marker.idempotency_key,
+        )
+        .await
+        .expect("exact visible evidence");
+    service
+        .preflight_root_recovery_children(&meta, &mutations)
+        .await
+        .expect_err("missing immutable publication evidence");
+    assert_eq!(stored_objects(&backend).await, before);
+    service
+        .storage
+        .put_raw(&exact, Bytes::from_static(b"{}"), WritePrecondition::None)
+        .await
+        .unwrap();
+    assert!(
+        writer
+            .authorize_frozen_catalog_transaction(
+                &id,
+                &marker.request_hash,
+                &marker.request_id,
+                &marker.idempotency_key
+            )
+            .await
+            .is_err()
+    );
 }

@@ -69,6 +69,7 @@ const SURFACES: [Surface; 2] = [Surface::Apply, Surface::Root];
 #[derive(Debug, PartialEq, Eq)]
 struct Reply {
     status: StatusCode,
+    headers: axum::http::HeaderMap,
     body: Vec<u8>,
 }
 
@@ -97,8 +98,12 @@ async fn post<T: Message>(
     key: &str,
     user: Option<&str>,
 ) -> Result<Reply> {
-    let mut request =
-        support::protobuf_request(path, message, key, &format!("req-{}", ulid::Ulid::new()))?;
+    let lookup = path.contains("/transactions/get");
+    let mut request = if lookup {
+        support::protobuf_request_without_idempotency(path, message, "req-lookup")?
+    } else {
+        support::protobuf_request(path, message, key, &format!("req-{}", ulid::Ulid::new()))?
+    };
     request.headers_mut().remove("X-User-Id");
     if let Some(user) = user {
         request.headers_mut().insert("X-User-Id", user.parse()?);
@@ -109,8 +114,18 @@ async fn post<T: Message>(
         .await
         .map_err(|err| match err {})?;
     let status = response.status();
+    let mut headers = axum::http::HeaderMap::new();
+    if lookup {
+        headers = response.headers().clone();
+        // Quota decreases on every request, independently of the lookup.
+        headers.remove("x-ratelimit-remaining");
+    }
     let body = to_bytes(response.into_body(), usize::MAX).await?.to_vec();
-    Ok(Reply { status, body })
+    Ok(Reply {
+        status,
+        headers,
+        body,
+    })
 }
 
 async fn send(
@@ -874,6 +889,19 @@ async fn a_key_without_a_catalog_operation_keeps_its_replies() -> Result<()> {
         lookup(&fixture, Surface::Root, &claim.tx_id, "stranger")
             .await?
             .assert_ok("non-catalog root");
+        if recorded {
+            let path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Root, &claim.tx_id);
+            let original = fixture.storage.get_raw(&path).await?;
+            let mut record: ControlPlaneTxRecord<Value> = serde_json::from_slice(&original)?;
+            record.status = ControlPlaneTxStatus::Aborted;
+            record.result = None;
+            record.visible_at = None;
+            fixture.put(&path, serde_json::to_vec(&record)?).await?;
+            lookup(&fixture, Surface::Root, &claim.tx_id, "stranger")
+                .await?
+                .assert_ok("aborted non-catalog root");
+            fixture.put(&path, original.to_vec()).await?;
+        }
         for (user, mutation) in [
             ("stranger", cancel_run("run-other")),
             (NEWCOMER, catalog_mutation(&update("changed"))),
@@ -1581,24 +1609,20 @@ async fn an_unreadable_permission_ledger_refuses_every_table_operation() -> Resu
         let claim = load_idempotency_record(fixture.backend.clone(), domain, "status").await?;
         lookups.push((surface, claim.tx_id));
     }
-    let cut = store_cut(&fixture.backend).await?;
-    let mut damaged = 0;
-    for path in cut.keys().filter(|path| path.contains("watermark")) {
-        fixture
-            .backend
-            .put(
-                path,
-                Bytes::from_static(b"not json"),
-                WritePrecondition::None,
-            )
-            .await?;
-        damaged += 1;
-    }
-    assert!(damaged > 0, "the fixture ledger has watermark markers");
+    support::catalog_grants::damage_watermarks(&fixture.backend).await?;
     for (surface, id) in lookups {
+        let anonymous = lookup(&fixture, surface, &id, None).await?;
+        assert_eq!(anonymous.status, StatusCode::NOT_FOUND);
         assert_eq!(
-            lookup(&fixture, surface, &id, ADMIN).await?.status,
-            StatusCode::SERVICE_UNAVAILABLE
+            anonymous,
+            lookup(&fixture, surface, &ulid::Ulid::new().to_string(), None).await?
+        );
+        let unavailable = lookup(&fixture, surface, &id, ADMIN).await?;
+        assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unavailable.headers["retry-after"], "5");
+        assert_eq!(
+            unavailable,
+            lookup(&fixture, surface, &ulid::Ulid::new().to_string(), ADMIN).await?
         );
     }
     for surface in SURFACES {
@@ -1677,7 +1701,12 @@ mod replaced_during_the_request {
     }
 }
 
-async fn lookup(f: &Fixture, surface: Surface, id: &str, user: &str) -> Result<Reply> {
+async fn lookup<'a>(
+    f: &Fixture,
+    surface: Surface,
+    id: &str,
+    user: impl Into<Option<&'a str>>,
+) -> Result<Reply> {
     use arco_proto::arco::controlplane::v1::{
         GetCatalogTransactionRequest, GetRootTransactionRequest,
     };
@@ -1689,7 +1718,7 @@ async fn lookup(f: &Fixture, surface: Surface, id: &str, user: &str) -> Result<R
                 "/api/v1/transactions/getCatalogTransaction",
                 &GetCatalogTransactionRequest { tx_id },
                 "lookup",
-                Some(user),
+                user.into(),
             )
             .await
         }
@@ -1699,7 +1728,7 @@ async fn lookup(f: &Fixture, surface: Surface, id: &str, user: &str) -> Result<R
                 "/api/v1/transactions/getRootTransaction",
                 &GetRootTransactionRequest { tx_id },
                 "lookup",
-                Some(user),
+                user.into(),
             )
             .await
         }
@@ -1739,9 +1768,15 @@ async fn disclosure_lookup_requires_the_current_grant_and_matching_claim() -> Re
             .assert_ok("legacy admin");
         claim.tx_id = ulid::Ulid::new().to_string();
         f.put(&path, serde_json::to_vec(&claim)?).await?;
-        assert_eq!(lookup(&f, surface, &id, ADMIN).await?, missing);
+        lookup(&f, surface, &id, ADMIN)
+            .await?
+            .assert_ok("unmatched admin");
+        assert_eq!(lookup(&f, surface, &id, USER).await?, missing);
         f.storage.delete(&path).await?;
-        assert_eq!(lookup(&f, surface, &id, ADMIN).await?, missing);
+        lookup(&f, surface, &id, ADMIN)
+            .await?
+            .assert_ok("unmatched admin");
+        assert_eq!(lookup(&f, surface, &id, USER).await?, missing);
     }
     Ok(())
 }
@@ -1824,6 +1859,88 @@ async fn schema_manager_can_distinguish_an_absent_name_but_cannot_manage_the_tab
             "{}",
             missing.message()
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lookup_masks_corrupt_claims_and_records() -> Result<()> {
+    for (surface, domain) in [
+        (Surface::Apply, ControlPlaneTxDomain::Catalog),
+        (Surface::Root, ControlPlaneTxDomain::Root),
+    ] {
+        let f = Fixture::new().await?;
+        send(
+            &f.router,
+            surface,
+            &update("changed"),
+            "status",
+            Some(ADMIN),
+        )
+        .await?
+        .assert_ok("seed");
+        let id = load_idempotency_record(f.backend.clone(), domain, "status")
+            .await?
+            .tx_id;
+        let missing = lookup(&f, surface, &ulid::Ulid::new().to_string(), USER).await?;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        for path in [
+            ControlPlaneTxPaths::idempotency(domain, "status"),
+            ControlPlaneTxPaths::record(domain, &id),
+        ] {
+            let saved = f.storage.get_raw(&path).await?;
+            f.put(&path, b"{".to_vec()).await?;
+            assert_eq!(lookup(&f, surface, &id, USER).await?, missing);
+            f.put(&path, saved.to_vec()).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lookup_rejects_noncanonical_ids_before_storage() -> Result<()> {
+    use arco_proto::arco::controlplane::v1::GetOrchestrationTransactionRequest;
+    let f = Fixture::new().await?;
+    send(
+        &f.router,
+        Surface::Root,
+        &update("changed"),
+        "status",
+        Some(ADMIN),
+    )
+    .await?
+    .assert_ok("seed");
+    let id = load_idempotency_record(f.backend.clone(), ControlPlaneTxDomain::Root, "status")
+        .await?
+        .tx_id;
+    assert!(
+        f.storage
+            .head_raw(&ControlPlaneTxPaths::root_super_manifest(&id))
+            .await?
+            .is_some()
+    );
+    let missing = ulid::Ulid::new().to_string();
+    for surface in [Surface::Root, Surface::Apply] {
+        let expected = lookup(&f, surface, &missing, ADMIN).await?;
+        assert_eq!(expected.status, StatusCode::NOT_FOUND);
+        for bad in support::catalog_grants::malformed_lookup_ids(&id) {
+            assert_eq!(lookup(&f, surface, &bad, ADMIN).await?, expected);
+        }
+    }
+    let orch = async |tx_id| {
+        post(
+            &f.router,
+            "/api/v1/transactions/getOrchestrationTransaction",
+            &GetOrchestrationTransactionRequest { tx_id },
+            "lookup",
+            Some(ADMIN),
+        )
+        .await
+    };
+    let expected = orch(missing).await?;
+    assert_eq!(expected.status, StatusCode::NOT_FOUND);
+    for bad in support::catalog_grants::malformed_lookup_ids(&id) {
+        assert_eq!(orch(bad).await?, expected);
     }
     Ok(())
 }

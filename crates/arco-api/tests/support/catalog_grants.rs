@@ -344,3 +344,33 @@ pub async fn store_cut(backend: &Arc<dyn StorageBackend>) -> Result<BTreeMap<Str
     }
     Ok(cut)
 }
+
+/// IDs that must never select a transaction object.
+pub fn malformed_lookup_ids(id: &str) -> [String; 6] {
+    [
+        format!("{id}.manifest"),
+        format!("../root/{id}"),
+        id.to_ascii_lowercase(),
+        String::new(),
+        "x".repeat(8192),
+        format!("Z{}", &id[1..]),
+    ]
+}
+
+/// Make the permission view unavailable on the next request.
+pub async fn damage_watermarks(backend: &Arc<dyn StorageBackend>) -> Result<()> {
+    let cut = store_cut(backend).await?;
+    let mut damaged = 0;
+    for path in cut.keys().filter(|path| path.contains("watermark")) {
+        backend
+            .put(
+                path,
+                Bytes::from_static(b"not json"),
+                arco_core::storage::WritePrecondition::None,
+            )
+            .await?;
+        damaged += 1;
+    }
+    assert!(damaged > 0, "the fixture ledger has watermark markers");
+    Ok(())
+}

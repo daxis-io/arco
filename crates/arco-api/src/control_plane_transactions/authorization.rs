@@ -274,35 +274,81 @@ impl ControlPlaneTransactionService<'_> {
         Ok(None)
     }
 
-    /// Only an unfinished root needs the claim to tell us whether it has a catalog participant.
-    pub(super) async fn may_read_transaction<T>(
+    /// Resolve the permission view before observing whether a protected ID exists.
+    pub(super) async fn lookup_transaction<T: serde::de::DeserializeOwned>(
         &self,
         domain: ControlPlaneTxDomain,
-        record: &ControlPlaneTxRecord<T>,
-        known_catalog: bool,
-    ) -> Result<bool, ApiError> {
-        if record.idempotency_key.is_empty() {
-            return Ok(false);
+        id: &str,
+        has_catalog: impl FnOnce(&T) -> bool,
+    ) -> Result<ControlPlaneTxRecord<T>, ApiError> {
+        let missing = || ApiError::not_found(format!("{domain} transaction not found"));
+        if !super::is_canonical_transaction_ulid(id) {
+            return Err(missing());
         }
-        let path = ControlPlaneTxPaths::idempotency(domain, &record.idempotency_key);
-        let Some(claim) = self
-            .load_json_required::<ControlPlaneIdempotencyRecord>(&path)
+        let view = if domain == ControlPlaneTxDomain::Orchestration {
+            None
+        } else {
+            if self.ctx.user_id.as_deref().is_none_or(str::is_empty) {
+                return Err(missing());
+            }
+            Some(catalog_authz::TableReadView::resolve(self.state, &self.ctx).await?)
+        };
+        let record = self
+            .lookup_json::<ControlPlaneTxRecord<T>>(
+                domain,
+                &ControlPlaneTxPaths::record(domain, id),
+            )
             .await?
-        else {
-            return Ok(false);
+            .filter(|record| record.tx_id == id)
+            .ok_or_else(missing)?;
+        let Some(view) = view else {
+            return Ok(record);
         };
-        if !super::idempotency_marker_matches_transaction(&claim, record) {
-            return Ok(false);
+        if record
+            .result
+            .as_ref()
+            .is_some_and(|receipt| !has_catalog(receipt))
+        {
+            return Ok(record);
         }
-        // A lookup has no request body to establish a legacy claim's subject.
-        let Some(access) = required_access(claim.catalog_scope.as_ref()) else {
-            return Ok(!known_catalog);
+
+        // A superseding claim describes a different attempt. Only metastore
+        // MANAGE covers a record with no matching scope.
+        let claim = if record.idempotency_key.is_empty() {
+            None
+        } else {
+            let path = ControlPlaneTxPaths::idempotency(domain, &record.idempotency_key);
+            self.lookup_json::<ControlPlaneIdempotencyRecord>(domain, &path)
+                .await?
+                .filter(|claim| super::idempotency_marker_matches_transaction(claim, &record))
         };
-        if self.ctx.user_id.as_deref().is_none_or(str::is_empty) {
-            return Ok(false);
+        let scope = claim
+            .as_ref()
+            .and_then(|claim| claim.catalog_scope.as_ref());
+        let allowed = match required_access(scope) {
+            Some(access) => view.allows(&access, &self.ctx.request_id),
+            None => domain == ControlPlaneTxDomain::Root && record.result.is_none(),
+        };
+        if !allowed {
+            return Err(missing());
         }
-        let view = catalog_authz::TableReadView::resolve(self.state, &self.ctx).await?;
-        Ok(view.allows(&access, &self.ctx.request_id))
+        Ok(record)
+    }
+
+    /// Decode errors can contain stored values and the claim path identifies a key.
+    async fn lookup_json<T: serde::de::DeserializeOwned>(
+        &self,
+        domain: ControlPlaneTxDomain,
+        path: &str,
+    ) -> Result<Option<T>, ApiError> {
+        match self.storage.get_raw(path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| {
+                tracing::warn!(%domain, request_id = %self.ctx.request_id, "unreadable transaction lookup evidence");
+                ApiError::not_found(format!("{domain} transaction not found"))
+            }),
+            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => Ok(None),
+            Err(error) => Err(ApiError::from(error)),
+        }
     }
 
     /// Refuses a stored catalog or root claim the principal may not learn

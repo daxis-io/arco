@@ -429,7 +429,13 @@ pub(crate) async fn require_catalog_access(
             scope.metastore_id(),
             &ctx.request_id,
         )
-        .map_err(|denial| denied(denial.reason()))
+        .map_err(|denial| {
+            if message_prefix == "delete_table_denied" {
+                denied(denial.mutation_reason().to_owned())
+            } else {
+                denied(denial.reason())
+            }
+        })
 }
 
 /// Resolves the permission view that a table read or listing is evaluated on.

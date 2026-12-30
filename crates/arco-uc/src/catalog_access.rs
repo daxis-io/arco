@@ -139,6 +139,15 @@ pub struct CatalogAccessDenial {
 }
 
 impl CatalogAccessDenial {
+    /// Reason for a mutation whose unmet requirement depends on name resolution.
+    #[must_use]
+    pub fn mutation_reason(&self) -> &'static str {
+        match self.reason_code.as_str() {
+            "stale_projection" => "authz_stale_projection",
+            _ => "authz_absence_of_allow",
+        }
+    }
+
     /// Returns a safe, stable denial reason for error messages.
     ///
     /// The reason names the unmet privilege and object type, never an object

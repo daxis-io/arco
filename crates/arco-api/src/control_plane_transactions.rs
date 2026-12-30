@@ -238,20 +238,13 @@ impl<'a> ControlPlaneTransactionService<'a> {
         &self,
         request: GetCatalogTransactionRequest,
     ) -> Result<GetCatalogTransactionResponse, ApiError> {
-        if request.tx_id.is_empty() {
-            return Err(ApiError::bad_request("tx_id is required"));
-        }
-
-        let missing = || ApiError::not_found("catalog transaction not found");
-        let domain = ControlPlaneTxDomain::Catalog;
         let record = self
-            .load_record::<CatalogTxReceipt>(domain, &request.tx_id)
-            .await?
-            .filter(|record| record.tx_id == request.tx_id)
-            .ok_or_else(missing)?;
-        if !self.may_read_transaction(domain, &record, true).await? {
-            return Err(missing());
-        }
+            .lookup_transaction::<CatalogTxReceipt>(
+                ControlPlaneTxDomain::Catalog,
+                &request.tx_id,
+                |_| true,
+            )
+            .await?;
 
         Ok(GetCatalogTransactionResponse {
             status: Some(catalog_status_to_proto(&record)),
@@ -283,22 +276,13 @@ impl<'a> ControlPlaneTransactionService<'a> {
         &self,
         request: GetOrchestrationTransactionRequest,
     ) -> Result<GetOrchestrationTransactionResponse, ApiError> {
-        if request.tx_id.is_empty() {
-            return Err(ApiError::bad_request("tx_id is required"));
-        }
-
         let record = self
-            .load_record::<OrchestrationTxReceipt>(
+            .lookup_transaction::<OrchestrationTxReceipt>(
                 ControlPlaneTxDomain::Orchestration,
-                request.tx_id.as_str(),
+                &request.tx_id,
+                |_| false,
             )
-            .await?
-            .ok_or_else(|| {
-                ApiError::not_found(format!(
-                    "orchestration transaction not found: {}",
-                    request.tx_id
-                ))
-            })?;
+            .await?;
 
         Ok(GetOrchestrationTransactionResponse {
             status: Some(orchestration_status_to_proto(&record)),
@@ -1018,28 +1002,18 @@ impl<'a> ControlPlaneTransactionService<'a> {
         &self,
         request: GetRootTransactionRequest,
     ) -> Result<GetRootTransactionResponse, ApiError> {
-        if request.tx_id.is_empty() {
-            return Err(ApiError::bad_request("tx_id is required"));
-        }
-
-        let missing = || ApiError::not_found("root transaction not found");
-        let domain = ControlPlaneTxDomain::Root;
         let record = self
-            .load_record::<RootTxReceipt>(domain, &request.tx_id)
-            .await?
-            .filter(|record| record.tx_id == request.tx_id)
-            .ok_or_else(missing)?;
-        if record.result.as_ref().is_none_or(|receipt| {
-            receipt
-                .domain_commits
-                .iter()
-                .any(|commit| commit.domain == ControlPlaneTxDomain::Catalog)
-        }) && !self
-            .may_read_transaction(domain, &record, record.result.is_some())
-            .await?
-        {
-            return Err(missing());
-        }
+            .lookup_transaction::<RootTxReceipt>(
+                ControlPlaneTxDomain::Root,
+                &request.tx_id,
+                |receipt| {
+                    receipt
+                        .domain_commits
+                        .iter()
+                        .any(|commit| commit.domain == ControlPlaneTxDomain::Catalog)
+                },
+            )
+            .await?;
 
         Ok(GetRootTransactionResponse {
             status: Some(root_status_to_proto(&record)),

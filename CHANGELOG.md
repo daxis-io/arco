@@ -155,10 +155,14 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   gRPC), and a catalog operation without a principal is refused. An update or
   drop binds the table ID it was authorized on, and gets `412`
   (`FAILED_PRECONDITION`) if the name refers to another table at commit.
-  `GetCatalogTransaction` and `GetRootTransaction` check current grants for
-  catalog operations. Hidden and missing transactions both return `404`
-  (`NOT_FOUND`). An unavailable permission view returns `503` (`UNAVAILABLE`).
-  Native and transaction update and drop denials now use a uniform reason.
+  All transaction lookups require a canonical ULID. `GetCatalogTransaction`
+  and `GetRootTransaction` return `404` (`NOT_FOUND`) without a principal or
+  the required grants. Catalog attempts with missing, legacy unscoped or
+  superseded claims return `404` to callers without metastore `MANAGE`.
+  An unavailable permission view returns `503` (`UNAVAILABLE`) for valid IDs
+  with a principal, including missing transactions. Native and transaction
+  update and drop denials and Unity Catalog table delete denials preserve the
+  authorization reason without naming the required privilege or object type.
   Creating catalogs and schemas and renaming tables have no privilege on these
   routes yet, so they are refused for every caller. A `control/v1` scope keeps
   its existing `503`, which a root with a catalog operation now returns before it

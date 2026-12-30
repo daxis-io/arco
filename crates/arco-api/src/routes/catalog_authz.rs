@@ -59,7 +59,7 @@ pub async fn require(
         )
         .map_err(|denial| match operation {
             // The unmet requirement depends on whether the name resolved.
-            "update_table_denied" | "drop_table_denied" => denied("authz_absence_of_allow"),
+            "update_table_denied" | "drop_table_denied" => denied(denial.mutation_reason()),
             _ => denied(&denial.reason()),
         })
 }

@@ -3040,7 +3040,7 @@ async fn commit_root_transaction_retries_with_fresh_tx_id_after_super_manifest_f
         "run-root-retry-01",
     );
     let (_status, response): (_, CommitRootTransactionResponse) = post_protobuf(
-        router,
+        router.clone(),
         "/api/v1/transactions/commitRootTransaction",
         &second,
         "idem-root-retry-01",
@@ -3050,6 +3050,20 @@ async fn commit_root_transaction_retries_with_fresh_tx_id_after_super_manifest_f
 
     let receipt = response.receipt.context("root retry receipt missing")?;
     assert_ne!(receipt.tx_id, first_root_idem.tx_id);
+
+    let (_, old): (_, GetRootTransactionResponse) = post_protobuf_without_idempotency(
+        router,
+        "/api/v1/transactions/getRootTransaction",
+        &GetRootTransactionRequest {
+            tx_id: first_root_idem.tx_id,
+        },
+        "req-poll-superseded",
+    )
+    .await?;
+    assert_eq!(
+        old.status.context("superseded status")?.status,
+        TransactionStatus::Aborted as i32
+    );
 
     let catalog_commit = receipt
         .domain_commits

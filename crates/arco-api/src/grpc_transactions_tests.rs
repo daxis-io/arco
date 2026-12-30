@@ -1097,6 +1097,7 @@ async fn grpc_accepts_bearer_jwt_in_production_mode() -> Result<()> {
 #[tokio::test]
 async fn grpc_disclosure_lookup_checks_current_grants() -> Result<()> {
     use arco_core::control_plane_transactions::ControlPlaneIdempotencyRecord;
+    use arco_core::storage::WritePrecondition;
     for (root, domain) in [
         (false, ControlPlaneTxDomain::Catalog),
         (true, ControlPlaneTxDomain::Root),
@@ -1109,88 +1110,166 @@ async fn grpc_disclosure_lookup_checks_current_grants() -> Result<()> {
         let object = ("SCHEMA", schema.as_str());
         catalog_grants::grant(&storage, TEST_USER_ID, "CREATE_TABLE", object).await?;
         let (mut client, handle) = spawn_grpc_client(backend.clone()).await?;
-        send_catalog(
-            &mut client,
-            root,
-            catalog_request("", "", "created").ddl,
-            "lookup",
-            Some(TEST_USER_ID),
-        )
-        .await?;
+        let ddl = catalog_request("", "", "created").ddl;
+        send_catalog(&mut client, root, ddl, "lookup", Some(TEST_USER_ID)).await?;
         let path = ControlPlaneTxPaths::idempotency(domain, "lookup");
         let mut claim: ControlPlaneIdempotencyRecord =
             serde_json::from_slice(&storage.get_raw(&path).await?)?;
-        macro_rules! lookup {
-            ($id:expr, $user:expr) => {{
-                let tx_id = $id;
-                if root {
-                    client
-                        .get_root_transaction(as_user(
-                            GetRootTransactionRequest { tx_id },
-                            "lookup",
-                            $user,
-                        ))
-                        .await
-                        .map(|_| ())
-                } else {
-                    client
-                        .get_catalog_transaction(as_user(
-                            GetCatalogTransactionRequest { tx_id },
-                            "lookup",
-                            $user,
-                        ))
-                        .await
-                        .map(|_| ())
-                }
-            }};
-        }
-        lookup!(claim.tx_id.clone(), Some(TEST_USER_ID))?;
-        let missing =
-            lookup!(ulid::Ulid::new().to_string(), Some(TEST_USER_ID)).expect_err("missing");
+        let mut lookup = async |tx_id, user| {
+            if root {
+                let request = as_user(GetRootTransactionRequest { tx_id }, "lookup", user);
+                client.get_root_transaction(request).await.map(|_| ())
+            } else {
+                let request = as_user(GetCatalogTransactionRequest { tx_id }, "lookup", user);
+                client.get_catalog_transaction(request).await.map(|_| ())
+            }
+        };
+        lookup(claim.tx_id.clone(), Some(TEST_USER_ID)).await?;
+        let absent = ulid::Ulid::new().to_string();
+        let missing = lookup(absent.clone(), Some(TEST_USER_ID))
+            .await
+            .expect_err("missing");
         assert_eq!(missing.code(), Code::NotFound);
         catalog_grants::revoke(&storage, TEST_USER_ID, "CREATE_TABLE", object).await?;
         for user in [Some(TEST_USER_ID), Some("stranger"), None] {
-            let denied = lookup!(claim.tx_id.clone(), user).expect_err("hidden");
-            assert_eq!(
-                (denied.code(), denied.message()),
-                (missing.code(), missing.message())
+            assert_same_rpc_error(
+                &lookup(claim.tx_id.clone(), user).await.expect_err("hidden"),
+                &missing,
             );
+        }
+        for bad in catalog_grants::malformed_lookup_ids(&claim.tx_id) {
+            assert_same_rpc_error(
+                &lookup(bad, Some("admin")).await.expect_err("invalid"),
+                &missing,
+            );
+        }
+        for object in [&path, &ControlPlaneTxPaths::record(domain, &claim.tx_id)] {
+            let saved = storage.get_raw(object).await?;
+            storage
+                .put_raw(
+                    object,
+                    bytes::Bytes::from_static(b"{"),
+                    WritePrecondition::None,
+                )
+                .await?;
+            assert_same_rpc_error(
+                &lookup(claim.tx_id.clone(), Some(TEST_USER_ID))
+                    .await
+                    .expect_err("corrupt"),
+                &missing,
+            );
+            storage
+                .put_raw(object, saved, WritePrecondition::None)
+                .await?;
         }
         claim.catalog_scope = None;
         storage
             .put_raw(
                 &path,
                 serde_json::to_vec(&claim)?.into(),
-                arco_core::storage::WritePrecondition::None,
+                WritePrecondition::None,
             )
             .await?;
-        lookup!(claim.tx_id.clone(), Some("admin"))?;
-        assert_eq!(
-            lookup!(claim.tx_id.clone(), Some(TEST_USER_ID))
-                .expect_err("legacy")
-                .code(),
-            Code::NotFound
+        lookup(claim.tx_id.clone(), Some("admin")).await?;
+        let legacy = lookup(claim.tx_id.clone(), Some(TEST_USER_ID))
+            .await
+            .expect_err("legacy");
+        assert_same_rpc_error(&legacy, &missing);
+        catalog_grants::damage_watermarks(&backend).await?;
+        let unavailable = lookup(claim.tx_id.clone(), Some("admin"))
+            .await
+            .expect_err("outage");
+        assert_eq!(unavailable.code(), Code::Unavailable);
+        assert_same_rpc_error(
+            &lookup(absent, Some("admin")).await.expect_err("outage"),
+            &unavailable,
         );
-        for path in catalog_grants::store_cut(&backend)
-            .await?
-            .keys()
-            .filter(|key| key.contains("watermark"))
-        {
-            backend
-                .put(
-                    path,
-                    bytes::Bytes::from_static(b"not json"),
-                    arco_core::storage::WritePrecondition::None,
-                )
-                .await?;
-        }
-        assert_eq!(
-            lookup!(claim.tx_id, Some("admin"))
-                .expect_err("unavailable")
-                .code(),
-            Code::Unavailable
+        assert_same_rpc_error(
+            &lookup(claim.tx_id, None).await.expect_err("no principal"),
+            &missing,
         );
         handle.abort();
     }
+    Ok(())
+}
+
+fn assert_same_rpc_error(actual: &tonic::Status, expected: &tonic::Status) {
+    let response = |status: &tonic::Status| {
+        let mut metadata = status.metadata().clone().into_headers();
+        metadata.remove("date");
+        (
+            status.code(),
+            status.message().to_string(),
+            status.details().to_vec(),
+            metadata,
+        )
+    };
+    assert_eq!(response(actual), response(expected));
+}
+
+#[tokio::test]
+async fn grpc_lookup_rejects_noncanonical_orchestration_ids() -> Result<()> {
+    let (mut client, handle) = spawn_grpc_client(Arc::new(MemoryBackend::new())).await?;
+    let mut lookup = async |tx_id| {
+        client
+            .get_orchestration_transaction(as_user(
+                GetOrchestrationTransactionRequest { tx_id },
+                "lookup",
+                Some(TEST_USER_ID),
+            ))
+            .await
+            .expect_err("missing")
+    };
+    let id = ulid::Ulid::new().to_string();
+    let missing = lookup(id.clone()).await;
+    assert_eq!(missing.code(), Code::NotFound);
+    for invalid in catalog_grants::malformed_lookup_ids(&id) {
+        assert_same_rpc_error(&lookup(invalid).await, &missing);
+    }
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_mutation_keeps_the_permission_reason() -> Result<()> {
+    use arco_catalog::authz::compiler::CompiledPermissionSet;
+    struct Stale;
+    #[async_trait::async_trait]
+    impl arco_uc::permissions::CompiledPermissionSource for Stale {
+        async fn compiled_permissions(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> arco_catalog::Result<Arc<CompiledPermissionSet>> {
+            Ok(Arc::new(CompiledPermissionSet::new(
+                "event",
+                "groups",
+                false,
+                vec![],
+            )))
+        }
+    }
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
+    let mut state = AppState::new(
+        crate::config::Config {
+            debug: true,
+            ..Default::default()
+        },
+        backend,
+    );
+    state.catalog_permissions = Arc::new(Stale);
+    let (mut client, handle) = spawn_grpc_client_with_state(state).await?;
+    let error = send_catalog(
+        &mut client,
+        false,
+        Some(drop_orders()),
+        "stale",
+        Some(TEST_USER_ID),
+    )
+    .await
+    .expect_err("stale");
+    assert_eq!(error.message(), "drop_table_denied:authz_stale_projection");
+    handle.abort();
     Ok(())
 }

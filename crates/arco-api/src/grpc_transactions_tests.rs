@@ -334,25 +334,10 @@ fn attach_transport_metadata<T>(
     idempotency_key: &str,
     request_id: &str,
 ) -> tonic::Request<T> {
-    let mut request = tonic::Request::new(request);
-    request.metadata_mut().insert(
-        "x-tenant-id",
-        MetadataValue::try_from(tenant).expect("tenant metadata"),
-    );
-    request.metadata_mut().insert(
-        "x-workspace-id",
-        MetadataValue::try_from(workspace).expect("workspace metadata"),
-    );
-    request
-        .metadata_mut()
-        .insert("x-user-id", MetadataValue::from_static(TEST_USER_ID));
+    let mut request = attach_lookup_metadata(request, tenant, workspace, request_id);
     request.metadata_mut().insert(
         "idempotency-key",
         MetadataValue::try_from(idempotency_key).expect("idem metadata"),
-    );
-    request.metadata_mut().insert(
-        "x-request-id",
-        MetadataValue::try_from(request_id).expect("request-id metadata"),
     );
     request
 }
@@ -372,6 +357,9 @@ fn attach_lookup_metadata<T>(
         "x-workspace-id",
         MetadataValue::try_from(workspace).expect("workspace metadata"),
     );
+    request
+        .metadata_mut()
+        .insert("x-user-id", MetadataValue::from_static(TEST_USER_ID));
     request.metadata_mut().insert(
         "x-request-id",
         MetadataValue::try_from(request_id).expect("request-id metadata"),
@@ -1140,7 +1128,7 @@ async fn grpc_disclosure_lookup_checks_current_grants() -> Result<()> {
                         .get_root_transaction(as_user(
                             GetRootTransactionRequest { tx_id },
                             "lookup",
-                            Some($user),
+                            $user,
                         ))
                         .await
                         .map(|_| ())
@@ -1149,18 +1137,19 @@ async fn grpc_disclosure_lookup_checks_current_grants() -> Result<()> {
                         .get_catalog_transaction(as_user(
                             GetCatalogTransactionRequest { tx_id },
                             "lookup",
-                            Some($user),
+                            $user,
                         ))
                         .await
                         .map(|_| ())
                 }
             }};
         }
-        lookup!(claim.tx_id.clone(), TEST_USER_ID)?;
-        let missing = lookup!(ulid::Ulid::new().to_string(), TEST_USER_ID).expect_err("missing");
+        lookup!(claim.tx_id.clone(), Some(TEST_USER_ID))?;
+        let missing =
+            lookup!(ulid::Ulid::new().to_string(), Some(TEST_USER_ID)).expect_err("missing");
         assert_eq!(missing.code(), Code::NotFound);
         catalog_grants::revoke(&storage, TEST_USER_ID, "CREATE_TABLE", object).await?;
-        for user in [TEST_USER_ID, "stranger"] {
+        for user in [Some(TEST_USER_ID), Some("stranger"), None] {
             let denied = lookup!(claim.tx_id.clone(), user).expect_err("hidden");
             assert_eq!(
                 (denied.code(), denied.message()),
@@ -1175,9 +1164,9 @@ async fn grpc_disclosure_lookup_checks_current_grants() -> Result<()> {
                 arco_core::storage::WritePrecondition::None,
             )
             .await?;
-        lookup!(claim.tx_id.clone(), "admin")?;
+        lookup!(claim.tx_id.clone(), Some("admin"))?;
         assert_eq!(
-            lookup!(claim.tx_id.clone(), TEST_USER_ID)
+            lookup!(claim.tx_id.clone(), Some(TEST_USER_ID))
                 .expect_err("legacy")
                 .code(),
             Code::NotFound
@@ -1196,7 +1185,7 @@ async fn grpc_disclosure_lookup_checks_current_grants() -> Result<()> {
                 .await?;
         }
         assert_eq!(
-            lookup!(claim.tx_id, "admin")
+            lookup!(claim.tx_id, Some("admin"))
                 .expect_err("unavailable")
                 .code(),
             Code::Unavailable

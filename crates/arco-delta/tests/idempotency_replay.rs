@@ -564,8 +564,9 @@ async fn crash_after_reservation_before_delta_log_write_replays_same_version_and
 /// Unity Catalog preview route staged an object that Arco built, without the
 /// client's file actions. If it stopped after the reservation, an unrelated
 /// native commit can publish that object. In this case the native writer gets a
-/// conflict for its stale read version and no stored bytes are replaced. Follow-up in #894: inventory unfinished legacy
-/// reservations and decide how to retire them.
+/// conflict for its stale read version and no stored bytes are replaced.
+/// Follow-up in #894: inventory unfinished legacy reservations and decide how to
+/// retire them.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn a_native_commit_publishes_an_expired_legacy_preview_reservation() {

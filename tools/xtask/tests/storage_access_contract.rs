@@ -2816,7 +2816,7 @@ fn manifest_families() -> Vec<Family> {
 #[allow(clippy::too_many_lines)]
 fn delta_families() -> Vec<Family> {
     use Component::{Api, FlowSweeper, FlowWorker};
-    use Op::{Create, Delete, List, Overwrite, Read};
+    use Op::{Create, List, Overwrite, Read};
     let delta = sample_delta_paths();
     let registered =
         DeltaPaths::new(delta.table_id(), "warehouse/sales/orders").expect("sample table location");

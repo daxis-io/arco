@@ -629,9 +629,13 @@ async fn assert_registration_is_refused_without_writes(
         .await
         .map_err(|err| format!("write client commit file: {err}"))?;
     let before = stored_object_versions(&harness.storage).await?;
-    let mut info = commit_info(1);
-    info["file_name"] = json!(file_name);
-    info["file_size"] = json!(commit_file.len());
+    let info = json!({
+        "version": 1,
+        "timestamp": 1,
+        "file_name": file_name,
+        "file_size": commit_file.len(),
+        "file_modification_timestamp": 1
+    });
     let key = Uuid::now_v7().to_string();
 
     for request_id in ["req-register", "req-register-retry"] {

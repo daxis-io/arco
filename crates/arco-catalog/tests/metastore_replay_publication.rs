@@ -1624,6 +1624,19 @@ async fn metastore_ledger_inspect_and_repair_report_head_state() -> Result<()> {
         ledger.latest_watermark().await?,
         Some(watermark_at("event_002", 2))
     );
+
+    // Without the slot-ownership protocol, settling that no-op again is no action.
+    let older = serde_json::to_vec_pretty(&watermark_at("event_001", 1)).expect("watermark");
+    storage
+        .put_raw(
+            "ledger/metastore-latest/watermark.json",
+            Bytes::from(older),
+            WritePrecondition::None,
+        )
+        .await?;
+    let again = ledger.repair_head().await?;
+    assert!(again.actions.is_empty(), "{again:?}");
+    assert_eq!(again.after.watermark, Some(watermark_at("event_002", 2)));
     Ok(())
 }
 

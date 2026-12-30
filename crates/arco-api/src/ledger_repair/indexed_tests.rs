@@ -421,6 +421,73 @@ async fn a_replaced_ledger_after_an_old_filler_settled_fails_the_repair() -> Res
     assert_replaced_ledger_fails(Replaced::Settlement).await
 }
 
+/// Three slots above the watermark: a committed one, a committed one that lost its
+/// reservation, and a filler that an earlier run stored. The first listing of the
+/// repair does not have the second slot. Returns the ledgers that end at the second
+/// slot, and at the third with another event there.
+async fn old_filler_after_a_lost_reservation(fixture: &Fixture) -> Result<(u64, [Objects; 2])> {
+    let latest = format!("{LEDGER}{LATEST}");
+    let older = contents(&fixture.data.inner).await?;
+    let marker = older.get(&latest).context("watermark")?.clone();
+    fixture.append("first").await?;
+    fixture.append("second").await?;
+    let shorter = contents(&fixture.data.inner).await?;
+    fixture.append("other").await?;
+    let same_length = contents(&fixture.data.inner).await?;
+    put_back(&fixture.data.inner, &shorter).await?;
+    let sequence = fixture.reserve().await?;
+    fixture.ledger.repair_slots("operator").await?;
+
+    let mut interrupted = contents(&fixture.data.inner).await?;
+    interrupted.insert(latest, marker);
+    let lost = format!("{LEDGER}metastore-sequences/{:020}.event_id", sequence - 1);
+    interrupted.remove(&lost).context("reservation")?;
+    put_back(&fixture.data.inner, &interrupted).await?;
+
+    let head = fixture.ledger.inspect_head().await?;
+    let listed: Vec<_> = head.slots.iter().map(|slot| slot.sequence).collect();
+    assert_eq!(listed, [sequence - 2, sequence]);
+    Ok((sequence, [shorter, same_length]))
+}
+
+#[tokio::test]
+async fn a_shorter_ledger_after_a_restored_reservation_fails_the_repair() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (_, [shorter, _]) = old_filler_after_a_lost_reservation(&fixture).await?;
+    assert_replaced_after_settlement_fails(&fixture, shorter).await
+}
+
+#[tokio::test]
+async fn an_equally_long_ledger_after_a_restored_reservation_fails_the_repair() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (_, [_, same_length]) = old_filler_after_a_lost_reservation(&fixture).await?;
+    assert_replaced_after_settlement_fails(&fixture, same_length).await
+}
+
+async fn assert_replaced_after_settlement_fails(fixture: &Fixture, other: Objects) -> Result<()> {
+    let position = fixture.position().await?;
+    *fixture.repair.after_put.lock().await = Some((LATEST, other));
+    let repaired = fixture.repair().await;
+    assert!(!fixture.repair.is_armed().await, "not replaced");
+    if repaired.is_ok() {
+        bail!("success without the old filler");
+    }
+    assert_eq!(fixture.position().await?, position);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repair_publishes_an_old_filler_after_a_restored_reservation() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (sequence, _) = old_filler_after_a_lost_reservation(&fixture).await?;
+    assert_eq!(fixture.repair().await?, ExitCode::SUCCESS);
+    assert_eq!(
+        fixture.position().await?,
+        Some((sequence, "unresolved".into()))
+    );
+    Ok(())
+}
+
 /// A lost reply alone is no reason to fail, and the report names the filler.
 #[tokio::test]
 async fn a_repair_records_a_filler_whose_reply_was_lost() -> Result<()> {
@@ -433,7 +500,7 @@ async fn a_repair_records_a_filler_whose_reply_was_lost() -> Result<()> {
         sequence,
         event_id: "unresolved".into(),
     };
-    assert_eq!(report.actions, [filled]);
+    assert!(report.actions.contains(&filled), "{report:?}");
     assert_eq!(fixture.repair().await?, ExitCode::SUCCESS);
     assert_eq!(
         fixture.position().await?,

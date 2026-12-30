@@ -175,6 +175,8 @@ struct Backend {
     fail_readiness: AtomicBool,
     /// The answer to every metadata request for HEAD in place of the real one.
     probe_error: Mutex<Option<&'static str>>,
+    /// Refuses the latest watermark, and from then on every metadata request for HEAD.
+    refuse_watermark: AtomicBool,
 }
 
 impl Backend {
@@ -323,6 +325,10 @@ impl StorageBackend for Backend {
     ) -> arco_core::Result<WriteResult> {
         self.count(|counts| counts.put += 1);
         self.put_bytes.fetch_add(data.len(), Ordering::Relaxed);
+        if path.ends_with(LATEST_WATERMARK) && self.refuse_watermark.load(Ordering::Relaxed) {
+            *self.probe_error.lock().unwrap() = Some("denied after the watermark");
+            return Err(arco_core::Error::storage("injected: watermark refused"));
+        }
         if path.contains(PERMISSION_CHECKPOINTS) {
             assert!(matches!(precondition, WritePrecondition::DoesNotExist));
             let fault = self.checkpoint_fault.lock().unwrap().take();

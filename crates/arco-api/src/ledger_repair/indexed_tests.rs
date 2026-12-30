@@ -28,15 +28,17 @@ const LEDGER: &str = "tenant=acme/workspace=ws/ledger/";
 
 type Objects = BTreeMap<String, Bytes>;
 
-/// The storage of the publisher. Before its next read, the ledger that it
-/// shares with the repair can be replaced by an older one.
+/// The storage of the repair or of the publisher, which share their objects.
+/// The ledger can be replaced by another one before the next read, or as soon as
+/// the filler of the reserved slot is stored.
 #[derive(Default)]
-struct PublisherBackend {
+struct FaultBackend {
     inner: Arc<MemoryBackend>,
     rollback: Mutex<Option<Objects>>,
+    after_fill: Mutex<Option<Objects>>,
 }
 
-impl PublisherBackend {
+impl FaultBackend {
     async fn before_read(&self) -> arco_core::Result<()> {
         if let Some(objects) = self.rollback.lock().await.take() {
             put_back(&self.inner, &objects).await?;
@@ -69,7 +71,7 @@ async fn put_back(backend: &MemoryBackend, objects: &Objects) -> arco_core::Resu
 }
 
 #[async_trait]
-impl StorageBackend for PublisherBackend {
+impl StorageBackend for FaultBackend {
     fn has_non_reusable_version_cas(&self) -> bool {
         true
     }
@@ -99,7 +101,13 @@ impl StorageBackend for PublisherBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        self.inner.put(path, data, precondition).await
+        let result = self.inner.put(path, data, precondition).await?;
+        if path.ends_with("/metastore/unresolved.json")
+            && let Some(objects) = self.after_fill.lock().await.take()
+        {
+            put_back(&self.inner, &objects).await?;
+        }
+        Ok(result)
     }
 
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
@@ -122,8 +130,10 @@ impl StorageBackend for PublisherBackend {
 }
 
 struct Fixture {
-    data: Arc<PublisherBackend>,
-    /// The storage of the repair, below the faults of the publisher.
+    /// The storage of the publisher.
+    data: Arc<FaultBackend>,
+    /// The storage of the repair.
+    repair: Arc<FaultBackend>,
     storage: ScopedStorage,
     ledger: MetastoreLedger,
     publisher: PermissionPublisher,
@@ -132,7 +142,7 @@ struct Fixture {
 impl Fixture {
     /// An indexed metastore whose HEAD covers its bootstrapped ledger.
     async fn new() -> Result<Self> {
-        let data = Arc::new(PublisherBackend::default());
+        let data = Arc::new(FaultBackend::default());
         let registry = Arc::new(MemoryBackend::new());
         let scope = ControlPlaneScope::workspace_alias("acme", "ws")?;
         let operation_id = Uuid::new_v4();
@@ -145,7 +155,11 @@ impl Fixture {
         )?
         .provision()
         .await?;
-        let storage = ScopedStorage::new(data.inner.clone(), "acme", "ws")?;
+        let repair = Arc::new(FaultBackend {
+            inner: data.inner.clone(),
+            ..FaultBackend::default()
+        });
+        let storage = ScopedStorage::new(repair.clone(), "acme", "ws")?;
         activate_ledger_protocol(
             &storage,
             LedgerDrainAttestation {
@@ -190,6 +204,7 @@ impl Fixture {
         Box::pin(publisher.publish()).await?;
         Ok(Self {
             data,
+            repair,
             storage,
             ledger,
             publisher,
@@ -234,6 +249,15 @@ impl Fixture {
         Ok(sequence)
     }
 
+    /// The position that the stored HEAD names.
+    async fn position(&self) -> Result<Option<(u64, String)>> {
+        let root = "tenant=acme/metastore=ws";
+        let path = format!("{root}/{}", arco_indexed_state::HEAD);
+        let head = self.data.inner.get(&path).await?;
+        let named = arco_indexed_state::head_permissions(root, &head)?;
+        Ok(named.map(|named| (named.sequence, named.event_id)))
+    }
+
     async fn repair(&self) -> Result<ExitCode> {
         let (exit, _) = Box::pin(run_scoped(
             &self.storage,
@@ -254,10 +278,9 @@ async fn a_repair_publishes_the_slot_that_it_filled() -> Result<()> {
     // Safe to repeat: the second run finds nothing to repair.
     for _ in 0..2 {
         assert_eq!(fixture.repair().await?, ExitCode::SUCCESS);
-        let named = Box::pin(fixture.publisher.publish()).await?;
         assert_eq!(
-            (named.sequence, named.event_id.as_str()),
-            (sequence, "unresolved")
+            fixture.position().await?,
+            Some((sequence, "unresolved".into()))
         );
     }
     Ok(())
@@ -290,6 +313,40 @@ async fn a_rollback_before_the_first_proof_fails_the_repair() -> Result<()> {
             error.to_string().contains("could not be confirmed"),
             "{error:#}"
         );
+    }
+    Ok(())
+}
+
+/// The ledger is replaced as soon as the filler is stored. The repair goes on
+/// with the other ledger, which is whole, and ends at or after the slot.
+#[tokio::test]
+async fn a_replaced_ledger_after_a_fill_fails_the_repair() -> Result<()> {
+    for later_entries in [0, 1, 2, 3] {
+        // The other ledger as it settled, and as a reader still has to settle it.
+        for settled in [true, false] {
+            let fixture = Fixture::new().await?;
+            let position = fixture.position().await?;
+            let older = contents(&fixture.data.inner).await?;
+            for entry in 0..later_entries {
+                fixture.append(&format!("other-{entry}")).await?;
+            }
+            let mut other = contents(&fixture.data.inner).await?;
+            if !settled {
+                let latest = format!("{LEDGER}metastore-latest/watermark.json");
+                let marker = older.get(&latest).context("watermark")?.clone();
+                other.insert(latest, marker);
+            }
+            put_back(&fixture.data.inner, &older).await?;
+            fixture.reserve().await?;
+            *fixture.repair.after_fill.lock().await = Some(other);
+
+            let repaired = fixture.repair().await;
+            assert!(fixture.repair.after_fill.lock().await.is_none(), "no fill");
+            if repaired.is_ok() {
+                bail!("{later_entries} later entries, settled {settled}: success");
+            }
+            assert_eq!(fixture.position().await?, position);
+        }
     }
     Ok(())
 }

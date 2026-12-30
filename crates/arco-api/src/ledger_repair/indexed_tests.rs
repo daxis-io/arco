@@ -347,15 +347,15 @@ async fn a_rollback_before_the_first_proof_fails_the_repair() -> Result<()> {
     Ok(())
 }
 
-/// When the ledger is replaced.
+/// The write after which the ledger is replaced.
 #[derive(Clone, Copy, Debug)]
 enum Replaced {
-    /// As soon as the filler is stored.
-    AfterFill,
-    /// The same, but the reply of that write is lost and the filler is read back.
-    AfterLostReply,
-    /// An earlier run stored the filler. This run only moves the watermark over it.
-    AfterSettlement,
+    /// The filler.
+    Fill,
+    /// The filler, whose reply is lost and which is read back.
+    LostReply,
+    /// The watermark over a filler that an earlier run stored.
+    Settlement,
 }
 
 /// The repair goes on with another ledger, which is whole and ends before, at or
@@ -380,12 +380,12 @@ async fn assert_replaced_ledger_fails(replaced: Replaced) -> Result<()> {
             put_back(&fixture.data.inner, &older).await?;
             fixture.reserve().await?;
             let end = match replaced {
-                Replaced::AfterFill => FILLED_EVENT,
-                Replaced::AfterLostReply => {
+                Replaced::Fill => FILLED_EVENT,
+                Replaced::LostReply => {
                     fixture.repair.lose_reply.store(true, Ordering::Relaxed);
                     FILLED_EVENT
                 }
-                Replaced::AfterSettlement => {
+                Replaced::Settlement => {
                     fixture.ledger.repair_slots("operator").await?;
                     let mut interrupted = contents(&fixture.data.inner).await?;
                     interrupted.insert(latest, marker);
@@ -408,17 +408,17 @@ async fn assert_replaced_ledger_fails(replaced: Replaced) -> Result<()> {
 
 #[tokio::test]
 async fn a_replaced_ledger_after_a_fill_fails_the_repair() -> Result<()> {
-    assert_replaced_ledger_fails(Replaced::AfterFill).await
+    assert_replaced_ledger_fails(Replaced::Fill).await
 }
 
 #[tokio::test]
 async fn a_replaced_ledger_after_a_fill_with_a_lost_reply_fails_the_repair() -> Result<()> {
-    assert_replaced_ledger_fails(Replaced::AfterLostReply).await
+    assert_replaced_ledger_fails(Replaced::LostReply).await
 }
 
 #[tokio::test]
 async fn a_replaced_ledger_after_an_old_filler_settled_fails_the_repair() -> Result<()> {
-    assert_replaced_ledger_fails(Replaced::AfterSettlement).await
+    assert_replaced_ledger_fails(Replaced::Settlement).await
 }
 
 /// A lost reply alone is no reason to fail, and the report names the filler.

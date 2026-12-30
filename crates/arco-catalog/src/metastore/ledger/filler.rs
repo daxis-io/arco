@@ -300,7 +300,7 @@ impl MetastoreLedger {
         let filler = Bytes::from(intent.event_json);
         let written = self.put_exact(&path, &filler).await;
         // A lost reply hides that this write landed: the slot then holds its bytes.
-        let filled = match &written {
+        let landed = match &written {
             Ok(ExactPut::Created) => true,
             Ok(ExactPut::Occupied(occupant)) => *occupant == filler,
             Err(_) => false,
@@ -311,7 +311,7 @@ impl MetastoreLedger {
             Err(error) => Some(format!("HEAD could not be checked again: {error}")),
         };
         if let Some(reason) = overtaken {
-            let certainty = if filled { "was" } else { "may have been" };
+            let certainty = if landed { "was" } else { "may have been" };
             return Err(CatalogError::InvariantViolation {
                 message: format!(
                     "a filler {certainty} written to ledger slot {sequence} (event {owner}), and \
@@ -321,7 +321,7 @@ impl MetastoreLedger {
             });
         }
         written?;
-        if !filled {
+        if !landed {
             // Re-read the occupant against the intent before settling it.
             return Ok(Fill::Changed);
         }

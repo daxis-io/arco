@@ -26,7 +26,7 @@ cargo test -p arco-integration-tests --test delta_engine_smoke
 ## What each suite validates
 
 - UC discover flow: catalog/schema/table create + table lookup.
-- UC delta commit flow: `POST` + `GET /delta/preview/commits` with idempotent coordinator semantics.
+- UC delta commit flow: `POST /delta/preview/commits` with `commit_info` returns `501` and publishes no log version. `GET /delta/preview/commits` lists the versions that the native API committed.
 - Native delta flow: staged payload + committed write through `/api/v1/delta/tables/{table_id}/commits*`.
 
 ## CI hook

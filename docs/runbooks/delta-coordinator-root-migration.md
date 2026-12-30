@@ -20,7 +20,7 @@ nothing until the whole history has verified.
 | Surface | Response |
 |---|---|
 | Native Delta stage, commit and keyed replay (`POST /api/v1/delta/tables/{table_id}/commits/stage`, `POST /api/v1/delta/tables/{table_id}/commits`) | 409 `delta_coordinator_root_migration_required` |
-| Unity Catalog Delta preview (`GET` and `POST /api/2.1/unity-catalog/delta/preview/commits`) | 409 `delta_coordinator_root_migration_required` |
+| Unity Catalog Delta preview (`GET /api/2.1/unity-catalog/delta/preview/commits`, and `POST` with `latest_backfilled_version`) | 409 `delta_coordinator_root_migration_required` |
 | Workspace event streams (`/api/v1/event-streams/{streamId}/events`, `/api/2.1/unity-catalog/extensions/activity-events`) | 503 `event_stream_unavailable` |
 | Usage publication and reads (`/api/v1/usage/hourly`) | 409 `usage_delta_conflict` |
 
@@ -418,8 +418,8 @@ this order, whether the table is bound or not:
    blocked, as described below.
 
 A foreign version file blocks a bound table when its commits reach that version:
-the commit of that version, and every commit after it, fails. Native Delta and
-Unity Catalog preview commits return the 409 conflict `delta log version already
+the commit of that version, and every commit after it, fails. Native Delta
+commits return the 409 conflict `delta log version already
 exists with different contents`, event-stream appends 503
 `event_stream_unavailable`, and Usage publications 409 `usage_delta_conflict`. A
 dry run reports the stuck reservation as `live` and, once it expires, refuses
@@ -451,10 +451,10 @@ so a retry of the same event or publication replays it.
 - **Pinned reads.** The migration never creates log digests. Tables committed
   without them, including every table committed by 0.3.0, stay ineligible for
   pinned reads and return 409 `delta_read_commit_identity_unavailable`.
-- **Receipts after relocation.** 0.3.0 Unity Catalog preview receipts name
-  `tables/{table_id}`. After a relocation, replaying those idempotency keys
-  returns 409 `delta_coordinator_root_mismatch`. The commits themselves stay
-  durable.
+- **Unity Catalog preview receipts.** The preview route no longer accepts
+  commits, so retrying a 0.3.0 preview commit returns 501
+  `delta_preview_commit_unsupported`. The versions that 0.3.0 wrote stay in the
+  log, but they hold Arco's own payload and not the client's file actions.
 - **Dropped tables.** A table that is no longer in the catalog has no registered
   root to bind, so keyed replays of its commits keep returning 409 when its
   unbound history cannot be adopted.

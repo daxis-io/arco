@@ -1,8 +1,10 @@
 //! Delta commit coordination routes for the Unity Catalog facade.
 //!
-//! This is an implemented subsystem backed by Delta coordinator state. It is
-//! authoritative for Delta commit coordination, but it is not catalog DDL or a
-//! generic governance metadata surface.
+//! These routes list the versions finalized in Delta coordinator state and
+//! record backfill progress. They do not publish commits: a request that
+//! carries `commit_info` gets `501` and writes nothing, because Arco does not
+//! read, validate and publish the commit file that the client registers. The
+//! native Delta commit API publishes the client's own payload.
 
 use axum::Json;
 use axum::Router;
@@ -10,18 +12,15 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 
-use arco_catalog::authz::formats::NewFormatPermit;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::managed_delta::resolve_analytical_storage;
 use arco_core::error::Error as CoreError;
 use arco_core::storage::{StorageBackend as _, WritePrecondition, WriteResult};
 use arco_core::{DeltaPaths, ScopedStorage};
-use arco_delta::{CommitDeltaRequest, DeltaCommitCoordinator, DeltaError};
+use arco_delta::{DeltaCommitCoordinator, DeltaError};
 use bytes::Bytes;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
-use tracing::warn;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::context::UnityCatalogRequestContext;
@@ -59,13 +58,15 @@ pub(crate) struct DeltaCommitRequestBody {
     pub table_id: String,
     /// Target table URI (opaque storage location).
     pub table_uri: String,
-    /// Commit metadata to register.
+    /// Commit to register. Not supported: a request with this field returns `501`.
     pub commit_info: Option<DeltaCommitInfo>,
     /// Latest version that has been backfilled into the Delta log.
     pub latest_backfilled_version: Option<i64>,
-    /// Optional metadata envelope.
+    /// Table metadata that accompanies a commit. Arco does not apply it.
+    #[allow(dead_code, reason = "Documents the pinned request schema")]
     pub metadata: Option<Value>,
-    /// Optional uniform settings envelope.
+    /// `UniForm` metadata that accompanies a commit. Arco does not apply it.
+    #[allow(dead_code, reason = "Documents the pinned request schema")]
     pub uniform: Option<Value>,
 }
 
@@ -76,7 +77,7 @@ pub(crate) struct DeltaCommitInfo {
     pub version: i64,
     /// Commit timestamp (milliseconds since epoch).
     pub timestamp: i64,
-    /// Commit file name (e.g. `00000000000000000000.json`).
+    /// Commit file name.
     pub file_name: String,
     /// Commit file size in bytes.
     pub file_size: i64,
@@ -91,18 +92,14 @@ struct DeltaPreviewBackfillState {
     table_uri: Option<String>,
 }
 
+const COMMIT_UNSUPPORTED: &str = "delta_preview_commit_unsupported: Arco does not publish registered Delta commit files. Nothing was written. Use the native Delta commit API";
 const BACKFILL_STATE_CAS_RETRIES: usize = 16;
-const MAX_UNBACKFILLED_COMMITS_PER_TABLE: i64 = 1000;
 // shortcut: cap ranges at 100 entries and 8 MiB, add cursor pagination if clients need automatic traversal.
 const MAX_PREVIEW_HISTORY_VERSIONS: i64 = 100;
 const MAX_PREVIEW_HISTORY_BYTES: u64 = 8 * 1024 * 1024;
 
 fn delta_preview_backfill_path(table_id: Uuid) -> String {
     format!("uc/delta_preview/{table_id}.json")
-}
-
-fn deterministic_staged_path(table_id: Uuid, idempotency_key: &str) -> String {
-    format!("delta/staging/{table_id}/{idempotency_key}.json")
 }
 
 fn validate_table_uri(table_uri: &str) -> UnityCatalogResult<()> {
@@ -112,6 +109,12 @@ fn validate_table_uri(table_uri: &str) -> UnityCatalogResult<()> {
         });
     }
     Ok(())
+}
+
+fn missing_operation_error() -> UnityCatalogError {
+    UnityCatalogError::BadRequest {
+        message: "request must include either commit_info or latest_backfilled_version".to_string(),
+    }
 }
 
 fn table_uri_mismatch_error(table_id: Uuid) -> UnityCatalogError {
@@ -158,28 +161,14 @@ async fn reject_event_stream_target(
 struct DeltaTarget {
     paths: DeltaPaths,
     log_storage: ScopedStorage,
-    /// The scope's new-format permit, for a write target after the marker.
-    new_format_permit: Option<NewFormatPermit>,
 }
 
 impl DeltaTarget {
-    /// The target's coordinator. Its own commits replay through the payload
-    /// hash; a write target's coordinator holds the scope's permit after the
-    /// marker, so a native in-flight commit it recovers keeps its exact
-    /// fingerprint in the receipt.
-    fn coordinator(&self, catalog: &ScopedStorage) -> UnityCatalogResult<DeltaCommitCoordinator> {
-        // UC preview commits stage on the server: an identical retry
-        // re-stages the same bytes at a new object version, so fresh commits
-        // replay through the payload hash, not the exact fingerprint.
-        let coordinator = DeltaCommitCoordinator::with_paths(catalog.clone(), self.paths.clone())
+    /// The coordinator that owns the target's finalized versions. This route
+    /// reads them and binds the table root. It never commits through it.
+    fn coordinator(&self, catalog: &ScopedStorage) -> DeltaCommitCoordinator {
+        DeltaCommitCoordinator::with_paths(catalog.clone(), self.paths.clone())
             .with_log_storage(self.log_storage.clone())
-            .with_server_managed_staging();
-        match &self.new_format_permit {
-            Some(permit) => coordinator
-                .with_new_format_permit(permit)
-                .map_err(map_delta_error),
-            None => Ok(coordinator),
-        }
     }
 }
 
@@ -192,22 +181,15 @@ async fn require_catalog_managed_delta_table(
     privilege: Privilege,
 ) -> UnityCatalogResult<DeltaTarget> {
     reject_event_stream_target(state, ctx, storage, table_id).await?;
-    let new_format_permit = if privilege == Privilege::Modify {
-        // A commit writes: the production activation check for writes
-        // (ADR-045 section 14.3), and the scope's new-format permit when the
-        // marker is active.
+    if privilege == Privilege::Modify {
+        // The production activation check for writes (ADR-045 section 14.3).
         common::require_format_access(
             state,
             ctx,
             arco_catalog::authz::formats::FormatAccess::Write,
         )
         .await?;
-        arco_catalog::authz::formats::new_format_permit_if_active(storage)
-            .await
-            .map_err(common::map_catalog_error)?
-    } else {
-        None
-    };
+    }
     let table_id_text = table_id.to_string();
     let reader = common::authoritative_catalog_reader(state, ctx)
         .await?
@@ -278,28 +260,7 @@ async fn require_catalog_managed_delta_table(
     Ok(DeltaTarget {
         paths,
         log_storage: analytical.unwrap_or_else(|| storage.clone()),
-        new_format_permit,
     })
-}
-
-fn validate_idempotency_key(idempotency_key: &str) -> UnityCatalogResult<()> {
-    let parsed = Uuid::parse_str(idempotency_key).map_err(|_| UnityCatalogError::BadRequest {
-        message: "Idempotency-Key must be a valid UUID".to_string(),
-    })?;
-
-    if parsed.get_version_num() != 7 {
-        return Err(UnityCatalogError::BadRequest {
-            message: "Idempotency-Key must be UUIDv7 (RFC 9562)".to_string(),
-        });
-    }
-
-    if parsed.to_string() != idempotency_key {
-        return Err(UnityCatalogError::BadRequest {
-            message: "Idempotency-Key must be a canonical lowercase UUID string".to_string(),
-        });
-    }
-
-    Ok(())
 }
 
 fn validate_version_range(
@@ -337,36 +298,6 @@ fn expected_file_name_for_version(version: i64) -> Option<String> {
     u64::try_from(version)
         .ok()
         .map(|version| format!("{version:020}.json"))
-}
-
-fn validate_commit_info(commit_info: &DeltaCommitInfo) -> UnityCatalogResult<()> {
-    if commit_info.version < 0 {
-        return Err(UnityCatalogError::BadRequest {
-            message: "commit_info.version must be >= 0".to_string(),
-        });
-    }
-    if commit_info.file_size < 0 {
-        return Err(UnityCatalogError::BadRequest {
-            message: "commit_info.file_size must be >= 0".to_string(),
-        });
-    }
-
-    let expected_file_name =
-        expected_file_name_for_version(commit_info.version).ok_or_else(|| {
-            UnityCatalogError::BadRequest {
-                message: "commit_info.version must be >= 0".to_string(),
-            }
-        })?;
-    if commit_info.file_name != expected_file_name {
-        return Err(UnityCatalogError::BadRequest {
-            message: format!(
-                "commit_info.file_name must equal {expected_file_name} for version {}",
-                commit_info.version
-            ),
-        });
-    }
-
-    Ok(())
 }
 
 fn map_delta_error(err: DeltaError) -> UnityCatalogError {
@@ -490,101 +421,6 @@ async fn store_backfill_state(
         message: "failed to update delta preview backfill state after concurrent writes"
             .to_string(),
     })
-}
-
-async fn stage_payload_for_idempotency(
-    storage: &ScopedStorage,
-    table_id: Uuid,
-    idempotency_key: &str,
-    payload: Bytes,
-) -> UnityCatalogResult<arco_delta::StagedCommit> {
-    let staged_path = deterministic_staged_path(table_id, idempotency_key);
-
-    if let Some(meta) = storage
-        .head_raw(&staged_path)
-        .await
-        .map_err(|err| map_internal_error("read staged payload metadata", err))?
-    {
-        let existing = storage
-            .get_raw(&staged_path)
-            .await
-            .map_err(|err| map_internal_error("read staged payload", err))?;
-        if existing != payload {
-            return Err(UnityCatalogError::Conflict {
-                message: "Idempotency-Key already used with different request body".to_string(),
-            });
-        }
-
-        return Ok(arco_delta::StagedCommit {
-            staged_path,
-            staged_version: meta.version,
-        });
-    }
-
-    let write = storage
-        .put_raw(
-            &staged_path,
-            payload.clone(),
-            WritePrecondition::DoesNotExist,
-        )
-        .await
-        .map_err(|err| map_internal_error("write staged payload", err))?;
-
-    match write {
-        WriteResult::Success { version } => Ok(arco_delta::StagedCommit {
-            staged_path,
-            staged_version: version,
-        }),
-        WriteResult::PreconditionFailed { .. } => {
-            let meta = storage
-                .head_raw(&staged_path)
-                .await
-                .map_err(|err| map_internal_error("read staged payload metadata after race", err))?
-                .ok_or_else(|| UnityCatalogError::Conflict {
-                    message: "staged payload conflict after concurrent write".to_string(),
-                })?;
-            let existing = storage
-                .get_raw(&staged_path)
-                .await
-                .map_err(|err| map_internal_error("read staged payload after race", err))?;
-            if existing != payload {
-                return Err(UnityCatalogError::Conflict {
-                    message: "Idempotency-Key already used with different request body".to_string(),
-                });
-            }
-
-            Ok(arco_delta::StagedCommit {
-                staged_path,
-                staged_version: meta.version,
-            })
-        }
-    }
-}
-
-fn build_commit_payload(
-    table_uri: &str,
-    commit_info: &DeltaCommitInfo,
-    metadata: Option<&Value>,
-    uniform: Option<&Value>,
-) -> UnityCatalogResult<Bytes> {
-    let mut payload = Map::new();
-    payload.insert(
-        "commitInfo".to_string(),
-        serde_json::to_value(commit_info)
-            .map_err(|err| map_internal_error("serialize commit_info", err))?,
-    );
-    payload.insert("tableUri".to_string(), Value::String(table_uri.to_string()));
-    if let Some(metadata) = metadata {
-        payload.insert("metadata".to_string(), metadata.clone());
-    }
-    if let Some(uniform) = uniform {
-        payload.insert("uniform".to_string(), uniform.clone());
-    }
-
-    let mut body = serde_json::to_vec(&Value::Object(payload))
-        .map_err(|err| map_internal_error("serialize staged commit payload", err))?;
-    body.push(b'\n');
-    Ok(Bytes::from(body))
 }
 
 fn default_commit_info_for_payload(version: i64, payload_len: usize) -> DeltaCommitInfo {
@@ -765,7 +601,7 @@ pub(crate) async fn get_delta_preview_commits(
         Privilege::Select,
     )
     .await?;
-    let coordinator = target.coordinator(&storage)?;
+    let coordinator = target.coordinator(&storage);
     let finalized = preview_finalized_version(&coordinator, &target).await?;
     let backfill_state = load_backfill_state(&storage, table_id).await?;
     if finalized.is_none() && backfill_state.is_none() {
@@ -803,103 +639,6 @@ pub(crate) async fn get_delta_preview_commits(
     Ok((StatusCode::OK, Json(payload)))
 }
 
-async fn handle_commit_registration(
-    storage: &ScopedStorage,
-    ctx: &UnityCatalogRequestContext,
-    target: &DeltaTarget,
-    table_uri: &str,
-    commit_info: DeltaCommitInfo,
-    metadata: Option<&Value>,
-    uniform: Option<&Value>,
-) -> UnityCatalogResult<()> {
-    let table_id = target.paths.table_id();
-    validate_commit_info(&commit_info)?;
-
-    let idempotency_key =
-        ctx.idempotency_key
-            .clone()
-            .ok_or_else(|| UnityCatalogError::BadRequest {
-                message: "Idempotency-Key is required".to_string(),
-            })?;
-    validate_idempotency_key(&idempotency_key)?;
-
-    let coordinator = target.coordinator(storage)?;
-    let finalized = preview_finalized_version(&coordinator, target).await?;
-    let backfill_state = load_backfill_state(storage, table_id).await?;
-    let expected_uri = backfill_state
-        .as_ref()
-        .and_then(|state| state.table_uri.as_deref());
-    ensure_table_uri_matches(table_id, table_uri, expected_uri)?;
-    let latest_table_version = finalized.unwrap_or(-1);
-    let latest_backfilled = backfill_state
-        .as_ref()
-        .and_then(|state| state.latest_backfilled_version)
-        .unwrap_or(-1);
-    let unbackfilled_count = latest_table_version
-        .saturating_sub(latest_backfilled)
-        .max(0);
-    if unbackfilled_count >= MAX_UNBACKFILLED_COMMITS_PER_TABLE {
-        return Err(UnityCatalogError::TooManyRequests {
-            message: "maximum number of unbackfilled commits per table has been reached"
-                .to_string(),
-        });
-    }
-
-    let payload = build_commit_payload(table_uri, &commit_info, metadata, uniform)?;
-    coordinator
-        .ensure_root_authority()
-        .await
-        .map_err(map_delta_error)?;
-    let staged =
-        stage_payload_for_idempotency(storage, table_id, &idempotency_key, payload).await?;
-    let staged_path = staged.staged_path.clone();
-    let staged_version = staged.staged_version.clone();
-
-    let committed = coordinator
-        .commit(
-            CommitDeltaRequest {
-                read_version: commit_info.version - 1,
-                staged_path,
-                staged_version,
-                idempotency_key,
-            },
-            Utc::now(),
-        )
-        .await
-        .map_err(map_delta_error)?;
-
-    if committed.version != commit_info.version {
-        return Err(UnityCatalogError::Conflict {
-            message: format!(
-                "stale read_version: expected {}, got {}",
-                committed.version,
-                commit_info.version - 1
-            ),
-        });
-    }
-
-    store_backfill_state(
-        storage,
-        table_id,
-        &DeltaPreviewBackfillState {
-            latest_backfilled_version: None,
-            table_uri: Some(table_uri.to_string()),
-        },
-    )
-    .await?;
-
-    if let Err(err) = storage.delete(&staged.staged_path).await {
-        warn!(
-            %table_id,
-            staged_path = %staged.staged_path,
-            error = %err,
-            "failed to delete staged delta payload after successful commit"
-        );
-    }
-
-    Ok(())
-}
-
 async fn handle_backfill_registration(
     storage: &ScopedStorage,
     target: &DeltaTarget,
@@ -913,7 +652,7 @@ async fn handle_backfill_registration(
     }
 
     let table_id = target.paths.table_id();
-    let coordinator = target.coordinator(storage)?;
+    let coordinator = target.coordinator(storage);
     let finalized = preview_finalized_version(&coordinator, target).await?;
     let backfill_state = load_backfill_state(storage, table_id).await?;
     if finalized.is_none() && backfill_state.is_none() {
@@ -952,30 +691,31 @@ async fn handle_backfill_registration(
     Ok(())
 }
 
-/// Commits or backfills changes for callers with table `MODIFY`.
+/// Records backfill progress for callers with table `MODIFY`.
+///
+/// Commit registration is not supported. A request with `commit_info` returns
+/// `501` and writes nothing, whatever its file name and idempotency key. Use
+/// the native Delta commit API to publish `add` and `remove` actions.
 ///
 /// # Errors
 ///
-/// Returns an error if the request is invalid, preview state cannot be read or
-/// written, or the referenced table does not exist.
+/// Returns an error if the request is invalid or carries `commit_info`, preview
+/// state cannot be read or written, or the referenced table does not exist.
 #[utoipa::path(
     post,
     path = "/delta/preview/commits",
     tag = "DeltaCommits",
-    params(
-        ("Idempotency-Key" = Option<String>, Header, description = "Idempotency key required when commit_info is provided; must be canonical UUIDv7."),
-    ),
     request_body = DeltaCommitRequestBody,
     responses(
-        (status = 200, description = "Successful response."),
+        (status = 200, description = "Backfill progress recorded. Never returned for a request with commit_info."),
         (status = 400, description = "Bad request.", body = UnityCatalogErrorResponse),
         (status = 401, description = "Unauthorized.", body = UnityCatalogErrorResponse),
         (status = 403, description = "Forbidden.", body = UnityCatalogErrorResponse),
         (status = 404, description = "Not found.", body = UnityCatalogErrorResponse),
         (status = 409, description = "Conflict.", body = UnityCatalogErrorResponse),
-        (status = 429, description = "Too many requests.", body = UnityCatalogErrorResponse),
+        (status = 429, description = "Too many requests. Part of the pinned contract; this route does not return it.", body = UnityCatalogErrorResponse),
         (status = 500, description = "Internal server error.", body = UnityCatalogErrorResponse),
-        (status = 501, description = "Not implemented.", body = UnityCatalogErrorResponse),
+        (status = 501, description = "Commit registration is not supported. The request carried commit_info and nothing was written.", body = UnityCatalogErrorResponse),
     )
 )]
 pub(crate) async fn post_delta_preview_commits(
@@ -989,8 +729,7 @@ pub(crate) async fn post_delta_preview_commits(
         table_uri,
         commit_info,
         latest_backfilled_version,
-        metadata,
-        uniform,
+        ..
     } = request;
 
     validate_table_uri(&table_uri)?;
@@ -998,13 +737,8 @@ pub(crate) async fn post_delta_preview_commits(
         message: "table_id must be a UUID".to_string(),
     })?;
 
-    let has_commit = commit_info.is_some();
-    let has_backfill = latest_backfilled_version.is_some();
-    if has_commit == has_backfill {
-        return Err(UnityCatalogError::BadRequest {
-            message: "request must include either commit_info or latest_backfilled_version"
-                .to_string(),
-        });
+    if commit_info.is_none() && latest_backfilled_version.is_none() {
+        return Err(missing_operation_error());
     }
 
     let storage = ctx.scoped_storage(state.storage.clone())?;
@@ -1018,30 +752,18 @@ pub(crate) async fn post_delta_preview_commits(
     )
     .await?;
 
-    if let Some(commit_info) = commit_info {
-        handle_commit_registration(
-            &storage,
-            &ctx,
-            &target,
-            &table_uri,
-            commit_info,
-            metadata.as_ref(),
-            uniform.as_ref(),
-        )
-        .await?;
-
-        return Ok((StatusCode::OK, Json(json!({}))));
+    // Success would claim that the file actions in the client's commit file are
+    // in the published log, and this route never opens that file. Refuse before
+    // the first write, and before any receipt for the key could replay.
+    if commit_info.is_some() {
+        return Err(UnityCatalogError::NotImplemented {
+            message: COMMIT_UNSUPPORTED.to_string(),
+        });
     }
 
-    if let Some(backfilled) = latest_backfilled_version {
-        handle_backfill_registration(&storage, &target, &table_uri, backfilled).await?;
-
-        return Ok((StatusCode::OK, Json(json!({}))));
-    }
-
-    Err(UnityCatalogError::BadRequest {
-        message: "request must include either commit_info or latest_backfilled_version".to_string(),
-    })
+    let backfilled = latest_backfilled_version.ok_or_else(missing_operation_error)?;
+    handle_backfill_registration(&storage, &target, &table_uri, backfilled).await?;
+    Ok((StatusCode::OK, Json(json!({}))))
 }
 
 #[cfg(test)]

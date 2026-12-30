@@ -2662,7 +2662,7 @@
       "root": "workspace",
       "prefix": "delta/staging/",
       "key_template": "delta/staging/{table_id}/{stage_id}.json",
-      "description": "native Delta and Unity Catalog preview commits stage payloads create-only; the preview deletes its staged payload after the commit",
+      "description": "native Delta commits stage payloads create-only",
       "conditions": {
         "create": [
           "if-absent"
@@ -2677,15 +2677,6 @@
             "create"
           ],
           "when": []
-        },
-        {
-          "component": "api",
-          "operations": [
-            "delete"
-          ],
-          "when": [
-            "unity-catalog"
-          ]
         }
       ],
       "unreached_writer": null,
@@ -2703,20 +2694,6 @@
           "item": "fn stage_commit_payload",
           "shows": [
             "create"
-          ]
-        },
-        {
-          "file": "crates/arco-uc/src/routes/delta_commits.rs",
-          "item": "fn stage_payload_for_idempotency",
-          "shows": [
-            "create"
-          ]
-        },
-        {
-          "file": "crates/arco-uc/src/routes/delta_commits.rs",
-          "item": "fn handle_commit_registration",
-          "shows": [
-            "delete"
           ]
         }
       ]
@@ -4375,7 +4352,7 @@
       "root": "workspace",
       "prefix": "uc/delta_preview/",
       "key_template": "uc/delta_preview/{table_id}.json",
-      "description": "Unity Catalog Delta preview commits advance a per-table record by version match",
+      "description": "Unity Catalog Delta preview backfill reports advance a per-table record by version match",
       "conditions": {
         "create": [
           "if-absent"

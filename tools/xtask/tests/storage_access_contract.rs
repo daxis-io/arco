@@ -2866,10 +2866,7 @@ fn delta_families() -> Vec<Family> {
             prefix: "delta/staging/".into(),
             key_template: "delta/staging/{table_id}/{stage_id}.json",
             samples: vec![delta.staging_payload(SAMPLE_ULID)],
-            access: vec![
-                always(Api, &[Read, Create]),
-                gated(Api, &[Delete], &[Gate::UnityCatalog]),
-            ],
+            access: vec![always(Api, &[Read, Create])],
             create: CREATE_ONLY,
             overwrite: NONE,
             unreached: None,
@@ -2886,20 +2883,8 @@ fn delta_families() -> Vec<Family> {
                     Item::Fn("stage_commit_payload"),
                     ".put_raw(&staged_path, payload, WritePrecondition::DoesNotExist)",
                 ),
-                does(
-                    Create,
-                    UC_DELTA_COMMITS,
-                    Item::Fn("stage_payload_for_idempotency"),
-                    "WritePrecondition::DoesNotExist,",
-                ),
-                does(
-                    Delete,
-                    UC_DELTA_COMMITS,
-                    Item::Fn("handle_commit_registration"),
-                    "storage.delete(&staged.staged_path)",
-                ),
             ],
-            note: "native Delta and Unity Catalog preview commits stage payloads create-only; the preview deletes its staged payload after the commit",
+            note: "native Delta commits stage payloads create-only",
         },
         Family {
             id: "delta-owner-batch-staging",
@@ -4082,7 +4067,7 @@ fn gated_families() -> Vec<Family> {
                     "let path = delta_preview_backfill_path(table_id);",
                 ),
             ],
-            note: "Unity Catalog Delta preview commits advance a per-table record by version match",
+            note: "Unity Catalog Delta preview backfill reports advance a per-table record by version match",
         },
         Family {
             id: "governance-projection-files",

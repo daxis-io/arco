@@ -371,23 +371,16 @@ async fn preview_routes_reject_a_catalog_location_that_disagrees_with_the_bound_
         .map_err(|err| format!("seed bound coordinator: {err}"))?;
     let before = stored_object_versions(&harness.storage).await?;
     let request = json!({"table_id": table_id, "table_uri": "gs://bucket/orders"});
-    let mut write = request.clone();
-    write["commit_info"] = commit_info(1);
     let mut backfill = request.clone();
     backfill["latest_backfilled_version"] = json!(0);
-    let key = Uuid::now_v7().to_string();
 
-    for (method, body, idempotency_key) in [
-        (Method::GET, request, None),
-        (Method::POST, write, Some(key.as_str())),
-        (Method::POST, backfill, None),
-    ] {
+    for (method, body) in [(Method::GET, request), (Method::POST, backfill)] {
         let response = uc_request(
             &harness.router,
             method,
             "/delta/preview/commits",
             body,
-            idempotency_key,
+            None,
             Some("req-mismatched-root"),
         )
         .await?;

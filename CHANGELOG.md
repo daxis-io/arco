@@ -401,6 +401,15 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- **Breaking for Unity Catalog Delta clients:** `POST /api/2.1/unity-catalog/delta/preview/commits`
+  with `commit_info` returns 501 `delta_preview_commit_unsupported` and writes
+  nothing. It used to return 200 after publishing a log version that Arco built
+  itself, without the client's `add` and `remove` actions, and it rejected the
+  UUID-based file names of the pinned contract. Retries of commits that
+  earlier versions accepted also return 501. Backfill reports and
+  `GET` are unchanged. Use the native Delta commit API to publish file actions.
+  Log versions already written this way are not repaired: each is one JSON line
+  with a top-level `tableUri` key (#894).
 - Automated and explicit legacy catalog repair retain superseded snapshots,
   including versions outside the former ten-version window (#925). A signed
   URL can still be live when an old file's snapshot was replaced recently.

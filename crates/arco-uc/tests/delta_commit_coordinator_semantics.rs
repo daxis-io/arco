@@ -2,6 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +23,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/delta_commit.rs"]
+mod delta_commit;
 #[path = "support/delta_preview.rs"]
 mod delta_preview;
 
@@ -235,16 +238,7 @@ async fn normal_delta_preview_operations_need_no_unbounded_log_listing() -> Resu
     let location = "gs://bucket/path";
     let (harness, id) =
         make_harness_with_backend(location, Arc::new(BoundedLogBackend::default())).await?;
-    let commit = uc_request(
-        &harness.router,
-        Method::POST,
-        "/delta/preview/commits",
-        json!({"table_id": id, "table_uri": location, "commit_info": commit_info(0)}),
-        Some(&Uuid::now_v7().to_string()),
-        None,
-    )
-    .await?;
-    assert_eq!(commit.status, StatusCode::OK, "{}", commit.body);
+    delta_commit::commit_version(&harness.storage, id, location, 0).await?;
 
     let history = uc_request(
         &harness.router,
@@ -436,214 +430,131 @@ async fn publish_format_marker(storage: &ScopedStorage) {
         .expect("publish marker");
 }
 
-/// The coordinator's commit receipt for `key`, in catalog scope.
-async fn commit_receipt(storage: &ScopedStorage, table_id: Uuid, key: &str) -> Value {
-    use sha2::Digest as _;
-    let hash = hex::encode(sha2::Sha256::digest(key.as_bytes()));
-    let path = format!("delta/idempotency/{table_id}/{}/{hash}.json", &hash[..2]);
-    serde_json::from_slice(&storage.get_raw(&path).await.expect("receipt")).expect("receipt json")
-}
-
+/// The refusal does not depend on the key, the version, or the scope's
+/// new-format marker, and it leaves the finalized history alone.
 #[tokio::test]
-async fn idempotency_replay_is_deduplicated_in_get_commits() -> Result<(), String> {
-    idempotency_replay_is_deduplicated(false).await
-}
+async fn commit_registration_is_refused_for_every_key_and_version() -> Result<(), String> {
+    let location = "gs://bucket/path";
+    let (harness, table_id) = make_harness(location).await?;
+    delta_commit::commit_version(&harness.storage, table_id, location, 0).await?;
+    let valid_key = Uuid::now_v7().to_string();
 
-/// ADR-045 P2b review (UC retry): after the scope's marker, a UC preview
-/// commit is still server-staged. Its receipt records no exact fingerprint
-/// (which would include the staged object version), so an identical retry,
-/// which re-stages the same bytes at a new object version, replays with 200
-/// through the payload hash.
-#[tokio::test]
-async fn idempotency_replay_after_the_marker_is_deduplicated() -> Result<(), String> {
-    idempotency_replay_is_deduplicated(true).await
-}
-
-async fn idempotency_replay_is_deduplicated(marker: bool) -> Result<(), String> {
-    let (harness, table_id) = make_harness("gs://bucket/path").await?;
-    if marker {
-        publish_format_marker(&harness.storage).await;
+    for marker in [false, true] {
+        if marker {
+            publish_format_marker(&harness.storage).await;
+        }
+        let before = stored_objects(&harness.storage).await?;
+        for (version, key) in [
+            (0, Some(valid_key.as_str())),
+            (1, Some(valid_key.as_str())),
+            (1, Some("not-a-uuid")),
+            (1, None),
+        ] {
+            let refused = uc_request(
+                &harness.router,
+                Method::POST,
+                "/delta/preview/commits",
+                json!({
+                    "table_id": table_id,
+                    "table_uri": location,
+                    "commit_info": commit_info(version)
+                }),
+                key,
+                Some("req-uc-refused"),
+            )
+            .await?;
+            assert_commit_refused(&refused);
+            assert_eq!(refused.request_id.as_deref(), Some("req-uc-refused"));
+        }
+        assert_eq!(stored_objects(&harness.storage).await?, before);
     }
-    let key = Uuid::now_v7().to_string();
+    Ok(())
+}
 
-    let commit_body = json!({
-        "table_id": table_id,
-        "table_uri": "gs://bucket/path",
-        "commit_info": commit_info(0)
-    });
+/// The pinned contract lets one request register a commit and report backfill.
+/// Recording only the backfill would hide the dropped commit.
+#[tokio::test]
+async fn a_commit_with_backfill_progress_records_neither() -> Result<(), String> {
+    let location = "gs://bucket/path";
+    let (harness, table_id) = make_harness(location).await?;
+    delta_commit::commit_version(&harness.storage, table_id, location, 0).await?;
+    let before = stored_objects(&harness.storage).await?;
 
-    let first = uc_request(
+    let refused = uc_request(
         &harness.router,
         Method::POST,
-        "/delta/preview/commits",
-        commit_body.clone(),
-        Some(&key),
-        Some("req-uc-1"),
-    )
-    .await?;
-    assert_eq!(first.status, StatusCode::OK);
-    assert_eq!(first.request_id.as_deref(), Some("req-uc-1"));
-    let receipt = commit_receipt(&harness.storage, table_id, &key).await;
-    assert!(receipt["request_hash"].is_string(), "{receipt}");
-    assert!(
-        receipt.get("request_fingerprint").is_none(),
-        "a server-staged commit records no exact fingerprint: {receipt}"
-    );
-
-    let replay = uc_request(
-        &harness.router,
-        Method::POST,
-        "/delta/preview/commits",
-        commit_body,
-        Some(&key),
-        Some("req-uc-2"),
-    )
-    .await?;
-    assert_eq!(
-        replay.status,
-        StatusCode::OK,
-        "marker={marker}: {}",
-        replay.body
-    );
-
-    let listed = uc_request(
-        &harness.router,
-        Method::GET,
         "/delta/preview/commits",
         json!({
             "table_id": table_id,
-            "table_uri": "gs://bucket/path",
-            "start_version": 0
+            "table_uri": location,
+            "commit_info": commit_info(1),
+            "latest_backfilled_version": 0
         }),
+        Some(&Uuid::now_v7().to_string()),
         None,
-        Some("req-uc-3"),
     )
     .await?;
-    assert_eq!(listed.status, StatusCode::OK);
-    assert_eq!(listed.request_id.as_deref(), Some("req-uc-3"));
-    assert_eq!(
-        listed
-            .body
-            .get("latest_table_version")
-            .and_then(Value::as_i64),
-        Some(0)
-    );
-    assert_eq!(
-        listed
-            .body
-            .get("commits")
-            .and_then(Value::as_array)
-            .map(Vec::len),
-        Some(1)
-    );
 
+    assert_commit_refused(&refused);
+    assert_eq!(stored_objects(&harness.storage).await?, before);
     Ok(())
 }
 
 #[tokio::test]
-async fn stale_read_rejected_as_conflict() -> Result<(), String> {
-    let (harness, table_id) = make_harness("gs://bucket/path").await?;
-
-    let first = uc_request(
-        &harness.router,
-        Method::POST,
-        "/delta/preview/commits",
-        json!({
-            "table_id": table_id,
-            "table_uri": "gs://bucket/path",
-            "commit_info": commit_info(0)
-        }),
-        Some(&Uuid::now_v7().to_string()),
-        Some("req-uc-stale-1"),
-    )
-    .await?;
-    assert_eq!(first.status, StatusCode::OK);
-
-    let stale = uc_request(
-        &harness.router,
-        Method::POST,
-        "/delta/preview/commits",
-        json!({
-            "table_id": table_id,
-            "table_uri": "gs://bucket/path",
-            "commit_info": commit_info(0)
-        }),
-        Some(&Uuid::now_v7().to_string()),
-        Some("req-uc-stale-2"),
-    )
-    .await?;
-
-    assert_eq!(stale.status, StatusCode::CONFLICT);
-    assert_eq!(
-        stale
-            .body
-            .pointer("/error/error_code")
-            .and_then(Value::as_str),
-        Some("CONFLICT")
-    );
-    assert_eq!(stale.request_id.as_deref(), Some("req-uc-stale-2"));
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn invalid_idempotency_key_is_rejected_without_staging_side_effects() -> Result<(), String> {
-    let (harness, table_id) = make_harness("gs://bucket/path").await?;
-
+async fn a_request_without_commit_or_backfill_is_a_bad_request() -> Result<(), String> {
+    let location = "gs://bucket/path";
+    let (harness, table_id) = make_harness(location).await?;
     let response = uc_request(
         &harness.router,
         Method::POST,
         "/delta/preview/commits",
-        json!({
-            "table_id": table_id,
-            "table_uri": "gs://bucket/path",
-            "commit_info": commit_info(0)
-        }),
-        Some("not-a-uuid"),
-        Some("req-uc-bad-idempotency"),
+        json!({"table_id": table_id, "table_uri": location}),
+        None,
+        None,
     )
     .await?;
+    assert_eq!(
+        response.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        response.body
+    );
+    Ok(())
+}
 
-    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+fn assert_commit_refused(response: &UcResponse) {
+    assert_eq!(
+        response.status,
+        StatusCode::NOT_IMPLEMENTED,
+        "{}",
+        response.body
+    );
     assert_eq!(
         response
             .body
             .pointer("/error/error_code")
             .and_then(Value::as_str),
-        Some("BAD_REQUEST")
+        Some("NOT_SUPPORTED")
     );
+}
 
-    let staged_paths = harness
-        .storage
-        .list(&format!("delta/staging/{table_id}/"))
+/// Every stored object with its version, to prove that a refusal wrote nothing.
+async fn stored_objects(storage: &ScopedStorage) -> Result<BTreeMap<String, String>, String> {
+    let objects = storage
+        .list_meta("")
         .await
-        .map_err(|err| format!("list staged payloads: {err}"))?;
-    assert!(
-        staged_paths.is_empty(),
-        "invalid idempotency key should not write staged payloads"
-    );
-
-    Ok(())
+        .map_err(|err| format!("list stored objects: {err}"))?;
+    Ok(objects
+        .into_iter()
+        .map(|object| (object.path.as_str().to_string(), object.version))
+        .collect())
 }
 
 #[tokio::test]
 async fn table_uri_mismatch_is_rejected_for_get_and_backfill() -> Result<(), String> {
     let (harness, table_id) = make_harness("gs://bucket/path-a").await?;
 
-    let commit = uc_request(
-        &harness.router,
-        Method::POST,
-        "/delta/preview/commits",
-        json!({
-            "table_id": table_id,
-            "table_uri": "gs://bucket/path-a",
-            "commit_info": commit_info(0)
-        }),
-        Some(&Uuid::now_v7().to_string()),
-        Some("req-uc-uri-commit"),
-    )
-    .await?;
-    assert_eq!(commit.status, StatusCode::OK);
+    delta_commit::commit_version(&harness.storage, table_id, "gs://bucket/path-a", 0).await?;
 
     let get_mismatch = uc_request(
         &harness.router,
@@ -693,94 +604,7 @@ async fn table_uri_mismatch_is_rejected_for_get_and_backfill() -> Result<(), Str
 }
 
 #[tokio::test]
-async fn unbackfilled_commit_limit_returns_too_many_requests() -> Result<(), String> {
-    let (harness, table_id) = make_harness("gs://bucket/path").await?;
-    let coordinator_path = format!("delta/coordinator/{table_id}.json");
-    let state = json!({"table_root": "path", "latest_version": 999, "inflight": null});
-    harness
-        .storage
-        .put_raw(
-            &coordinator_path,
-            Bytes::from(
-                serde_json::to_vec(&state)
-                    .map_err(|err| format!("serialize seeded coordinator state: {err}"))?,
-            ),
-            WritePrecondition::DoesNotExist,
-        )
-        .await
-        .map_err(|err| format!("seed coordinator state: {err}"))?;
-
-    let response = uc_request(
-        &harness.router,
-        Method::POST,
-        "/delta/preview/commits",
-        json!({
-            "table_id": table_id,
-            "table_uri": "gs://bucket/path",
-            "commit_info": commit_info(1000)
-        }),
-        Some(&Uuid::now_v7().to_string()),
-        Some("req-uc-cap"),
-    )
-    .await?;
-
-    assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        response
-            .body
-            .pointer("/error/error_code")
-            .and_then(Value::as_str),
-        Some("TOO_MANY_REQUESTS")
-    );
-
-    let staged_paths = harness
-        .storage
-        .list(&format!("delta/staging/{table_id}/"))
-        .await
-        .map_err(|err| format!("list staged payloads: {err}"))?;
-    assert!(
-        staged_paths.is_empty(),
-        "rejected commit should not leave staged payloads"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn successful_commit_cleans_staged_payload() -> Result<(), String> {
-    let (harness, table_id) = make_harness("gs://bucket/path").await?;
-    let idempotency_key = Uuid::now_v7().to_string();
-
-    let response = uc_request(
-        &harness.router,
-        Method::POST,
-        "/delta/preview/commits",
-        json!({
-            "table_id": table_id,
-            "table_uri": "gs://bucket/path",
-            "commit_info": commit_info(0)
-        }),
-        Some(&idempotency_key),
-        Some("req-uc-cleanup"),
-    )
-    .await?;
-    assert_eq!(response.status, StatusCode::OK);
-
-    let staged_paths = harness
-        .storage
-        .list(&format!("delta/staging/{table_id}/"))
-        .await
-        .map_err(|err| format!("list staged payloads: {err}"))?;
-    assert!(
-        staged_paths.is_empty(),
-        "successful commit should remove staged payload"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn expired_inflight_is_recovered_and_unrelated_key_is_conflict() -> Result<(), String> {
+async fn a_refused_commit_leaves_an_expired_inflight_for_its_owner() -> Result<(), String> {
     let (harness, table_id) = make_harness("gs://bucket/path").await?;
     let inflight_key = Uuid::now_v7().to_string();
     let staged_path = format!("delta/staging/{table_id}/{inflight_key}.json");
@@ -833,7 +657,9 @@ async fn expired_inflight_is_recovered_and_unrelated_key_is_conflict() -> Result
         .await
         .map_err(|err| format!("seed coordinator state: {err}"))?;
 
-    let conflict = uc_request(
+    let before = stored_objects(&harness.storage).await?;
+
+    let refused = uc_request(
         &harness.router,
         Method::POST,
         "/delta/preview/commits",
@@ -843,50 +669,11 @@ async fn expired_inflight_is_recovered_and_unrelated_key_is_conflict() -> Result
             "commit_info": commit_info(0)
         }),
         Some(&Uuid::now_v7().to_string()),
-        Some("req-uc-inflight"),
-    )
-    .await?;
-
-    assert_eq!(conflict.status, StatusCode::CONFLICT);
-    assert_eq!(
-        conflict
-            .body
-            .pointer("/error/error_code")
-            .and_then(Value::as_str),
-        Some("CONFLICT")
-    );
-    assert_eq!(conflict.request_id.as_deref(), Some("req-uc-inflight"));
-
-    let listed = uc_request(
-        &harness.router,
-        Method::GET,
-        "/delta/preview/commits",
-        json!({
-            "table_id": table_id,
-            "table_uri": "gs://bucket/path",
-            "start_version": 0
-        }),
-        None,
         None,
     )
     .await?;
 
-    assert_eq!(listed.status, StatusCode::OK);
-    assert_eq!(
-        listed
-            .body
-            .get("latest_table_version")
-            .and_then(Value::as_i64),
-        Some(0)
-    );
-    assert_eq!(
-        listed
-            .body
-            .get("commits")
-            .and_then(Value::as_array)
-            .map(Vec::len),
-        Some(1)
-    );
-
+    assert_commit_refused(&refused);
+    assert_eq!(stored_objects(&harness.storage).await?, before);
     Ok(())
 }

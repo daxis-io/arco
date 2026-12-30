@@ -224,6 +224,46 @@ impl MetastoreLedger {
         Ok(self.exact_scope()? == *scope)
     }
 
+    /// The root of the metastore that this ledger belongs to.
+    fn indexed_root(&self) -> Result<ScopedStorage> {
+        Ok(ScopedStorage::new_metastore_scoped(
+            Arc::clone(self.storage.backend()),
+            &self.exact_scope()?,
+        )?)
+    }
+
+    /// Refuses to fill slot `sequence` if HEAD covers it. Its entry was in effect,
+    /// so its loss is damage, and a filler in its place could undo a revoke.
+    ///
+    /// Without an indexed root no slot is covered. A HEAD that cannot be read or
+    /// decoded refuses.
+    async fn require_uncovered(&self, sequence: u64) -> Result<()> {
+        let root = self.indexed_root()?;
+        if root.head_raw(INDEXED_HEAD).await?.is_none() {
+            return Ok(());
+        }
+        #[cfg(feature = "experimental-indexed-capture")]
+        {
+            let (bytes, _) = root
+                .get_bounded_with_meta(INDEXED_HEAD, arco_indexed_state::MAX_HEAD_BYTES)
+                .await?;
+            let named = arco_indexed_state::head_permissions(&root.scope().prefix(), &bytes)
+                .map_err(|error| CatalogError::InvariantViolation {
+                    message: format!("HEAD of the indexed root cannot be decoded: {error}"),
+                })?;
+            if named.is_none_or(|position| position.sequence < sequence) {
+                return Ok(());
+            }
+        }
+        Err(CatalogError::InvariantViolation {
+            message: format!(
+                "ledger slot {sequence} has lost its intent and its event, and HEAD of the \
+                 indexed root covers it or cannot be decoded by this build; nothing was \
+                 written to the slot. Restore the lost objects"
+            ),
+        })
+    }
+
     /// Refuses any change to the ledger of an indexed metastore, unless the
     /// caller publishes it. Such a change would be reported, and HEAD would not
     /// cover it.
@@ -240,10 +280,7 @@ impl MetastoreLedger {
         if self.published_by_caller {
             return Ok(());
         }
-        let root = ScopedStorage::new_metastore_scoped(
-            Arc::clone(self.storage.backend()),
-            &self.exact_scope()?,
-        )?;
+        let root = self.indexed_root()?;
         if root.head_raw(INDEXED_HEAD).await?.is_none() {
             return Ok(());
         }

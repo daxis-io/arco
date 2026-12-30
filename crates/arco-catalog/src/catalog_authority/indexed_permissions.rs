@@ -72,13 +72,27 @@ impl IndexedCatalog {
     /// Refuses a ledger that cannot be settled or proven. If the outcome of the
     /// HEAD write stays unknown, the entries may or may not have an effect yet.
     pub async fn publish_permissions(&self) -> Result<MetastoreLedgerWatermark> {
+        self.publish_permissions_through(None).await
+    }
+
+    /// As [`Self::publish_permissions`], and only succeeds if HEAD also covers
+    /// `required`. Without it, a ledger that was put back before the first
+    /// attempt would be published, or confirmed, without that entry.
+    ///
+    /// # Errors
+    /// As [`Self::publish_permissions`]. Also refuses a ledger that ends before
+    /// `required` or has another entry in its place.
+    pub async fn publish_permissions_through(
+        &self,
+        required: Option<MetastoreLedgerWatermark>,
+    ) -> Result<MetastoreLedgerWatermark> {
         let ledger = &self.permission_ledger;
         if !ledger.is_for(&self.scope)? {
             return Err(unavailable("the ledger belongs to another metastore"));
         }
         let started = Instant::now();
         let mut attempts = 0_u32;
-        let mut target: Option<MetastoreLedgerWatermark> = None;
+        let mut target = required;
         loop {
             attempts = attempts.saturating_add(1);
             // HEAD first: the ledger is then at least as far as the position in it.

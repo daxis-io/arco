@@ -115,7 +115,8 @@ impl MetastoreLedger {
     ///
     /// Returns [`super::protocol::LEDGER_PROTOCOL_NOT_ACTIVE`] in a scope
     /// without an active protocol-activation record, the format gate's
-    /// refusal, and a storage or integrity error.
+    /// refusal, and a storage or integrity error. A slot that HEAD of an
+    /// indexed root covers is never filled: that is an integrity error.
     pub async fn repair_slots(&self, operator: &str) -> Result<MetastoreLedgerSlotRepair> {
         if operator.trim().is_empty() {
             return Err(CatalogError::Validation {
@@ -232,7 +233,8 @@ impl MetastoreLedger {
     }
 
     /// Occupies unresolved slot `sequence` with a filler under its reserved
-    /// event ID, after the pending watermark covers it.
+    /// event ID, after the pending watermark covers it. Refuses a slot that HEAD
+    /// of an indexed root covers.
     async fn fill_slot(
         &self,
         sequence: u64,
@@ -241,6 +243,7 @@ impl MetastoreLedger {
         let Some(owner) = self.read_reservation(sequence).await? else {
             return Ok(Fill::Changed);
         };
+        self.require_uncovered(sequence).await?;
         let gate = load_format_gate(&self.storage, FormatAccess::Write).await?;
         let intent = if let Some(permit) = new_format_permit(&gate, self.storage.scope()) {
             permit.require_covers(self.storage.scope())?;

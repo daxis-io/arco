@@ -66,6 +66,10 @@ repair again, until it reports success. Do not rely on a grant or a revoke befor
 `--metastore`, orphan recovery and `--reconcile-table-securables` are not available
 for an indexed metastore.
 
+Repair succeeds only if HEAD covers the last slot that it repaired. It never fills a
+slot that HEAD already covers. If such a slot has lost both its intent and its event,
+repair refuses and writes nothing to it: restore the lost objects.
+
 The first publication or an upgrade of a long prefix without a checkpoint can
 read the whole ledger. A cold server checks bootstrap evidence, the selected
 checkpoint and its anchor, then up to eight later entries. Short prefixes use

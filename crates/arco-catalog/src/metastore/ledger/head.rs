@@ -910,7 +910,8 @@ impl MetastoreLedger {
     /// holds its one object and keeps its reservation, so any later walk
     /// computes the same prefix. A reader that loses the compare-and-swap
     /// serves the marker it lost to only when that marker covers the prefix,
-    /// and otherwise fails closed.
+    /// and otherwise fails closed. The failure may also be that of the check for
+    /// an indexed root, so a reader serves the prefix only if that check passes.
     async fn persist_settled_watermark(
         &self,
         settled: MetastoreLedgerWatermark,
@@ -926,6 +927,7 @@ impl MetastoreLedger {
         };
         match error {
             CatalogError::Storage { message } => {
+                self.require_publication().await?;
                 tracing::warn!(
                     internal_error = %message,
                     tenant = self.storage.tenant_id(),

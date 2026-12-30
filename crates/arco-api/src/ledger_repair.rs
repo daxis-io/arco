@@ -5,7 +5,10 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use arco_catalog::catalog_authority::CatalogAuthorityBindings;
-use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerSlotRepairOutcome};
+use arco_catalog::metastore::ledger::{
+    MetastoreLedger, MetastoreLedgerSlotRepair, MetastoreLedgerSlotRepairOutcome,
+    MetastoreLedgerWatermark,
+};
 use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
 use arco_core::{ControlPlaneScope, ScopedStorage};
 
@@ -97,6 +100,24 @@ The reconciliation mode processes 1 to 32 selected legacy workspace-alias events
     Ok(exit)
 }
 
+/// The last position that the repair saw or decided. HEAD must cover it before
+/// the command succeeds. The ledger may already have been put back when the
+/// report was completed, so its final watermark alone is not enough.
+fn repaired_position(report: &MetastoreLedgerSlotRepair) -> Option<MetastoreLedgerWatermark> {
+    let decided = report
+        .actions
+        .iter()
+        .map(|action| MetastoreLedgerWatermark {
+            event_id: action.event_id.clone(),
+            sequence: action.sequence,
+        });
+    [&report.before, &report.after]
+        .into_iter()
+        .filter_map(|head| head.watermark.clone())
+        .chain(decided)
+        .max_by_key(|position| position.sequence)
+}
+
 async fn run_scoped(
     storage: &ScopedStorage,
     bindings: &CatalogAuthorityBindings,
@@ -123,7 +144,8 @@ async fn run_scoped(
         })?;
     let exit = if report.outcome == MetastoreLedgerSlotRepairOutcome::Resolved {
         if let Some(publisher) = publisher {
-            publisher.publish().await.context(
+            let required = repaired_position(&report);
+            publisher.publish_through(required).await.context(
                 "the ledger is repaired, but the publication of its last entry could not be \
                  confirmed, so the entry may or may not be in effect; run the repair again",
             )?;

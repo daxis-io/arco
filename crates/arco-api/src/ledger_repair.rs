@@ -245,3 +245,6 @@ mod tests {
 
 #[cfg(test)]
 mod table_securable_tests;
+
+#[cfg(all(test, feature = "experimental-indexed-catalog"))]
+mod indexed_tests;

@@ -57,6 +57,8 @@ use tokio::sync::oneshot;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "indexed_catalog_http/ledger_repair.rs"]
+mod ledger_repair;
 #[path = "indexed_catalog_http/publication.rs"]
 mod publication;
 #[path = "indexed_catalog_http/tenant_identity.rs"]

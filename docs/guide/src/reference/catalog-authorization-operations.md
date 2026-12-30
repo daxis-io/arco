@@ -56,6 +56,48 @@ catalog objects. Do not put credentials or tokens in the file.
 }
 ```
 
+For an indexed metastore, set `ARCO_INDEXED_CATALOG` for `bootstrap-metastore` and
+`metastore-ledger-repair` as for its server. Each command then also publishes the
+permissions in the indexed HEAD before it reports success. Without the setting it
+refuses and changes nothing. If a command reports that publication could not be
+confirmed, the new permissions may or may not be in effect, because the write can
+succeed and its answer get lost. Run bootstrap again with `--recover`, or run the
+repair again, until it reports success. Do not rely on a grant or a revoke before that.
+`--metastore`, orphan recovery and `--reconcile-table-securables` are not available
+for an indexed metastore.
+
+The first publication or an upgrade of a long prefix without a checkpoint can
+read the whole ledger. A cold server checks bootstrap evidence, the selected
+checkpoint and its anchor, then up to eight later entries. Short prefixes use
+the first entry as the anchor. If required evidence is missing or inconsistent,
+the server refuses access. It never scans a longer prefix to work around an error.
+
+A checkpoint certifies the earlier entries. Neither a successful publication
+nor a restart verifies the continued presence of every historical object.
+Keep all ledger and checkpoint objects, including those needed by older HEADs.
+
+Storage access for this differs by command:
+
+- **Every writer of the permission ledger, also where no metastore is indexed,**
+  reads the metadata of `tenant=T/metastore=M/indexed/head`. The storage must answer
+  "not found" for a missing key. S3 answers 403 instead if the caller has
+  `s3:GetObject` but no `s3:ListBucket` for that prefix, and then every change of
+  the ledger fails. This access needs no write permission. Test the exact policy
+  before you deploy it: request the metadata of a key that does not exist there with
+  the credentials of the writer, and expect 404. A HEAD request carries no `prefix`
+  parameter, so an `s3:ListBucket` grant that is limited by an `s3:prefix` condition
+  may still give 403. AWS does not document this case.
+- **A server that runs as `serve-enrolled`** makes the same request. It is the only
+  key outside its workspace root that it asks for, and only for its metadata.
+- **A command with `ARCO_INDEXED_CATALOG`** also reads the allocation record in the
+  registry bucket, the identity claim and the indexed objects, and writes
+  `indexed/head` and, if HEAD is full, new objects below `indexed/`.
+- **The indexed server and permission publisher** need read access to
+  `tenant=T/workspace=W/ledger/permission-checkpoints/v1/{digest}.json`.
+  The publisher also needs conditional create access there. It reads the
+  object back to verify its contents when the write result is uncertain
+  or the backend cannot verify the uploaded body.
+
 Keep `metastore-ledger-repair` and every other offline writer stopped from the
 start of a bootstrap until its receipt is `committed`. An event they append can
 stop a binding run for good. If a run fails on an unresolved slot, stop the

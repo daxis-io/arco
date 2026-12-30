@@ -60,6 +60,16 @@ pub struct CatalogCaller {
 }
 
 impl CatalogCaller {
+    /// Keep the authenticated binding and server request ID when resolving
+    /// the verified claim value to the tenant's stable principal ID.
+    #[cfg(feature = "experimental-indexed-capture")]
+    pub(crate) fn resolved(&self, principal: &str) -> Self {
+        Self {
+            principal_id: principal.to_owned(),
+            ..self.clone()
+        }
+    }
+
     /// Creates a caller for a verified principal. The request record ID is
     /// server-issued here; a client-supplied request ID is kept only for
     /// correlation ([`Self::with_client_request_id`]).
@@ -142,6 +152,7 @@ pub struct PermissionView {
     scope: ControlPlaneScope,
     legacy: Arc<CompiledPermissionSet>,
     typed: Arc<TypedPermissionIndex>,
+    sequence: Option<u64>,
 }
 
 /// The two halves of a [`PermissionView`] come from different cuts.
@@ -183,7 +194,21 @@ impl PermissionView {
             scope,
             legacy,
             typed,
+            sequence: None,
         })
+    }
+
+    /// Records the ledger sequence of the watermark's event.
+    #[must_use]
+    pub const fn with_sequence(mut self, sequence: u64) -> Self {
+        self.sequence = Some(sequence);
+        self
+    }
+
+    /// The ledger sequence of the watermark's event, if the source stated it.
+    #[must_use]
+    pub const fn sequence(&self) -> Option<u64> {
+        self.sequence
     }
 
     /// The tenant, workspace and metastore this view decides for.

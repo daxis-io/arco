@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
+use arco_catalog::authz::formats::{FormatAccess, load_legacy_format_gate};
+use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
 
 use crate::context::IcebergRequestContext;
@@ -81,10 +82,18 @@ async fn require_format_access(
     access: FormatAccess,
 ) -> IcebergResult<()> {
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
-    load_format_gate(&storage, access)
+    load_legacy_format_gate(&storage, access)
         .await
         .map_err(IcebergError::from)?;
-    Ok(())
+    // Iceberg uses its own table commit service and has no indexed identity
+    // pin. Guard both disclosure and publication at authority resolution.
+    MetastoreLedger::new(storage)?
+        .require_legacy_bootstrap()
+        .await
+        .map_err(|_| IcebergError::ServiceUnavailable {
+            message: "scope_not_ready".into(),
+            retry_after_seconds: Some(5),
+        })
 }
 
 fn read_unchecked(
@@ -138,4 +147,46 @@ pub(super) fn reject_table_commit_for_control_v1(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arco_catalog::metastore::ledger::bootstrap::BOOTSTRAP_RECEIPT_PATH;
+    use arco_core::storage::{MemoryBackend, WritePrecondition};
+    use bytes::Bytes;
+
+    #[tokio::test]
+    async fn tenant_bound_bootstrap_blocks_iceberg_disclosure_and_publication() {
+        let state = IcebergState::new(Arc::new(MemoryBackend::new()));
+        let ctx = IcebergRequestContext {
+            tenant: "acme".into(),
+            workspace: "analytics".into(),
+            request_id: "test".into(),
+            idempotency_key: None,
+            user_id: Some("owner".into()),
+        };
+        let storage = ctx
+            .scoped_storage(Arc::clone(&state.storage))
+            .expect("scope");
+        read(&state, &ctx).await.expect("legacy scope");
+        storage
+            .put_raw(
+                BOOTSTRAP_RECEIPT_PATH,
+                Bytes::from_static(br#"{"version":2,"phase":"committed","indexed_identity":{}}"#),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("receipt");
+        for result in [
+            read(&state, &ctx).await,
+            read_for_write(&state, &ctx).await,
+            write(&state, &ctx).await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(IcebergError::ServiceUnavailable { message, .. }) if message == "scope_not_ready"
+            ));
+        }
+    }
 }

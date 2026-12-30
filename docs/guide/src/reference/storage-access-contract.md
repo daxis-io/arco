@@ -29,6 +29,36 @@ provisioning access. An explicit deployment contract is required before
 activation. See [enrollment](catalog-storage-enrollment.md#metastore-root-library-provisioning)
 for fresh-root restrictions, scope binding and version compatibility.
 
+## Experimental indexed tenant identity
+
+The generated tables and JSON fixture below cover the default deployment.
+Their read-only tenant bootstrap rule applies to the legacy principal
+authority. The opt-in `experimental-indexed-catalog` build also supports
+[indexed tenant administration](tenant-identity.md). Scope every additional
+grant to the chosen `tenant={tenant}/identity/` prefix in its bucket.
+
+| Role | Independent registry bucket | Data bucket |
+|---|---|---|
+| Indexed server with `ARCO_INDEXED_TENANT_IDENTITY=true` | Read `admin/catalog-storage-allocation.json` | Read `manifests/storage-identity.json`, layout markers, `indexed/head`, packs and checkpoints |
+| Offline bootstrap with an existing registration | Same reads as the server | Same tenant reads as the server |
+| Offline bootstrap performing the first registration | Same reads as the server | Also create and verify audit attempts, create immutable packs and checkpoints, and update `indexed/head` by version match |
+
+For a separate registration role, use the offline `tenant-identity` command
+with `register_metastore` before `bootstrap-metastore`. Use the same metastore
+ID and allocation operation ID for both commands. Bootstrap reuses that
+registration even after a lost reply. Otherwise it performs registration
+itself, using the bootstrap operator's credentials. The additional writes
+are conditional creates under `decision-audit/v1/attempts/`, `indexed/packs/`
+and `indexed/checkpoints/`, and conditional updates to the tenant HEAD.
+Reserve allocation and claim creation for the tenant setup operator.
+Never grant tenant write access to the serving process.
+
+A fresh indexed bootstrap without the identity setting checks for a
+preexisting registration before creating a legacy receipt. Allow it to
+read the tenant allocation and claim, and to read the identity root if
+present. A registered metastore cannot silently fall back to legacy
+bootstrap after an interruption. Existing legacy receipts retain their mode.
+
 ## How to read the contract
 
 Every object Arco stores belongs to one **family**. A family has:
@@ -167,7 +197,7 @@ any two components to share one.
 | `event-streams` | ARCO_EVENT_STREAM_BINDINGS or ARCO_ACTIVITY_TABLE_BINDINGS is set on the API |
 | `usage` | ARCO_USAGE_TABLE_BINDINGS is set on the API |
 | `managed-delta` | ARCO_MANAGED_DELTA_ROOT is set on the API |
-| `catalog-repair` | ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the compactor's internal reconcile endpoint |
+| `catalog-repair` | Full-scope repair via ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce or the compactor's internal reconcile endpoint |
 | `orchestration-repair` | ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the flow compactor's internal reconcile endpoint |
 
 <!-- generated:storage-access-contract:gates:end -->
@@ -200,7 +230,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `catalog-domain-locks` | `workspace` | `locks/{domain}.lock.json` | if-absent | if-match | the legacy writer holds the domain lock; the compactor acquires it for notifications and reads it to validate a sync compaction's fencing token |
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | if-absent | if-match | control-store GC and maintenance hold the workspace retention lease; catalog repair takes it before it deletes |
 | `control-store-worker-job-records` | `workspace` | `locks/control-store-worker/{domain}/selected-job.json` | unconditional | unconditional | the worker persists the selected maintenance job without a precondition and deletes it when the job finishes |
-| `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | if-absent | if-match | every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work and takes a fresh lease for a fenced empty repair after an unpublished acquisition |
+| `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | if-absent | if-match | every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits |
 | `control-plane-root-lock` | `workspace` | `locks/root.lock.json` | if-absent | if-match | root control-plane transactions hold this lock; it is built over the request's scoped storage, so each workspace has its own |
 | `orchestration-batch-repair-locks` | `workspace` | `locks/transactions/orchestration/{tx_id}.repair.lock.json` | if-absent | if-match | orchestration batch repair and clean resume hold one lock per prepared transaction; built over the request's scoped storage |
 | `control-plane-commit-receipts` | `workspace` | `commits/{root\|orchestration}/{commit_id}.json` | if-absent | - | commit receipts are created once; a create conflict marks the transaction for repair |
@@ -241,8 +271,8 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `maintenance-retention-pins` | `workspace` | `retention/pins/{pin_id}/{latest\|revisions/{revision}}.json` | if-absent | - | maintenance activation publishes a source pin create-only under the retention epoch; GC lists pins to protect their targets and deletes expired ones; catalog repair lists them to build its protection set |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/{snapshot_id}.json` | - | - | workspace snapshot records that retention pins can target |
 | `workspace-export-records` | `workspace` | `retention/exports/{export_id}.json` | - | - | workspace export records that retention pins can target |
-| `catalog-tier1-snapshots` | `workspace` | `snapshots/{domain}/v{version}/{file}.parquet` | if-absent | - | Tier-1 compaction writes snapshot Parquet create-only; the compactor's repair checks (dry run by default) list it and enforce-mode repair deletes orphans; the API compacts in-process without a remote compactor URL and under the Unity Catalog facade |
-| `catalog-tier2-state` | `workspace` | `state/executions/snapshot_v{version}_{ulid}.parquet` | if-absent | - | the executions compactor writes Tier-2 Parquet create-only; a repair check that names the executions domain lists it |
+| `catalog-tier1-snapshots` | `workspace` | `snapshots/{domain}/v{version}/{file}.parquet` | if-absent | - | Tier-1 compaction writes snapshot Parquet create-only. Repair checks list snapshots, and full repair retains versioned files and deletes eligible unversioned orphans. The API compacts in-process without a remote compactor URL and under the Unity Catalog facade. |
+| `catalog-tier2-state` | `workspace` | `state/executions/snapshot_v{version}_{ulid}.parquet` | if-absent | - | The executions compactor writes Tier-2 Parquet create-only. Repair checks list it for the executions domain. Full repair retains versioned snapshots. A selected snapshot protects the entire state/executions/ prefix. Full repair can delete eligible unversioned orphans while the executions manifest selects no snapshot. |
 | `catalog-quarantine` | `workspace` | `quarantine/{domain}/{event_file}` | if-absent | - | the executions compactor copies unknown-version and late events into quarantine create-only |
 | `anti-entropy-cursors` | `workspace` | `state/anti_entropy/{domain}/cursor.json` | unconditional | unconditional | anti-entropy, run as a job or automatically by the compactor when idle, overwrites its scan cursor without a precondition |
 | `uc-delta-preview-records` | `workspace` | `uc/delta_preview/{table_id}.json` | if-absent | if-match | Unity Catalog Delta preview commits advance a per-table record by version match |
@@ -291,6 +321,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `bootstrap-scope-evidence` | `workspace` | `admin/metastore-bootstrap-scope.json` | - | - | the deployment authority owns the exact current identity and closure evidence; the offline bootstrap role never writes it |
 | `metastore-bootstrap-scope-evidence` | `metastore` | `admin/metastore-bootstrap-scope.json` | - | - | the deployment authority owns the exact current identity and closure evidence; the offline bootstrap role never writes it |
 | `bootstrap-tenant-principals` | `tenant-identity` | `control/v1/domains/principals/{head,manifests,transactions,checkpoints,segments,indexes}/...` | - | - | named cuts are authenticated using the tenant principal authority reader; bootstrap never writes tenant identity |
+| `indexed-head` | `metastore` | `indexed/head` | - | - | before the metastore ledger or its projection is changed, and before a reader settles an unfinished append, the ledger checks whether the metastore has an indexed root and then refuses, because the change would have no effect there; the check must be able to tell a missing key from a denied one, which on S3 also needs s3:ListBucket for this prefix; the off-by-default indexed server, which writes this key, is not part of this contract |
 
 <!-- generated:storage-access-contract:families:end -->
 
@@ -376,6 +407,7 @@ empty prefix covers the whole root.
 | `managed-delta-table-logs` | `managed-delta` | `tables/` | read, create, list | `managed-delta` |
 | `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/initial.json` | read | always |
 | `bootstrap-orphan-receipts` | `workspace` | `admin/metastore-bootstrap/orphan-recovery.json` | read | always |
+| `indexed-head` | `metastore` | `indexed/head` | read | always |
 
 ### `metastore-bootstrap` (`arco-api bootstrap-metastore`)
 
@@ -414,6 +446,7 @@ empty prefix covers the whole root.
 | `bootstrap-scope-evidence` | `workspace` | `admin/metastore-bootstrap-scope.json` | read | always |
 | `metastore-bootstrap-scope-evidence` | `metastore` | `admin/metastore-bootstrap-scope.json` | read | always |
 | `bootstrap-tenant-principals` | `tenant-identity` | `control/v1/domains/principals/` | read | always |
+| `indexed-head` | `metastore` | `indexed/head` | read | always |
 
 ### `catalog-provisioner` (`arco-api provision-catalog / advance-catalog-authorization`)
 

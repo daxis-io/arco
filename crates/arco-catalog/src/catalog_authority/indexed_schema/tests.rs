@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::hash::{Hash as _, Hasher as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use arco_core::{CatalogPaths, WritePrecondition};
+use arco_indexed_state::RecordDigest;
 
 use super::*;
 use crate::authz::compiler::{
@@ -11,17 +13,31 @@ use crate::authz::compiler::{
     compile_typed_index,
 };
 use crate::authz::decision::IdentityBinding;
-use crate::authz::enforce::PermissionView;
+use crate::authz::enforce::{DecisionMode, PermissionView};
 use crate::authz::formats::{MarkerAttestation, publish_format_marker};
+use crate::authz::{
+    access::CatalogOperation,
+    enforce::AccessRequest,
+    securable::{ChainElement, SecurableChain, SecurableRef},
+    visibility::ResolvedPath,
+};
+use crate::catalog_authority::indexed_records::{Decision, Permissions, new_guard};
 use crate::catalog_authority::schema_point_txn::schema_fixture_rows;
+use crate::catalog_authority::{OBJECT_KEY_TAG, object_key};
 use crate::identity::memberships::IdentitySnapshot;
 use crate::metastore::events::{GrantRecord, LifecycleState, PrincipalKind, PrincipalRecord};
+use crate::metastore::ledger::MetastoreLedgerWatermark;
 use crate::metastore::replay::MetastoreState;
 use crate::state_store::indexed_capture::test_support::Backend;
 use crate::storage_allocation::{ALLOCATION_RECORD, CatalogStorageProvisioner, IDENTITY_CLAIM};
 
 mod commit_sizes;
+mod disclosure;
+mod groups;
 mod s3;
+
+const ALLOCATION: Allocation = Allocation::new(OPERATION, arco_indexed_state::FIRST_INCARNATION);
+const OPERATION: Uuid = Uuid::from_u128(0x018f0000_0000_7000_8000_000000000002);
 
 fn scope() -> ControlPlaneScope {
     ControlPlaneScope::new("tenant", "request", "indexed-catalog").unwrap()
@@ -31,16 +47,91 @@ fn binding() -> IdentityBinding {
     IdentityBinding::new("https://issuer.example", "sub")
 }
 
-fn options(principal: &str, idempotency_key: &str) -> WriteOptions {
-    WriteOptions::with_idempotency(idempotency_key).with_caller(CatalogCaller::new(
-        principal,
-        scope(),
-        Some(binding()),
-    ))
+fn caller(principal: &str) -> CatalogCaller {
+    CatalogCaller::new(principal, scope(), Some(binding()))
+}
+
+/// A recent `UUIDv7`, always the same for one label.
+fn key_of(label: &str) -> String {
+    static START_MS: LazyLock<u64> = LazyLock::new(|| Utc::now().timestamp_millis().unsigned_abs());
+    let mut hasher = std::hash::DefaultHasher::new();
+    label.hash(&mut hasher);
+    let mut random = [0; 10];
+    for (place, byte) in random.iter_mut().zip(hasher.finish().to_be_bytes()) {
+        *place = byte;
+    }
+    uuid::Builder::from_unix_timestamp_millis(*START_MS, &random)
+        .into_uuid()
+        .to_string()
+}
+
+fn options(principal: &str, label: &str) -> WriteOptions {
+    WriteOptions::with_idempotency(key_of(label)).with_caller(caller(principal))
+}
+
+/// The evidence of one allow decision.
+fn allow(securable: &str, privilege: &str) -> Allow {
+    Allow {
+        permissions: Permissions {
+            sequence: 1_000,
+            event_id: "00000000-0000-4000-8000-000000000000".into(),
+        },
+        decision: Decision {
+            id: "01HF7YAT000000000000000000".into(),
+            at_ms: 1_700_000_000_000,
+            securable: securable.into(),
+            privilege: privilege.into(),
+            allow_via: "v2".into(),
+            reason: "requirements_satisfied".into(),
+        },
+    }
+}
+
+fn schema(created: &IndexedSchemaCommit) -> SchemaBody {
+    serde_json::from_str(created.response.get()).unwrap()
+}
+
+fn is_refused<T>(result: &Result<T>) -> bool {
+    matches!(
+        result,
+        Err(CatalogError::RequestFailed {
+            http_status: 403,
+            ..
+        })
+    )
+}
+
+/// The position that HEAD names in every fixture.
+fn position() -> MetastoreLedgerWatermark {
+    MetastoreLedgerWatermark {
+        event_id: "granted".into(),
+        sequence: 1,
+    }
+}
+
+async fn publish_position(authority: &Authority, position: MetastoreLedgerWatermark) {
+    let txn = authority.begin_points().await.unwrap();
+    let position = arco_indexed_state::Permissions {
+        sequence: position.sequence,
+        event_id: position.event_id,
+    };
+    txn.publish_permissions(position).await.0.unwrap();
 }
 
 fn authorizer(allowed: bool) -> CatalogAuthorizer {
-    let watermark = if allowed { "granted" } else { "revoked" };
+    authorizer_at(&position(), allowed)
+}
+
+fn authorizer_at(position: &MetastoreLedgerWatermark, allowed: bool) -> CatalogAuthorizer {
+    authorizer_with_catalog_grant(position, allowed, false)
+}
+
+fn authorizer_with_catalog_grant(
+    position: &MetastoreLedgerWatermark,
+    allowed: bool,
+    create_catalog: bool,
+) -> CatalogAuthorizer {
+    let watermark = position.event_id.as_str();
     let mut metastore = MetastoreState::empty();
     for principal in ["alice", "bob"] {
         metastore.principals.insert(
@@ -55,14 +146,21 @@ fn authorizer(allowed: bool) -> CatalogAuthorizer {
                 properties: BTreeMap::new(),
             },
         );
-        for privilege in ["USE_CATALOG", "CREATE_SCHEMA"] {
+        let mut grants = vec![
+            ("parent-id", "CATALOG", "USE_CATALOG"),
+            ("parent-id", "CATALOG", "CREATE_SCHEMA"),
+        ];
+        if create_catalog && principal == "alice" {
+            grants.push(("indexed-catalog", "METASTORE", "CREATE_CATALOG"));
+        }
+        for (object_id, object_type, privilege) in grants {
             let grant_id = format!("{principal}-{privilege}");
             metastore.grants.insert(
                 grant_id.clone(),
                 GrantRecord {
                     grant_id,
-                    object_id: "parent-id".into(),
-                    object_type: "CATALOG".into(),
+                    object_id: object_id.into(),
+                    object_type: object_type.into(),
                     principal_id: principal.into(),
                     privilege: privilege.into(),
                     owner: "owner".into(),
@@ -92,15 +190,19 @@ fn authorizer(allowed: bool) -> CatalogAuthorizer {
         TypedIndexInput::new(&metastore, watermark).with_identity_binding(&|_| Some(binding())),
     );
     CatalogAuthorizer::new(
-        PermissionView::new(scope(), Arc::new(legacy), Arc::new(typed)).unwrap(),
+        PermissionView::new(scope(), Arc::new(legacy), Arc::new(typed))
+            .unwrap()
+            .with_sequence(position.sequence),
         DecisionMode::Enforce,
         false,
     )
 }
 
-fn permitted() -> impl Fn(ControlPlaneScope) -> std::future::Ready<Result<CatalogAuthorizer>> {
-    |request| {
-        assert_eq!(request, scope());
+fn permitted()
+-> impl Fn(ControlPlaneScope, MetastoreLedgerWatermark) -> std::future::Ready<Result<CatalogAuthorizer>>
+{
+    |request, named| {
+        assert_eq!((request, named), (scope(), position()));
         std::future::ready(Ok(authorizer(true)))
     }
 }
@@ -118,61 +220,123 @@ async fn activate(storage: &ScopedStorage) {
     publish_format_marker(storage, &marker).await.unwrap();
 }
 
-async fn assert_commit_records(storage: ScopedStorage, created: &IndexedSchemaCommit) {
-    let fresh = Authority::new(storage);
-    let schema_key = key(&super::super::object_key(
-        super::super::SCHEMA_KIND,
-        &created.schema.id,
-    ));
+/// The fixture's rows as the indexed adapter stores them, with their guards.
+fn indexed_rows(count: usize) -> BTreeMap<String, Vec<u8>> {
+    let mut rows = BTreeMap::new();
+    for (raw, bytes) in schema_fixture_rows(count).unwrap() {
+        if let [OBJECT_KEY_TAG, kind, ..] = raw.as_slice() {
+            let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let id = row.get("id").and_then(serde_json::Value::as_str).unwrap();
+            let (guard, value) = new_guard(*kind, id, "owner").unwrap();
+            rows.insert(guard, value.to_vec());
+        }
+        rows.insert(key(&raw), to_stored(&raw, bytes).unwrap().to_vec());
+    }
+    rows
+}
+
+/// Every cell that the revision of `token` wrote.
+async fn written(authority: &Authority, token: &Token) -> BTreeMap<String, serde_json::Value> {
+    let mut cells = BTreeMap::new();
+    for (from, to) in [("a", "kv/"), ("kv/", "kv0"), ("kv0", "z")] {
+        let rows = authority.scan_at(token, from, to, 128).await.unwrap();
+        assert!(rows.complete);
+        for (name, bytes) in rows.entries {
+            let mut txn = authority.begin_points().await.unwrap();
+            assert_eq!(txn.base_token(), token, "only for the current revision");
+            let (_, generation) = txn.get(&name).await.unwrap().unwrap();
+            if generation == Some(token.revision()) {
+                cells.insert(name, serde_json::from_slice(&bytes).unwrap());
+            }
+        }
+    }
+    cells
+}
+
+/// Checks that a create wrote its five cells, or four without a key, and that
+/// they agree with each other. Returns the audit row.
+async fn assert_commit_records(
+    storage: ScopedStorage,
+    created: &IndexedSchemaCommit,
+    label: Option<&str>,
+) -> serde_json::Value {
+    let schema = schema(created);
     let source = &created.revision;
-    assert!(fresh.get_at(source, &schema_key).await.unwrap().0.is_some());
-    let outbox = fresh
-        .scan_at(source, "outbox/", "outbox0", 2)
+    let fresh = Authority::new(storage, ALLOCATION);
+    let read = |name: String| {
+        let fresh = &fresh;
+        async move {
+            let (bytes, _) = fresh.get_at(source, &name).await.unwrap();
+            bytes.map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+        }
+    };
+    let text = |row: &serde_json::Value, field: &str| row.get(field).cloned().unwrap();
+    let row = read(key(&object_key(SCHEMA_KIND, &schema.id)))
         .await
         .unwrap();
-    assert_eq!(outbox.entries.len(), 1);
-    let (_, bytes) = outbox.entries.first().unwrap();
-    let intent: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(text(&row, "name"), schema.name);
+    let name = name_index_key(SCHEMA_KIND, Some("parent-id"), &schema.name);
     assert_eq!(
-        intent
-            .get("contractVersion")
-            .and_then(serde_json::Value::as_u64),
-        Some(u64::from(ProjectionIntentV1::CONTRACT_VERSION))
+        read(key(&name)).await.unwrap(),
+        serde_json::json!({"version": 1, "id": schema.id})
     );
     assert_eq!(
-        intent
-            .get("projectionKind")
-            .and_then(serde_json::Value::as_str),
-        Some(CATALOG_PARQUET_PROJECTION_CONSUMER_ID)
+        read(format!("guard/2/{}", schema.id)).await.unwrap(),
+        serde_json::json!({"version": 1, "owner": "alice", "state": "active"})
     );
+    let audit = read(format!("audit/{:020}/00", source.revision()))
+        .await
+        .unwrap();
+    assert_eq!(text(&audit, "commit_id"), source.logical_id());
+    assert_eq!(text(&audit, "revision"), source.revision());
+    assert_eq!(text(&audit, "principal"), "alice");
+    assert_eq!(text(&audit, "identity"), "unchecked");
     assert_eq!(
-        intent
-            .get("sourceLogicalSequence")
-            .and_then(serde_json::Value::as_u64),
-        Some(source.revision())
+        text(&audit, "permissions"),
+        serde_json::json!({"sequence": 1, "event_id": "granted"})
     );
+    let decision = audit.pointer("/decisions/0").unwrap();
+    assert_eq!(text(decision, "securable"), "CATALOG:parent-id");
     assert_eq!(
-        intent
-            .get("sourceAuthorityManifestId")
-            .and_then(serde_json::Value::as_str),
-        Some(source.logical_id())
+        text(&audit, "receipt"),
+        serde_json::json!(label.map(key_of))
     );
-    assert_eq!(
-        intent
-            .pointer("/payload/decisionAudit/fields/principal")
-            .and_then(serde_json::Value::as_str),
-        Some("alice")
-    );
+    if let Some(label) = label {
+        let principal = fresh.record_digest(RecordDigest::Principal, b"alice");
+        let place = key_of(label).replace('-', "");
+        let receipt = read(format!("receipt/{place}/{principal}")).await.unwrap();
+        for field in ["commit_id", "revision", "command", "request_digest"] {
+            assert_eq!(text(&receipt, field), text(&audit, field), "{field}");
+        }
+        assert_eq!(text(&receipt, "target"), "CATALOG:parent-id");
+        let result: serde_json::Value = serde_json::from_str(created.response.get()).unwrap();
+        assert_eq!(receipt.pointer("/result/body"), Some(&result));
+    }
+    audit
 }
 
 async fn activate_and_seed_parent(storage: &ScopedStorage) {
     activate(storage).await;
-    let setup = Authority::new(storage.clone());
+    put_rows(storage, indexed_rows(0)).await;
+    publish_position(&Authority::new(storage.clone(), ALLOCATION), position()).await;
+}
+
+/// Replaces rows in one revision, as a later command would.
+async fn put_rows(
+    storage: &ScopedStorage,
+    rows: impl IntoIterator<Item = (String, Vec<u8>)>,
+) -> Token {
+    let setup = Authority::new(storage.clone(), ALLOCATION);
     let mut txn = setup.begin_points().await.unwrap();
-    for (key, bytes) in schema_fixture_rows(0).unwrap() {
-        txn.point_put(&key, bytes).await.unwrap();
+    for (name, bytes) in rows {
+        txn.put(&name, bytes).await.unwrap();
     }
-    txn.publish().await.unwrap();
+    txn.publish().await.unwrap().0
+}
+
+fn guard_row(owner: &str, state: &str) -> (String, Vec<u8>) {
+    let row = format!("{{\"version\":1,\"owner\":\"{owner}\",\"state\":\"{state}\"}}");
+    ("guard/1/parent-id".into(), row.into_bytes())
 }
 
 struct AllocatedCommand {
@@ -189,29 +353,37 @@ async fn allocated_command() -> AllocatedCommand {
 async fn allocated_rows(pack_schemas: Option<usize>) -> AllocatedCommand {
     let registry = Arc::new(Backend::default());
     let catalog = Arc::new(Backend::default());
-    let owner = CatalogStorageProvisioner::new_indexed_metastore(
-        registry.clone(),
-        catalog.clone(),
-        &scope(),
-        "s3://catalog",
-        Uuid::new_v4(),
-    )
-    .unwrap();
+    let fresh_owner = || {
+        CatalogStorageProvisioner::new_indexed_metastore(
+            registry.clone(),
+            catalog.clone(),
+            &scope(),
+            "s3://catalog",
+            OPERATION,
+        )
+        .unwrap()
+    };
+    let owner = fresh_owner();
     owner.provision().await.unwrap();
     let storage = ScopedStorage::new_metastore_scoped(catalog.clone(), &scope()).unwrap();
-    if let Some(count) = pack_schemas {
+    let owner = if let Some(count) = pack_schemas {
         // Replace only the empty bootstrap of this isolated fixture before opening it.
         storage.delete(arco_indexed_state::HEAD).await.unwrap();
         activate(&storage).await;
-        let authority = Authority::new(storage.clone());
+        let authority = Authority::new(storage.clone(), ALLOCATION);
         initialize_rows(&authority, count).await;
         let mut txn = authority.begin_points().await.unwrap();
         txn.put("fixture", b"packed".to_vec()).await.unwrap();
         txn.publish().await.unwrap();
         authority.pack().await.unwrap();
+        // The provisioner witnessed the original bootstrap. Only a cold
+        // process can open this fixture's deliberately replaced history.
+        assert!(owner.open_indexed_schema_writer().await.is_err());
+        fresh_owner()
     } else {
         activate_and_seed_parent(&storage).await;
-    }
+        owner
+    };
     let writer = owner.open_indexed_schema_writer().await.unwrap();
     AllocatedCommand {
         registry,
@@ -255,10 +427,9 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
     let created = active.await.unwrap().unwrap();
     assert_eq!(created.work.put_attempts, 1);
     assert_eq!(backend.counts.snapshot()[4], 1);
-    assert_eq!(created.schema.owner_principal_id.as_deref(), Some("alice"));
     assert!(created.revision.committed_at_ms() > 0);
 
-    assert_commit_records(storage, &created).await;
+    assert_commit_records(storage, &created, Some("sale")).await;
 
     let retry = writer
         .create_schema(
@@ -270,9 +441,7 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
         )
         .await
         .unwrap();
-    assert_eq!(retry.schema.id, created.schema.id);
-    assert_eq!(retry.schema.description, created.schema.description);
-    assert_eq!(retry.schema.created_at, created.schema.created_at);
+    assert_eq!(retry.response.get(), created.response.get());
     assert_eq!(retry.revision, created.revision);
     assert_eq!(retry.work.put_attempts, 0);
     let changed = writer
@@ -284,7 +453,11 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
             permitted(),
         )
         .await;
-    assert!(changed.is_err());
+    assert!(matches!(
+        changed,
+        Err(CatalogError::PreconditionFailed { .. })
+    ));
+    // Another caller's use of the same key is an unrelated, new request.
     let different_caller = writer
         .create_schema(
             "parent",
@@ -294,23 +467,20 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
             permitted(),
         )
         .await;
-    assert!(different_caller.is_err());
+    assert!(matches!(
+        different_caller,
+        Err(CatalogError::AlreadyExists { .. })
+    ));
     let revoked = writer
         .create_schema(
             "parent",
             "sales",
             Some("first"),
             options("alice", "sale"),
-            |_| async { Ok(authorizer(false)) },
+            |_, _| async { Ok(authorizer(false)) },
         )
         .await;
-    assert!(matches!(
-        revoked,
-        Err(CatalogError::RequestFailed {
-            http_status: 403,
-            ..
-        })
-    ));
+    assert!(is_refused(&revoked));
     assert_eq!(backend.counts.snapshot()[4], 1);
     measure_checked_command(&writer, &registry, &backend).await;
 }
@@ -360,7 +530,8 @@ async fn measure_checked_command(
         .await
         .unwrap();
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(result.work.head_reads, 1);
+    // Pin before admission, then pin again after publication for disclosure.
+    assert_eq!(result.work.head_reads, 2);
     assert_eq!(result.work.put_attempts, 1);
     let registry_calls = registry.counts.snapshot();
     let catalog_calls = catalog.counts.snapshot();
@@ -369,7 +540,7 @@ async fn measure_checked_command(
         "{registry_calls:?}"
     );
     assert!(
-        matches!(catalog_calls, [3, 0, 0, 6, 1, _, _]),
+        matches!(catalog_calls, [4, 0, 0, 3, 1, _, _]),
         "{catalog_calls:?}"
     );
     save_report(
@@ -402,6 +573,11 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
         } else {
             fixture.storage.clone()
         };
+        let before = fixture
+            .storage
+            .get_raw(arco_indexed_state::HEAD)
+            .await
+            .unwrap();
         fixture.registry.counts.reset();
         fixture.catalog.counts.reset();
         let result = fixture
@@ -411,7 +587,7 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
                 "blocked",
                 None,
                 options("alice", "blocked"),
-                |_| {
+                |_, _| {
                     let tamper = tamper.clone();
                     async move {
                         tamper
@@ -422,7 +598,19 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
                 },
             )
             .await;
-        assert!(result.is_err(), "published after {key} changed");
+        assert!(
+            matches!(result, Err(CatalogError::Storage { .. })),
+            "expected a preflight refusal after {key} changed, got {:?}",
+            result.err()
+        );
+        assert_eq!(
+            fixture
+                .storage
+                .get_raw(arco_indexed_state::HEAD)
+                .await
+                .unwrap(),
+            before
+        );
         assert_eq!(
             fixture.registry.counts.snapshot()[4],
             u64::from(key == ALLOCATION_RECORD)
@@ -435,9 +623,87 @@ async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
 }
 
 #[tokio::test]
+async fn permission_head_cas_distinguishes_preflight_from_an_unclear_submission() {
+    let next = arco_indexed_state::Permissions {
+        sequence: 2,
+        event_id: "revoked".into(),
+    };
+    let fixture = allocated_command().await;
+    let txn = fixture.writer.authority.begin_points().await.unwrap();
+    fixture.storage.delete(IDENTITY_CLAIM).await.unwrap();
+    fixture.catalog.counts.reset();
+    let (outcome, work) = txn.publish_permissions(next.clone()).await;
+    assert!(matches!(outcome, Err(Error::Storage(_))), "{outcome:?}");
+    assert_eq!((work.put_attempts, work.put_bytes), (0, 0));
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
+
+    // After submission both transport failures look the same. Only a fresh
+    // pin can distinguish a lost request from a lost success reply.
+    for lands in [false, true] {
+        let fixture = allocated_command().await;
+        let authority = &fixture.writer.authority;
+        let txn = authority.begin_points().await.unwrap();
+        let previous = txn.permissions().unwrap().clone();
+        let base = txn.base_token().clone();
+        fixture.catalog.counts.reset();
+        fixture.catalog.lose("/indexed/head", lands);
+        let (outcome, work) = txn.publish_permissions(next.clone()).await;
+        assert!(matches!(outcome, Err(Error::Ambiguous)), "{outcome:?}");
+        let counts = fixture.catalog.counts.snapshot();
+        assert_eq!((work.put_attempts, counts[4]), (1, 1));
+        assert!(work.put_bytes > 0);
+        assert_eq!(work.put_bytes, counts[6]);
+        let observed = authority.begin_points().await.unwrap();
+        assert_eq!(observed.base_token(), &base);
+        assert_eq!(
+            observed.permissions(),
+            Some(if lands { &next } else { &previous })
+        );
+    }
+}
+
+#[tokio::test]
+async fn maintenance_rechecks_the_allocation_after_uploading_a_pack() {
+    let fixture = allocated_command().await;
+    let registry = ScopedStorage::new_metastore_scoped(fixture.registry, &scope()).unwrap();
+    let before = fixture
+        .storage
+        .get_raw(arco_indexed_state::HEAD)
+        .await
+        .unwrap();
+    let (uploaded, resume) = fixture.catalog.arm("/indexed/packs/", false);
+    fixture.catalog.counts.reset();
+    let authority = fixture.writer.authority;
+    let packing = tokio::spawn(async move { authority.pack().await });
+    tokio::time::timeout(Duration::from_secs(5), uploaded)
+        .await
+        .unwrap()
+        .unwrap();
+    registry.delete(ALLOCATION_RECORD).await.unwrap();
+    resume.send(()).unwrap();
+
+    let outcome = packing.await.unwrap();
+    assert!(matches!(outcome, Err(Error::Storage(_))), "{outcome:?}");
+    // The uploaded pack remains unselected. No HEAD write was submitted.
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 1);
+    assert_eq!(
+        fixture.storage.list("indexed/packs").await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .get_raw(arco_indexed_state::HEAD)
+            .await
+            .unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
 async fn packed_root_must_still_exist_before_publication() {
     let fixture = allocated_command().await;
-    Authority::new(fixture.storage.clone())
+    Authority::new(fixture.storage.clone(), ALLOCATION)
         .pack()
         .await
         .unwrap();
@@ -452,7 +718,7 @@ async fn packed_root_must_still_exist_before_publication() {
             "blocked",
             None,
             options("alice", "blocked"),
-            |_| {
+            |_, _| {
                 let storage = fixture.storage.clone();
                 async move {
                     storage.delete(pack.as_str()).await?;
@@ -477,21 +743,16 @@ async fn seeded_writer(count: usize) -> (Arc<Backend>, IndexedSchemaWriter) {
     let backend = Arc::new(Backend::default());
     let storage = ScopedStorage::new_metastore_scoped(backend.clone(), &scope()).unwrap();
     activate(&storage).await;
-    initialize_rows(&Authority::new(storage.clone()), count).await;
-    (backend, IndexedSchemaWriter::new(storage, None).unwrap())
+    initialize_rows(&Authority::new(storage.clone(), ALLOCATION), count).await;
+    (backend, IndexedSchemaWriter::new(storage, None, ALLOCATION))
 }
 
 async fn initialize_rows(authority: &Authority, count: usize) {
     authority
-        .initialize_rows_fixture(
-            schema_fixture_rows(count)
-                .unwrap()
-                .into_iter()
-                .map(|(raw, bytes)| (key(&raw), bytes.to_vec()))
-                .collect(),
-        )
+        .initialize_rows_fixture(indexed_rows(count))
         .await
         .unwrap();
+    publish_position(authority, position()).await;
 }
 
 #[tokio::test]
@@ -503,7 +764,10 @@ async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
         for (index, use_pinned_ranges) in [false, true].into_iter().enumerate() {
             let mut fixture = allocated_rows(Some(schemas)).await;
             if !use_pinned_ranges {
-                fixture.writer.immutable_reads = None;
+                // Compare page reads through the checked backend. Keep the same
+                // allocation checks on the two command paths.
+                fixture.writer.immutable_reads.as_mut().unwrap().pages =
+                    arco_core::ScopedAuthorityStore::new(fixture.writer.storage.clone().into());
             }
             fixture.catalog.counts.reset();
             fixture.registry.counts.reset();
@@ -516,13 +780,21 @@ async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let registry = fixture.registry.counts.snapshot();
             let data = fixture.catalog.counts.snapshot();
-            assert_eq!(created.work.head_reads, 1);
+            println!(
+                "cold packed create beside {schemas} schemas: {:?}",
+                created.work
+            );
+            assert_eq!(created.work.head_reads, 2);
             assert_eq!(created.work.put_attempts, 1);
             assert_eq!(data[4], 1);
-            assert!(created.work.range_reads > 0);
-            assert!(created.work.range_reads <= 19);
+            // See `each_lookup_of_a_cold_create_reads_only_pages_that_no_other_one_read`.
+            // Here a small pack has some of the pages.
+            assert_eq!(
+                created.work.range_reads,
+                if schemas == 100 { 2 } else { 24 }
+            );
             assert!(created.work.rows_examined < 400);
-            assert_commit_records(fixture.storage, &created).await;
+            assert_commit_records(fixture.storage, &created, Some("cold")).await;
             let retry = fixture
                 .writer
                 .create_schema("parent", "new", None, options("alice", "cold"), permitted())
@@ -567,15 +839,15 @@ async fn packed_receipt_replay_rechecks_the_registry_before_returning() {
         )
         .await
         .unwrap();
-    Authority::new(fixture.storage.clone())
+    Authority::new(fixture.storage.clone(), ALLOCATION)
         .pack()
         .await
         .unwrap();
     let fresh = IndexedSchemaWriter::new(
         fixture.writer.storage.clone(),
         fixture.writer.immutable_reads.clone(),
-    )
-    .unwrap();
+        ALLOCATION,
+    );
     let replay = fresh
         .create_schema(
             "parent",
@@ -588,23 +860,43 @@ async fn packed_receipt_replay_rechecks_the_registry_before_returning() {
         .unwrap();
     assert_eq!(replay.revision, original.revision);
     assert_eq!(replay.work.put_attempts, 0);
+    // Warm this writer too. Cached page and receipt lookups must not
+    // suppress the post-read allocation check.
+    let warmed = fixture
+        .writer
+        .create_schema(
+            "parent",
+            "sales",
+            None,
+            options("alice", "sales"),
+            permitted(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(warmed.revision, original.revision);
     let registry = ScopedStorage::new_metastore_scoped(fixture.registry, &scope()).unwrap();
     fixture.catalog.counts.reset();
     let result = fixture
         .writer
-        .create_schema("parent", "sales", None, options("alice", "sales"), |_| {
-            let registry = registry.clone();
-            async move {
-                registry
-                    .put_raw(
-                        ALLOCATION_RECORD,
-                        Bytes::from_static(b"changed"),
-                        WritePrecondition::None,
-                    )
-                    .await?;
-                Ok(authorizer(true))
-            }
-        })
+        .create_schema(
+            "parent",
+            "sales",
+            None,
+            options("alice", "sales"),
+            |_, _| {
+                let registry = registry.clone();
+                async move {
+                    registry
+                        .put_raw(
+                            ALLOCATION_RECORD,
+                            Bytes::from_static(b"changed"),
+                            WritePrecondition::None,
+                        )
+                        .await?;
+                    Ok(authorizer(true))
+                }
+            },
+        )
         .await;
     assert!(result.is_err());
     assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
@@ -624,7 +916,7 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
     let calls = Arc::new(AtomicUsize::new(0));
     let load = {
         let (entered, resume, calls) = (entered.clone(), resume.clone(), calls.clone());
-        move |request: ControlPlaneScope| {
+        move |request: ControlPlaneScope, named: MetastoreLedgerWatermark| {
             let (entered, resume, calls) = (entered.clone(), resume.clone(), calls.clone());
             async move {
                 assert_eq!(request, scope());
@@ -633,10 +925,13 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
                     entered.add_permits(1);
                     resume.acquire().await.unwrap().forget();
                 }
-                Ok(authorizer(first))
+                assert_eq!(named.sequence, if first { 1 } else { 2 });
+                Ok(authorizer_at(&named, first))
             }
         }
     };
+    // A new position keeps the revision, so this stays the selected one.
+    let selected = writer.authority.capture_current().await.unwrap();
     backend.counts.reset();
     let task = tokio::spawn(async move {
         caller
@@ -648,12 +943,11 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
         .unwrap()
         .unwrap()
         .forget();
-    let mut competitor = writer.authority.begin_points().await.unwrap();
-    competitor
-        .put("unrelated", b"advance".to_vec())
-        .await
-        .unwrap();
-    let (winner, _) = competitor.publish().await.unwrap();
+    let revoked = MetastoreLedgerWatermark {
+        event_id: "revoked".into(),
+        sequence: 2,
+    };
+    publish_position(&writer.authority, revoked).await;
     resume.add_permits(1);
     let denied = task.await.unwrap();
     assert!(
@@ -667,22 +961,23 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
         "expected the new view to deny retry, got {:?}",
         denied.err()
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Original admission, admission after conflict and final refusal.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(
         backend.counts.snapshot()[4],
         2,
-        "one winner and one stale CAS"
+        "one new position and one stale CAS"
     );
     assert_eq!(
         writer.authority.capture_current().await.unwrap().token(),
-        &winner
+        selected.token()
     );
 }
 
 #[tokio::test]
 async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() {
     let mut report = Vec::new();
-    for count in [100, 1_000, 100_000] {
+    for (count, range_reads) in [(100, 1), (1_000, 13), (100_000, 28)] {
         let (backend, writer) = seeded_writer(count).await;
         backend.counts.reset();
         let started = Instant::now();
@@ -698,16 +993,29 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
             .unwrap();
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let calls = backend.counts.snapshot();
+        println!("first create beside {count} schemas: {:?}", outcome.work);
         assert_eq!(outcome.work.put_attempts, 1);
-        assert_eq!(outcome.work.head_reads, 1);
+        assert_eq!(outcome.work.head_reads, 2);
         assert_eq!(calls[4], 1);
-        assert!(
-            outcome.work.range_reads <= 19,
-            "depth grew beyond budget at {count}: {:?}",
+        assert_eq!(
+            outcome.work.range_reads, range_reads,
+            "at {count}: {:?}",
             outcome.work
         );
+        // This isolated writer selects one inline HEAD. The final pin reads
+        // exactly the bytes just submitted. Keep the old preparation bound.
+        assert_eq!(
+            outcome.work.put_bytes,
+            writer
+                .storage
+                .get_raw(arco_indexed_state::HEAD)
+                .await
+                .unwrap()
+                .len() as u64
+        );
         assert!(
-            outcome.work.bytes_read <= 260_000 && outcome.work.bytes_hashed <= 45_000,
+            outcome.work.bytes_read <= 375_000 + outcome.work.put_bytes
+                && outcome.work.bytes_hashed <= 60_000,
             "read or hashed too much at {count}: {:?}",
             outcome.work
         );
@@ -731,4 +1039,508 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
             "samples": report,
         }),
     );
+}
+
+/// Which lookup of a create causes which reads when every page is in a pack.
+/// A range read has one page, one pack index or one small pack. A page that an
+/// earlier lookup of the same create needed is not read again.
+#[tokio::test]
+async fn each_lookup_of_a_cold_create_reads_only_pages_that_no_other_one_read() {
+    let (_, writer) = seeded_writer(100_000).await;
+    let id = Uuid::new_v4().to_string();
+    let command = NewSchema {
+        id: id.clone(),
+        catalog: "parent",
+        description: None,
+        name: "new",
+    };
+    let request = Request::freeze(
+        &writer.authority,
+        "create_schema",
+        &command,
+        &caller("alice"),
+        Some(&key_of("reads")),
+    )
+    .unwrap();
+    let cold = [
+        // Only the root: the key is after every key of the records tree.
+        ("receipt", 2, 1),
+        ("name of the parent", 9, 6),
+        ("guard of the parent", 4, 4),
+        ("schema", 5, 4),
+        ("name", 0, 0),
+        ("guard", 0, 0),
+        ("audit row", 0, 0),
+        // The last page of the catalog tree gets the name.
+        ("write schema and name", 4, 4),
+        ("write guard", 0, 0),
+        // The last page of the records tree gets the receipt.
+        ("write receipt and audit row", 4, 4),
+    ];
+    let warm = cold.map(|(lookup, _, _)| (lookup, 0, 0));
+    for expected in [cold, warm] {
+        let mut txn = writer.authority.begin_points().await.unwrap();
+        let mut before = (0, 0);
+        let mut reads = Vec::new();
+        let mut step = |lookup: &'static str, txn: &PointTxn| {
+            let after = (txn.work().range_reads, txn.work().nodes_authenticated);
+            reads.push((lookup, after.0 - before.0, after.1 - before.1));
+            before = after;
+        };
+        assert!(request.original(&mut txn).await.unwrap().is_none());
+        step("receipt", &txn);
+        let parent = find_catalog(&mut txn, "parent").await.unwrap().unwrap();
+        step("name of the parent", &txn);
+        let owner = current_owner(&mut txn, CATALOG_KIND, &parent).await;
+        assert!(owner.unwrap().is_some());
+        step("guard of the parent", &txn);
+        for (lookup, key) in [
+            ("schema", key(&object_key(SCHEMA_KIND, &id))),
+            (
+                "name",
+                key(&name_index_key(SCHEMA_KIND, Some(&parent), "new")),
+            ),
+            ("guard", format!("guard/2/{id}")),
+            ("audit row", format!("audit/{:020}/00", txn.revision())),
+        ] {
+            assert!(txn.get(&key).await.unwrap().is_none());
+            step(lookup, &txn);
+        }
+        let created = stage_schema(
+            &mut txn,
+            &id,
+            parent,
+            "new",
+            None,
+            None,
+            None,
+            request.occurred_at_ms,
+            Some("alice"),
+        )
+        .await
+        .unwrap();
+        step("write schema and name", &txn);
+        stage_guard(&mut txn, SCHEMA_KIND, &id, "alice")
+            .await
+            .unwrap();
+        step("write guard", &txn);
+        let body = SchemaBody::new("parent", response_schema(created).unwrap());
+        let answer = Answer::schema(&body.unwrap()).unwrap();
+        let target = "CATALOG:parent-id";
+        request
+            .stage_records(&mut txn, target, &answer, &allow(target, "CREATE_SCHEMA"))
+            .await
+            .unwrap();
+        step("write receipt and audit row", &txn);
+        assert_eq!(reads, expected, "(lookup, range reads, pages)");
+    }
+}
+
+/// The keys of the cells that one create writes.
+fn cells_of(
+    id: &str,
+    name: &str,
+    revision: u64,
+    command: u8,
+    receipt: Option<String>,
+) -> Vec<String> {
+    let mut cells = vec![
+        key(&object_key(SCHEMA_KIND, id)),
+        key(&name_index_key(SCHEMA_KIND, Some("parent-id"), name)),
+        format!("guard/2/{id}"),
+        format!("audit/{revision:020}/{command:02}"),
+    ];
+    cells.extend(receipt);
+    cells.sort();
+    cells
+}
+
+fn receipt_of(authority: &Authority, principal: &str, label: &str) -> String {
+    let digest = authority.record_digest(RecordDigest::Principal, principal.as_bytes());
+    format!("receipt/{}/{digest}", key_of(label).replace('-', ""))
+}
+
+fn without_key(principal: &str) -> WriteOptions {
+    WriteOptions::default().with_caller(caller(principal))
+}
+
+#[tokio::test]
+async fn a_create_writes_exactly_its_own_cells() {
+    let fixture = allocated_command().await;
+    let authority = Authority::new(fixture.storage.clone(), ALLOCATION);
+    for (name, label) in [("keyed", Some("k1")), ("plain", None)] {
+        let options = label.map_or_else(|| without_key("alice"), |label| options("alice", label));
+        let created = fixture
+            .writer
+            .create_schema("parent", name, None, options, permitted())
+            .await
+            .unwrap();
+        let receipt = label.map(|label| receipt_of(&authority, "alice", label));
+        let cells = written(&authority, &created.revision).await;
+        let revision = created.revision.revision();
+        assert_eq!(
+            cells.keys().cloned().collect::<Vec<_>>(),
+            cells_of(&schema(&created).id, name, revision, 0, receipt)
+        );
+        for (cell, row) in cells {
+            assert!(row.get("version").is_some(), "{cell}");
+        }
+        assert_commit_records(fixture.storage.clone(), &created, label).await;
+    }
+}
+
+// Low-level engine fixtures stage their own fixed authorization evidence.
+async fn stage(
+    txn: &mut PointTxn,
+    request: &Request,
+    command: &NewSchema<'_>,
+    id: &str,
+    allow: &Allow,
+) -> Result<Answer> {
+    let answer = stage_create(txn, request, command, id).await?;
+    request
+        .stage_records(txn, &format!("CATALOG:{id}"), &answer, allow)
+        .await?;
+    Ok(answer)
+}
+
+fn allowed() -> Allow {
+    let request = AccessRequest::new(
+        CatalogOperation::CreateSchema {
+            custom_storage_root: false,
+        },
+        ResolvedPath::found(
+            SecurableChain::metastore("indexed-catalog", None)
+                .child(ChainElement::new(
+                    SecurableRef::catalog("parent-id"),
+                    Some("owner"),
+                ))
+                .unwrap(),
+        ),
+        "group",
+    );
+    Allow::decide(
+        &authorizer(true),
+        &caller("alice"),
+        &request,
+        "CATALOG:parent-id",
+        "CREATE_SCHEMA",
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn creates_share_a_revision_and_two_changes_of_one_object_do_not() {
+    let fixture = allocated_command().await;
+    let authority = Authority::new(fixture.storage.clone(), ALLOCATION);
+    let mut txn = authority.begin_points().await.unwrap();
+    let mut expected = Vec::new();
+    let mut answers = Vec::new();
+    let mut open = true;
+    // The second command takes a name that the first one has, so it is excluded.
+    for (label, name, id) in [
+        ("k1", "a", "id-1"),
+        ("k2", "a", "id-2"),
+        ("k3", "b", "id-3"),
+    ] {
+        if !open {
+            txn.next_command().unwrap();
+        }
+        let command = NewSchema {
+            id: id.into(),
+            catalog: "parent",
+            description: None,
+            name,
+        };
+        let key = key_of(label);
+        let caller = caller("alice");
+        let request =
+            Request::freeze(&authority, "create_schema", &command, &caller, Some(&key)).unwrap();
+        let number = txn.command();
+        match stage(&mut txn, &request, &command, "parent-id", &allowed()).await {
+            Ok(answer) => {
+                let receipt = Some(receipt_of(&authority, "alice", label));
+                expected.extend(cells_of(id, name, txn.revision(), number, receipt));
+                answers.push((label, name, answer.body));
+                open = false;
+            }
+            Err(error) => {
+                assert!(matches!(error, CatalogError::AlreadyExists { .. }));
+                assert_eq!(label, "k2");
+                txn.exclude_command();
+                open = true;
+            }
+        }
+    }
+    assert_eq!(answers.len(), 2);
+    // A later change of an object that this revision already wrote must wait.
+    txn.next_command().unwrap();
+    let again = txn.put("guard/2/id-1", b"{}".to_vec()).await;
+    assert!(matches!(again, Err(Error::NextRevision)));
+    txn.exclude_command();
+    let (revision, _) = txn.publish().await.unwrap();
+
+    let cells = written(&authority, &revision).await;
+    expected.sort();
+    assert_eq!(cells.into_keys().collect::<Vec<_>>(), expected);
+    for (label, name, body) in answers {
+        let replay = fixture
+            .writer
+            .create_schema("parent", name, None, options("alice", label), permitted())
+            .await
+            .unwrap();
+        assert_eq!(replay.response.get(), body.get());
+        assert_eq!(replay.revision, revision);
+    }
+}
+
+#[tokio::test]
+async fn one_key_belongs_to_each_caller_alone() {
+    let fixture = allocated_command().await;
+    let create = |who: &'static str, name: &'static str| {
+        let writer = &fixture.writer;
+        async move {
+            writer
+                .create_schema("parent", name, None, options(who, "same"), permitted())
+                .await
+        }
+    };
+    let alice = create("alice", "a").await.unwrap();
+    let bob = create("bob", "b").await.unwrap();
+    for (who, name, first) in [("alice", "a", &alice), ("bob", "b", &bob)] {
+        let replay = create(who, name).await.unwrap();
+        assert_eq!(replay.response.get(), first.response.get());
+        assert_eq!(replay.revision, first.revision);
+    }
+    for (who, name) in [("alice", "b"), ("bob", "a"), ("alice", "c")] {
+        assert!(matches!(
+            create(who, name).await,
+            Err(CatalogError::PreconditionFailed { .. })
+        ));
+    }
+    let old = uuid::Builder::from_unix_timestamp_millis(1, &[1; 10]).into_uuid();
+    let old = WriteOptions::with_idempotency(old.to_string()).with_caller(caller("alice"));
+    let late = fixture
+        .writer
+        .create_schema("parent", "late", None, old, permitted())
+        .await;
+    assert!(matches!(late, Err(CatalogError::OutcomeUnavailable { .. })));
+}
+
+#[tokio::test]
+async fn a_replay_is_authorized_on_the_original_parent() {
+    let fixture = allocated_command().await;
+    let create = |name: &'static str| {
+        let writer = &fixture.writer;
+        async move {
+            writer
+                .create_schema("parent", name, None, options("alice", name), permitted())
+                .await
+        }
+    };
+    let created = create("sales").await.unwrap();
+
+    // The name moves to a catalog on which the caller has no privilege.
+    let (_, owned) = guard_row("owner", "active");
+    let name = key(&name_index_key(CATALOG_KIND, None, "parent"));
+    let other = b"{\"version\":1,\"id\":\"other-id\"}".to_vec();
+    put_rows(
+        &fixture.storage,
+        [(name, other), ("guard/1/other-id".into(), owned)],
+    )
+    .await;
+    let replay = create("sales").await.unwrap();
+    assert_eq!(replay.response.get(), created.response.get());
+    assert!(is_refused(&create("new").await));
+
+    // Only the guard of the original parent decides about its replay.
+    for state in ["dropped", "released"] {
+        put_rows(&fixture.storage, [guard_row("alice", state)]).await;
+        assert!(is_refused(&create("sales").await), "{state}");
+    }
+    let authority = Authority::new(fixture.storage.clone(), ALLOCATION);
+    let mut txn = authority.begin_points().await.unwrap();
+    assert!(txn.remove("guard/1/parent-id").await.unwrap());
+    txn.publish().await.unwrap();
+    assert!(is_refused(&create("sales").await), "missing guard");
+    put_rows(&fixture.storage, [guard_row("owner", "active")]).await;
+    let replay = create("sales").await.unwrap();
+    assert_eq!(replay.revision, created.revision);
+}
+
+#[tokio::test]
+async fn the_guard_and_not_the_row_names_the_owner() {
+    let fixture = allocated_command().await;
+    // No grant is active, so that only ownership can allow anything.
+    let create = |name: &'static str| {
+        let writer = &fixture.writer;
+        async move {
+            writer
+                .create_schema("parent", name, None, options("alice", name), |_, _| async {
+                    Ok(authorizer(false))
+                })
+                .await
+        }
+    };
+    assert!(is_refused(&create("sales").await));
+    put_rows(&fixture.storage, [guard_row("alice", "active")]).await;
+    let created = create("sales").await.unwrap();
+    let replay = create("sales").await.unwrap();
+    assert_eq!(replay.response.get(), created.response.get());
+    put_rows(&fixture.storage, [guard_row("bob", "active")]).await;
+    assert!(is_refused(&create("sales").await));
+    assert!(is_refused(&create("new").await));
+}
+
+#[tokio::test]
+async fn a_lost_reply_without_a_key_is_proved_by_the_commit() {
+    let fixture = allocated_command().await;
+    let writer = Arc::new(fixture.writer);
+    let create = |allowed: bool, name: &'static str| {
+        let writer = Arc::clone(&writer);
+        let calls = AtomicUsize::new(0);
+        async move {
+            writer
+                .create_schema("parent", name, None, without_key("alice"), |_, _| {
+                    // Permissions can end between the write and its recovery.
+                    let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move { Ok(authorizer(first || allowed)) }
+                })
+                .await
+        }
+    };
+    for (allowed, name) in [(true, "a"), (false, "b")] {
+        let (selected, release) = fixture.catalog.arm("/indexed/head", true);
+        let active = tokio::spawn(create(allowed, name));
+        selected.await.unwrap();
+        release.send(()).unwrap();
+        let result = active.await.unwrap();
+        if allowed {
+            let created = result.unwrap();
+            assert_commit_records(fixture.storage.clone(), &created, None).await;
+        } else {
+            assert!(matches!(
+                result,
+                Err(CatalogError::AmbiguousAuthorityOutcome { .. })
+            ));
+        }
+        // Without a key a second request is a second create.
+        assert!(matches!(
+            create(true, name).await,
+            Err(CatalogError::AlreadyExists { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn the_largest_result_is_stored_and_a_larger_one_is_refused_before_any_write() {
+    let fixture = allocated_command().await;
+    let authority = Authority::new(fixture.storage.clone(), ALLOCATION);
+    let create = |name: &'static str, length: usize| {
+        let writer = &fixture.writer;
+        async move {
+            let description = "x".repeat(length);
+            writer
+                .create_schema(
+                    "parent",
+                    name,
+                    Some(&description),
+                    options("alice", name),
+                    permitted(),
+                )
+                .await
+        }
+    };
+    let stored = |created: IndexedSchemaCommit, name: &'static str| {
+        let authority = &authority;
+        async move {
+            let receipt = receipt_of(authority, "alice", name);
+            let (bytes, _) = authority.get_at(&created.revision, &receipt).await.unwrap();
+            bytes.unwrap().len()
+        }
+    };
+    let small = stored(create("a", 1).await.unwrap(), "a").await;
+    let longest = 1 + 2_048 - small;
+    let created = create("b", longest).await.unwrap();
+    let body = created.response.get().to_owned();
+    assert_eq!(stored(created, "b").await, 2_048);
+    assert_eq!(create("b", longest).await.unwrap().response.get(), body);
+
+    fixture.catalog.counts.reset();
+    let refused = create("c", longest + 1).await;
+    assert!(matches!(refused, Err(CatalogError::Validation { .. })));
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
+}
+
+/// The limit is one of the stored row. Without a key no row has the response.
+#[tokio::test]
+async fn a_result_above_the_row_limit_is_refused_only_with_a_key() {
+    let fixture = allocated_command().await;
+    // JSON writes each of these characters as two.
+    let parent = "\"".repeat(255);
+    let name = key(&name_index_key(CATALOG_KIND, None, &parent));
+    let row = br#"{"version":1,"id":"parent-id"}"#.to_vec();
+    put_rows(&fixture.storage, [(name, row)]).await;
+    let description = "x".repeat(1_500);
+    fixture.catalog.counts.reset();
+    let refused = fixture
+        .writer
+        .create_schema(
+            &parent,
+            "raw",
+            Some(&description),
+            options("alice", "large"),
+            permitted(),
+        )
+        .await;
+    assert!(matches!(refused, Err(CatalogError::Validation { .. })));
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
+    let created = fixture
+        .writer
+        .create_schema(
+            &parent,
+            "raw",
+            Some(&description),
+            without_key("alice"),
+            permitted(),
+        )
+        .await
+        .unwrap();
+    assert!(created.response.get().len() > 2_048);
+    let body = schema(&created);
+    assert_eq!(
+        (body.catalog, body.description),
+        (parent, Some(description))
+    );
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 1);
+}
+
+#[tokio::test]
+async fn only_the_position_that_head_names_can_admit_anyone() {
+    let fixture = allocated_command().await;
+    let create = |loaded: MetastoreLedgerWatermark| {
+        let writer = &fixture.writer;
+        async move {
+            writer
+                .create_schema("parent", "new", None, options("alice", "k"), |_, _| {
+                    let loaded = loaded.clone();
+                    async move { Ok(authorizer_at(&loaded, true)) }
+                })
+                .await
+        }
+    };
+    let entry = |event_id: &str, sequence| MetastoreLedgerWatermark {
+        event_id: event_id.into(),
+        sequence,
+    };
+    fixture.catalog.counts.reset();
+    for other in [entry("granted", 2), entry("other", 1), entry("other", 2)] {
+        let refused = create(other).await;
+        assert!(matches!(
+            refused,
+            Err(CatalogError::PreconditionFailed { .. })
+        ));
+    }
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
+    create(position()).await.unwrap();
 }

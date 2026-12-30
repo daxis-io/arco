@@ -20,9 +20,9 @@ use arco_catalog::authz::visibility::ResolvedPath;
 use arco_catalog::metastore::events::{
     GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind, PrincipalRecord,
 };
-use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::ledger::bootstrap::{BOOTSTRAP_RECEIPT_PATH, BootstrapSpec};
 use arco_catalog::metastore::ledger::protocol::{LedgerDrainAttestation, activate_ledger_protocol};
+use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
 use arco_catalog::metastore::slot_intent::metastore_slot_intent_path;
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
@@ -67,6 +67,21 @@ fn scope_of(tenant: &str) -> ControlPlaneScope {
 
 fn token_binding() -> IdentityBinding {
     IdentityBinding::new(ISSUER, "sub")
+}
+
+/// Loads what a HEAD that covers every ledger entry would name.
+async fn enforcing(
+    source: &dyn CompiledPermissionSource,
+    backend: Arc<dyn StorageBackend>,
+    scope: &ControlPlaneScope,
+) -> arco_catalog::Result<CatalogAuthorizer> {
+    let storage = ScopedStorage::new(backend, scope.tenant_id(), scope.workspace_id())?;
+    let latest = MetastoreLedger::new(storage)?.latest_watermark().await?;
+    let latest = latest.unwrap_or_else(|| MetastoreLedgerWatermark {
+        event_id: "none".into(),
+        sequence: 1,
+    });
+    source.enforcing_authorizer(scope, &latest).await
 }
 
 struct Root {
@@ -210,10 +225,9 @@ impl Root {
 
     /// Loads the evidence in a new server process, whose cache is empty.
     async fn cold_load(&self) -> arco_catalog::Result<CatalogAuthorizer> {
-        AppState::new(production(ISSUER), self.backend.clone())
-            .catalog_permissions
-            .enforcing_authorizer(&scope_of(self.tenant))
-            .await
+        let state = AppState::new(production(ISSUER), self.backend.clone());
+        let source = state.catalog_permissions.as_ref();
+        enforcing(source, self.backend.clone(), &scope_of(self.tenant)).await
     }
 
     async fn assert_cold_load_refused(&self, reason: &str) {
@@ -250,9 +264,8 @@ async fn create_catalog_probe(
     let refused = || ApiError::forbidden("catalog creation is forbidden");
     let scope = scope();
     let caller = caller.for_scope(&scope).map_err(|_| refused())?;
-    let authorizer = state
-        .catalog_permissions
-        .enforcing_authorizer(&scope)
+    let source = state.catalog_permissions.as_ref();
+    let authorizer = enforcing(source, state.storage_backend()?, &scope)
         .await
         .map_err(|error| {
             tracing::warn!(%error, "enforcing authorization is unavailable");
@@ -495,7 +508,7 @@ async fn debug_mode_still_needs_a_verified_token() {
 async fn missing_stale_or_unmarked_evidence_refuses() {
     // Never bootstrapped.
     let root = Root::new(true).await;
-    root.assert_cold_load_refused("no committed ledger").await;
+    root.assert_cold_load_refused("bootstrap_required").await;
     // Another writer started the ledger, but nobody bootstrapped it.
     root.principal(ADMIN, LifecycleState::Active).await;
     root.assert_cold_load_refused("bootstrap_required").await;
@@ -631,10 +644,9 @@ async fn only_the_callers_own_workspace_metastore_is_served() {
     let root = Root::bootstrapped().await;
     let state = Arc::new(AppState::new(production(ISSUER), root.backend.clone()));
     let shared = ControlPlaneScope::new(TENANT, WORKSPACE, "shared").unwrap();
+    let source = state.catalog_permissions.as_ref();
     assert!(
-        state
-            .catalog_permissions
-            .enforcing_authorizer(&shared)
+        enforcing(source, root.backend.clone(), &shared)
             .await
             .is_err()
     );

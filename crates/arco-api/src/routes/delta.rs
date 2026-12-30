@@ -880,8 +880,21 @@ pub(crate) async fn resolve_native_delta_table(
 ) -> Result<BoundDeltaTable, ApiError> {
     catalog_authority::reject_table_commit_for_control_v1(state, ctx)?;
     let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    // Selected intents skip the permission source, which normally checks
+    // the bootstrap. Their prior grant cannot serve as an indexed pin.
+    if matches!(access, DeltaPublicationAccess::ResumeSelected) {
+        arco_catalog::metastore::ledger::MetastoreLedger::new(storage.clone())?
+            .require_legacy_bootstrap()
+            .await
+            .map_err(|_| ApiError::from_status_and_message(503, "scope_not_ready"))?;
+    }
     reject_event_stream_target(state, ctx, &storage, table_id).await?;
-    let authority = catalog_authority::resolve_read(state, ctx).await?;
+    let authority = match access {
+        DeltaPublicationAccess::ResumeSelected => {
+            catalog_authority::resolve_delta_resume(state, ctx).await?
+        }
+        DeltaPublicationAccess::Authorize => catalog_authority::resolve_read(state, ctx).await?,
+    };
     let table = resolve_delta_table(&authority, table_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("table not found: {table_id}")))?;

@@ -76,6 +76,7 @@
 #![warn(clippy::pedantic)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::panic, clippy::unwrap_used))]
 
+pub mod analytical_publication;
 pub mod asset;
 pub mod audit;
 pub mod authz;

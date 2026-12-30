@@ -38,7 +38,10 @@ use crate::manifest::{
 use crate::parquet_util::{CatalogCommitEventWitness, decode_catalog_commit_event_witnesses};
 use crate::tier1_events::LedgerPayloadFormat;
 use crate::tier1_state;
-use crate::write_options::CatalogTransactionIdentity;
+use crate::write_options::{
+    CatalogAppendRecorder, CatalogTransactionAppend, CatalogTransactionIdentity,
+};
+use crate::writer::CatalogTransactionRequest;
 
 pub mod table_securable_delivery;
 
@@ -89,6 +92,19 @@ pub(crate) enum CatalogTransactionEventRecovery {
     Published(Box<PublishedCatalogTransactionEvent>),
     Ready(EventId),
     RetryUnlocked,
+}
+
+/// What the selected catalog says about one recorded transaction event.
+#[derive(Debug)]
+pub(crate) enum CatalogAppendVisibility {
+    /// A selected commit applied the event.
+    Published(Box<PublishedCatalogTransactionEvent>),
+    /// The event is above the watermark, so any compaction can still apply it.
+    Pending,
+    /// The watermark passed the event without applying it. Compaction skips
+    /// events at or below the watermark, so it can never become visible. Also
+    /// reported when another writer's event took the recorded path first.
+    Superseded,
 }
 
 pub(crate) enum CatalogTransactionEventInspection {
@@ -816,19 +832,21 @@ impl Tier1Writer {
         intent: &CatalogTransactionEventIntent,
     ) -> Result<()> {
         self.admit_intent_event(intent).await?;
-        let payload = Bytes::from(intent.event_json.clone());
+        self.put_exact_catalog_event(&intent.active_event_path, &intent.event_json)
+            .await
+    }
+
+    /// Writes an event object, or accepts one that already has the same bytes.
+    async fn put_exact_catalog_event(&self, path: &str, event_json: &str) -> Result<()> {
+        let payload = Bytes::from(event_json.to_string());
         match self
             .storage
-            .put_raw(
-                &intent.active_event_path,
-                payload.clone(),
-                WritePrecondition::DoesNotExist,
-            )
+            .put_raw(path, payload.clone(), WritePrecondition::DoesNotExist)
             .await?
         {
             WriteResult::Success { .. } => Ok(()),
             WriteResult::PreconditionFailed { .. } => {
-                let existing = self.storage.get_raw(&intent.active_event_path).await?;
+                let existing = self.storage.get_raw(path).await?;
                 if existing == payload {
                     Ok(())
                 } else {
@@ -1259,6 +1277,16 @@ impl Tier1Writer {
                 return Ok(SelectedCatalogTransactionPublication::RequiresHistoryScan);
             }
         };
+        self.find_catalog_event_in_history(&history, event_ids, event_bytes)
+            .await
+    }
+
+    async fn find_catalog_event_in_history(
+        &self,
+        history: &SelectedCatalogCommitHistory,
+        event_ids: &[String],
+        event_bytes: &[u8],
+    ) -> Result<SelectedCatalogTransactionPublication> {
         let mut witnessed_match = None;
         let mut legacy_match = false;
         for (commit_index, commit) in history.commits.iter().enumerate() {
@@ -1305,7 +1333,7 @@ impl Tier1Writer {
                 }
             })?;
             return self
-                .validate_selected_catalog_event_commit(event_bytes, &history, commit, &witness)
+                .validate_selected_catalog_event_commit(event_bytes, history, commit, &witness)
                 .await;
         }
         if legacy_match {
@@ -1313,6 +1341,134 @@ impl Tier1Writer {
         } else {
             Ok(SelectedCatalogTransactionPublication::Unpublished)
         }
+    }
+
+    /// Reports whether the selected catalog applied a recorded transaction event.
+    ///
+    /// `Published` and `Superseded` are final. `Pending` holds only while the
+    /// caller keeps the catalog lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the selected history cannot prove the answer, for
+    /// example when the commit that passed the event kept no event witnesses.
+    pub(crate) async fn catalog_append_visibility(
+        &self,
+        append: &CatalogTransactionAppend,
+    ) -> Result<CatalogAppendVisibility> {
+        // Event objects are create-only. If this path holds other bytes, the
+        // recorded event lost the path and was never appended.
+        match self.storage.get_raw(&append.event_path).await {
+            Ok(stored) if stored != append.event_json => {
+                return Ok(CatalogAppendVisibility::Superseded);
+            }
+            Ok(_)
+            | Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let undetermined = || CatalogError::PreconditionFailed {
+            message: format!(
+                "catalog history cannot prove whether event {} was applied",
+                append.event_id
+            ),
+        };
+        let passed = |manifest: &CatalogDomainManifest| {
+            manifest
+                .watermark_event_id
+                .as_deref()
+                .is_some_and(|watermark| watermark >= append.event_id.as_str())
+        };
+        let history = match self.load_selected_catalog_commit_history().await? {
+            SelectedCatalogCommitHistoryAvailability::Available(history) => *history,
+            SelectedCatalogCommitHistoryAvailability::Unpublished => {
+                return Ok(CatalogAppendVisibility::Pending);
+            }
+            SelectedCatalogCommitHistoryAvailability::RequiresHistoryScan => {
+                let current = self.load_current_catalog_manifest().await?;
+                return if passed(&current.value) {
+                    Err(undetermined())
+                } else {
+                    Ok(CatalogAppendVisibility::Pending)
+                };
+            }
+        };
+        if !passed(&history.current.value) {
+            return Ok(CatalogAppendVisibility::Pending);
+        }
+        match self
+            .find_catalog_event_in_history(
+                &history,
+                std::slice::from_ref(&append.event_id),
+                append.event_json.as_bytes(),
+            )
+            .await?
+        {
+            SelectedCatalogTransactionPublication::Published(published) => {
+                Ok(CatalogAppendVisibility::Published(published))
+            }
+            SelectedCatalogTransactionPublication::RequiresHistoryScan => Err(undetermined()),
+            SelectedCatalogTransactionPublication::Unpublished => {
+                // Only the commit that moved the watermark past the event could
+                // have applied it, so that commit must list what it applied.
+                history
+                    .commits
+                    .iter()
+                    .filter(|commit| {
+                        commit
+                            .watermark_event_id
+                            .as_deref()
+                            .is_some_and(|watermark| watermark >= append.event_id.as_str())
+                    })
+                    .min_by(|left, right| left.watermark_event_id.cmp(&right.watermark_event_id))
+                    .filter(|commit| commit.event_witnesses_json.is_some())
+                    .map(|_| CatalogAppendVisibility::Superseded)
+                    .ok_or_else(undetermined)
+            }
+        }
+    }
+
+    /// Makes a pending recorded event durable again so it can be compacted.
+    ///
+    /// The event must still be exactly what `request` does to the current
+    /// catalog. Otherwise another writer changed the target since the event was
+    /// built, and applying it could overwrite that change.
+    pub(crate) async fn restore_catalog_append(
+        &self,
+        _guard: &LockGuard<dyn StorageBackend>,
+        request: &CatalogTransactionRequest,
+        append: &CatalogTransactionAppend,
+    ) -> Result<()> {
+        let event: CatalogEvent<serde_json::Value> = serde_json::from_str(&append.event_json)
+            .map_err(|error| CatalogError::Serialization {
+                message: format!("recorded catalog transaction event is invalid: {error}"),
+            })?;
+        event.validate()?;
+        let current = self.load_current_catalog_manifest().await?;
+        let state =
+            tier1_state::load_catalog_state(&self.storage, &current.value.snapshot_path).await?;
+        request
+            .validate_event_realization(
+                &event.event_type,
+                event.event_version,
+                &event.payload,
+                &state,
+                self.storage.tenant_id(),
+                self.storage.workspace_id(),
+            )
+            .map_err(|_| CatalogError::PreconditionFailed {
+                message: format!(
+                    "catalog changed before event {} was applied; its transaction stays pending",
+                    append.event_id
+                ),
+            })?;
+        let level = crate::tier1_events::stored_payload_format_level(
+            &event.event_type,
+            event.event_version,
+            &event.payload,
+        )?;
+        crate::authz::formats::admit_write_level(&self.storage, level).await?;
+        self.put_exact_catalog_event(&append.event_path, &append.event_json)
+            .await
     }
 
     pub(crate) async fn selected_table_ddl(
@@ -1785,11 +1941,27 @@ impl Tier1Writer {
         T: CatalogEventPayload + LedgerPayloadFormat + serde::Serialize + Sync,
     >(
         &self,
-        _guard: &LockGuard<dyn StorageBackend>,
+        guard: &LockGuard<dyn StorageBackend>,
         domain: CatalogDomain,
         payload: &T,
         source: &str,
         previous_event_id: Option<EventId>,
+    ) -> Result<EventId> {
+        self.append_ledger_event_recorded(guard, domain, payload, source, previous_event_id, None)
+            .await
+    }
+
+    /// Appends a ledger event, recording it with `recorder` before each write.
+    pub(crate) async fn append_ledger_event_recorded<
+        T: CatalogEventPayload + LedgerPayloadFormat + serde::Serialize + Sync,
+    >(
+        &self,
+        guard: &LockGuard<dyn StorageBackend>,
+        domain: CatalogDomain,
+        payload: &T,
+        source: &str,
+        previous_event_id: Option<EventId>,
+        recorder: Option<&dyn CatalogAppendRecorder>,
     ) -> Result<EventId> {
         self.admit_ledger_payload(payload).await?;
         let idempotency_key =
@@ -1830,6 +2002,21 @@ impl Tier1Writer {
         let mut event_id = EventId::generate_after(floor).map_err(CatalogError::from)?;
         for _ in 0..1024 {
             let key = LedgerKey::event(domain, &event_id.to_string());
+            if let Some(recorder) = recorder {
+                recorder
+                    .record(&CatalogTransactionAppend {
+                        event_id: event_id.to_string(),
+                        event_path: key.as_ref().to_string(),
+                        event_json: String::from_utf8(json.clone()).map_err(|e| {
+                            CatalogError::Serialization {
+                                message: format!("catalog event JSON was not UTF-8: {e}"),
+                            }
+                        })?,
+                        lock_path: self.storage.lock(domain),
+                        fencing_token: guard.fencing_token().sequence(),
+                    })
+                    .await?;
+            }
             match self
                 .storage
                 .put_ledger(&key, Bytes::from(json.clone()))
@@ -1837,15 +2024,20 @@ impl Tier1Writer {
             {
                 WriteResult::Success { .. } => return Ok(event_id),
                 WriteResult::PreconditionFailed { .. } => {
-                    if self
-                        .existing_ledger_event_matches(
+                    // A recorded event is settled by its exact bytes, so an
+                    // equivalent event by another writer is not this one.
+                    let matches = if recorder.is_some() {
+                        self.storage.get_raw(key.as_ref()).await? == json
+                    } else {
+                        self.existing_ledger_event_matches(
                             key.as_ref(),
                             T::EVENT_TYPE,
                             T::EVENT_VERSION,
                             &idempotency_key,
                         )
                         .await?
-                    {
+                    };
+                    if matches {
                         tracing::debug!(
                             event_id = %event_id,
                             "duplicate ledger event matches idempotency key"

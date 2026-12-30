@@ -1,6 +1,6 @@
 """Discover and deliver the pending accepted wakes of one worker-pull API, then exit.
 
-The driver keeps no state. Each run reads the selected pending wakes from
+The driver keeps no state. By default it reads the selected pending wakes from
 GET {origin}/worker-pull/wakes and sends each one back unchanged to
 POST {origin}/worker-pull/wakes/deliver. The API must run the durable wake draft.
 
@@ -9,9 +9,14 @@ A 503 or a lost reply is ambiguous, so the driver sends the same bytes again, up
 other status, or a reply that names another wake, stops the run. After a crash of the
 API or of this driver, start the driver again.
 
+With --repair-once, inspect one selected revision, deliver at most one wake and
+invoke the owner-aware /run once if due. The final "repair" event reports demand
+for fresh worker pulls even if a previous wake was acknowledged before a crash.
+The caller supplies workers and independent scheduling. A /run error stops the
+pass without retrying that mutation. Start a fresh pass to reconcile.
+
 The control bearer comes from ARCO_PULL_BEARER. It is never printed. Stdout gets one JSON
-line per discovery, try and result. Exit status: 0 when every discovered wake is
-acknowledged, 1 when the run stopped, 2 for an invalid invocation.
+line per discovery, try and result. Exit status: 0 on completed delivery or repair pass, 1 when the run stopped, 2 for an invalid invocation.
 """
 
 import argparse
@@ -24,7 +29,7 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 sys.dont_write_bytecode = True
-from wake_hosted_pull import bearer_from_env, origin_url
+from wake_hosted_pull import ULID, bearer_from_env, origin_url, parse_deadline
 
 MAX_BODY = 1024 * 1024
 TIMEOUT_SECONDS = 15
@@ -75,11 +80,49 @@ def run(base, token, attempts, delay):
         emit("acknowledged", result=result)
 
 
+def repair_once(base, token, attempts, delay):
+    """Use selected state after every effect. Never infer execution from a wake ACK."""
+    def inspect():
+        plan = call(base + "/wakes/repair-plan", token, None, attempts, delay, "inspect")
+        revision = plan["observedRevision"]
+        deadline = plan["nextDeadline"]
+        if deadline is not None:
+            parse_deadline(deadline)
+        counts = (plan["pendingWakes"], plan["waitingDispatches"], plan["pullSlots"])
+        if (not ULID.fullmatch(revision) or type(plan["advanceDue"]) is not bool
+                or not all(type(n) is int and n >= 0 for n in counts)
+                or plan["pullSlots"] > min(8, plan["waitingDispatches"])
+                or (plan["nextWake"] is None) != (plan["pendingWakes"] == 0)):
+            raise RuntimeError("invalid wake repair plan")
+        return plan
+
+    selected = inspect()
+    wake = selected["nextWake"]
+    if wake is not None:
+        result = call(base + "/wakes/deliver", token, json.dumps(wake).encode(),
+                      attempts, delay, "deliver")
+        if result["wake"] != wake:
+            raise RuntimeError("the acknowledgement names another wake")
+        selected = inspect()
+    if selected["advanceDue"]:
+        # /run may also reconcile a native Delta publication. After ambiguity the
+        # next invocation starts with discovery, never a blind repeated advance.
+        call(base + "/run", token, b"{}", 1, delay, "advance")
+        selected = inspect()
+    emit("repair", observedRevision=selected["observedRevision"],
+         pendingWakes=selected["pendingWakes"], advanceDue=selected["advanceDue"],
+         nextDeadline=selected["nextDeadline"], waitingDispatches=selected["waitingDispatches"],
+         pullSlots=selected["pullSlots"])
+    return selected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--endpoint", required=True,
                         help="API origin: https, or http on loopback")
+    parser.add_argument("--repair-once", action="store_true",
+                        help="repair one wake and one due control batch, then report pull capacity")
     parser.add_argument("--attempts", type=int, default=10)
     # The defaults outlast the 30 s lock lease that a crashed API can leave behind.
     parser.add_argument("--retry-delay-seconds", type=float, default=5.0)
@@ -93,7 +136,8 @@ def main():
         print(refusal.code, file=sys.stderr)
         return 2
     try:
-        run(base, token, args.attempts, args.retry_delay_seconds)
+        action = repair_once if args.repair_once else run
+        action(base, token, args.attempts, args.retry_delay_seconds)
     except (RuntimeError, ValueError, KeyError, TypeError) as error:
         print(f"wake delivery stopped: {error}", file=sys.stderr)
         return 1

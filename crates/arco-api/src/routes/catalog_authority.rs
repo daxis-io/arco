@@ -64,6 +64,21 @@ pub(super) async fn resolve_read(
     Ok(authority)
 }
 
+/// A selected Delta publication does not consult a permission source.
+///
+/// Its caller checked the receipt. Pair that with the same read activation
+/// check in one bounded marker read on capable backends.
+pub(super) async fn resolve_delta_resume(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> Result<CatalogAuthority, ApiError> {
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    arco_catalog::authz::formats::load_legacy_format_gate(&storage, FormatAccess::Read)
+        .await
+        .map_err(ApiError::from)?;
+    resolve_read_unchecked(state, ctx)
+}
+
 /// Refuses a write in a scope whose format-capability marker this binary
 /// cannot write (ADR-045 section 14.3), for write paths that resolve the
 /// authority for reading, such as Delta staging and commits.

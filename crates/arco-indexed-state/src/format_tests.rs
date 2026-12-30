@@ -93,6 +93,60 @@ fn full_head_round_trips_and_its_pages_match_their_references() {
 }
 
 #[test]
+fn permission_checkpoint_is_optional_canonical_and_bounds_replay() {
+    let vectors = vectors();
+    let scope = scope(&vectors);
+    let legacy = object(&vectors["head"]);
+    let mut head = Head::decode(scope, &legacy).unwrap();
+    assert_eq!(head.metadata.permission_checkpoint, None);
+    let explicit_null = edit(
+        &legacy,
+        r#""history":"#,
+        r#""permission_checkpoint":null,"history":"#,
+    );
+    assert!(Head::decode(scope, &explicit_null).is_err());
+
+    // The legacy vector names sequence 9. Sequence 1 is the oldest allowed.
+    head.metadata.permission_checkpoint = Some(PermissionCheckpoint {
+        position: Permissions {
+            sequence: 1,
+            event_id: "first".into(),
+        },
+        digest: "a".repeat(64),
+        bytes: 1_048_576,
+    });
+    let bytes = head.encode().unwrap();
+    assert_eq!(Head::decode(scope, &bytes).unwrap(), head);
+    for (from, to) in [
+        (
+            r#""sequence":1,"event_id":"first""#,
+            r#""sequence":0,"event_id":"first""#,
+        ),
+        (r#""sequence":9,"event_id""#, r#""sequence":10,"event_id""#),
+        (
+            r#""sequence":1,"event_id":"first""#,
+            r#""sequence":9,"event_id":"first""#,
+        ),
+        (
+            r#""sequence":1,"event_id":"first""#,
+            r#""sequence":10,"event_id":"first""#,
+        ),
+        (r#""event_id":"first""#, r#""event_id":"""#),
+        (r#""digest":"aaaaaaaaaaaa"#, r#""digest":"Aaaaaaaaaaaa"#),
+        (r#""digest":"aaaaaaaaaaaa"#, r#""digest":"aaaaaaaaaaa"#),
+        (r#""bytes":1048576"#, r#""bytes":0"#),
+        (r#""bytes":1048576"#, r#""bytes":1048577"#),
+    ] {
+        assert!(
+            Head::decode(scope, &edit(&bytes, from, to)).is_err(),
+            "{to}"
+        );
+    }
+    head.metadata.permissions = None;
+    assert!(matches!(head.encode(), Err(Error::Invalid(_))));
+}
+
+#[test]
 fn packs_and_checkpoints_match_the_independent_encoder() {
     let vectors = vectors();
     let scope = scope(&vectors);
@@ -144,7 +198,7 @@ fn commit_ids_bind_allocation_revision_and_attempt() {
     assert_eq!(id, vectors["root1"]["commit_id"].as_str().unwrap());
     let other = Allocation {
         incarnation: 2,
-        ..allocation.clone()
+        ..allocation
     };
     assert_ne!(commit_id(scope(&vectors), &other, 1, &attempt).unwrap(), id);
     assert_ne!(
@@ -203,6 +257,8 @@ fn head_refuses_every_other_encoding_and_broken_structure() {
         ("tenant=acme", "tenant=other"),
         ("\"sequence\":6", "\"sequence\":0"),
         ("\"incarnation\":1", "\"incarnation\":0"),
+        ("018f0000-", "018F0000-"),
+        ("018f0000-", "018f0000"),
         ("\"oldest\":0", "\"oldest\":3"),
         ("\"event_id\":\"event-9\"", "\"event_id\":\"\""),
         // The checkpoint covers revision 0 and the pack revision 1.

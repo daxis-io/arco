@@ -7,9 +7,19 @@ use arco_core::storage::{StorageBackend, WritePrecondition};
 
 use super::test_support::Backend;
 use super::*;
-use crate::format::{Allocation, MAX_PACKS, MAX_VALUE};
+use crate::format::{MAX_PACKS, MAX_VALUE};
 
-const UUID: &str = "018f0000-0000-7000-8000-0000000000aa";
+mod identity;
+mod permission_checkpoints;
+
+/// Another operation, and the same operation in a later incarnation.
+const OTHER_ALLOCATIONS: [Allocation; 2] = [
+    Allocation::new(
+        uuid::Uuid::from_u128(0x018f0000_0000_7000_8000_0000000000aa),
+        1,
+    ),
+    Allocation::new(FIXTURE_ALLOCATION.id, 2),
+];
 const HEAD_NEEDLE: &str = "/indexed/head";
 const PACK_NEEDLE: &str = "/indexed/packs/";
 const CHECKPOINT_NEEDLE: &str = "/indexed/checkpoints/";
@@ -20,9 +30,15 @@ const CREATE_LIMITS: [(u64, u64, u64); 2] = [(10, 325_000, 20_000), (15, 280_000
 async fn open() -> (Arc<Backend>, ScopedStorage, Authority) {
     let backend = Arc::new(Backend::default());
     let storage = backend.storage("workspace");
-    let authority = Authority::new(storage.clone());
-    authority.initialize_empty(UUID).await.unwrap();
+    let authority =
+        Authority::new(storage.clone(), FIXTURE_ALLOCATION).with_token_keys(keys(7, &[]));
+    authority.initialize_empty().await.unwrap();
     (backend, storage, authority)
+}
+
+fn keys(current: u8, previous: &[u8]) -> Option<TokenKeys> {
+    let previous = previous.iter().map(|key| vec![*key; 32]).collect();
+    Some(TokenKeys::new(vec![current; 32], previous).unwrap())
 }
 
 async fn put(authority: &Authority, key: &str, value: &str) -> Token {
@@ -62,14 +78,14 @@ async fn largest_command(txn: &mut PointTxn, tag: &str) {
 async fn first_head_has_two_empty_trees_and_is_never_overwritten() {
     let (backend, _, authority) = open().await;
     assert!(matches!(
-        authority.initialize_empty(UUID).await,
+        authority.initialize_empty().await,
         Err(Error::Conflict)
     ));
     let session = authority.pin().await.unwrap();
     let head = &session.head.metadata;
     assert_eq!((head.current.revision, head.write.sequence), (0, 1));
     assert_eq!(head.current.catalog, head.current.records);
-    assert_eq!(head.allocation.id, UUID);
+    assert_eq!(head.allocation, FIXTURE_ALLOCATION);
     assert_eq!(backend.counts.snapshot()[4], 2);
 }
 
@@ -224,6 +240,56 @@ async fn a_lost_head_reply_is_resolved_from_history_and_never_sent_again() {
             let (found, _) = authority.resolve(&attempt).await.unwrap();
             assert_eq!(found, Resolution::NotPublished);
         }
+    }
+}
+
+#[tokio::test]
+async fn a_pin_before_the_attempt_cannot_settle_its_lost_reply() {
+    for lands in [false, true] {
+        let (backend, _, authority) = open().await;
+        let mut earlier = authority.begin_points().await.unwrap();
+        publish_position(&authority, position(1, "a"))
+            .await
+            .unwrap();
+        let mut txn = authority.begin_points().await.unwrap();
+        assert_eq!(txn.base_token(), earlier.base_token());
+        txn.put("kv/a", vec![1]).await.unwrap();
+        let attempt = txn.attempt();
+        backend.lose(HEAD_NEEDLE, lands);
+        assert!(matches!(txn.publish().await, Err(Error::Ambiguous)));
+        backend.counts.reset();
+        // This old pin has another version. It proves neither success nor
+        // failure, even if the attempt's base is still current.
+        assert_eq!(
+            earlier.resolve(&attempt).await.unwrap(),
+            Resolution::Unclear
+        );
+        backend.unsupported_native.store(true, Ordering::SeqCst);
+        assert!(authority.resolve(&attempt).await.is_err());
+        backend.unsupported_native.store(false, Ordering::SeqCst);
+        for _ in 0..2 {
+            let (proof, work) = authority.resolve(&attempt).await.unwrap();
+            assert_eq!((work.head_reads, work.put_attempts), (1, 0));
+            if lands {
+                let Resolution::Published(token) = proof else {
+                    panic!("missing publication proof")
+                };
+                assert_eq!(token.logical_id(), attempt.commit_id);
+            } else {
+                assert_eq!(proof, Resolution::Unclear);
+            }
+        }
+        assert_eq!(backend.counts.snapshot()[4], 0);
+        publish_position(&authority, position(2, "b"))
+            .await
+            .unwrap();
+        let proof = authority.resolve(&attempt).await.unwrap().0;
+        if lands {
+            assert!(matches!(proof, Resolution::Published(_)));
+        } else {
+            assert_eq!(proof, Resolution::NotPublished);
+        }
+        assert_eq!(backend.counts.snapshot()[4], 1);
     }
 }
 
@@ -530,7 +596,6 @@ async fn a_restore_brings_back_the_catalog_and_keeps_the_records() {
 #[tokio::test]
 async fn a_token_and_a_lost_receipt_survive_a_later_head_version() {
     let (backend, storage, authority) = open().await;
-    let keys = TokenKeys::new(vec![vec![7; 32]]).unwrap();
     put(&authority, "kv/catalog/main", "main").await;
     backend.lose(HEAD_NEEDLE, true);
     let created = authority
@@ -539,7 +604,7 @@ async fn a_token_and_a_lost_receipt_survive_a_later_head_version() {
         .unwrap();
     assert!(created.duplicate, "found through its receipt");
     let (client, _) = authority
-        .issue_read_token(&ClockEvidence::assumed(), &keys, None)
+        .issue_read_token(&ClockEvidence::assumed(), None)
         .await
         .unwrap();
     // The later version moves every page out of HEAD and rewrites the object.
@@ -549,7 +614,7 @@ async fn a_token_and_a_lost_receipt_survive_a_later_head_version() {
     let original = session.head.encode().unwrap().to_vec();
     replace_head(&storage, later).await;
     assert!(matches!(
-        authority.open_read_token(&keys, &client).await,
+        authority.open_read_token(&client).await,
         Err(Error::Unsupported(_))
     ));
     // Going back, or converting, finds both by revision and never by HEAD version.
@@ -558,7 +623,7 @@ async fn a_token_and_a_lost_receipt_survive_a_later_head_version() {
     put(&authority, "kv/other", "x").await;
     authority.checkpoint().await.unwrap();
     let fresh = authority.cold();
-    let (token, claims, _) = fresh.open_read_token(&keys, &client).await.unwrap();
+    let (token, claims, _) = fresh.open_read_token(&client).await.unwrap();
     assert_eq!(token, created.token);
     assert_eq!(claims.revision(), created.token.revision());
     let replay = fresh
@@ -575,36 +640,228 @@ async fn a_token_and_a_lost_receipt_survive_a_later_head_version() {
 #[tokio::test]
 async fn tokens_are_bound_to_scope_allocation_and_commit() {
     let (backend, _, authority) = open().await;
-    let keys = TokenKeys::new(vec![vec![7; 32]]).unwrap();
     let first = put(&authority, "kv/a", "1").await;
     let (current, _) = authority
-        .issue_read_token(&ClockEvidence::assumed(), &keys, None)
+        .issue_read_token(&ClockEvidence::assumed(), None)
         .await
         .unwrap();
     put(&authority, "kv/a", "2").await;
     let revision = Some(first.revision());
     let (older, _) = authority
-        .issue_read_token(&ClockEvidence::assumed(), &keys, revision)
+        .issue_read_token(&ClockEvidence::assumed(), revision)
         .await
         .unwrap();
     for client in [&current, &older] {
-        let (token, claims, _) = authority.open_read_token(&keys, client).await.unwrap();
+        let (token, claims, _) = authority.open_read_token(client).await.unwrap();
         assert_eq!(token, first);
         assert!(claims.expires_at_ms() > now_ms().unwrap());
     }
     assert!(
         authority
-            .issue_read_token(&ClockEvidence::assumed(), &keys, Some(99))
+            .issue_read_token(&ClockEvidence::assumed(), Some(99))
             .await
             .is_err()
     );
-    let other = Authority::new(backend.storage("other"));
-    other.initialize_empty(UUID).await.unwrap();
-    assert!(other.open_read_token(&keys, &current).await.is_err());
+    let other =
+        Authority::new(backend.storage("other"), FIXTURE_ALLOCATION).with_token_keys(keys(7, &[]));
+    other.initialize_empty().await.unwrap();
+    assert!(other.open_read_token(&current).await.is_err());
     assert!(other.get_at(&first, "kv/a").await.is_err());
     let mut forged = first.clone();
     forged.root.commit_id = "0".repeat(64);
     assert!(authority.get_at(&forged, "kv/a").await.is_err());
+}
+
+#[tokio::test]
+async fn tokens_need_a_configured_key_and_survive_its_rotation() {
+    let (backend, _, authority) = open().await;
+    let clock = ClockEvidence::assumed();
+    let (old, _) = authority.issue_read_token(&clock, None).await.unwrap();
+
+    let rotated = authority.clone().with_token_keys(keys(8, &[7]));
+    assert!(rotated.open_read_token(&old).await.is_ok());
+    assert!(rotated.cold().open_read_token(&old).await.is_ok());
+    let (new, _) = rotated.issue_read_token(&clock, None).await.unwrap();
+    assert!(rotated.open_read_token(&new).await.is_ok());
+
+    backend.counts.reset();
+    let refused = |error: Option<Error>| {
+        assert!(matches!(error, Some(Error::Invalid(_))), "{error:?}");
+    };
+    refused(authority.open_read_token(&new).await.err());
+    let retired = authority.clone().with_token_keys(keys(8, &[]));
+    refused(retired.open_read_token(&old).await.err());
+    let unset = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
+    for server in [authority.with_token_keys(None), unset] {
+        refused(server.open_read_token(&old).await.err());
+        refused(server.issue_read_token(&clock, None).await.err());
+    }
+    assert_eq!(backend.counts.snapshot(), [0; 7], "refused before storage");
+}
+
+#[tokio::test]
+async fn a_rolling_key_rotation_refuses_no_live_token() {
+    let (_, _, authority) = open().await;
+    let clock = ClockEvidence::assumed();
+    let server = |current, previous: &[u8]| {
+        let server = authority.clone();
+        server.with_token_keys(keys(current, previous))
+    };
+    // Two neighbours in this list run side by side during a rolling restart.
+    let steps = [
+        server(1, &[]),
+        server(1, &[2]),
+        server(2, &[1]),
+        server(2, &[]),
+    ];
+    for (step, pair) in steps.windows(2).enumerate() {
+        for issuer in pair {
+            let (token, _) = issuer.issue_read_token(&clock, None).await.unwrap();
+            for reader in pair {
+                assert!(reader.open_read_token(&token).await.is_ok(), "{step}");
+            }
+        }
+    }
+    let (old, _) = steps[1].issue_read_token(&clock, None).await.unwrap();
+    assert!(steps[3].open_read_token(&old).await.is_err());
+}
+
+#[tokio::test]
+async fn an_attempt_is_never_settled_by_the_history_of_another_root() {
+    let (backend, storage, authority) = open().await;
+    let mut txn = authority.begin_points().await.unwrap();
+    txn.put("kv/a", vec![1]).await.unwrap();
+    let attempt = txn.attempt();
+    txn.publish().await.unwrap();
+    let scope = Authority::new(backend.storage("other"), FIXTURE_ALLOCATION);
+    scope.initialize_empty().await.unwrap();
+    let mut others = vec![scope];
+    for other in OTHER_ALLOCATIONS {
+        others.push(replace_root(&storage, other).await);
+        let server = others.last().unwrap();
+        // First the attempt is newer than this history. Then its revision has
+        // another commit ID.
+        for _ in 0..2 {
+            let (found, _) = server.resolve(&attempt).await.unwrap();
+            assert_eq!(found, Resolution::Unclear);
+            let mut txn = server.begin_points().await.unwrap();
+            let found = txn.resolve(&attempt).await.unwrap();
+            assert_eq!(found, Resolution::Unclear);
+            put(server, "kv/a", "other").await;
+        }
+    }
+    let scope = &others[0];
+    for _ in 0..2 {
+        let (found, _) = scope.resolve(&attempt).await.unwrap();
+        assert_eq!(found, Resolution::Unclear);
+        put(scope, "kv/a", "other").await;
+    }
+}
+
+/// Deletes the root and creates one of `other` in the same place.
+async fn replace_root(storage: &ScopedStorage, other: Allocation) -> Authority {
+    storage.delete(HEAD).await.unwrap();
+    let foreign = Authority::new(storage.clone(), other).with_token_keys(keys(7, &[]));
+    foreign.initialize_empty().await.unwrap();
+    foreign
+}
+
+#[tokio::test]
+async fn a_root_of_another_allocation_stops_every_warm_and_cold_entry_point() {
+    for other in OTHER_ALLOCATIONS {
+        let (backend, storage, authority) = open().await;
+        let token = put(&authority, "kv/a", "1").await;
+        authority.pack().await.unwrap();
+        let clock = ClockEvidence::assumed();
+        let (client, _) = authority.issue_read_token(&clock, None).await.unwrap();
+        let frozen = authority.capture_current().await.unwrap();
+        let mut staged = authority.begin_points().await.unwrap();
+        staged.put("kv/a", b"staged".to_vec()).await.unwrap();
+        assert!(authority.get_at(&token, "kv/a").await.is_ok(), "warm");
+
+        let foreign = replace_root(&storage, other).await;
+        put(&foreign, "kv/a", "foreign").await;
+        let (foreign_client, _) = foreign.issue_read_token(&clock, None).await.unwrap();
+        let foreign_frozen = foreign.capture_current().await.unwrap();
+        let stored = storage.get_raw(HEAD).await.unwrap();
+        let refused = |error: Option<Error>| {
+            assert!(matches!(error, Some(Error::OtherAllocation)), "{error:?}");
+        };
+        for server in [authority.clone(), authority.cold()] {
+            backend.counts.reset();
+            refused(server.get_at(&token, "kv/a").await.err());
+            refused(server.scan_at(&token, "kv/", "kv0", 1).await.err());
+            refused(server.begin_points().await.err());
+            refused(server.begin_restore(&token).await.err());
+            refused(server.pack().await.err());
+            refused(server.checkpoint().await.err());
+            refused(server.consolidate().await.err());
+            refused(server.capture_current().await.err());
+            refused(server.capture_at(&token).await.err());
+            refused(server.selected_pack_paths().await.err());
+            refused(server.verify_current_root().await.err());
+            refused(server.issue_read_token(&clock, None).await.err());
+            refused(server.open_read_token(&client).await.err());
+            let [bound, range, get, head, puts, ..] = backend.counts.snapshot();
+            assert_eq!([bound, range, get, head, puts], [13, 0, 0, 0, 0]);
+            // These need no storage request at all.
+            refused(server.open_read_token(&foreign_client).await.err());
+            refused(server.decode_capture(foreign_frozen.encoded()).err());
+            refused(foreign.decode_capture(frozen.encoded()).err());
+            assert_eq!(backend.counts.snapshot()[0], 13);
+            let plan = server.plan_retention().await;
+            assert_eq!(plan.refusal, Some(Refusal::HeadUnreadable));
+        }
+        assert!(matches!(staged.publish().await, Err(Error::Conflict)));
+        assert_eq!(storage.get_raw(HEAD).await.unwrap(), stored);
+    }
+}
+
+#[tokio::test]
+async fn a_prepared_successor_cannot_publish_over_another_allocation() {
+    for other in OTHER_ALLOCATIONS {
+        let (_, storage, authority) = open().await;
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put("kv/a", vec![1]).await.unwrap();
+        let (_, _, successor) = txn.publish_successor().await.unwrap();
+        replace_root(&storage, other).await;
+        let stored = storage.get_raw(HEAD).await.unwrap();
+        let mut txn = authority.begin_successor(successor.unwrap()).unwrap();
+        txn.put("kv/a", vec![2]).await.unwrap();
+        assert!(matches!(txn.publish().await, Err(Error::Conflict)));
+        assert_eq!(storage.get_raw(HEAD).await.unwrap(), stored);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_not_settled_by_the_head_of_another_allocation() {
+    for other in OTHER_ALLOCATIONS {
+        let (backend, storage, authority) = open().await;
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put("kv/a", vec![1]).await.unwrap();
+        let attempt = txn.attempt();
+        let (reached, release) = backend.arm(HEAD_NEEDLE, true);
+        let (result, ()) = tokio::join!(txn.publish(), async {
+            reached.await.unwrap();
+            replace_root(&storage, other).await;
+            release.send(()).unwrap();
+        });
+        assert!(matches!(result, Err(Error::Ambiguous)));
+        // The foreign revision is lower, which would otherwise prove a failure.
+        for server in [authority.clone(), authority.cold()] {
+            let settled = server.resolve(&attempt).await;
+            assert!(matches!(settled, Err(Error::OtherAllocation)));
+        }
+
+        let (backend, storage, authority) = open().await;
+        let (reached, release) = backend.arm(HEAD_NEEDLE, true);
+        let (result, ()) = tokio::join!(authority.pack(), async {
+            reached.await.unwrap();
+            replace_root(&storage, other).await;
+            release.send(()).unwrap();
+        });
+        assert!(matches!(result, Err(Error::Ambiguous)));
+    }
 }
 
 #[tokio::test]
@@ -813,7 +1070,7 @@ async fn a_successor_saves_the_head_read_and_belongs_to_one_authority() {
         (0, 0, 1)
     );
     assert_eq!(backend.counts.snapshot()[0], 0);
-    let other = Authority::new(storage);
+    let other = Authority::new(storage, FIXTURE_ALLOCATION);
     assert!(other.begin_successor(successor.unwrap()).is_err());
 }
 
@@ -889,7 +1146,7 @@ async fn frozen_revisions_inventory_exactly_the_objects_they_need() {
         .map(|at| (format!("kv/{at:05}"), vec![1; 100]))
         .collect();
     let token = authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage.clone());
+    let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
     put(&authority, "kv/00001", "changed").await;
     authority.pack().await.unwrap();
     let captured = authority.capture_at(&token).await.unwrap();
@@ -910,7 +1167,7 @@ async fn frozen_revisions_inventory_exactly_the_objects_they_need() {
 
 async fn authority_with_rows(storage: &ScopedStorage, rows: BTreeMap<String, Vec<u8>>) -> Token {
     storage.delete(HEAD).await.unwrap();
-    Authority::new(storage.clone())
+    Authority::new(storage.clone(), FIXTURE_ALLOCATION)
         .initialize_rows_fixture(rows)
         .await
         .unwrap()
@@ -920,7 +1177,7 @@ async fn authority_with_rows(storage: &ScopedStorage, rows: BTreeMap<String, Vec
 async fn a_large_fixture_is_an_ordinary_history_to_every_reader_and_writer() {
     let backend = Arc::new(Backend::default());
     let storage = backend.storage("workspace");
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     let token = authority.initialize_fixture("main", 100_000).await.unwrap();
     assert_eq!(token.root.catalog.count, 200_001);
     assert_eq!(authority.plan_retention().await.refusal, None);
@@ -956,7 +1213,7 @@ fn token_before(token: &Token) -> Token {
 #[tokio::test]
 async fn warm_create_work_is_reported_through_packs_and_checkpoints() {
     let backend = Arc::new(Backend::default());
-    let authority = Authority::new(backend.storage("workspace"));
+    let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
     authority.initialize_fixture("main", 1_000).await.unwrap();
     authority
         .create_schema("main", "warm", "warm")
@@ -1003,15 +1260,14 @@ async fn warm_create_work_is_reported_through_packs_and_checkpoints() {
 #[tokio::test]
 async fn an_unknown_allocation_or_scope_is_refused_before_any_write() {
     let backend = Arc::new(Backend::default());
-    let authority = Authority::new(backend.storage("workspace"));
-    assert!(authority.initialize_empty("not-a-uuid").await.is_err());
+    let unborn = Allocation::new(FIXTURE_ALLOCATION.id, 0);
+    let unborn = Authority::new(backend.storage("workspace"), unborn);
+    assert!(unborn.initialize_empty().await.is_err());
+    let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
     assert_eq!(backend.counts.snapshot()[4], 0);
     let foreign = Head::genesis(
         "tenant=other/workspace=workspace",
-        Allocation {
-            id: UUID.into(),
-            incarnation: 1,
-        },
+        FIXTURE_ALLOCATION,
         &new_id(),
         RETENTION_MS,
         1,
@@ -1080,7 +1336,7 @@ async fn one_command_reads_no_range_twice_even_when_the_cache_overflows() {
     let key = |at: usize| format!("kv/{at:05}{}", "k".repeat(632));
     let rows = (0..900).map(|at| (key(at), vec![7; MAX_VALUE])).collect();
     let token = authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     let mut txn = authority.begin_points().await.unwrap();
     take_ranges(&backend);
     for at in 0..8 {
@@ -1184,13 +1440,10 @@ async fn a_lookup_of_a_root_reads_only_the_index_of_its_pack() {
     put(&authority, "kv/a", "2").await;
     authority.pack().await.unwrap();
     let pack = authority.pin().await.unwrap().head.metadata.packs[0].clone();
-    let keys = TokenKeys::new(vec![vec![7; 32]]).unwrap();
     let time = old.committed_at_ms() + 1;
     take_ranges(&backend);
     let cold = authority.cold();
-    cold.issue_at(time, &keys, Some(old.revision()))
-        .await
-        .unwrap();
+    cold.issue_at(time, Some(old.revision())).await.unwrap();
     let ranges = std::mem::take(&mut *backend.ranges.lock().unwrap());
     assert_eq!(ranges.len(), 1);
     assert_eq!((ranges[0].1.start, ranges[0].1.end), (0, pack.index_bytes));
@@ -1226,6 +1479,7 @@ async fn a_cached_index_does_not_vouch_for_another_pack_reference() {
     let mut head = authority.pin().await.unwrap().head;
     head.metadata.packs[0].bytes += 1;
     replace_head(&storage, head.encode().unwrap().to_vec()).await;
+    authority.forget_head();
     assert!(authority.get_at(&token, "zz").await.is_err(), "warm");
     assert!(authority.cold().get_at(&token, "zz").await.is_err(), "cold");
 }
@@ -1240,6 +1494,8 @@ async fn damage_inside_head_or_a_checkpoint_stops_reads_and_writes() {
     bytes[at + 3] ^= 1;
     let good = storage.get_raw(HEAD).await.unwrap().to_vec();
     replace_head(&storage, bytes).await;
+    // A warm reader must catch the changed body even on a page cache hit.
+    assert_head_refused(&backend, &authority, "same sequence, changed bytes").await;
     backend.counts.reset();
     let cold = authority.cold();
     assert!(cold.verify_current_root().await.is_err());
@@ -1400,7 +1656,7 @@ async fn a_maintenance_successor_loses_to_an_independent_write() {
     let (_, successor) = authority.pack_with_checkpoint_successor().await.unwrap();
     let mut txn = authority.begin_successor(successor.unwrap()).unwrap();
     txn.put("kv/a", vec![2]).await.unwrap();
-    let token = put(&Authority::new(storage), "kv/a", "3").await;
+    let token = put(&Authority::new(storage, FIXTURE_ALLOCATION), "kv/a", "3").await;
     assert!(matches!(txn.publish().await, Err(Error::Conflict)));
     assert_eq!(read(&authority, &token, "kv/a").await.unwrap(), b"3");
     // Without a version in the reply there is nothing to continue from.
@@ -1431,7 +1687,7 @@ async fn a_cancelled_writer_leaves_one_object_that_becomes_unselected() {
 #[tokio::test]
 async fn a_report_never_names_the_object_of_a_running_attempt() {
     let (backend, storage, authority) = open().await;
-    let empty = Authority::new(backend.storage("missing"));
+    let empty = Authority::new(backend.storage("missing"), FIXTURE_ALLOCATION);
     let plan = empty.plan_retention().await;
     assert_eq!(plan.refusal, Some(Refusal::HeadUnreadable));
     put(&authority, "kv/a", "1").await;
@@ -1494,7 +1750,7 @@ async fn a_failed_or_cancelled_inventory_step_makes_no_progress() {
         .map(|at| (format!("kv/{at:05}"), vec![1; 100]))
         .collect();
     authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     let captured = authority.capture_current().await.unwrap();
     let run = async |mut inventory: DependencyInventory| {
         let mut steps = 0;
@@ -1540,11 +1796,11 @@ async fn packs_in_checkpoint(authority: &Authority, count: usize) {
 async fn an_unclear_first_head_is_never_reported_as_a_storage_error() {
     for lands in [true, false] {
         let backend = Arc::new(Backend::default());
-        let authority = Authority::new(backend.storage("workspace"));
+        let authority = Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
         backend.lose(HEAD_NEEDLE, lands);
-        let first = authority.initialize_empty(UUID).await;
+        let first = authority.initialize_empty().await;
         assert!(matches!(first, Err(Error::Ambiguous)));
-        let again = authority.initialize_empty(UUID).await;
+        let again = authority.initialize_empty().await;
         assert_eq!(matches!(again, Err(Error::Conflict)), lands);
         assert_eq!(again.is_ok(), !lands);
     }
@@ -1562,7 +1818,10 @@ async fn a_maintenance_outcome_that_cannot_be_proved_is_ambiguous() {
         let (reached, release) = backend.arm(HEAD_NEEDLE, true);
         let (result, ()) = tokio::join!(authority.consolidate(), async {
             reached.await.unwrap();
-            Authority::new(storage.clone()).checkpoint().await.unwrap();
+            Authority::new(storage.clone(), FIXTURE_ALLOCATION)
+                .checkpoint()
+                .await
+                .unwrap();
             if !readable {
                 let objects = storage.list("indexed/checkpoints").await.unwrap();
                 storage.delete(objects[0].as_str()).await.unwrap();
@@ -1585,7 +1844,7 @@ async fn a_lost_checkpoint_is_found_below_a_new_root() {
         let (reached, release) = backend.arm(HEAD_NEEDLE, true);
         let (result, ()) = tokio::join!(authority.checkpoint(), async {
             reached.await.unwrap();
-            let other = Authority::new(storage.clone());
+            let other = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
             put(&other, "kv/a", "later").await;
             other.pack().await.unwrap();
             other.checkpoint().await.unwrap();
@@ -1611,7 +1870,12 @@ async fn combined_maintenance_is_proved_after_an_independent_commit() {
     let (reached, release) = backend.arm(HEAD_NEEDLE, true);
     let (result, token) = tokio::join!(authority.pack_with_checkpoint_successor(), async {
         reached.await.unwrap();
-        let token = put(&Authority::new(storage.clone()), "kv/b", "other").await;
+        let token = put(
+            &Authority::new(storage.clone(), FIXTURE_ALLOCATION),
+            "kv/b",
+            "other",
+        )
+        .await;
         release.send(()).unwrap();
         token
     });
@@ -1628,7 +1892,12 @@ async fn a_checkpoint_loses_to_an_independent_write() {
     let (reached, release) = backend.arm(CHECKPOINT_NEEDLE, false);
     let (lost, ()) = tokio::join!(authority.checkpoint(), async {
         reached.await.unwrap();
-        put(&Authority::new(storage.clone()), "kv/a", "winner").await;
+        put(
+            &Authority::new(storage.clone(), FIXTURE_ALLOCATION),
+            "kv/a",
+            "winner",
+        )
+        .await;
         release.send(()).unwrap();
     });
     assert!(matches!(lost, Err(Error::Conflict)));
@@ -1642,7 +1911,7 @@ async fn a_checkpoint_loses_to_an_independent_write() {
 async fn maintenance_continuations_are_bound_and_absent_after_a_no_op() {
     let (backend, storage, authority) = open().await;
     let (_, successor) = authority.pack_with_checkpoint_successor().await.unwrap();
-    let other = Authority::new(storage);
+    let other = Authority::new(storage, FIXTURE_ALLOCATION);
     assert!(other.begin_successor(successor.unwrap()).is_err());
     backend.counts.reset();
     let (work, successor) = authority.pack_with_checkpoint_successor().await.unwrap();
@@ -1724,7 +1993,7 @@ async fn consolidation_passes_over_a_pair_with_too_many_pages() {
         .map(|at| (format!("kv/{at:05}"), vec![1]))
         .collect();
     let token = authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     for value in ["1", "2"] {
         put(&authority, "zz", value).await;
         authority.pack().await.unwrap();
@@ -1780,6 +2049,7 @@ async fn consolidation_joins_packs_that_only_fit_because_they_share_pages() {
     let sum: u64 = head.metadata.packs.iter().map(|pack| pack.bytes).sum();
     assert!(sum > format::MAX_PACK as u64);
     replace_head(&storage, head.encode().unwrap().to_vec()).await;
+    authority.forget_head();
     let work = authority.cold().consolidate().await.unwrap();
     assert_eq!(work.range_reads, 4, "two indexes and then two packs");
     let packs = authority.pin().await.unwrap().head.metadata.packs;
@@ -1798,7 +2068,10 @@ async fn each_command_of_a_revision_has_its_own_read_budget() {
         .map(|at| (format!("kv/{at:05}"), vec![1; 100]))
         .collect();
     authority_with_rows(&storage, rows).await;
-    let mut txn = Authority::new(storage).begin_points().await.unwrap();
+    let mut txn = Authority::new(storage, FIXTURE_ALLOCATION)
+        .begin_points()
+        .await
+        .unwrap();
     let left = |txn: &PointTxn| (txn.session.budget.reads, txn.session.budget.bytes);
     let full = (POINT_BUDGET.reads, POINT_BUDGET.bytes);
     txn.put("kv/00001", vec![2]).await.unwrap();
@@ -1836,7 +2109,6 @@ async fn a_reader_admitted_before_maintenance_still_reads_its_revision() {
 #[tokio::test]
 async fn a_read_token_ends_exactly_at_its_expiry() {
     let (_, _, authority) = open().await;
-    let keys = TokenKeys::new(vec![vec![7; 32]]).unwrap();
     let first = put(&authority, "kv/a", "1").await;
     let mut txn = authority.begin_points().await.unwrap();
     txn.put("kv/a", vec![2]).await.unwrap();
@@ -1844,12 +2116,12 @@ async fn a_read_token_ends_exactly_at_its_expiry() {
     txn.publish_tracked_at(time).await.0.unwrap();
     let end = time + i64::try_from(RETENTION_MS).unwrap();
     let older = Some(first.revision());
-    let (client, _) = authority.issue_at(end - 1, &keys, older).await.unwrap();
+    let (client, _) = authority.issue_at(end - 1, older).await.unwrap();
     assert!(matches!(
-        authority.issue_at(end, &keys, older).await,
+        authority.issue_at(end, older).await,
         Err(Error::Expired)
     ));
-    let open = async |now| authority.open_with(&keys, &client, move || Ok(now)).await;
+    let open = async |now| authority.open_with(&client, move || Ok(now)).await;
     let (token, claims, _) = open(end - 1).await.unwrap();
     assert_eq!((token, claims.expires_at_ms()), (first, end));
     assert!(matches!(open(end).await, Err(Error::Expired)));
@@ -1861,7 +2133,7 @@ async fn duplicates_and_the_longest_keys_of_a_batch_cost_nothing_extra() {
     let key = |at: usize| format!("kv/{at:05}{}", "k".repeat(632));
     let rows = (0..600).map(|at| (key(at), vec![at as u8; 64])).collect();
     let token = authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     put(&authority, "kv/other", "later").await;
     authority.pack().await.unwrap();
     authority.checkpoint().await.unwrap();
@@ -1943,7 +2215,7 @@ async fn create_work_is_bounded_by_catalog_size_and_after_a_restart() {
     for schemas in [100, 1_000, 10_000, 100_000] {
         let backend = Arc::new(Backend::default());
         // A server that shares nothing with an earlier one except the bucket.
-        let restart = || Authority::new(backend.storage("workspace"));
+        let restart = || Authority::new(backend.storage("workspace"), FIXTURE_ALLOCATION);
         restart().initialize_fixture("main", schemas).await.unwrap();
         let cold = restart();
         let mut rows = Vec::new();
@@ -2003,7 +2275,7 @@ async fn one_operation_reads_a_limited_number_of_bytes_as_whole_packs() {
     let key = |pack: usize, at: usize| format!("kv/{:05}", pack * 80 + at);
     let rows = (0..PACKS * 80).map(|at| (key(0, at), vec![1])).collect();
     authority_with_rows(&storage, rows).await;
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage, FIXTURE_ALLOCATION);
     let mut token = None;
     for pack in 0..PACKS {
         let mut txn = authority.begin_points().await.unwrap();
@@ -2049,4 +2321,610 @@ async fn one_operation_reads_a_limited_number_of_bytes_as_whole_packs() {
         whole + format::SMALL_PACK > format::MAX_WHOLE_BYTES,
         "{whole}"
     );
+}
+
+fn position(sequence: u64, event_id: &str) -> Permissions {
+    Permissions {
+        sequence,
+        event_id: event_id.into(),
+    }
+}
+
+async fn publish_position(authority: &Authority, position: Permissions) -> Result<()> {
+    let txn = authority.begin_points().await.unwrap();
+    txn.publish_permissions(position).await.0
+}
+
+#[tokio::test]
+async fn the_base_includes_permissions_and_maintenance_even_at_one_revision() {
+    let (_, _, authority) = open().await;
+    let mut staged = authority.begin_points().await.unwrap();
+    staged.put("kv/a", vec![1]).await.unwrap();
+    let pinned = authority.cold().begin_points().await.unwrap();
+    assert!(staged.same_base(&pinned));
+    let (current, work) = staged.base_is_current().await.unwrap();
+    assert!(current);
+    assert_eq!(
+        (work.head_reads, work.range_reads, work.put_attempts),
+        (1, 0, 0)
+    );
+
+    publish_position(&authority, position(1, "a"))
+        .await
+        .unwrap();
+    let next = authority.begin_points().await.unwrap();
+    assert_eq!(staged.base_token(), next.base_token());
+    assert!(!staged.same_base(&next));
+    assert!(!staged.base_is_current().await.unwrap().0);
+    authority.pack().await.unwrap();
+    let packed = authority.begin_points().await.unwrap();
+    assert_eq!(next.base_token(), packed.base_token());
+    assert_eq!(next.permissions(), packed.permissions());
+    assert!(!next.same_base(&packed));
+    assert!(!next.base_is_current().await.unwrap().0);
+}
+
+#[tokio::test]
+async fn a_matching_revision_does_not_prove_the_binding_or_storage_version() {
+    let (_, storage, authority) = open().await;
+    let txn = authority.begin_points().await.unwrap();
+    let bytes = head_bytes(&storage).await;
+    let other = Arc::new(Backend::default()).storage("workspace");
+    other
+        .put_raw(HEAD, bytes.clone().into(), WritePrecondition::DoesNotExist)
+        .await
+        .unwrap();
+    let copied = Authority::new(other, FIXTURE_ALLOCATION)
+        .begin_points()
+        .await
+        .unwrap();
+    assert_eq!(txn.session.version, copied.session.version);
+    assert_eq!(txn.session.head, copied.session.head);
+    assert!(!txn.same_base(&copied));
+    replace_head(&storage, bytes).await;
+    let replaced = authority.begin_points().await.unwrap();
+    assert_eq!(txn.session.head, replaced.session.head);
+    assert_ne!(txn.session.version, replaced.session.version);
+    assert!(!txn.same_base(&replaced));
+    assert!(!txn.base_is_current().await.unwrap().0);
+}
+
+#[tokio::test]
+async fn a_witnessed_head_defers_only_packed_tree_reads() {
+    let (backend, storage, authority) = open().await;
+    let inline = authority
+        .witnessed_head_with_root_location(MAX_HEAD)
+        .await
+        .unwrap();
+    assert!(inline.root_inline);
+    authority.pack().await.unwrap();
+    put(&authority, "kv/a", "new").await;
+    // The catalog is inline. The records root still belongs to the pack.
+    backend.counts.reset();
+    backend.fail_range.store(true, Ordering::SeqCst);
+    let mixed = authority
+        .witnessed_head_with_root_location(MAX_HEAD)
+        .await
+        .unwrap();
+    assert!(!mixed.root_inline);
+    assert_eq!(backend.counts.snapshot()[..2], [1, 0]);
+    assert!(authority.verified_head_snapshot(MAX_HEAD).await.is_err());
+    let mut bytes = mixed.bytes.to_vec();
+    let at = bytes.windows(4).rposition(|w| w == b"kv/a").unwrap();
+    bytes[at + 3] ^= 1;
+    replace_head(&storage, bytes).await;
+    backend.counts.reset();
+    assert!(
+        authority
+            .cold()
+            .witnessed_head_with_root_location(MAX_HEAD)
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.counts.snapshot()[..2], [1, 0]);
+    replace_head(&storage, inline.bytes.to_vec()).await;
+    assert!(
+        authority
+            .witnessed_head_with_root_location(MAX_HEAD)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn an_inline_copy_cannot_replace_a_packed_root_with_the_same_digest() {
+    let (backend, _, authority) = open().await;
+    put(&authority, "kv/a", "one").await;
+    authority.pack().await.unwrap();
+    let mut remove = authority.begin_points().await.unwrap();
+    remove.remove("kv/a").await.unwrap();
+    let token = remove.publish().await.unwrap().0;
+    let [catalog, records] = token.tree_digests();
+    assert_eq!(catalog, records);
+    backend.fail_range.store(true, Ordering::SeqCst);
+    let checked = authority
+        .witnessed_head_with_root_location(MAX_HEAD)
+        .await
+        .unwrap();
+    assert!(!checked.root_inline);
+    let mut txn = authority.begin_points().await.unwrap();
+    assert!(txn.verify_pinned_roots().await.is_err());
+    assert_eq!(txn.work().range_reads, 1);
+    assert!(authority.verified_head_snapshot(MAX_HEAD).await.is_err());
+}
+
+#[tokio::test]
+async fn pinned_root_checks_use_the_bound_reader_and_charge_each_physical_check() {
+    let (backend, storage, authority) = open().await;
+    put(&authority, "kv/a", "one").await;
+    authority.pack().await.unwrap();
+    let mirror = Arc::new(Backend::default());
+    let reads = mirror.storage("workspace");
+    let (_, packs) = authority.selected_pack_paths().await.unwrap();
+    for path in packs {
+        let bytes = storage.get_raw(&path).await.unwrap();
+        reads
+            .put_raw(&path, bytes, WritePrecondition::DoesNotExist)
+            .await
+            .unwrap();
+    }
+    backend.fail_range.store(true, Ordering::SeqCst);
+    backend.counts.reset();
+    let mut txn = authority
+        .begin_points_with_immutable_reads(ScopedAuthorityStore::new(reads.into()))
+        .await
+        .unwrap();
+    txn.verify_pinned_roots().await.unwrap();
+    assert_eq!(txn.get("kv/a").await.unwrap().unwrap().0, b"one");
+    assert_eq!((txn.work().head_reads, txn.work().range_reads), (1, 1));
+    assert_eq!(mirror.counts.snapshot()[..2], [0, 1]);
+    let (same, work) = txn.base_is_current().await.unwrap();
+    assert!(same);
+    assert_eq!((work.head_reads, work.range_reads), (1, 1));
+    assert_eq!(backend.counts.snapshot()[..2], [2, 0]);
+    assert_eq!(mirror.counts.snapshot()[..2], [0, 2]);
+    // A previous successful check or a hot page cannot cover a missing pack.
+    mirror.fail_range.store(true, Ordering::SeqCst);
+    assert!(txn.verify_pinned_roots().await.is_err());
+    assert_eq!(txn.work().range_reads, 2);
+    assert!(txn.base_is_current().await.is_err());
+    assert_eq!(mirror.counts.snapshot()[..2], [0, 4]);
+}
+
+#[tokio::test]
+async fn a_failed_root_check_is_not_a_base_match_or_a_conflict() {
+    let (backend, _, authority) = open().await;
+    put(&authority, "kv/a", "value").await;
+    authority.pack().await.unwrap();
+    let pinned = authority.cold().begin_points().await.unwrap();
+    backend.fail_range.store(true, Ordering::SeqCst);
+    assert!(pinned.base_is_current().await.is_err());
+    backend.fail_range.store(false, Ordering::SeqCst);
+    let (current, work) = pinned.base_is_current().await.unwrap();
+    assert!(current);
+    assert!(work.range_reads > 0);
+}
+
+#[tokio::test]
+async fn a_position_changes_head_and_no_revision() {
+    let (backend, _, authority) = open().await;
+    assert!(
+        authority
+            .begin_points()
+            .await
+            .unwrap()
+            .permissions()
+            .is_none()
+    );
+    let token = put(&authority, "kv/a", "one").await;
+    backend.counts.reset();
+    let mut pending = authority.begin_points().await.unwrap();
+    pending.put("kv/b", vec![1]).await.unwrap();
+    publish_position(&authority, position(3, "c"))
+        .await
+        .unwrap();
+    let [reads, .., writes, _, _] = backend.counts.snapshot();
+    assert_eq!((reads, writes), (2, 1));
+    // Every writer that pinned the HEAD before it must start again.
+    assert!(matches!(pending.publish().await, Err(Error::Conflict)));
+
+    let cold = authority.cold();
+    let txn = cold.begin_points().await.unwrap();
+    assert_eq!(txn.permissions(), Some(&position(3, "c")));
+    assert_eq!(txn.base_token(), &token);
+    assert_eq!(read(&authority, &token, "kv/a").await.unwrap(), b"one");
+    // Commits, packing and a restore keep it.
+    put(&authority, "kv/a", "two").await;
+    authority.pack_with_checkpoint().await.unwrap();
+    let restore = authority.begin_restore(&token).await.unwrap();
+    restore.publish().await.unwrap();
+    let txn = authority.begin_points().await.unwrap();
+    assert_eq!(txn.permissions(), Some(&position(3, "c")));
+}
+
+#[tokio::test]
+async fn a_position_only_advances_and_is_published_alone() {
+    let (_, storage, authority) = open().await;
+    publish_position(&authority, position(3, "c"))
+        .await
+        .unwrap();
+    let head = storage.get_raw(HEAD).await.unwrap();
+    for (sequence, event_id) in [(2, "b"), (3, "c"), (3, "other")] {
+        let refused = publish_position(&authority, position(sequence, event_id)).await;
+        assert!(matches!(refused, Err(Error::Invalid(_))));
+    }
+    let mut txn = authority.begin_points().await.unwrap();
+    txn.put("kv/a", vec![1]).await.unwrap();
+    let refused = txn.publish_permissions(position(4, "d")).await.0;
+    assert!(matches!(refused, Err(Error::Invalid(_))));
+    assert_eq!(storage.get_raw(HEAD).await.unwrap(), head);
+}
+
+#[tokio::test]
+async fn a_lost_position_reply_is_unclear_and_head_settles_it() {
+    let (backend, _, authority) = open().await;
+    for (sequence, lands) in [(1, true), (2, false)] {
+        backend.lose(HEAD_NEEDLE, lands);
+        let lost = publish_position(&authority, position(sequence, "e")).await;
+        assert!(matches!(lost, Err(Error::Ambiguous)));
+        let txn = authority.begin_points().await.unwrap();
+        assert_eq!(txn.permissions(), Some(&position(1, "e")));
+    }
+}
+
+async fn head_bytes(storage: &ScopedStorage) -> Vec<u8> {
+    storage.get_raw(HEAD).await.unwrap().to_vec()
+}
+
+/// Every way to open HEAD is refused, and nothing is written.
+async fn assert_head_refused(backend: &Backend, authority: &Authority, label: &str) {
+    let puts = backend.counts.snapshot()[4];
+    for error in [
+        authority.begin_points().await.err(),
+        authority.capture_current().await.err(),
+        authority.verify_current_root().await.err(),
+        authority.pack().await.err(),
+    ] {
+        assert!(
+            matches!(error, Some(Error::Invalid(_))),
+            "{label}: {error:?}"
+        );
+    }
+    assert_eq!(backend.counts.snapshot()[4], puts, "{label}");
+}
+
+#[tokio::test]
+async fn an_older_head_is_refused_also_after_a_failed_or_cancelled_read() {
+    for cancelled in [false, true] {
+        let (backend, storage, authority) = open().await;
+        let other = authority.cold();
+        put(&other, "kv/a", "1").await;
+        let old = head_bytes(&storage).await;
+        put(&other, "kv/a", "2").await;
+        let new = head_bytes(&storage).await;
+        authority.begin_points().await.unwrap();
+        if cancelled {
+            let gate = backend.gate.lock().await;
+            let read = authority.begin_points();
+            let short = std::time::Duration::from_millis(20);
+            assert!(tokio::time::timeout(short, read).await.is_err());
+            drop(gate);
+        } else {
+            backend.unsupported_native.store(true, Ordering::SeqCst);
+            assert!(authority.begin_points().await.is_err());
+            backend.unsupported_native.store(false, Ordering::SeqCst);
+        }
+        replace_head(&storage, old).await;
+        backend.counts.reset();
+        assert!(authority.begin_points().await.is_err());
+        // Read once more, because a slow reply looks the same.
+        assert_eq!(backend.counts.snapshot()[..2], [2, 0]);
+        assert_head_refused(&backend, &authority, "old").await;
+        // A new server has seen nothing and cannot notice.
+        assert!(authority.cold().begin_points().await.is_ok());
+        replace_head(&storage, new).await;
+        assert!(authority.begin_points().await.is_ok());
+    }
+}
+
+/// Goes back to `base` and writes another history with `commits` revisions.
+async fn fork(authority: &Authority, base: &[u8], commits: usize, packed: bool) {
+    replace_head(
+        authority.context.storage.as_legacy_scoped().unwrap(),
+        base.to_vec(),
+    )
+    .await;
+    let forger = authority.cold();
+    for _ in 0..commits {
+        put(&forger, "kv/a", "forged").await;
+    }
+    if packed {
+        forger.pack().await.unwrap();
+        put(&forger, "kv/a", "forged").await;
+    }
+}
+
+#[tokio::test]
+async fn a_fork_that_overtakes_the_seen_history_is_refused() {
+    for packed in [false, true] {
+        let (backend, storage, authority) = open().await;
+        put(&authority, "kv/a", "1").await;
+        let base = head_bytes(&storage).await;
+        put(&authority, "kv/a", "2").await;
+        let good = head_bytes(&storage).await;
+        for commits in [1, 3] {
+            fork(&authority, &base, commits, packed).await;
+            assert_head_refused(&backend, &authority, "fork").await;
+        }
+        // Without the pack the fork was refused before it was recorded.
+        replace_head(&storage, good).await;
+        assert_eq!(authority.begin_points().await.is_ok(), !packed);
+    }
+}
+
+#[tokio::test]
+async fn a_fork_cannot_vouch_for_itself_after_a_cancelled_proof() {
+    let (backend, storage, authority) = open().await;
+    put(&authority, "kv/a", "1").await;
+    let base = head_bytes(&storage).await;
+    put(&authority, "kv/a", "2").await;
+    let good = head_bytes(&storage).await;
+    fork(&authority, &base, 3, true).await;
+    let forged = head_bytes(&storage).await;
+
+    let (reached, _release) = backend.arm("read:/indexed/packs/", false);
+    let reader = authority.clone();
+    let task = tokio::spawn(async move { reader.begin_points().await.map(|_| ()) });
+    reached.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(authority.unproven_roots(), 1);
+
+    assert_head_refused(&backend, &authority, "the same fork").await;
+    // Also another HEAD that contains the fork, and the good one, which does not.
+    put(&authority.cold(), "kv/a", "forged").await;
+    assert_head_refused(&backend, &authority, "a longer fork").await;
+    for head in [good, forged] {
+        replace_head(&storage, head).await;
+        assert_head_refused(&backend, &authority, "after the longer fork").await;
+    }
+}
+
+/// All roots stay the same, so only the position shows that HEAD went back.
+#[tokio::test]
+async fn maintenance_on_an_old_head_cannot_undo_a_permission_change() {
+    let (backend, storage, authority) = open().await;
+    let other = authority.cold();
+    put(&other, "kv/a", "1").await;
+    publish_position(&other, position(1, "grant"))
+        .await
+        .unwrap();
+    let old = head_bytes(&storage).await;
+    publish_position(&other, position(2, "revoke"))
+        .await
+        .unwrap();
+    authority.begin_points().await.unwrap();
+
+    replace_head(&storage, old.clone()).await;
+    let other = authority.cold();
+    other.pack().await.unwrap();
+    assert_head_refused(&backend, &authority, "the same sequence").await;
+    other.checkpoint().await.unwrap();
+    assert_head_refused(&backend, &authority, "a later sequence").await;
+    publish_position(&other, position(2, "grant-again"))
+        .await
+        .unwrap();
+    assert_head_refused(&backend, &authority, "another entry").await;
+
+    let mut head = other.pin().await.unwrap().head;
+    head.metadata.permissions = None;
+    replace_head(&storage, head.encode().unwrap().to_vec()).await;
+    assert_head_refused(&backend, &authority, "no position").await;
+}
+
+#[tokio::test]
+async fn an_unchanged_or_inline_head_needs_no_extra_request() {
+    let (backend, _, authority) = open().await;
+    let other = authority.cold();
+    put(&other, "kv/a", "1").await;
+    let pin = async |label: &str, expected: [u64; 2]| {
+        backend.counts.reset();
+        let txn = authority.begin_points().await.unwrap();
+        let [heads, ranges, ..] = backend.counts.snapshot();
+        println!("{label}: {heads} HEAD reads, {ranges} range reads");
+        assert_eq!([heads, ranges], expected, "{label}");
+        assert_eq!(txn.work().range_reads, ranges, "{label}");
+    };
+    pin("first", [1, 0]).await;
+    pin("unchanged", [1, 0]).await;
+    put(&other, "kv/a", "2").await;
+    put(&other, "kv/a", "3").await;
+    pin("two commits in HEAD", [1, 0]).await;
+    other.pack().await.unwrap();
+    pin("packed", [1, 0]).await;
+    put(&other, "kv/a", "4").await;
+    pin("a commit after the pack", [1, 1]).await;
+    pin("the same HEAD again", [1, 0]).await;
+    put(&other, "kv/a", "5").await;
+    pin("one more commit", [1, 0]).await;
+    other.pack().await.unwrap();
+    other.checkpoint().await.unwrap();
+    put(&other, "kv/a", "6").await;
+    pin("a commit after a checkpoint", [1, 2]).await;
+}
+
+/// Waits until `reads` HEAD reads have been made.
+async fn wait_for_head_reads(backend: &Backend, reads: u64) {
+    while backend.counts.snapshot()[0] < reads {
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test]
+async fn parallel_pins_share_one_proof_and_never_reach_the_limit() {
+    let (backend, _, authority) = open().await;
+    let other = authority.cold();
+    let pin = || {
+        let reader = authority.clone();
+        tokio::spawn(async move { reader.begin_points().await.map(|_| ()) })
+    };
+    // More rounds than the limit, each with a pack between the seen roots.
+    for _ in 0..12 {
+        put(&other, "kv/a", "1").await;
+        authority.begin_points().await.unwrap();
+        other.pack_with_checkpoint().await.unwrap();
+        put(&other, "kv/a", "2").await;
+        backend.counts.reset();
+        let pins: Vec<_> = (0..64).map(|_| pin()).collect();
+        for pin in pins {
+            pin.await.unwrap().unwrap();
+        }
+        let [heads, ranges, ..] = backend.counts.snapshot();
+        assert_eq!(heads, 64);
+        assert!(ranges <= 2, "{ranges} reads for one proof");
+        assert_eq!(authority.unproven_roots(), 0);
+    }
+
+    // A proof takes long while other servers commit more often than the limit.
+    other.pack_with_checkpoint().await.unwrap();
+    put(&other, "kv/a", "3").await;
+    let (reached, release) = backend.arm("read:/indexed/packs/", false);
+    let mut pins = vec![pin()];
+    reached.await.unwrap();
+    for _ in 0..12 {
+        put(&other, "kv/a", "4").await;
+        backend.counts.reset();
+        pins.push(pin());
+        wait_for_head_reads(&backend, 1).await;
+    }
+    println!("roots without a proof: {}", authority.unproven_roots());
+    release.send(()).unwrap();
+    for pin in pins {
+        pin.await.unwrap().unwrap();
+    }
+    assert_eq!(authority.unproven_roots(), 0);
+}
+
+#[tokio::test]
+async fn a_ninth_unproven_root_ends_the_use_of_the_root() {
+    for (rounds, usable) in [(8, true), (9, false)] {
+        let (backend, _, authority) = open().await;
+        let other = authority.cold();
+        put(&other, "kv/a", "1").await;
+        authority.begin_points().await.unwrap();
+        for _ in 0..rounds {
+            other.pack().await.unwrap();
+            put(&other, "kv/a", "2").await;
+            backend.fail_range.store(true, Ordering::SeqCst);
+            assert!(authority.begin_points().await.is_err());
+            backend.fail_range.store(false, Ordering::SeqCst);
+        }
+        for _ in 0..2 {
+            assert_eq!(authority.begin_points().await.is_ok(), usable, "{rounds}");
+        }
+        assert!(authority.cold().begin_points().await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn a_late_reply_of_an_own_write_counts_only_if_history_has_it() {
+    for forked in [false, true] {
+        let (backend, storage, authority) = open().await;
+        put(&authority, "kv/a", "1").await;
+        let base = head_bytes(&storage).await;
+        let (reached, release) = backend.arm(HEAD_NEEDLE, false);
+        let writer = authority.clone();
+        let task = tokio::spawn(async move {
+            let mut txn = writer.begin_points().await.unwrap();
+            txn.put("kv/b", vec![2]).await.unwrap();
+            txn.publish().await.map(|(token, _)| token)
+        });
+        reached.await.unwrap();
+        if forked {
+            fork(&authority, &base, 2, false).await;
+        } else {
+            put(&authority.cold(), "kv/a", "3").await;
+        }
+        // The newer HEAD continues what this process has seen until now.
+        authority.begin_points().await.unwrap();
+        backend.counts.reset();
+        release.send(()).unwrap();
+        let result = task.await.unwrap();
+        if forked {
+            assert!(matches!(result, Err(Error::Ambiguous)));
+        } else {
+            let token = result.unwrap();
+            assert_eq!(backend.counts.snapshot()[..2], [1, 0], "one more pin");
+            assert_eq!(read(&authority, &token, "kv/b").await.unwrap(), [2]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_revoke_reply_requires_the_newer_head_to_keep_the_position() {
+    for rollback in [false, true] {
+        let (backend, storage, authority) = open().await;
+        publish_position(&authority, position(1, "grant"))
+            .await
+            .unwrap();
+        let granted = head_bytes(&storage).await;
+        let (applied, reply) = backend.arm(HEAD_NEEDLE, false);
+        let writer = authority.clone();
+        let revoke =
+            tokio::spawn(async move { publish_position(&writer, position(2, "revoke")).await });
+        applied.await.unwrap();
+
+        // Both histories have the same catalog root. Maintenance takes the
+        // sequence past the revoke before this process hears of its success.
+        if rollback {
+            replace_head(&storage, granted).await;
+        }
+        let other = authority.cold();
+        other.pack().await.unwrap();
+        other.checkpoint().await.unwrap();
+        authority.begin_points().await.unwrap();
+        reply.send(()).unwrap();
+        let outcome = revoke.await.unwrap();
+        if rollback {
+            assert!(matches!(outcome, Err(Error::Ambiguous)));
+            assert_head_refused(&backend, &authority, "lost revoke").await;
+        } else {
+            outcome.unwrap();
+            let txn = authority.begin_points().await.unwrap();
+            assert_eq!(txn.permissions(), Some(&position(2, "revoke")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_write_during_a_packed_proof_must_be_proved_before_the_pin_returns() {
+    let (backend, storage, authority) = open().await;
+    put(&authority, "kv/a", "base").await;
+    let base = head_bytes(&storage).await;
+    let (applied, reply) = backend.arm(HEAD_NEEDLE, false);
+    let writer = authority.clone();
+    let write = tokio::spawn(async move {
+        let mut txn = writer.begin_points().await.unwrap();
+        txn.put("kv/b", vec![2]).await.unwrap();
+        txn.publish().await
+    });
+    applied.await.unwrap();
+    fork(&authority, &base, 2, true).await;
+
+    // The first pin only needs to prove the base. Pause this proof after the
+    // range read and let the write reply add its own root to the witness.
+    let (reading, resume) = backend.arm("read:/indexed/packs/", false);
+    let reader = authority.clone();
+    let pin = tokio::spawn(async move { reader.begin_points().await.map(|_| ()) });
+    reading.await.unwrap();
+    backend.counts.reset();
+    reply.send(()).unwrap();
+    wait_for_head_reads(&backend, 1).await;
+    assert_eq!(authority.unproven_roots(), 2);
+    resume.send(()).unwrap();
+
+    assert!(matches!(pin.await.unwrap(), Err(Error::Invalid(_))));
+    assert!(matches!(write.await.unwrap(), Err(Error::Ambiguous)));
+    assert_head_refused(&backend, &authority, "packed fork").await;
 }

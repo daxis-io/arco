@@ -1942,7 +1942,7 @@
           "tables"
         ],
         "summary": "List tables in a namespace.",
-        "description": "GET /api/v1/namespaces/{namespace}/tables",
+        "description": "GET /api/v1/namespaces/{namespace}/tables\n\nEach table and its columns come from the same catalog revision. A control/v1\ncursor retains that revision across pages. Each request checks permissions.",
         "operationId": "list_tables",
         "parameters": [
           {
@@ -2126,7 +2126,7 @@
           "tables"
         ],
         "summary": "Get a table by name.",
-        "description": "GET /api/v1/namespaces/{namespace}/tables/{name}",
+        "description": "GET /api/v1/namespaces/{namespace}/tables/{name}\n\nThe table and its columns come from the same catalog revision, even if a\nconcurrent write changes the table during the request.",
         "operationId": "get_table",
         "parameters": [
           {

@@ -440,6 +440,7 @@ mod tests {
     use super::*;
     use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
     use arco_core::storage::WritePrecondition;
+    use arco_indexed_state::{Allocation, FIXTURE_ALLOCATION};
     use test_support::Backend;
 
     #[tokio::test]
@@ -530,7 +531,7 @@ mod tests {
                 storage.delete(object.as_str()).await.unwrap();
             }
         }
-        let cold = Authority::new(storage.clone());
+        let cold = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         let reader = IndexedCaptureStore::new(storage, cold).unwrap();
         let mut exact = reader.resolve("closure").await.unwrap();
         assert_eq!(exact.token(), &expected);
@@ -573,7 +574,7 @@ mod tests {
     async fn inventory_rejects_large_sources_instead_of_returning_partial_paths() {
         let backend = Arc::new(Backend::default());
         let storage = backend.storage("large");
-        let authority = Authority::new(storage.clone());
+        let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         authority
             .initialize_fixture("catalog", 10_000)
             .await
@@ -637,7 +638,7 @@ mod tests {
     async fn fixture() -> (Arc<Backend>, ScopedStorage, Authority, IndexedCaptureStore) {
         let backend = Arc::new(Backend::default());
         let storage = backend.storage("workspace");
-        let authority = Authority::new(storage.clone());
+        let authority = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         authority.initialize_fixture("catalog", 100).await.unwrap();
         let store = IndexedCaptureStore::new(storage.clone(), authority.clone()).unwrap();
         (backend, storage, authority, store)
@@ -678,7 +679,7 @@ mod tests {
                 .is_err()
         );
         storage.delete("indexed/head").await.unwrap();
-        let reader = Authority::new(storage.clone());
+        let reader = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         let reopened = IndexedCaptureStore::new(storage, reader).unwrap();
         backend.counts.reset();
         let mut resolved = reopened.resolve("snapshot").await.unwrap();
@@ -724,7 +725,7 @@ mod tests {
             .unwrap();
         let archived_token = archived.token().clone();
         storage.delete("indexed/head").await.unwrap();
-        let reader = Authority::new(storage.clone());
+        let reader = Authority::new(storage.clone(), FIXTURE_ALLOCATION);
         let reopened = IndexedCaptureStore::new(storage, reader).unwrap();
         let mut resolved = reopened.resolve("packed").await.unwrap();
         assert_eq!(resolved.token(), &first.token);
@@ -776,7 +777,9 @@ mod tests {
         for object in packs {
             storage.delete(&object).await.unwrap();
         }
-        let reopened = IndexedCaptureStore::new(storage.clone(), Authority::new(storage)).unwrap();
+        let reopened =
+            IndexedCaptureStore::new(storage.clone(), Authority::new(storage, FIXTURE_ALLOCATION))
+                .unwrap();
         let mut resolved = reopened.resolve("missing-input").await.unwrap();
         backend.counts.reset();
         assert!(
@@ -786,6 +789,35 @@ mod tests {
                 .is_err()
         );
         assert_eq!(backend.counts.snapshot()[4], 0);
+    }
+
+    #[tokio::test]
+    async fn a_capture_of_another_allocation_is_refused_and_never_replaced() {
+        let (_, storage, _, store) = fixture().await;
+        let deadline = Utc::now() + Duration::hours(1);
+        store.capture("saved", deadline).await.unwrap();
+        let saved = storage.get_raw(&path("saved").unwrap()).await.unwrap();
+        for other in [
+            Allocation::new(uuid::Uuid::from_u128(7), 1),
+            Allocation::new(FIXTURE_ALLOCATION.operation_id(), 2),
+        ] {
+            storage.delete("indexed/head").await.unwrap();
+            let foreign = Authority::new(storage.clone(), other);
+            foreign.initialize_fixture("catalog", 1).await.unwrap();
+            let foreign = IndexedCaptureStore::new(storage.clone(), foreign).unwrap();
+            assert!(foreign.resolve("saved").await.is_err());
+            assert!(foreign.dependency_paths("saved").await.is_err());
+            assert!(foreign.capture("saved", deadline).await.is_err());
+            assert_eq!(
+                storage.get_raw(&path("saved").unwrap()).await.unwrap(),
+                saved
+            );
+            // The owner of the old root keeps its record but cannot capture this HEAD.
+            assert!(store.resolve("saved").await.is_ok());
+            assert!(store.capture("new", deadline).await.is_err());
+            let new = storage.head_raw(&path("new").unwrap()).await.unwrap();
+            assert!(new.is_none());
+        }
     }
 
     #[tokio::test]

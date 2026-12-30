@@ -7,7 +7,9 @@
 
 use std::future::Future;
 
-use super::compiler::{CompiledPermissionSet, GrantProvenance, TypedPermissionIndex, ViewId};
+use super::compiler::{
+    CompiledPermissionRow, CompiledPermissionSet, GrantProvenance, TypedPermissionIndex, ViewId,
+};
 use super::privileges::{Privilege, PrivilegeClass};
 use super::securable::{ChainElement, SecurableChain, SecurableRef, SecurableType};
 use crate::error::Result;
@@ -90,46 +92,67 @@ pub struct AuthzDecision {
     pub group_snapshot_version: Option<String>,
 }
 
+struct LegacyDenial {
+    code: &'static str,
+    message: &'static str,
+}
+
 impl AuthzDecision {
-    /// Evaluates an authorization request against a compiled permission set.
+    /// Returns the legacy denial code or `None` on allow. For enforcement
+    /// without explain output, stop at the first match and skip evidence.
     #[must_use]
-    pub fn evaluate(request: &AuthzRequest, compiled: &CompiledPermissionSet) -> Self {
+    pub fn denial_reason(
+        request: &AuthzRequest,
+        compiled: &CompiledPermissionSet,
+    ) -> Option<&'static str> {
+        Self::matching_rows(request, compiled)
+            .err()
+            .map(|denial| denial.code)
+    }
+
+    // A successful iterator must contain at least one grant. Peeking keeps
+    // that first grant available for callers collecting explain evidence.
+    fn matching_rows<'a>(
+        request: &'a AuthzRequest,
+        compiled: &'a CompiledPermissionSet,
+    ) -> std::result::Result<impl Iterator<Item = &'a CompiledPermissionRow>, LegacyDenial> {
         if !compiled.fresh {
-            return deny(
-                "stale_projection",
-                "compiled permissions are stale or unavailable",
-                compiled,
-            );
+            return Err(LegacyDenial {
+                code: "stale_projection",
+                message: "compiled permissions are stale or unavailable",
+            });
         }
         if !known_object_type(&request.object_type) {
-            return deny(
-                "unknown_object_type",
-                "object type is not supported",
-                compiled,
-            );
+            return Err(LegacyDenial {
+                code: "unknown_object_type",
+                message: "object type is not supported",
+            });
         }
 
-        metrics::record_authz_index_candidate_rows(compiled.candidate_row_count(
+        let (candidates, rows) = compiled.matching_candidates(
             &request.principal_id,
             &request.object_id,
             &request.object_type,
-        ));
-
-        let matching_rows = compiled
-            .rows_for_principal_object_privilege(
-                &request.principal_id,
-                &request.object_id,
-                &request.object_type,
-                request.privilege,
-            )
-            .collect::<Vec<_>>();
-        if matching_rows.is_empty() {
-            return deny(
-                "absence_of_allow",
-                "no compiled allow matched the request",
-                compiled,
-            );
+            request.privilege,
+        );
+        metrics::record_authz_index_candidate_rows(candidates);
+        let mut matches = rows.peekable();
+        if matches.peek().is_none() {
+            return Err(LegacyDenial {
+                code: "absence_of_allow",
+                message: "no compiled allow matched the request",
+            });
         }
+        Ok(matches)
+    }
+
+    /// Evaluates an authorization request against a compiled permission set.
+    #[must_use]
+    pub fn evaluate(request: &AuthzRequest, compiled: &CompiledPermissionSet) -> Self {
+        let matching_rows = match Self::matching_rows(request, compiled) {
+            Ok(rows) => rows,
+            Err(denial) => return deny(denial.code, denial.message, compiled),
+        };
 
         let mut evidence = AuthzEvidence::default();
         for row in matching_rows {

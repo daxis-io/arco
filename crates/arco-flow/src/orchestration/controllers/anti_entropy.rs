@@ -15,6 +15,9 @@
 //! - **`RedispatchStuckTask`**: Task is DISPATCHED but hasn't started for too long
 //! - **`FailStaleRunningTask`**: Task is RUNNING past heartbeat timeout plus grace
 //!
+//! The scan does not see runs, so it cannot tell that a run was cancelled. The
+//! sweeper service settles those tasks itself and leaves them out of the scan.
+//!
 //! ## Watermark Freshness Guard
 //!
 //! The legacy failure event is guarded by watermark and ledger freshness.
@@ -296,7 +299,7 @@ impl AntiEntropySweeper {
         // The lag and witness guards remain in force for legacy failures.
         let compaction_lag = now - watermarks.last_processed_at;
         let lag_exceeded = compaction_lag > self.max_compaction_lag;
-        let skip_for_lag = ledger_freshness != LedgerFreshness::Current && lag_exceeded;
+        let skip_for_lag = self.withholds_for_lag(watermarks, ledger_freshness, now);
         // Destructive repair needs the wall-clock guard *and* the absence of
         // positive evidence that the ledger is behind. Freshness can only
         // withhold that permission, never grant it.
@@ -368,6 +371,18 @@ impl AntiEntropySweeper {
         .increment(count);
 
         repairs
+    }
+
+    /// Whether the projection may be too far behind for a non-destructive
+    /// repair: it lags by wall clock and the ledger was not shown current.
+    pub(crate) fn withholds_for_lag(
+        &self,
+        watermarks: &Watermarks,
+        ledger_freshness: LedgerFreshness,
+        now: DateTime<Utc>,
+    ) -> bool {
+        ledger_freshness != LedgerFreshness::Current
+            && now - watermarks.last_processed_at > self.max_compaction_lag
     }
 
     /// Checks if a task might need repair (before watermark check).

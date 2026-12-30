@@ -76,9 +76,29 @@ pub mod commit_records;
 #[cfg(feature = "experimental-indexed-capture")]
 mod indexed_catalog;
 #[cfg(feature = "experimental-indexed-capture")]
+mod indexed_commit;
+#[cfg(feature = "experimental-indexed-capture")]
+pub use indexed_commit::IndexedCatalogQueue;
+#[cfg(feature = "experimental-indexed-capture")]
+pub(crate) use indexed_commit::identity_commit;
+#[cfg(feature = "experimental-indexed-capture")]
+pub(crate) use indexed_records::{
+    engine_error as identity_engine_error, key_starts_new_work, operation_id,
+};
+#[cfg(feature = "experimental-indexed-capture")]
+mod indexed_identity;
+#[cfg(feature = "experimental-indexed-capture")]
+mod indexed_permissions;
+#[cfg(feature = "experimental-indexed-capture")]
+pub(crate) use indexed_identity::TenantGate;
+#[cfg(feature = "experimental-indexed-capture")]
+mod indexed_records;
+#[cfg(feature = "experimental-indexed-capture")]
 mod indexed_schema;
 #[cfg(feature = "experimental-indexed-capture")]
 pub use indexed_catalog::{IndexedCatalog, catalog_create_forbidden, catalog_not_found};
+#[cfg(feature = "experimental-indexed-capture")]
+pub use indexed_records::{CatalogBody, SchemaBody};
 #[cfg(feature = "experimental-indexed-capture")]
 pub use indexed_schema::{IndexedSchemaCommit, IndexedSchemaWriter};
 
@@ -155,7 +175,9 @@ fn conflict_budget_exhausted(
     record_conflict_exhausted(path, attempts, started, budget);
     let label = match path {
         "bounded_v2" => "bounded",
-        "indexed_schema" | "indexed_catalog" => "indexed",
+        "indexed_schema" | "indexed_catalog" | "indexed_permissions" | "indexed_identity" => {
+            "indexed"
+        }
         _ => "control",
     };
     let mut message = format!(
@@ -1380,8 +1402,7 @@ enum FrozenCommand {
         schema: String,
         name: String,
         patch: TablePatch,
-        /// The identity the name must resolve to at commit. It is not part of
-        /// the request digest, so a keyed replay keeps its receipt.
+        /// The live table precondition. A required format also binds the receipt.
         expect: TableExpectation,
     },
     RenameTable {
@@ -1394,8 +1415,7 @@ enum FrozenCommand {
         catalog: String,
         schema: String,
         name: String,
-        /// The identity the name must resolve to at commit. It is not part of
-        /// the request digest, so a keyed replay keeps its receipt.
+        /// The live table precondition. A required format also binds the receipt.
         expect: TableExpectation,
     },
 }
@@ -2545,18 +2565,41 @@ pub enum TableExpectation {
     /// Authorized on this stable table ID. The name must resolve to it, and
     /// only a receipt that records it replays.
     Existing(String),
+    /// The same stable table ID and format must still be present at commit.
+    /// A replay must record this ID and match the format in the request digest.
+    ExistingWithFormat {
+        /// The stable table ID observed before the mutation.
+        id: String,
+        /// The required table format.
+        format: TableFormat,
+    },
     /// Authorized on the schema. The name must not resolve to any table, and
     /// only a receipt that records no table replays.
     Absent,
 }
 
 impl TableExpectation {
-    /// Admits a live resolution: `observed` is the ID the name resolves to, or
-    /// `None` when it does not resolve.
-    pub(crate) fn admit(&self, observed: Option<&str>) -> Result<()> {
+    /// Admits the row that the name resolves to in the mutation's own state.
+    pub(crate) fn admit(&self, observed: Option<(&str, Option<&str>)>) -> Result<()> {
+        self.admit_id(observed.map(|(id, _)| id))?;
+        if let Self::ExistingWithFormat { format, .. } = self
+            && !observed
+                .and_then(|(_, stored)| stored)
+                .is_some_and(|stored| stored.eq_ignore_ascii_case(format.as_str()))
+        {
+            return Err(CatalogError::PreconditionFailed {
+                message: "table format changed before commit".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn admit_id(&self, observed: Option<&str>) -> Result<()> {
         let admitted = match self {
             Self::Unchecked => true,
-            Self::Existing(expected) => observed == Some(expected.as_str()),
+            Self::Existing(expected) | Self::ExistingWithFormat { id: expected, .. } => {
+                observed == Some(expected.as_str())
+            }
             Self::Absent => observed.is_none(),
         };
         if admitted {
@@ -2568,21 +2611,13 @@ impl TableExpectation {
 
     /// Admits a stored replay whose receipt recorded `recorded`, the table ID
     /// the original mutation committed, or `None` for an unbound drop receipt.
-    /// The receipt must need exactly the decision the caller holds.
+    /// Called after the receipt matches the request digest, including any
+    /// required format. The receipt must need exactly the decision the caller holds.
     ///
     /// The refusal is the one a changed live identity gets, so it does not
     /// disclose that a receipt exists.
     pub(crate) fn admit_replay(&self, recorded: Option<&str>) -> Result<()> {
-        let admitted = match self {
-            Self::Unchecked => true,
-            Self::Existing(authorized) => recorded == Some(authorized.as_str()),
-            Self::Absent => recorded.is_none(),
-        };
-        if admitted {
-            Ok(())
-        } else {
-            Err(table_identity_changed())
-        }
+        self.admit_id(recorded)
     }
 }
 
@@ -2850,9 +2885,13 @@ impl ControlCatalogAuthority {
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Catalog>> {
         let continuation = self.decode_scan_continuation(&request, None)?;
-        let page = self
-            .scan_name_index_page(name_index_prefix(CATALOG_KIND, None), request, continuation)
-            .await?;
+        let page = Self::scan_name_index_page(
+            &self.store,
+            name_index_prefix(CATALOG_KIND, None),
+            &request,
+            continuation,
+        )
+        .await?;
         let reader = self.reader_for_page(&page).await?;
         let mut items = Vec::with_capacity(page.entries().len());
         for entry in page.entries() {
@@ -2923,13 +2962,13 @@ impl ControlCatalogAuthority {
             entity: "catalog".to_string(),
             name: catalog.to_string(),
         })?;
-        let page = self
-            .scan_name_index_page(
-                name_index_prefix(SCHEMA_KIND, Some(&catalog_record.id)),
-                request,
-                continuation,
-            )
-            .await?;
+        let page = Self::scan_name_index_page(
+            &self.store,
+            name_index_prefix(SCHEMA_KIND, Some(&catalog_record.id)),
+            &request,
+            continuation,
+        )
+        .await?;
         let reader = self.reader_for_page(&page).await?;
         let mut items = Vec::with_capacity(page.entries().len());
         for entry in page.entries() {
@@ -2978,29 +3017,96 @@ impl ControlCatalogAuthority {
         schema: &str,
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Table>> {
+        let (page, _) = self
+            .list_tables_page_with_reader(catalog, schema, request)
+            .await?;
+        Ok(page)
+    }
+
+    async fn list_tables_page_with_reader(
+        &self,
+        catalog: &str,
+        schema: &str,
+        request: CatalogListRequest,
+    ) -> Result<(CatalogListPage<Table>, Box<dyn ArcoStateReader>)> {
         let continuation = self.decode_scan_continuation(&request, None)?;
-        let schema_record = match continuation.as_ref() {
-            Some(continuation) => {
-                let reader = self
-                    .store
-                    .read_at(continuation.observed_token()?.clone())
-                    .await?;
-                get_schema_from_reader(reader.as_ref(), catalog, schema).await?
-            }
-            None => self.get_schema(catalog, schema).await?,
-        }
-        .ok_or_else(|| CatalogError::NotFound {
+        let store = &self.store;
+        // Keep the qualification fixture's format gate and use the same
+        // hydrated cut for the whole current page.
+        #[cfg(feature = "test-utils")]
+        let hydrated = if continuation.is_none()
+            && let Some(fixture) = &self.inline_fixture
+        {
+            load_format_gate(&self.storage, FormatAccess::Read).await?;
+            let (memory, _) = fixture.open(&self.storage, None).await?;
+            Some(self.hydrated_store(memory)?)
+        } else {
+            None
+        };
+        #[cfg(feature = "test-utils")]
+        let store = hydrated.as_ref().unwrap_or(store);
+        let missing = || CatalogError::NotFound {
             entity: "schema".to_string(),
             name: format!("{catalog}.{schema}"),
-        })?;
-        let page = self
-            .scan_name_index_page(
-                name_index_prefix(TABLE_KIND, Some(&schema_record.id)),
-                request,
-                continuation,
+        };
+        let lookup = match &continuation {
+            Some(cursor) => {
+                store
+                    .begin_compound_read_at(cursor.observed_token()?.clone())
+                    .await?
+            }
+            None => store.begin_compound_read().await?.ok_or_else(missing)?,
+        };
+        let provisional = self
+            .resolve_table_page(
+                lookup.reader(),
+                catalog,
+                schema,
+                &request,
+                continuation.as_ref(),
             )
             .await?;
-        let reader = self.reader_for_page(&page).await?;
+        let (reader, valid) = lookup.finish().await;
+        let page = if valid {
+            provisional
+        } else {
+            // The pinned revision is unchanged. Repeat without the memo and
+            // release the previous page before allocating the replacement.
+            drop(provisional);
+            self.resolve_table_page(&reader, catalog, schema, &request, continuation.as_ref())
+                .await?
+        };
+        let (page, token) = page.ok_or_else(missing)?;
+        store.recheck_page_token(&token).await?;
+        Ok((page, Box::new(reader)))
+    }
+
+    async fn resolve_table_page(
+        &self,
+        reader: &dyn ArcoStateReader,
+        catalog: &str,
+        schema: &str,
+        request: &CatalogListRequest,
+        continuation: Option<&ScanContinuation>,
+    ) -> Result<Option<(CatalogListPage<Table>, StateToken)>> {
+        let Some(parent) = get_schema_from_reader(reader, catalog, schema).await? else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        table_lookup_tests::after_page_parent().await;
+        let page = Self::scan_name_index_page(
+            reader,
+            name_index_prefix(TABLE_KIND, Some(&parent.id)),
+            request,
+            continuation.cloned(),
+        )
+        .await?;
+        let token = page
+            .observed_token()
+            .ok_or_else(|| CatalogError::InvariantViolation {
+                message: "catalog authority page has no observed state token".to_string(),
+            })?
+            .clone();
         let mut items = Vec::with_capacity(page.entries().len());
         for entry in page.entries() {
             let id = decode_index_id(entry.value().bytes())?;
@@ -3012,16 +3118,17 @@ impl ControlCatalogAuthority {
                 })?;
             items.push(Table::from(decode_table(&bytes)?));
         }
-        Ok(CatalogListPage {
+        let tables = CatalogListPage {
             items,
             next_page_token: encode_scan_page_token(&page, &self.continuation_key, None)?,
-        })
+        };
+        Ok(Some((tables, token)))
     }
 
     async fn scan_name_index_page(
-        &self,
+        reader: &dyn ArcoStateReader,
         prefix: Vec<u8>,
-        request: CatalogListRequest,
+        request: &CatalogListRequest,
         continuation: Option<ScanContinuation>,
     ) -> Result<crate::state_store::ScanPage> {
         let mut scan = ScanRequest::new(prefix).with_limits(
@@ -3032,7 +3139,7 @@ impl ControlCatalogAuthority {
         if let Some(continuation) = continuation {
             scan = scan.with_token(continuation);
         }
-        self.store.scan(scan).await
+        reader.scan(scan).await
     }
 
     fn decode_scan_continuation(
@@ -3170,20 +3277,43 @@ impl ControlCatalogAuthority {
             .map(|(table, _)| table))
     }
 
-    async fn get_table_with_reader(
-        &self,
+    async fn get_table_with_reader<'a>(
+        &'a self,
         catalog: &str,
         schema: &str,
         table: &str,
-    ) -> Result<Option<(Table, impl ArcoStateReader)>> {
-        let Some(reader) = self.store.read_current().await? else {
+    ) -> Result<Option<(Table, impl ArcoStateReader + use<'a>)>> {
+        let Some(lookup) = self.store.begin_compound_read().await? else {
             return Ok(None);
         };
-        let Some(schema) = get_schema_from_reader(&reader, catalog, schema).await? else {
+        let provisional = Self::resolve_table(lookup.reader(), catalog, schema, table).await?;
+        let (reader, valid) = lookup.finish().await;
+        let record = if valid {
+            provisional
+        } else {
+            Self::resolve_table(&reader, catalog, schema, table).await?
+        };
+        let Some(record) = record else {
             return Ok(None);
         };
-        let Some(id) =
-            lookup_name_from_reader(&reader, TABLE_KIND, Some(&schema.id), table).await?
+        #[cfg(feature = "test-utils")]
+        if let Ok(Some((resolved, resume))) = AFTER_TABLE_RESOLVED.try_with(std::cell::Cell::take) {
+            let _ = resolved.send(record.id.clone());
+            let _ = resume.await;
+        }
+        Ok(Some((Table::from(record), reader)))
+    }
+
+    async fn resolve_table(
+        reader: &dyn ArcoStateReader,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<TableRecordV1>> {
+        let Some(schema) = get_schema_from_reader(reader, catalog, schema).await? else {
+            return Ok(None);
+        };
+        let Some(id) = lookup_name_from_reader(reader, TABLE_KIND, Some(&schema.id), table).await?
         else {
             return Ok(None);
         };
@@ -3201,12 +3331,7 @@ impl ControlCatalogAuthority {
                 message: format!("table name index does not match its object {id}"),
             });
         }
-        #[cfg(feature = "test-utils")]
-        if let Ok(Some((resolved, resume))) = AFTER_TABLE_RESOLVED.try_with(std::cell::Cell::take) {
-            let _ = resolved.send(id);
-            let _ = resume.await;
-        }
-        Ok(Some((Table::from(record), reader)))
+        Ok(Some(record))
     }
 
     /// Lists tables under one exact catalog/schema pair.
@@ -3402,6 +3527,39 @@ impl LegacyTableSnapshot {
     #[must_use]
     pub fn get_columns(&self, table_id: &str) -> Vec<Column> {
         self.model.get_columns(table_id)
+    }
+}
+
+/// Column access bound to the exact table lookup or list revision.
+///
+/// The native API checks visibility using the selected table IDs before it
+/// fetches any columns. The reader remains request-local, even for cursors.
+pub struct NativeTableColumns<'a>(TableColumnSource<'a>);
+
+enum TableColumnSource<'a> {
+    Legacy(LegacyTableSnapshot),
+    ControlV1(Box<dyn ArcoStateReader + 'a>),
+}
+
+impl From<LegacyTableSnapshot> for NativeTableColumns<'_> {
+    fn from(snapshot: LegacyTableSnapshot) -> Self {
+        Self(TableColumnSource::Legacy(snapshot))
+    }
+}
+
+impl NativeTableColumns<'_> {
+    /// Gets ordered columns at the selected revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error reading or decoding the selected column records.
+    pub async fn get_columns(&self, table_id: &str) -> Result<Vec<Column>> {
+        match &self.0 {
+            TableColumnSource::Legacy(snapshot) => Ok(snapshot.get_columns(table_id)),
+            TableColumnSource::ControlV1(reader) => {
+                get_columns_from_reader(reader.as_ref(), table_id).await
+            }
+        }
     }
 }
 
@@ -3874,16 +4032,73 @@ impl CatalogAuthority {
         namespace: &str,
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Table>> {
+        let (page, _) = self
+            .list_native_tables_page_with_reader(namespace, request)
+            .await?;
+        Ok(page)
+    }
+
+    /// Lists a native page and retains its revision for authorized column reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns pagination, snapshot or selected-authority read errors.
+    pub async fn list_native_tables_page_with_reader(
+        &self,
+        namespace: &str,
+        request: CatalogListRequest,
+    ) -> Result<(CatalogListPage<Table>, NativeTableColumns<'_>)> {
         match self {
             Self::Legacy { reader, .. } => {
-                legacy_catalog_page(reader.list_tables(namespace).await?, &request, |item| {
-                    &item.name
-                })
+                let snapshot = LegacyTableSnapshot {
+                    model: reader.current_catalog_snapshot().await?,
+                };
+                let page =
+                    legacy_catalog_page(snapshot.list_tables(namespace)?, &request, |t| &t.name)?;
+                Ok((page, snapshot.into()))
             }
             Self::ControlV1(authority) => {
-                authority
-                    .list_tables_page("default", namespace, request)
-                    .await
+                let (page, reader) = authority
+                    .list_tables_page_with_reader("default", namespace, request)
+                    .await?;
+                Ok((
+                    page,
+                    NativeTableColumns(TableColumnSource::ControlV1(reader)),
+                ))
+            }
+        }
+    }
+
+    /// Gets a native table and retains its revision for authorized column reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns snapshot or selected-authority read errors.
+    pub async fn get_native_table_with_reader(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<(Table, NativeTableColumns<'_>)>> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                let snapshot = LegacyTableSnapshot {
+                    model: reader.current_catalog_snapshot().await?,
+                };
+                Ok(snapshot
+                    .get_table(namespace, name)?
+                    .map(|table| (table, snapshot.into())))
+            }
+            Self::ControlV1(authority) => {
+                let Some((table, reader)) = authority
+                    .get_table_with_reader("default", namespace, name)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    table,
+                    NativeTableColumns(TableColumnSource::ControlV1(Box::new(reader))),
+                )))
             }
         }
     }
@@ -4675,8 +4890,20 @@ fn freeze_mutation(
     command: &FrozenCommand,
     opts: WriteOptions,
 ) -> Result<FrozenMutation> {
-    let canonical =
-        serde_json::to_vec(&command_value(command)).map_err(|error| serialization_error(&error))?;
+    let mut request = command_value(command);
+    if let Some(TableExpectation::ExistingWithFormat { format, .. }) = table_expectation(command) {
+        // A receipt may answer a format-bound request only if the committed write had that guard.
+        let fields = request
+            .as_object_mut()
+            .ok_or_else(|| CatalogError::InvariantViolation {
+                message: "table mutation request is not a JSON object".to_string(),
+            })?;
+        fields.insert(
+            "expected_format".to_string(),
+            serde_json::Value::String(format.as_str().to_string()),
+        );
+    }
+    let canonical = serde_json::to_vec(&request).map_err(|error| serialization_error(&error))?;
     let digest = sha256_hex(&canonical);
     let idempotency_hash = opts
         .idempotency_key
@@ -5643,12 +5870,19 @@ async fn resolve_table_expecting(
         .await?
         .map(|value| decode_index_id(value.bytes()))
         .transpose()?;
-    expect.admit(observed.as_deref())?;
+    expect.admit_id(observed.as_deref())?;
     let id = observed.ok_or_else(|| CatalogError::NotFound {
         entity: "table".to_string(),
         name: name.to_string(),
     })?;
-    let record = require_record(txn, &object_key(TABLE_KIND, &id), "table", name).await?;
+    let record: TableRecordV1 =
+        require_record(txn, &object_key(TABLE_KIND, &id), "table", name).await?;
+    if record.id != id || record.schema_id != schema_id || record.name != name {
+        return Err(CatalogError::InvariantViolation {
+            message: format!("table name index does not match its object {id}"),
+        });
+    }
+    expect.admit(Some((&record.id, record.format.as_deref())))?;
     Ok((index_key, record))
 }
 
@@ -8688,7 +8922,12 @@ mod adr045_writer_tests {
                 authority.drop_table_expecting("sales", "emea", "orders", expect, opts)
             };
 
-            let original = TableExpectation::Existing(register().await.unwrap().id);
+            let original_id = register().await.unwrap().id;
+            let original = TableExpectation::Existing(original_id.clone());
+            let original_with_format = TableExpectation::ExistingWithFormat {
+                id: original_id,
+                format: TableFormat::Iceberg,
+            };
             update(original.clone(), as_("alice", KEY_A)).await.unwrap();
             drop(original.clone(), as_("alice", KEY_A)).await.unwrap();
             let replacement = TableExpectation::Existing(register().await.unwrap().id);
@@ -8709,6 +8948,10 @@ mod adr045_writer_tests {
                 let dropped = drop(expect, as_("alice", KEY_A)).await;
                 assert_eq!(admitted(dropped), drop_replays, "{what} drop");
             }
+            let error = drop(original_with_format, as_("alice", KEY_A))
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), idempotency_conflict().to_string());
             if bound {
                 // A receipt that does not admit the caller stays the key
                 // conflict, whatever the caller was authorized for.

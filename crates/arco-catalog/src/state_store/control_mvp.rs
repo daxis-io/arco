@@ -1016,10 +1016,7 @@ impl ControlMvpStateStore {
         };
 
         let mut store = self.clone();
-        store.transaction_versions = (self.authority_format == CONTROL_MVP_FORMAT_VERSION
-            && self.read_cache.is_some()
-            && self.bounded_recovery_bytes.is_none())
-        .then(Arc::default);
+        store.transaction_versions = self.can_reuse_versions().then(Arc::default);
         Ok(ControlMvpTxn {
             store,
             base,
@@ -7329,8 +7326,47 @@ impl ControlMvpStateStore {
         })
     }
 
-    /// Selects the authenticated current revision once for a compound read.
+    fn can_reuse_versions(&self) -> bool {
+        self.authority_format == CONTROL_MVP_FORMAT_VERSION
+            && self.read_cache.is_some()
+            && self.bounded_recovery_bytes.is_none()
+    }
+
+    /// Selects the authenticated current revision without sharing evidence
+    /// between independent reads.
     pub(crate) async fn read_current(&self) -> Result<Option<impl ArcoStateReader>> {
+        Ok(self.pin_current_reader(false).await?.map(|pin| pin.reader))
+    }
+
+    /// Starts a private, provisional lookup. The caller must finish it before
+    /// exposing any result or using it for an authorization decision.
+    pub(crate) async fn begin_compound_read(&self) -> Result<Option<CompoundRead>> {
+        self.pin_current_reader(self.can_reuse_versions()).await
+    }
+
+    /// The cursor, not a fresh pointer read, selects the retained revision.
+    pub(crate) async fn begin_compound_read_at(&self, token: StateToken) -> Result<CompoundRead> {
+        let mut reader = self.retained_reader_at(token).await?;
+        if let ControlMvpRetainedSource::Manifest { store, .. } = &mut reader.source {
+            store.transaction_versions = self.can_reuse_versions().then(Arc::default);
+        }
+        Ok(CompoundRead {
+            reader,
+            binding: None,
+        })
+    }
+
+    /// Authenticate the original page witness again after assembly. A live
+    /// current pointer cannot establish that a retained manifest still exists.
+    pub(crate) async fn recheck_page_token(&self, token: &StateToken) -> Result<()> {
+        if self.authenticated_token_layout(token).await? == ControlReadLayout::BoundedV8 {
+            self.read_bounded_token(token).await?;
+        }
+        Ok(())
+    }
+
+    async fn pin_current_reader(&self, reuse: bool) -> Result<Option<CompoundRead>> {
+        let mut binding = None;
         let (token, source) = if self.authority_format == 8 {
             let base = self.pin_bounded_base().await?;
             let Some(token) = base.token(self) else {
@@ -7344,25 +7380,33 @@ impl ControlMvpStateStore {
                 },
             )
         } else {
-            let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
+            let Some((pointer, version, bytes)) = self.load_pinned_pointer().await? else {
                 return Ok(None);
             };
             let manifest = self.load_manifest_for_pointer(&pointer).await?;
+            let mut store = self.clone();
+            store.transaction_versions = reuse.then(Arc::default);
+            if reuse {
+                binding = Some((version, bytes.len() as u64));
+            }
             let token = self
                 .token(pointer.manifest_id, pointer.logical_sequence)
                 .with_manifest_witness(pointer.manifest_checksum_sha256);
             (
                 token,
                 ControlMvpRetainedSource::Manifest {
-                    store: Box::new(self.clone()),
+                    store: Box::new(store),
                     manifest: Box::new(manifest),
                 },
             )
         };
-        Ok(Some(ControlMvpRetainedReader {
-            scope: self.scope.clone(),
-            token,
-            source,
+        Ok(Some(CompoundRead {
+            reader: ControlMvpRetainedReader {
+                scope: self.scope.clone(),
+                token,
+                source,
+            },
+            binding,
         }))
     }
 
@@ -11110,6 +11154,33 @@ impl ControlMvpCheckpoint {
             certificate.validate(self.logical_sequence)?;
         }
         Ok(())
+    }
+}
+
+/// A provisional collection of reads of the same pinned authority. Its
+/// bounded memo cannot escape into the reader returned by `finish`.
+#[must_use]
+pub(crate) struct CompoundRead {
+    reader: ControlMvpRetainedReader,
+    binding: Option<(String, u64)>,
+}
+
+impl CompoundRead {
+    /// Use only to assemble the provisional result.
+    pub(crate) fn reader(&self) -> &dyn ArcoStateReader {
+        &self.reader
+    }
+
+    /// Returns the original cut with ordinary checks restored. On false,
+    /// discard all provisional values and repeat the lookup on that reader.
+    pub(crate) async fn finish(mut self) -> (impl ArcoStateReader, bool) {
+        let valid = match &mut self.reader.source {
+            ControlMvpRetainedSource::Manifest { store, .. } => {
+                store.finish_compound_versions(self.binding).await
+            }
+            _ => true,
+        };
+        (self.reader, valid)
     }
 }
 

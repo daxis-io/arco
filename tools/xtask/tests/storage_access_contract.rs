@@ -152,6 +152,7 @@ const MANAGED_ROOTS: &str = "crates/arco-catalog/src/storage_governance/managed_
 const MANIFEST_ROUTES: &str = "crates/arco-api/src/routes/manifests.rs";
 const MARKING: &str = "crates/arco-catalog/src/state_store/control_mvp/bounded/marking.rs";
 const METASTORE_LEDGER: &str = "crates/arco-catalog/src/metastore/ledger.rs";
+const LEDGER_EVIDENCE: &str = "crates/arco-catalog/src/metastore/ledger/permission_checkpoint.rs";
 const LEDGER_PROTOCOL: &str = "crates/arco-catalog/src/metastore/ledger/protocol.rs";
 const LEDGER_SLOTS: &str = "crates/arco-catalog/src/metastore/ledger/slots.rs";
 const METASTORE_LEDGER_HEAD: &str = "crates/arco-catalog/src/metastore/ledger/head.rs";
@@ -303,7 +304,7 @@ impl Component {
             Self::Bootstrap => (
                 API_BOOTSTRAP,
                 "run",
-                "let ledger = MetastoreLedger::new(storage)?;",
+                "let mut ledger = MetastoreLedger::new(storage)?;",
             ),
             Self::CatalogProvisioner => (
                 "crates/arco-api/src/catalog_storage.rs",
@@ -583,7 +584,7 @@ impl Gate {
             Self::Usage => "ARCO_USAGE_TABLE_BINDINGS is set on the API",
             Self::ManagedDelta => "ARCO_MANAGED_DELTA_ROOT is set on the API",
             Self::CatalogRepair => {
-                "ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the compactor's internal reconcile endpoint"
+                "Full-scope repair via ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce or the compactor's internal reconcile endpoint"
             }
             Self::OrchestrationRepair => {
                 "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the flow compactor's internal reconcile endpoint"
@@ -1094,12 +1095,22 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
                     caller(
                         BOOTSTRAP,
                         Item::Fn("enforcing_state"),
+                        ".enforcing_bootstrap(head, usize::MAX)",
+                    ),
+                    caller(
+                        BOOTSTRAP,
+                        Item::Fn("enforcing_bootstrap"),
                         ".read_record::<Receipt>(BOOTSTRAP_RECEIPT_PATH)",
                     ),
                     caller(
                         BOOTSTRAP,
-                        Item::Fn("bootstrap_unfinished"),
+                        Item::Fn("check_bootstrap_progress"),
                         ".read_record::<BootstrapProgress>(BOOTSTRAP_RECEIPT_PATH)",
+                    ),
+                    caller(
+                        BOOTSTRAP,
+                        Item::Fn("require_legacy_bootstrap"),
+                        ".get_raw(BOOTSTRAP_RECEIPT_PATH)",
                     ),
                 ],
             ),
@@ -1226,6 +1237,16 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
             caller(CONTROL_MVP, Item::Fn("new_identity_principals"), r#"StateScope::tenant_identity(storage.tenant_id(), "principals")"#)],
         note: "named cuts are authenticated using the tenant principal authority reader; bootstrap never writes tenant identity",
     });
+    families.push(Family {
+        id: "indexed-head", root: Root::Metastore,
+        prefix: "indexed/head".into(), key_template: "indexed/head",
+        samples: strings(["indexed/head"]),
+        access: vec![always(Component::Api, &[Read]), always(Bootstrap, &[Read])],
+        create: NONE, overwrite: NONE, unreached: None, shared_prefix_group: None,
+        anchors: vec![key(METASTORE_LEDGER, Item::Const("INDEXED_HEAD"), r#""indexed/head""#),
+            does(Read, METASTORE_LEDGER, Item::Fn("require_publication"), "root.head_raw(INDEXED_HEAD)")],
+        note: "before the metastore ledger or its projection is changed, and before a reader settles an unfinished append, the ledger checks whether the metastore has an indexed root and then refuses, because the change would have no effect there; the check must be able to tell a missing key from a denied one, which on S3 also needs s3:ListBucket for this prefix; the off-by-default indexed server, which writes this key, is not part of this contract",
+    });
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1270,8 +1291,14 @@ fn ledger_families() -> Vec<Family> {
                 does(
                     Create,
                     TIER1_WRITER,
-                    Item::Fn("append_ledger_event_after"),
+                    Item::Fn("append_ledger_event_recorded"),
                     ".put_ledger(&key, Bytes::from(json.clone()))",
+                ),
+                does(
+                    Create,
+                    TIER1_WRITER,
+                    Item::Fn("put_exact_catalog_event"),
+                    ".put_raw(path, payload.clone(), WritePrecondition::DoesNotExist)",
                 ),
                 does(
                     Read,
@@ -1480,7 +1507,12 @@ fn ledger_families() -> Vec<Family> {
                 caller(
                     UC_PERMISSIONS,
                     Item::Fn("compiled_permissions"),
-                    "let latest = ledger.latest_watermark().await?;",
+                    "ledger.latest_watermark().await?",
+                ),
+                caller(
+                    UC_PERMISSIONS,
+                    Item::Fn("compiled_permissions"),
+                    "ledger.cached_permission_watermark().await?",
                 ),
             ],
             note: "appends create an immutable sequence marker before raising the pending watermark. Settlement can restore reservations that older binaries deleted. Before a latest-watermark marker exists, permission compilation lists reservations to find the watermark. P3a retains the gated API delete grant solely for compatibility while legacy writers that require it can still run or restart. P3d withdraws it only after verifying the drain and preventing all such writers from restarting. Owned writers never delete reservations",
@@ -1505,11 +1537,23 @@ fn ledger_families() -> Vec<Family> {
                     Item::Const("METASTORE_SLOT_INTENT_PREFIX"),
                     r#""ledger/metastore-intents/""#,
                 ),
-                does(
-                    Read,
+                key(
                     LEDGER_SLOTS,
                     Item::Fn("read_intent"),
-                    ".get_raw(&metastore_slot_intent_path(sequence))",
+                    "&metastore_slot_intent_path(sequence)",
+                ),
+                caller(LEDGER_SLOTS, Item::Fn("read_intent"), ".evidence_bytes("),
+                does(
+                    Read,
+                    LEDGER_EVIDENCE,
+                    Item::Fn("evidence_bytes"),
+                    ".get_raw(path)",
+                ),
+                does(
+                    Read,
+                    LEDGER_EVIDENCE,
+                    Item::Fn("evidence_bytes"),
+                    ".get_bounded_with_meta(path, limit)",
                 ),
                 does(
                     Create,
@@ -1835,7 +1879,7 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     FLOW_SERVICE,
-                    Item::Fn("load_backfill_cut"),
+                    Item::Fn("load_repaired_cut"),
                     "let guard = orchestration_compaction_lock(&storage)",
                 ),
                 caller(
@@ -1865,7 +1909,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work and takes a fresh lease for a fenced empty repair after an unpublished acquisition",
+            note: "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits",
         },
         Family {
             id: "control-plane-root-lock",
@@ -2327,13 +2371,13 @@ fn manifest_families() -> Vec<Family> {
                 does(
                     Create,
                     "crates/arco-catalog/src/storage_allocation.rs",
-                    Item::Fn("provision"),
+                    Item::Fn("provision_inner"),
                     "WritePrecondition::DoesNotExist",
                 ),
                 does(
                     Overwrite,
                     "crates/arco-catalog/src/storage_allocation.rs",
-                    Item::Fn("provision"),
+                    Item::Fn("provision_inner"),
                     "WritePrecondition::MatchesVersion(version)",
                 ),
                 does(
@@ -2368,7 +2412,7 @@ fn manifest_families() -> Vec<Family> {
                 does(
                     Create,
                     "crates/arco-catalog/src/storage_allocation.rs",
-                    Item::Fn("provision"),
+                    Item::Fn("provision_inner"),
                     "IDENTITY_CLAIM,",
                 ),
             ],
@@ -3827,12 +3871,6 @@ fn compactor_families() -> Vec<Family> {
                 does(
                     List,
                     CATALOG_RECONCILER,
-                    Item::Fn("retained_versions"),
-                    ".list_page_meta(snapshot_prefix, cursor.as_deref(), RETENTION_SCAN_PAGE_SIZE)",
-                ),
-                does(
-                    List,
-                    CATALOG_RECONCILER,
                     Item::Fn("list_files"),
                     "let paths = self.storage.list(prefix).await?;",
                 ),
@@ -3858,7 +3896,7 @@ fn compactor_families() -> Vec<Family> {
                     "CatalogAuthority::legacy(storage.clone(), Arc::new(Tier1Compactor::new(storage)))",
                 ),
             ],
-            note: "Tier-1 compaction writes snapshot Parquet create-only; the compactor's repair checks (dry run by default) list it and enforce-mode repair deletes orphans; the API compacts in-process without a remote compactor URL and under the Unity Catalog facade",
+            note: "Tier-1 compaction writes snapshot Parquet create-only. Repair checks list snapshots, and full repair retains versioned files and deletes eligible unversioned orphans. The API compacts in-process without a remote compactor URL and under the Unity Catalog facade.",
         },
         Family {
             id: "catalog-tier2-state",
@@ -3913,7 +3951,7 @@ fn compactor_families() -> Vec<Family> {
                     "epoch.delete(&issue.path)",
                 ),
             ],
-            note: "the executions compactor writes Tier-2 Parquet create-only; a repair check that names the executions domain lists it",
+            note: "The executions compactor writes Tier-2 Parquet create-only. Repair checks list it for the executions domain. Full repair retains versioned snapshots. A selected snapshot protects the entire state/executions/ prefix. Full repair can delete eligible unversioned orphans while the executions manifest selects no snapshot.",
         },
         Family {
             id: "catalog-quarantine",
@@ -4060,7 +4098,7 @@ fn gated_families() -> Vec<Family> {
             anchors: vec![
                 key(
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     r#""snapshots/metastore/v{ledger_watermark_sequence}/""#,
                 ),
                 does(
@@ -4071,7 +4109,7 @@ fn gated_families() -> Vec<Family> {
                 ),
                 caller(
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     "put_if_absent(storage, &path, bytes).await?;",
                 ),
                 caller(
@@ -4107,7 +4145,7 @@ fn gated_families() -> Vec<Family> {
                 ),
                 caller(
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     r#"let manifest_path = format!("{METASTORE_PROJECTION_MANIFEST_PREFIX}{manifest_id}.json");"#,
                 ),
             ],
@@ -4137,13 +4175,13 @@ fn gated_families() -> Vec<Family> {
                 does(
                     Create,
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     "None => WritePrecondition::DoesNotExist,",
                 ),
                 does(
                     Overwrite,
                     METASTORE_PUBLISH,
-                    Item::Fn("publish_metastore_projection_set"),
+                    Item::Fn("write_projection_set"),
                     "Some(current) => WritePrecondition::MatchesVersion(current.pointer_version.clone()),",
                 ),
             ],

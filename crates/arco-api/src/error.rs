@@ -225,6 +225,10 @@ impl ApiError {
             StatusCode::UNPROCESSABLE_ENTITY => {
                 Self::unprocessable_entity("UNPROCESSABLE_ENTITY", message)
             }
+            StatusCode::SERVICE_UNAVAILABLE if message == "scope_not_ready" => {
+                Self::new(status, "scope_not_ready", "The catalog scope is not ready")
+                    .with_retry_after(1)
+            }
             _ => Self::new(status, "UPSTREAM_ERROR", message),
         }
     }

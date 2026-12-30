@@ -1,17 +1,22 @@
 //! Uploads, HEAD writes and the outcome of each (section 8 of the format).
 
+use arco_core::storage::PutPreparation;
 use arco_core::{AuthorityWritePrecondition, WriteResult};
 
 use super::*;
-use crate::format::{Allocation, MAX_CHECKPOINT_PACKS, MAX_PACKS};
+use crate::format::{MAX_CHECKPOINT_PACKS, MAX_PACKS};
 
 /// Identity of one commit attempt, for resolving a lost reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attempt {
+    pub(super) scope: String,
+    pub(super) allocation: Allocation,
     pub(super) revision: u64,
     pub(super) commit_id: String,
     /// Version of the HEAD that the attempt had pinned.
     pub(super) base: String,
+    /// Reject a proof pinned before the base, even if its version differs.
+    pub(super) base_sequence: u64,
 }
 
 /// What current history proves about one attempt.
@@ -21,7 +26,8 @@ pub enum Resolution {
     Published(Box<Token>),
     /// The attempt was not published and never will be.
     NotPublished,
-    /// Nothing is proved. A delayed write may still land.
+    /// Nothing is proved. A delayed write may still land, or the attempt belongs
+    /// to another root.
     Unclear,
 }
 
@@ -32,19 +38,15 @@ pub(super) enum HeadWrite {
 }
 
 impl Authority {
-    /// Publishes the first HEAD of an allocation, with two empty trees.
+    /// Publishes the first HEAD of the expected allocation, with two empty trees.
     ///
-    /// `allocation` is the lowercase UUID that the allocation record gives this
-    /// root. Existing state is never adopted or overwritten. After a lost reply the
+    /// Existing state is never adopted or overwritten. After a lost reply the
     /// result is `Ambiguous`, and the owner of the allocation resolves it under its
     /// own fence.
-    pub async fn initialize_empty(&self, allocation: &str) -> Result<Token> {
+    pub async fn initialize_empty(&self) -> Result<Token> {
         let head = Head::genesis(
             self.scope(),
-            Allocation {
-                id: allocation.to_owned(),
-                incarnation: FIRST_INCARNATION,
-            },
+            self.context.allocation,
             &new_id(),
             RETENTION_MS,
             now_ms()?,
@@ -54,19 +56,18 @@ impl Authority {
     }
 
     pub(super) async fn create_head(&self, head: &Head) -> Result<()> {
-        let written = self
-            .context
-            .store
-            .put(
-                HEAD,
+        let mut work = Work::default();
+        match self
+            .write_head(
                 head.encode()?,
                 AuthorityWritePrecondition::DoesNotExist,
+                &mut work,
             )
-            .await;
-        match written {
-            Ok(WriteResult::Success { .. }) => Ok(()),
-            Ok(WriteResult::PreconditionFailed { .. }) => Err(Error::Conflict),
-            Err(_) => Err(Error::Ambiguous),
+            .await?
+        {
+            HeadWrite::Selected(_) => self.wrote(head, &mut work).await,
+            HeadWrite::Refused => Err(Error::Conflict),
+            HeadWrite::Unknown => Err(Error::Ambiguous),
         }
     }
 
@@ -104,29 +105,30 @@ impl Authority {
         }
     }
 
-    /// Sends one conditional HEAD write, once.
+    /// Preflight errors prove that no HEAD request was sent. From submission
+    /// onwards every error needs settlement, regardless of its storage type.
     pub(super) async fn write_head(
         &self,
         bytes: Bytes,
-        version: &str,
+        condition: AuthorityWritePrecondition,
         work: &mut Work,
-    ) -> HeadWrite {
-        work.put_attempts += 1;
-        work.put_bytes += bytes.len() as u64;
-        let reply = self
+    ) -> Result<HeadWrite> {
+        let size = bytes.len() as u64;
+        let prepared = self
             .context
             .store
-            .put(
-                HEAD,
-                bytes,
-                AuthorityWritePrecondition::MatchesVersion(version.to_owned()),
-            )
-            .await;
-        match reply {
+            .prepare_put(HEAD, bytes, condition)
+            .await?;
+        let PutPreparation::Ready(request) = prepared else {
+            return Ok(HeadWrite::Refused);
+        };
+        work.put_attempts += 1;
+        work.put_bytes += size;
+        Ok(match request.await {
             Ok(WriteResult::Success { version }) => HeadWrite::Selected(version),
             Ok(WriteResult::PreconditionFailed { .. }) => HeadWrite::Refused,
             Err(_) => HeadWrite::Unknown,
-        }
+        })
     }
 
     /// Checks that one more pack will also have a place in the checkpoint.
@@ -175,8 +177,9 @@ impl Authority {
 
     /// Answers from current history whether an attempt was published.
     ///
-    /// This does not authorize the caller. A command may run again only after
-    /// authorization and a receipt lookup.
+    /// Retain the attempt on error or [`Resolution::Unclear`] and repeat this
+    /// read without resubmitting the write. This does not authorize the caller.
+    /// Pin again after proof for disclosure or before considering a retry.
     pub async fn resolve(&self, attempt: &Attempt) -> Result<(Resolution, Work)> {
         let mut session = self.pin().await?;
         let resolution = self.resolve_in(attempt, &mut session).await?;
@@ -184,8 +187,16 @@ impl Authority {
     }
 
     async fn resolve_in(&self, attempt: &Attempt, session: &mut Session) -> Result<Resolution> {
+        if attempt.scope != self.scope() || attempt.allocation != self.context.allocation {
+            // The history of one root proves nothing about a write to another.
+            return Ok(Resolution::Unclear);
+        }
         let head = &session.head.metadata;
-        if session.version == attempt.base || attempt.revision < head.history.oldest {
+        if session.version == attempt.base
+            || head.write.sequence <= attempt.base_sequence
+            || head.current.revision < attempt.revision.saturating_sub(1)
+            || attempt.revision < head.history.oldest
+        {
             return Ok(Resolution::Unclear);
         }
         if attempt.revision > head.current.revision {
@@ -202,8 +213,9 @@ impl Authority {
 }
 
 impl PointTxn {
-    /// [`Authority::resolve`] on the HEAD that this transaction pinned, so that the
-    /// receipt lookup after a lost reply needs no other HEAD read.
+    /// [`Authority::resolve`] on the HEAD that this transaction pinned. A pin
+    /// that predates the attempt proves nothing. A receipt can be consulted
+    /// privately here, but permission to disclose it needs a pin after proof.
     pub async fn resolve(&mut self, attempt: &Attempt) -> Result<Resolution> {
         self.authority.resolve_in(attempt, &mut self.session).await
     }
@@ -249,6 +261,76 @@ impl PointTxn {
     ) -> Result<(Token, Work, Option<Successor>)> {
         self.now_ms = now_ms;
         self.publish_successor().await
+    }
+
+    /// Publishes a later permission position in the pinned HEAD, and nothing else.
+    ///
+    /// The revision and its time stay. Every other writer that pinned the same
+    /// HEAD gets a conflict and must authorize again. The caller proved that the
+    /// ledger holds this prefix and that the pinned position is in it. After
+    /// `Ambiguous`, pin again: HEAD tells which position it names.
+    ///
+    /// # Errors
+    /// Refuses staged changes, a non-advancing position or loss of a checkpoint.
+    pub async fn publish_permissions(mut self, position: Permissions) -> (Result<()>, Work) {
+        let result = self.publish_position(position, None).await;
+        (result, self.session.work)
+    }
+
+    /// Selects a permission prefix and its immutable checkpoint in one HEAD CAS.
+    /// The caller must first durably store and verify the checkpoint for this
+    /// allocation, and prove the prefix as for [`Self::publish_permissions`].
+    ///
+    /// # Errors
+    /// Refuses staged changes, an inconsistent checkpoint or a non-advancing
+    /// position, except for a first checkpoint at the exact pinned position.
+    pub async fn publish_checkpointed_permissions(
+        mut self,
+        position: Permissions,
+        checkpoint: PermissionCheckpoint,
+    ) -> (Result<()>, Work) {
+        let result = self.publish_position(position, Some(checkpoint)).await;
+        (result, self.session.work)
+    }
+
+    async fn publish_position(
+        &mut self,
+        position: Permissions,
+        checkpoint: Option<PermissionCheckpoint>,
+    ) -> Result<()> {
+        if self.authority.is_identity() {
+            return Err(Error::Unsupported("tenant identity permission position"));
+        }
+        if !self.unchanged() {
+            return Err(invalid("a permission position is published alone"));
+        }
+        let mut head = self.session.head.clone();
+        head.begin_write(&self.attempt)?;
+        head.metadata.permissions = Some(position);
+        head.metadata.permission_checkpoint = checkpoint;
+        let pinned = &self.session.head.metadata;
+        if !head.metadata.keeps_permissions(pinned)
+            || (head.metadata.permissions == pinned.permissions
+                && head.metadata.permission_checkpoint == pinned.permission_checkpoint)
+        {
+            return Err(invalid(
+                "the permission position or checkpoint must advance",
+            ));
+        }
+        let bytes = head.encode()?;
+        let authority = self.authority.clone();
+        match authority
+            .write_head(
+                bytes,
+                AuthorityWritePrecondition::MatchesVersion(self.session.version.clone()),
+                &mut self.session.work,
+            )
+            .await?
+        {
+            HeadWrite::Selected(_) => authority.wrote(&head, &mut self.session.work).await,
+            HeadWrite::Refused => Err(Error::Conflict),
+            HeadWrite::Unknown => Err(Error::Ambiguous),
+        }
     }
 
     async fn publish_inner(&mut self) -> Result<(Token, Head, String)> {
@@ -297,13 +379,18 @@ impl PointTxn {
             Err(error) => return Err(error),
         };
         let version = match authority
-            .write_head(bytes, &self.session.version, &mut self.session.work)
-            .await
+            .write_head(
+                bytes,
+                AuthorityWritePrecondition::MatchesVersion(self.session.version.clone()),
+                &mut self.session.work,
+            )
+            .await?
         {
             HeadWrite::Selected(version) => version,
             HeadWrite::Refused => return Err(Error::Conflict),
             HeadWrite::Unknown => return Err(Error::Ambiguous),
         };
+        authority.wrote(&head, &mut self.session.work).await?;
         authority.remember_pages(&root, &staged);
         Ok((authority.token(root), head, version))
     }

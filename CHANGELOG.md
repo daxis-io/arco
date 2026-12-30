@@ -411,12 +411,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   Log versions already written this way are not repaired: each is one JSON line
   with a top-level `tableUri` key (#894).
   **Upgrade impact:** if a deployment ever enabled the Unity Catalog facade,
-  pause writes and check it for unfinished reservations of this route before you
+  pause writes and check it for unfinished commit reservations before you
   upgrade. A later native commit or root migration can publish Arco's own object
-  for such a reservation, and a search of published logs can miss it.
-  `scripts/find_preview_reservations.py` lists candidates. Do not upgrade while a
-  table is unresolved or a candidate has no reviewed plan. See
-  [the runbook](docs/runbooks/delta-coordinator-root-migration.md#unfinished-unity-catalog-preview-reservations).
+  for a reservation of this route, and a search of published logs can miss it.
+  `scripts/find_unfinished_delta_reservations.py` lists every reservation,
+  including those of native writers. Do not upgrade without a reviewed plan when
+  it finds one or is incomplete. See
+  [the runbook](docs/runbooks/delta-coordinator-root-migration.md#unfinished-reservations).
 - Automated and explicit legacy catalog repair retain superseded snapshots,
   including versions outside the former ten-version window (#925). A signed
   URL can still be live when an old file's snapshot was replaced recently.

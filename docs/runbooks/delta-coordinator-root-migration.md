@@ -49,10 +49,9 @@ that pinned reads depend on, and their Unity Catalog preview commits write under
    time to live is 300 seconds. The migration refuses a live reservation with
    `delta_root_migration_inflight_live`.
 3. If the deployment ever ran with `ARCO_UNITY_CATALOG_ENABLED=true`, complete
-   the inventory of
-   [unfinished preview reservations](#unfinished-unity-catalog-preview-reservations).
-   Do not go on while a table is unresolved or a candidate has no reviewed
-   decision.
+   the inventory of [unfinished reservations](#unfinished-reservations). Go on
+   only when it exits 0 for every workspace and the state counts match, or when a
+   reviewed plan says how to go on.
 4. Route traffic to the new revision only once no 0.3.0 replica is serving and
    step 3 is complete.
 5. Migrate each affected table (sections 3 to 7).
@@ -112,7 +111,7 @@ report `ready`, and an apply after the adoption reports `already_bound` or
 `recovered` without verifying the history. Either way, check the table as
 [Identify foreign objects](#identify-foreign-objects) describes.
 
-### Unfinished Unity Catalog preview reservations
+### Unfinished reservations
 
 Earlier releases accepted `POST /delta/preview/commits` with a `commit_info`
 object. They reserved a version and then published a JSON object that Arco built,
@@ -126,40 +125,56 @@ Do this inventory before you upgrade any deployment that ever enabled the route,
 also when its tables are already bound. Searching published logs for `tableUri`
 does not find a reservation that has no log yet.
 
+After the drain, every unfinished reservation is a reason to stop, whoever made
+it. A reservation that a native writer left also stops the upgrade. This is
+intended: the inventory does not judge who made a reservation. The reviewed plan
+decides what happens to it, and nothing in this runbook resolves it.
+
 1. Pause native and preview writes, migration applies and engine backfills in
    every workspace you check, and wait 300 seconds.
-2. Run the read-only inventory from the repository root, once per workspace
-   root. Give it three small executables for your storage provider that list
-   keys, read an object and report its `e_tag` and `version`. Each must exit
-   nonzero on any failure, so set `pipefail` in shell wrappers, and the listing
-   must return every page:
+2. Write down how many coordinator states you expect in each workspace: one for
+   each Delta table that was ever written, including event-stream and Usage
+   tables. A table that was never written has no state, and a dropped table can
+   still have one.
+3. Run the read-only inventory from the repository root, once per workspace
+   root. Give it two small executables for your storage provider, one that lists
+   keys and one that reads an object. Each must exit nonzero on any failure, so
+   set `pipefail` in shell wrappers. The list command must return all pages:
 
    ```bash
-   python3 scripts/find_preview_reservations.py \
+   python3 scripts/find_unfinished_delta_reservations.py \
      --workspace-root "${WORKSPACE_ROOT}" \
      --list-command ./list_keys \
-     --read-command ./read_object \
-     --version-command ./object_version
+     --read-command ./read_object
    ```
 
    | Exit status | Meaning |
    |---|---|
-   | 0 | The inventory is complete and found no candidate |
-   | 3 | The inventory is complete and found candidates |
-   | Any other | The inventory is incomplete. The output names each unresolved table |
+   | 0 | Every listed state is valid and has no reservation |
+   | 3 | Every listed state is valid, and the output lists each reservation, live or expired |
+   | Any other | The inventory is incomplete |
 
-   **Do not upgrade while any table is unresolved or any candidate has no
-   reviewed decision.** Compare the reported number of states with the number of
-   Delta tables you expect.
-3. Stop for every candidate and every unresolved table, and get a reviewed plan.
-   Preserve everything: do not remove, replace, move or edit the coordinator
-   state, the staged object, the receipts or any log, and do not request
-   abandonment. Keep the table's writes, migration applies and backfills paused
-   until the plan says otherwise.
+   An incomplete inventory lists each state that it could not read or accept.
+   When the listing itself fails, is cut off or repeats a key, the whole
+   inventory is invalid and no table is named.
+4. **Stop, and do not upgrade, on any exit status other than 0. Also stop when
+   the reported number of distinct states differs from the number you expect:**
+   the script cannot see a page that the list command left out.
+5. When you stop, get a reviewed plan. Preserve everything: do not remove,
+   replace, move or edit the coordinator state, the staged object, the receipts
+   or any log, and do not request abandonment. Keep the writes, migration applies
+   and backfills paused until the plan says otherwise.
 
-A candidate is not proof. Native staging uses the same prefix and accepts the
-caller's own bytes, so a native payload can look the same. For the review,
-collect copies of:
+A workspace without any coordinator state exits 2, because a wrong workspace root
+looks the same. To confirm that it is really empty, use the same list command to
+check that `${WORKSPACE_ROOT}/` returns the workspace's catalog objects and that
+`${WORKSPACE_ROOT}/delta/` returns nothing, and check in the catalog that no Delta
+table there was ever written. Have a reviewer accept that record in place of
+exit status 0.
+
+`old_preview_path` in the output is true when the staged path has the form that
+the preview route used. It is a hint and not proof, and it does not change what
+you do. For the review, collect copies of:
 
 - the coordinator state, the staged object and their object versions;
 - any receipt for `inflight.commit_id` under `delta/idempotency/{table_id}/`;
@@ -223,10 +238,10 @@ MIGRATION_URL="${ARCO_API_URL}/internal/delta/tables/${TABLE_ID}/root-migration"
 
 ## 6) Dry run, then apply
 
-Stop first if the table has a reservation that is a candidate or unresolved in
-the [preview reservation inventory](#unfinished-unity-catalog-preview-reservations),
-or if that inventory was needed and is not complete. Nothing below applies to
-such a table: preserve every object and get a reviewed plan.
+Stop first if the [reservation inventory](#unfinished-reservations) reported the
+table, as a reservation or as unresolved, or if that inventory was needed and was
+never completed. Nothing below applies to such a table: preserve every object and
+get a reviewed plan.
 
 A dry run verifies the history and reports what an apply would do. It writes
 nothing:
@@ -353,18 +368,18 @@ returns 404.
 
 ## Refusal codes
 
-Stop first if the table has a reservation that is a candidate or unresolved in
-the [preview reservation inventory](#unfinished-unity-catalog-preview-reservations),
-or if that inventory was needed and is not complete. Nothing below applies to
-such a table: preserve every object and get a reviewed plan.
+Stop first if the [reservation inventory](#unfinished-reservations) reported the
+table, as a reservation or as unresolved, or if that inventory was needed and was
+never completed. Nothing below applies to such a table: preserve every object and
+get a reviewed plan.
 
 | Response | Meaning | Remedy |
 |---|---|---|
 | 409 `delta_root_migration_inflight_live` | A reservation is still within its time to live, and a 0.3.0 replica may still finalize it | Finish the drained cutover, wait until the reservation expires, and re-run |
 | 409 `delta_root_migration_history_incomplete` | A committed version has no log under the registered root, or under the default root for a relocation | Restore the missing log from backup; never write a log the coordinator did not commit. When log cleanup removed it, see [Known limits](#known-limits) |
 | 409 `delta_root_migration_legacy_logs_present` | Logs exist under `tables/{table_id}` for a table registered elsewhere | Review a dry run with `relocate_legacy_logs`, then apply with it |
-| 409 `delta_root_migration_log_conflict` | A log exists beyond the committed head or the reservation's version, a version differs between the two roots, or a log at the reservation's version differs from its staged payload | If the state has a reservation that the preview route may have made, stop and preserve everything: see [unfinished preview reservations](#unfinished-unity-catalog-preview-reservations). Otherwise, before you remove anything, identify the foreign objects as [Identify foreign objects](#identify-foreign-objects) describes: the foreign logs, and the checkpoints, checksums and `_last_checkpoint` written with them, which the migration does not check. The request path adopts a table whose foreign log is two or more versions beyond its head, so a request may have adopted the table and committed to it since the refusal, and the dry run in that procedure then reports `already_bound`. Then archive and remove the foreign objects as that procedure describes, also on a bound table, and re-run. For versions that differ between roots, see [Known limits](#known-limits) |
-| 409 `delta_root_migration_inflight_unrecoverable` | An expired reservation's staged payload is gone or was replaced, and abandonment was not requested, or a log exists at its version, or a receipt exists for its commit id | If the preview route may have made the reservation, stop and preserve everything: see [unfinished preview reservations](#unfinished-unity-catalog-preview-reservations). Otherwise, with no log and no receipt, re-run with `abandon_unrecoverable_inflight`. With either, the commit may have been acknowledged, so restore the staged payload from backup instead |
+| 409 `delta_root_migration_log_conflict` | A log exists beyond the committed head or the reservation's version, a version differs between the two roots, or a log at the reservation's version differs from its staged payload | If the reservation inventory reported the table, or was needed and never completed, stop and preserve everything: see [unfinished reservations](#unfinished-reservations). Otherwise, before you remove anything, identify the foreign objects as [Identify foreign objects](#identify-foreign-objects) describes: the foreign logs, and the checkpoints, checksums and `_last_checkpoint` written with them, which the migration does not check. The request path adopts a table whose foreign log is two or more versions beyond its head, so a request may have adopted the table and committed to it since the refusal, and the dry run in that procedure then reports `already_bound`. Then archive and remove the foreign objects as that procedure describes, also on a bound table, and re-run. For versions that differ between roots, see [Known limits](#known-limits) |
+| 409 `delta_root_migration_inflight_unrecoverable` | An expired reservation's staged payload is gone or was replaced, and abandonment was not requested, or a log exists at its version, or a receipt exists for its commit id | If the reservation inventory reported the table, or was needed and never completed, stop and preserve everything: see [unfinished reservations](#unfinished-reservations). Otherwise, with no log and no receipt, re-run with `abandon_unrecoverable_inflight`. With either, the commit may have been acknowledged, so restore the staged payload from backup instead |
 | 409 `delta_root_migration_digest_mismatch` | A log no longer matches the digest recorded when it was committed | Restore the original log bytes from backup; never edit the recorded digests |
 | 409 `delta_root_migration_log_only_history` | Logs exist, but the coordinator has no committed history: a reused location, lost coordinator state, or an orphaned event-stream bootstrap log | When coordinator state was lost, the logs are the table's own history: do not remove them, but restore the coordinator state object (section 3) from a backup whose `latest_version` is the newest log version, or whose expired reservation (`inflight`) is at that version with its staged payload intact, and re-run. Write it only while the state object is still absent, as a create-if-absent write; if the table has been bound since the refusal, get a reviewed plan instead. An older backup makes the table's newer logs look foreign. Without a backup that qualifies, the migration keeps refusing and the table needs a reviewed plan, although at `tables/{table_id}` first use can still adopt a log that holds neither version 0 nor `_last_checkpoint` (see [Known limits](#known-limits)). Otherwise, before you remove anything, identify the foreign objects as [Identify foreign objects](#identify-foreign-objects) describes: a first write may have adopted the table since the refusal, as the request path does at `tables/{table_id}` over a log that holds neither version 0 nor `_last_checkpoint` (see [Known limits](#known-limits)). Then archive and remove them as that procedure describes, also on a bound table. Only for objects at a registered location other than `tables/{table_id}`, while the table is still unbound, can you instead register the table at a new location: wherever the table is registered, its coordinator also checks `tables/{table_id}/_delta_log/` |
 | 409 `delta_root_migration_history_too_long` | More than 1,000,000 committed versions, or more than 4,000,000 objects under one `_delta_log/` | One call cannot verify the history; the table stays unbound |
@@ -379,10 +394,10 @@ such a table: preserve every object and get a reviewed plan.
 
 ### Identify foreign objects
 
-Stop first if the table has a reservation that is a candidate or unresolved in
-the [preview reservation inventory](#unfinished-unity-catalog-preview-reservations),
-or if that inventory was needed and is not complete. Nothing below applies to
-such a table: preserve every object and get a reviewed plan.
+Stop first if the [reservation inventory](#unfinished-reservations) reported the
+table, as a reservation or as unresolved, or if that inventory was needed and was
+never completed. Nothing below applies to such a table: preserve every object and
+get a reviewed plan.
 
 A dry run of a bound table reports `already_bound` without verifying its
 history, and a request that adopts an unbound table on first use checks less
@@ -521,13 +536,18 @@ so a retry of the same event or publication replays it.
 
 ## Known limits
 
-- **Split roots with engine backfills.** This remedy is only for a table without a
-  candidate or unresolved [preview reservation](#unfinished-unity-catalog-preview-reservations). 0.3.0 Unity Catalog preview commits
+- **Split roots with engine backfills.** 0.3.0 Unity Catalog preview commits
   wrote Arco's own commit payloads under `tables/{table_id}/_delta_log/`. When
   the engine also backfilled the same versions at the registered location, the
   two copies differ byte for byte, and the migration refuses with
-  `delta_root_migration_log_conflict` rather than prefer either one. Manual
-  remedy, when the registered location holds every version from 0 through
+  `delta_root_migration_log_conflict` rather than prefer either one.
+
+  Stop first if the [reservation inventory](#unfinished-reservations) reported
+  the table, as a reservation or as unresolved, or if that inventory was needed
+  and was never completed. The remedy below does not apply to such a table:
+  preserve every object and get a reviewed plan.
+
+  Manual remedy, when the registered location holds every version from 0 through
   `latest_version`: copy the objects under `tables/{table_id}/_delta_log/` to an
   archive location outside `tables/`, remove them from
   `tables/{table_id}/_delta_log/`, and run the migration without

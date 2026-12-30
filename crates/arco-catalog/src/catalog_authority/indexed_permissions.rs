@@ -72,19 +72,20 @@ impl IndexedCatalog {
     /// Refuses a ledger that cannot be settled or proven. If the outcome of the
     /// HEAD write stays unknown, the entries may or may not have an effect yet.
     pub async fn publish_permissions(&self) -> Result<MetastoreLedgerWatermark> {
-        self.publish_permissions_through(None).await
+        self.publish_permissions_with(&[]).await
     }
 
-    /// As [`Self::publish_permissions`], and only succeeds if HEAD also covers
-    /// `required`. Without it, a ledger that was put back before the first
-    /// attempt would be published, or confirmed, without that entry.
+    /// As [`Self::publish_permissions`], and only succeeds if the published prefix
+    /// has every entry of `required`. Without them, a ledger that was put back or
+    /// replaced before the first attempt would be published, or confirmed, although
+    /// it lacks an entry that the caller added.
     ///
     /// # Errors
-    /// As [`Self::publish_permissions`]. Also refuses a ledger that ends before
-    /// `required` or has another entry in its place.
-    pub async fn publish_permissions_through(
+    /// As [`Self::publish_permissions`]. Also refuses a ledger that ends before an
+    /// entry of `required` or has another one in its place.
+    pub async fn publish_permissions_with(
         &self,
-        required: Option<MetastoreLedgerWatermark>,
+        required: &[MetastoreLedgerWatermark],
     ) -> Result<MetastoreLedgerWatermark> {
         let ledger = &self.permission_ledger;
         if !ledger.is_for(&self.scope)? {
@@ -92,7 +93,7 @@ impl IndexedCatalog {
         }
         let started = Instant::now();
         let mut attempts = 0_u32;
-        let mut target = required;
+        let mut target: Option<MetastoreLedgerWatermark> = None;
         loop {
             attempts = attempts.saturating_add(1);
             // HEAD first: the ledger is then at least as far as the position in it.
@@ -103,6 +104,12 @@ impl IndexedCatalog {
             let settled = Box::pin(ledger.recover_slots())
                 .await?
                 .ok_or_else(|| unavailable("the ledger is empty"))?;
+            for entry in required {
+                if entry.sequence > settled.sequence {
+                    return Err(unavailable("the ledger ends before a required entry"));
+                }
+                Box::pin(ledger.enforcing_successor(entry, entry)).await?;
+            }
             // Retrying a lost reply must still cover the first settled entry.
             // Check the point directly, never materialize an arbitrary suffix.
             let target = target.get_or_insert_with(|| settled.clone());

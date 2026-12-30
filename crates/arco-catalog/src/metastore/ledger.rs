@@ -232,35 +232,40 @@ impl MetastoreLedger {
         )?)
     }
 
-    /// Refuses to fill slot `sequence` if HEAD covers it. Its entry was in effect,
-    /// so its loss is damage, and a filler in its place could undo a revoke.
+    /// Whether HEAD of the indexed root covers slot `sequence`.
     ///
-    /// Without an indexed root no slot is covered. A HEAD that cannot be read or
-    /// decoded refuses.
-    async fn require_uncovered(&self, sequence: u64) -> Result<()> {
+    /// Only a handle that is [`Self::published_by_caller`] asks HEAD. It was opened
+    /// for an indexed root, so a missing HEAD is damage and an error, as is one that
+    /// cannot be read or decoded. On any other handle [`Self::require_publication`]
+    /// refuses each write once there is an indexed root.
+    async fn covered_by_head(&self, sequence: u64) -> Result<bool> {
+        if !self.published_by_caller {
+            return Ok(false);
+        }
+        let position = self.published_position().await?;
+        Ok(position.is_some_and(|position| position >= sequence))
+    }
+
+    #[cfg(feature = "experimental-indexed-capture")]
+    async fn published_position(&self) -> Result<Option<u64>> {
+        let unusable = |error: String| CatalogError::InvariantViolation {
+            message: format!("HEAD of the indexed root is missing or unusable: {error}"),
+        };
         let root = self.indexed_root()?;
-        if root.head_raw(INDEXED_HEAD).await?.is_none() {
-            return Ok(());
-        }
-        #[cfg(feature = "experimental-indexed-capture")]
-        {
-            let (bytes, _) = root
-                .get_bounded_with_meta(INDEXED_HEAD, arco_indexed_state::MAX_HEAD_BYTES)
-                .await?;
-            let named = arco_indexed_state::head_permissions(&root.scope().prefix(), &bytes)
-                .map_err(|error| CatalogError::InvariantViolation {
-                    message: format!("HEAD of the indexed root cannot be decoded: {error}"),
-                })?;
-            if named.is_none_or(|position| position.sequence < sequence) {
-                return Ok(());
-            }
-        }
+        let (bytes, _) = root
+            .get_bounded_with_meta(INDEXED_HEAD, arco_indexed_state::MAX_HEAD_BYTES)
+            .await
+            .map_err(|error| unusable(error.to_string()))?;
+        let named = arco_indexed_state::head_permissions(&root.scope().prefix(), &bytes)
+            .map_err(|error| unusable(error.to_string()))?;
+        Ok(named.map(|position| position.sequence))
+    }
+
+    #[cfg(not(feature = "experimental-indexed-capture"))]
+    #[allow(clippy::unused_async, reason = "same signature as with the feature")]
+    async fn published_position(&self) -> Result<Option<u64>> {
         Err(CatalogError::InvariantViolation {
-            message: format!(
-                "ledger slot {sequence} has lost its intent and its event, and HEAD of the \
-                 indexed root covers it or cannot be decoded by this build; nothing was \
-                 written to the slot. Restore the lost objects"
-            ),
+            message: "this build cannot read HEAD of an indexed root".into(),
         })
     }
 
@@ -810,6 +815,7 @@ impl MetastoreLedger {
         path: &str,
         candidate: MetastoreLedgerWatermark,
     ) -> Result<()> {
+        self.require_publication().await?;
         self.update_watermark_marker_inner(path, candidate, false)
             .await
     }
@@ -819,17 +825,19 @@ impl MetastoreLedger {
         path: &str,
         candidate: MetastoreLedgerWatermark,
     ) -> Result<()> {
+        self.require_publication().await?;
         self.update_watermark_marker_inner(path, candidate, true)
             .await
     }
 
+    /// The write alone. The caller has passed [`Self::require_publication`], so an
+    /// error from here is never that of the check.
     async fn update_watermark_marker_inner(
         &self,
         path: &str,
         candidate: MetastoreLedgerWatermark,
         allow_stale_pending_replacement: bool,
     ) -> Result<()> {
-        self.require_publication().await?;
         let bytes = Bytes::from(serde_json::to_vec_pretty(&candidate).map_err(|err| {
             CatalogError::Serialization {
                 message: format!("failed to serialize metastore watermark marker: {err}"),

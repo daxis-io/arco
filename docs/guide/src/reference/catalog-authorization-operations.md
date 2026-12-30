@@ -61,14 +61,29 @@ For an indexed metastore, set `ARCO_INDEXED_CATALOG` for `bootstrap-metastore` a
 permissions in the indexed HEAD before it reports success. Without the setting it
 refuses and changes nothing. If a command reports that publication could not be
 confirmed, the new permissions may or may not be in effect, because the write can
-succeed and its answer get lost. Run bootstrap again with `--recover`, or run the
-repair again, until it reports success. Do not rely on a grant or a revoke before that.
+succeed and its answer get lost. Run bootstrap again with `--recover` until it reports
+success. For the repair, see below. Do not rely on a grant or a revoke before that.
 `--metastore`, orphan recovery and `--reconcile-table-securables` are not available
 for an indexed metastore.
 
-Repair succeeds only if HEAD covers the last slot that it repaired. It never fills a
-slot that HEAD already covers. If such a slot has lost both its intent and its event,
-repair refuses and writes nothing to it: restore the lost objects.
+Before you repair an indexed metastore, stop every writer and every publisher of it:
+servers, `bootstrap-metastore` and other repairs. Keep them stopped until the repair
+has ended. Repair reads HEAD before and after it fills a slot, but it does not lock
+HEAD. If a publisher moves HEAD meanwhile, repair can only report the damage.
+
+Repair succeeds only if HEAD covers every slot that it repaired. It never fills a slot
+that HEAD already covers, and fills nothing while HEAD is missing or unusable. If it
+fails, keep its output, because a new run does not know what an earlier one repaired:
+
+- **Publication could not be confirmed.** The message names slots and events. Check that
+  the ledger still has the reservation, intent and event of each of them, and that HEAD
+  exists. Then run the repair again. If one is gone or differs, stop: the next run could
+  succeed without it.
+- **Stop and restore.** Do this if HEAD covers a slot that lost its intent and event, if
+  HEAD covers a slot that was just filled, if HEAD is missing or unusable, or if the
+  ledger was replaced during the repair. Restore the original objects. Do not repair
+  again before that, because a second run can take a filler for the original entry and
+  report success.
 
 The first publication or an upgrade of a long prefix without a checkpoint can
 read the whole ledger. A cold server checks bootstrap evidence, the selected

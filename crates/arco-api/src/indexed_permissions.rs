@@ -116,16 +116,16 @@ impl PermissionPublisher {
         self.catalog.publish_permissions().await
     }
 
-    /// As [`Self::publish`], and only succeeds if HEAD covers `required`.
+    /// As [`Self::publish`], and only succeeds if HEAD covers every entry of `required`.
     ///
     /// # Errors
-    /// As [`Self::publish`], and if the ledger no longer has `required`.
+    /// As [`Self::publish`], and if the ledger no longer has one of them.
     #[cfg(feature = "experimental-indexed-catalog")]
-    pub async fn publish_through(
+    pub async fn publish_with(
         &self,
-        required: Option<MetastoreLedgerWatermark>,
+        required: &[MetastoreLedgerWatermark],
     ) -> arco_catalog::Result<MetastoreLedgerWatermark> {
-        self.catalog.publish_permissions_through(required).await
+        self.catalog.publish_permissions_with(required).await
     }
 
     /// Never runs, because this build cannot open a publisher.
@@ -134,9 +134,9 @@ impl PermissionPublisher {
     /// None.
     #[cfg(not(feature = "experimental-indexed-catalog"))]
     #[allow(clippy::unused_async, reason = "same signature as with the feature")]
-    pub async fn publish_through(
+    pub async fn publish_with(
         &self,
-        _required: Option<MetastoreLedgerWatermark>,
+        _required: &[MetastoreLedgerWatermark],
     ) -> arco_catalog::Result<MetastoreLedgerWatermark> {
         match self.catalog {}
     }

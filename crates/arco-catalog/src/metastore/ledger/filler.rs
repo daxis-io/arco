@@ -235,6 +235,11 @@ impl MetastoreLedger {
     /// Occupies unresolved slot `sequence` with a filler under its reserved
     /// event ID, after the pending watermark covers it. Refuses a slot that HEAD
     /// of an indexed root covers.
+    ///
+    /// This is not a lock. A publisher that proved the lost entry earlier can move
+    /// HEAD over the slot meanwhile, so HEAD is read again after the filler. That
+    /// detects the overlap and does not undo it: the operator must keep every
+    /// writer and publisher of the metastore stopped.
     async fn fill_slot(
         &self,
         sequence: u64,
@@ -243,7 +248,15 @@ impl MetastoreLedger {
         let Some(owner) = self.read_reservation(sequence).await? else {
             return Ok(Fill::Changed);
         };
-        self.require_uncovered(sequence).await?;
+        if self.covered_by_head(sequence).await? {
+            return Err(CatalogError::InvariantViolation {
+                message: format!(
+                    "ledger slot {sequence} (event {owner}) lost its intent and its event, but \
+                     HEAD covers it; nothing was written to the slot. Stop and restore the \
+                     original objects"
+                ),
+            });
+        }
         let gate = load_format_gate(&self.storage, FormatAccess::Write).await?;
         let intent = if let Some(permit) = new_format_permit(&gate, self.storage.scope()) {
             permit.require_covers(self.storage.scope())?;
@@ -284,10 +297,22 @@ impl MetastoreLedger {
             },
         )
         .await?;
-        match self
-            .put_exact(&path, &Bytes::from(intent.event_json))
-            .await?
-        {
+        let written = self.put_exact(&path, &Bytes::from(intent.event_json)).await;
+        let overtaken = match self.covered_by_head(sequence).await {
+            Ok(false) => None,
+            Ok(true) => Some("HEAD now covers it".to_owned()),
+            Err(error) => Some(format!("HEAD could not be checked again: {error}")),
+        };
+        if let Some(reason) = overtaken {
+            return Err(CatalogError::InvariantViolation {
+                message: format!(
+                    "a filler was written to ledger slot {sequence} (event {owner}), and {reason}. \
+                     The filler may have replaced a published entry. Stop, do not repair again, \
+                     and restore the original intent and event of the slot"
+                ),
+            });
+        }
+        match written? {
             ExactPut::Created => {
                 self.record_action(
                     Trigger::Operator,

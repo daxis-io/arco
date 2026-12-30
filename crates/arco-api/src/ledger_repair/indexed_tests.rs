@@ -1,7 +1,7 @@
 //! What a successful repair of an indexed metastore proves about HEAD.
 use super::*;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,7 +40,8 @@ struct FaultBackend {
 
 impl FaultBackend {
     async fn before_read(&self) -> arco_core::Result<()> {
-        if let Some(objects) = self.rollback.lock().await.take() {
+        let objects = self.rollback.lock().await.take();
+        if let Some(objects) = objects {
             put_back(&self.inner, &objects).await?;
         }
         Ok(())
@@ -102,10 +103,11 @@ impl StorageBackend for FaultBackend {
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
         let result = self.inner.put(path, data, precondition).await?;
-        if path.ends_with("/metastore/unresolved.json")
-            && let Some(objects) = self.after_fill.lock().await.take()
-        {
-            put_back(&self.inner, &objects).await?;
+        if path.ends_with("/metastore/unresolved.json") {
+            let objects = self.after_fill.lock().await.take();
+            if let Some(objects) = objects {
+                put_back(&self.inner, &objects).await?;
+            }
         }
         Ok(result)
     }

@@ -40,7 +40,7 @@ pub const FORMAT_MARKER_VERSION: u32 = 1;
 
 /// Upper bound on a marker object, so a corrupt or hostile object is never
 /// read unbounded.
-const MAX_MARKER_BYTES: u64 = 16 * 1024;
+const MAX_MARKER_BYTES: usize = 16 * 1024;
 
 /// The ADR-045 release 1 format level.
 ///
@@ -356,7 +356,7 @@ pub async fn load_format_marker(
     else {
         return Ok(None);
     };
-    if meta.size == 0 || meta.size > MAX_MARKER_BYTES {
+    if meta.size == 0 || meta.size > MAX_MARKER_BYTES as u64 {
         return Err(FormatGateError::InvalidMarker(format!(
             "format marker size {} is outside 1..={MAX_MARKER_BYTES}",
             meta.size
@@ -387,6 +387,76 @@ pub async fn load_format_gate(storage: &ScopedStorage, access: FormatAccess) -> 
     let marker = load_format_marker(storage).await?;
     Ok(activation_check(
         marker,
+        storage.scope(),
+        BINARY_FORMAT_CAPABILITIES,
+        access,
+    )?)
+}
+
+/// Checks a mandatory marker in one coherent bounded read. Indexed serving
+/// already requires this backend capability for HEAD. Absence cannot switch
+/// the caller into the pre-marker compatibility mode.
+///
+/// # Errors
+/// Fails closed on a missing, oversized, inconsistent or unsupported marker.
+pub async fn load_required_format_gate(
+    storage: &ScopedStorage,
+    access: FormatAccess,
+) -> Result<FormatGate> {
+    read_marker_gate(storage, access, true).await
+}
+
+/// Check the format marker on a legacy surface that must also verify the
+/// bootstrap receipt.
+///
+/// A versioned bounded GET saves the extra metadata probe
+/// on marked scopes. Older adapters retain the normal HEAD and GET check.
+///
+/// # Errors
+/// Refuses invalid or unreadable markers. Only explicit absence selects
+/// compatibility mode. Indexed callers must use [`load_required_format_gate`].
+pub async fn load_legacy_format_gate(
+    storage: &ScopedStorage,
+    access: FormatAccess,
+) -> Result<FormatGate> {
+    read_marker_gate(storage, access, false).await
+}
+
+async fn read_marker_gate(
+    storage: &ScopedStorage,
+    access: FormatAccess,
+    required: bool,
+) -> Result<FormatGate> {
+    let (bytes, meta) = match storage
+        .get_bounded_with_meta(FORMAT_MARKER_PATH, MAX_MARKER_BYTES)
+        .await
+    {
+        Ok(found) => found,
+        Err(arco_core::Error::UnsupportedOperation { .. }) if !required => {
+            return load_format_gate(storage, access).await;
+        }
+        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. })
+            if !required =>
+        {
+            return Ok(activation_check(
+                None,
+                storage.scope(),
+                BINARY_FORMAT_CAPABILITIES,
+                access,
+            )?);
+        }
+        Err(error) => {
+            tracing::warn!(path = FORMAT_MARKER_PATH, %error, "format-capability marker is unreadable");
+            return Err(CatalogError::FormatMarkerUnreadable {
+                path: FORMAT_MARKER_PATH.into(),
+            });
+        }
+    };
+    if !(1..=MAX_MARKER_BYTES).contains(&bytes.len()) || bytes.len() as u64 != meta.size {
+        return Err(FormatGateError::InvalidMarker("invalid marker length".into()).into());
+    }
+    Ok(activation_check(
+        Some(FormatCapabilityMarkerV1::decode(&bytes)?),
         storage.scope(),
         BINARY_FORMAT_CAPABILITIES,
         access,

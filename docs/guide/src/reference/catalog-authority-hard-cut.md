@@ -55,6 +55,13 @@ Iceberg namespace continuations additionally bind the exact parent filter and
 resolve parent existence at the retained authority cut.
 Unbound native routes retain their pre-cutover keyset cursor wire format.
 
+Native table GET and list responses read each table and its columns at the
+same catalog revision. For example, if a table is dropped and recreated after
+page one, a valid control cursor still returns the original table and columns
+on the following page, subject to the caller’s current permissions. A new
+lookup by name resolves the replacement. Each request checks authorization
+before reading the columns of visible tables.
+
 Managed Delta commits and Iceberg `commit_table` are disabled for the pilot
 root. They must return the stable unsupported/retryable response and must not
 reach a legacy writer behind the new catalog authority.

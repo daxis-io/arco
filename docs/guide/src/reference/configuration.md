@@ -327,12 +327,55 @@ can serve catalog create and get from one indexed metastore. Set
 }
 ```
 
+For a fresh metastore using [indexed tenant identity](tenant-identity.md),
+set `ARCO_INDEXED_TENANT_IDENTITY=true` at bootstrap and on every serving
+replica. Keep the issuer and principal claim identical to tenant setup.
+The verified claim value identifies a subject. The tenant reservation
+supplies its principal ID. The server requires an active administrator,
+a matching tenant setup and registration for this metastore allocation.
+A legacy receipt cannot enable this mode. Clearing the option on an
+identity-bound metastore does not authorize access using the legacy path.
+
+Optionally enable `ARCO_INDEXED_CATALOG_QUEUE=true` on a serving replica
+to group catalog creates for its bound metastore. The default is `false`.
+This option requires indexed tenant identity. GETs remain direct. Each
+replica admits up to 64 outstanding creates, including the active group.
+A group closes at 16 commands, 16 KiB of variable request data, or a 5 ms
+formation deadline from the oldest queued arrival. A command too large
+to fit alone is invalid. Waiting behind a previous publication, retrying
+and proving a lost reply can take longer than the formation deadline.
+
+A full queue returns 503 `CATALOG_WRITE_BUSY` before storage work. The
+worker can discard disconnected requests until it seals their group.
+After that it completes the work independently of the HTTP connection.
+The queue is in memory and disappears on process loss. Reuse the original
+key and body after a disconnection. Only selected receipts survive restart.
+
+After an uncertain HEAD PUT, the binding must prove its outcome before
+publishing again. If the original HEAD has not moved, later requests may
+keep getting busy until an independent conditional publication advances
+that HEAD. Keep the original key and reconcile the result against the
+same allocation. Never reset the HEAD to clear the queue. No idle
+poller or distributed lease is installed. See the
+[queue benchmark](../operations/indexed-tenant-benchmark.md#measure-the-optional-create-queue).
+
+Upgrade all replicas and offline command runners together. Drain old
+writers before binding a workspace. Updated legacy permission reads,
+including cached reads, Delta resume and Iceberg authority checks refuse a
+tenant-bound bootstrap receipt. They can add a receipt read on those legacy
+paths. A request already past that check can still publish. Keep separate
+table writers and direct storage writers off this deployment.
+
 The metastore must already be provisioned with this operation ID in
 `ARCO_STORAGE_BUCKET`. The metastore ID must equal the workspace ID. The server
 also needs `ARCO_JWT_ISSUER`, `ARCO_JWT_AUDIENCE` and one token verification
 key. It does not start in debug mode, with a wrong binding, or together with
 another catalog, operator or worker surface. A value that is set but empty or
 malformed also stops the server; it does not select the default catalog.
+
+Recreate roots with incompatible formats. For a compatible HEAD that names a
+long permission prefix without a checkpoint, run the permission publisher to
+certify that prefix before serving. Backfill can keep the same ledger position.
 
 The server compares the operation ID with the indexed HEAD on every request. A
 HEAD of another allocation is refused, also when it was replaced under a running
@@ -364,7 +407,7 @@ two routes are:
 
 | Request | Success | Refusals |
 |---|---|---|
-| `POST /api/v1/catalogs`, body `{"name": "sales"}`, required `Idempotency-Key` | 201 | 400 or 422 invalid body, name or key; 401 no valid token; 403 not allowed; 409 name taken, or key outside its window; 412 key used by another caller or body; 503 retry with the same key |
+| `POST /api/v1/catalogs`, body `{"name": "sales"}`, required `Idempotency-Key` | 201 | 400 or 422 invalid body, name or key; 401 no valid token; 403 not allowed; 409 name taken, or key outside its window; 412 key already used by this caller for another body; 503 retry with the same key |
 | `GET /api/v1/catalogs/{name}` | 200 | 401 no valid token; 404 absent or hidden; 503 retry |
 
 Both return `id`, `name`, `created_at` and `updated_at`. A 503 with code
@@ -372,21 +415,48 @@ Both return `id`, `name`, `created_at` and `updated_at`. A 503 with code
 
 Know these limits:
 
-- A revoke can miss a create that checked permissions before the revoke. The
-  next request is refused, and the audit record names the permissions used.
-- The allow record is stored in the same HEAD write as the catalog and its
+- A permission change takes effect when the indexed HEAD selects the ledger
+  entry. A pending create on the previous HEAD must retry admission. A selected
+  create keeps the authorization evidence of its commit. Creates, reads and
+  replays check permissions again on a fresh pin before returning data. A
+  revoke can therefore withhold the answer even when a create committed.
+- No route or command grants or revokes on an indexed metastore yet. The existing
+  ones of a default server answer 409, also to a retry, and change nothing. A read
+  of a default server that would have to settle an unfinished ledger entry fails
+  as well. `metastore-ledger-repair` settles the entry and publishes it in HEAD.
+  It does not refresh the storage-governance projection, so credential vending and
+  other reads that need a current projection can still fail after it. Create, get
+  and replay of the indexed server work throughout. `bootstrap-metastore`
+  and `metastore-ledger-repair` work when `ARCO_INDEXED_CATALOG` is set as for the
+  server; they then also publish the permissions in HEAD.
+- The allow decision is stored in the same HEAD write as the catalog and its
   receipt. Refusals are only logged.
 - A caller who may create catalogs learns that a name is taken, even if the
   catalog is hidden from them, because names are unique.
-- A key is bound to its first caller. Another caller who may create catalogs
-  and sends the same key gets the 412, so they learn that it was used.
-- A running server does not notice that the format marker of the indexed root,
-  or a ledger event it already checked, was removed or replaced in storage.
-  A new permission change makes it check the whole ledger again, and a restart
-  makes it check both.
-- **Never restore permission ledger objects under a live root.** The server
-  accepts the position that the watermark objects name. If they are put back to
-  a time before a revoke, the revoked access returns, also after a restart.
+- A key belongs to its caller. If two callers send the same key, neither sees
+  the other's result or is stopped by it.
+- The audit row on an identity-bound metastore records the admission revision.
+  The server checks current identity again before disclosing a result, even
+  on replay or recovery after a lost reply. A disablement can overlap a
+  successful write. Retry an uncertain create with the same key and body.
+  The operator must [finish the disable](tenant-identity.md#finish-a-disable)
+  with `advance_disable` before re-enabling the principal. The offline
+  barrier consumes the prior catalog write condition without changing the
+  permission position or adding requests to indexed serving.
+- The older pilot records `unchecked` and checks only metastore permissions.
+  It cannot enforce tenant-wide disablement.
+- Who may see a catalog depends on its current owner in a separate guard record.
+  A catalog without an active guard answers like an absent one.
+- A running server can reuse the indexed format marker and a proven permission
+  projection. A cold server checks bootstrap evidence, the selected checkpoint
+  and its anchor (or the first entry), and at most eight subsequent entries.
+  Neither path verifies the continued presence of every earlier ledger object.
+- **Never restore permission ledger objects under a live root.** Missing or
+  inconsistent evidence needed for a cold read stops that read. A cached
+  projection may continue to serve the state selected by HEAD.
+- **Never put an older indexed HEAD back.** A running server refuses every request
+  until the newest HEAD is back. A server that starts afterwards cannot notice, and
+  the older HEAD names the older permissions.
 - A GET must find a catalog before it can decide who may see it. If storage
   fails while it reads a hidden catalog, the caller gets a 503 where an absent
   name gives a 404.

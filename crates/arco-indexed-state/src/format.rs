@@ -412,6 +412,11 @@ impl Allocation {
     pub const fn operation_id(&self) -> Uuid {
         self.id
     }
+
+    /// The incarnation of the root within its provisioning operation.
+    pub const fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,11 +426,49 @@ pub(crate) struct Write {
     pub attempt: String,
 }
 
+/// The last entry of a permission ledger prefix. HEAD names the settled prefix
+/// that every request on it uses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Permissions {
+pub struct Permissions {
+    /// Place of the entry in the ledger.
     pub sequence: u64,
+    /// The entry in that place, which is created once.
     pub event_id: String,
+}
+
+/// An immutable permission snapshot selected by HEAD. The caller authenticates
+/// the object and proves the ledger prefix leading to the named position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionCheckpoint {
+    /// Last ledger entry applied to the snapshot.
+    pub position: Permissions,
+    /// Lowercase hexadecimal digest of the checkpoint.
+    pub digest: String,
+    /// Encoded length of the checkpoint object in bytes.
+    pub bytes: u64,
+}
+
+impl PermissionCheckpoint {
+    fn validate(&self, named: Option<&Permissions>) -> Result<()> {
+        let Some(named) = named else {
+            return Err(invalid("permission checkpoint without a position"));
+        };
+        if self.position.sequence == 0
+            || !plain(&self.position.event_id, 128)
+            || !is_digest(&self.digest)
+            || !(1..=1_048_576).contains(&self.bytes)
+            || !matches!(
+                named.sequence.checked_sub(self.position.sequence),
+                Some(0..=8)
+            )
+            || (self.position.sequence == named.sequence && self.position != *named)
+        {
+            return Err(invalid("permission checkpoint"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,12 +629,47 @@ pub(crate) struct HeadMetadata {
     pub write: Write,
     pub restore_generation: u64,
     pub permissions: Option<Permissions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_checkpoint: Option<PermissionCheckpoint>,
     pub history: History,
     pub current: Root,
     pub recent: Vec<Root>,
     pub packs: Vec<PackRef>,
     pub checkpoint: Option<Pointer>,
     pages: Lengths,
+}
+
+impl HeadMetadata {
+    /// Checked both before a permission CAS and when comparing witnessed HEADs.
+    /// A checkpoint may be backfilled at the exact legacy position. After that
+    /// it is immutable until a later permission publication advances it.
+    pub(crate) fn keeps_permissions(&self, previous: &Self) -> bool {
+        let Some(old) = &previous.permissions else {
+            return true;
+        };
+        let Some(new) = &self.permissions else {
+            return false;
+        };
+        if new.sequence < old.sequence || (new.sequence == old.sequence && new != old) {
+            return false;
+        }
+        if self.permission_checkpoint == previous.permission_checkpoint {
+            return true;
+        }
+        let Some(checkpoint) = &self.permission_checkpoint else {
+            return false;
+        };
+        if new == old {
+            return previous.permission_checkpoint.is_none() && checkpoint.position == *old;
+        }
+        // A replacement must advance the old checkpoint. When it covers a
+        // previously observed position exactly it must identify the same entry.
+        previous
+            .permission_checkpoint
+            .as_ref()
+            .is_none_or(|prior| checkpoint.position.sequence > prior.position.sequence)
+            && (checkpoint.position.sequence != old.sequence || checkpoint.position == *old)
+    }
 }
 
 /// A checked HEAD. Carrying `metadata` forward keeps fields a writer does not change.
@@ -629,6 +707,7 @@ impl Head {
                 },
                 restore_generation: 0,
                 permissions: None,
+                permission_checkpoint: None,
                 history: History {
                     oldest: 0,
                     retention_ms,
@@ -688,6 +767,9 @@ impl Head {
             || head.packs.len() > MAX_PACKS
         {
             return Err(invalid("HEAD fields"));
+        }
+        if let Some(checkpoint) = &head.permission_checkpoint {
+            checkpoint.validate(head.permissions.as_ref())?;
         }
         validate_lengths(&head.pages, MAX_HEAD_PAGES)?;
         head.current.validate()?;

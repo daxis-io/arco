@@ -1,6 +1,6 @@
 use super::{
     AcceptedWake, AdvanceReply, ClaimReply, PullError, PullResult, WakeActivation, WakeDelivery,
-    WorkerPull, hmac,
+    WakeRepairPlan, WorkerPull, hmac,
 };
 use arco_worker_contract::{
     HeartbeatRequest, HeartbeatResponse, TaskCompletedRequest, TaskCompletedResponse,
@@ -9,7 +9,10 @@ use arco_worker_contract::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    http::{
+        HeaderMap, StatusCode,
+        header::{AUTHORIZATION, CACHE_CONTROL},
+    },
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -41,6 +44,7 @@ impl WorkerPull {
         let routes = if self.durable_wake_draft {
             routes
                 .route("/wakes", get(pending_wakes))
+                .route("/wakes/repair-plan", get(wake_repair_plan))
                 .route("/wakes/activate", post(activate_wake_delivery))
                 .route("/wakes/deliver", post(deliver_wake))
         } else {
@@ -127,6 +131,15 @@ async fn pending_wakes(
 ) -> PullResult<Json<Vec<AcceptedWake>>> {
     host.authorize_control(bearer(&headers)?)?;
     host.pending_wakes().await.map(Json)
+}
+
+async fn wake_repair_plan(
+    State(host): State<WorkerPull>,
+    headers: HeaderMap,
+) -> PullResult<impl IntoResponse> {
+    host.authorize_control(bearer(&headers)?)?;
+    let plan: WakeRepairPlan = host.wake_repair_plan().await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(plan)))
 }
 
 async fn activate_wake_delivery(

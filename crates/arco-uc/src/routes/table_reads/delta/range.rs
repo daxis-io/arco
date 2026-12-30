@@ -9,10 +9,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    MAX_PINNED_DELTA_VERSION, READ_TIMEOUT, SnapshotAuthority, SnapshotRead, SnapshotSource,
-    UnityCatalogError, UnityCatalogRequestContext, UnityCatalogResult, UnityCatalogState, audit,
-    authorize_snapshot, bad_request, changed_object, identity_unavailable, json_response,
-    limit_exceeded, sha256_hex, table_read_conflict, table_read_storage_error, verify_snapshot,
+    MAX_PINNED_DELTA_VERSION, READ_TIMEOUT, RequestCatalog, SnapshotAuthority, SnapshotRead,
+    SnapshotSource, UnityCatalogError, UnityCatalogRequestContext, UnityCatalogResult,
+    UnityCatalogState, audit, authorize_snapshot, bad_request, changed_object,
+    identity_unavailable, json_response, limit_exceeded, sha256_hex, table_read_conflict,
+    table_read_storage_error, verify_snapshot,
 };
 
 mod http;
@@ -83,8 +84,7 @@ pub async fn prepare_delta_range_snapshot(
     let verified = tokio::time::timeout(
         READ_TIMEOUT,
         verify_snapshot(
-            state,
-            ctx,
+            &mut RequestCatalog::new(state, ctx),
             &table_id,
             version,
             None,
@@ -162,7 +162,8 @@ impl VerifiedDeltaRangeSnapshot {
             &request.expected_snapshot_id,
         )?;
         tokio::time::timeout(READ_TIMEOUT, async {
-            let authority = self.authorize_source(state, ctx).await?;
+            let mut catalog = RequestCatalog::new(state, ctx);
+            let authority = self.authorize_source(&mut catalog).await?;
             let (object, expected) = self
                 .objects
                 .iter()
@@ -202,7 +203,7 @@ impl VerifiedDeltaRangeSnapshot {
                 "range": {"start": start, "end": end},
                 "data_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
             }))?;
-            let final_authority = self.authorize_source(state, ctx).await?;
+            let final_authority = self.authorize_source(&mut catalog).await?;
             self.authorize_disclosure(state, ctx, final_authority, [&object.path])
                 .await?;
             Ok(response)
@@ -260,11 +261,10 @@ impl VerifiedDeltaRangeSnapshot {
 
     async fn authorize_source(
         &self,
-        state: &UnityCatalogState,
-        ctx: &UnityCatalogRequestContext,
+        catalog: &mut RequestCatalog<'_>,
     ) -> UnityCatalogResult<SnapshotAuthority> {
         let authority =
-            authorize_snapshot(state, ctx, &self.table_id, SnapshotRead::RangeBinding).await?;
+            authorize_snapshot(catalog, &self.table_id, SnapshotRead::RangeBinding).await?;
         if !self.source.matches(&authority.source) {
             return Err(table_read_conflict());
         }

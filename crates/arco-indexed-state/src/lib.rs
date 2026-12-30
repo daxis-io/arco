@@ -1,4 +1,4 @@
-//! Indexed catalog state: ordered pages below one conditionally written HEAD.
+//! Indexed catalog and tenant identity state below one conditionally written HEAD per root.
 //!
 //! The stored format is `docs/spec/indexed-catalog-format-v1.md`. Each revision
 //! has a catalog tree, which a restore can put back, and a records tree, which
@@ -14,11 +14,12 @@ mod publish;
 mod read_token;
 mod retention;
 mod tree;
+mod witness;
 
 pub use cache::CacheStats;
 pub use capture::{CapturedRevision, DependencyInventory, ObservedRead};
 pub use fixture::{FIXTURE_ALLOCATION, Outcome, Prepared, Schema};
-pub use format::Allocation;
+pub use format::{Allocation, PermissionCheckpoint, Permissions};
 pub use points::{PointTxn, Successor};
 pub use publish::{Attempt, Resolution};
 pub use read_token::{ClockEvidence, ReadClaims, TokenKeys};
@@ -29,7 +30,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use arco_core::storage::ObjectMeta;
-use arco_core::{ScopedAuthorityStore, ScopedStorage};
+use arco_core::{AuthorityRoot, RootStorage, ScopedAuthorityStore, ScopedStorage};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -38,15 +39,17 @@ use format::{
     CheckpointPage, Head, MAX_HEAD, MAX_WHOLE_BYTES, Node, PackIndex, PackRef, Pages, Pointer, Ref,
     Root, SMALL_PACK,
 };
+use witness::Witness;
 
 /// Scope-relative path of the selection object.
 pub const HEAD: &str = format::HEAD_PATH;
-/// Default time for which a superseded revision stays readable: 30 days.
 /// Incarnation that the first HEAD of every allocation has.
 pub const FIRST_INCARNATION: u64 = 1;
 
+/// Default time for which a superseded revision stays readable: 30 days.
 const RETENTION_MS: u64 = 2_592_000_000;
 const READ_BUDGET: &str = "selected read budget";
+const MAX_LOOKUP_KEYS: usize = 32;
 
 /// A failed operation. No failure is ever reported as a success.
 #[derive(Debug)]
@@ -121,6 +124,19 @@ fn now_ms() -> Result<i64> {
         .ok()
         .and_then(|time| i64::try_from(time.as_millis()).ok())
         .ok_or_else(|| invalid("system clock"))
+}
+
+/// What a digest stored in a row covers. The engine never reads such a digest.
+#[derive(Clone, Copy, Debug)]
+pub enum RecordDigest {
+    /// The bytes of a principal, for the key of a receipt.
+    Principal,
+    /// Length-framed issuer, claim name and subject of a tenant identity.
+    Subject,
+    /// One request without its idempotency key.
+    Request,
+    /// The identity of one keyed operation.
+    Operation,
 }
 
 const CATALOG: usize = 0;
@@ -224,11 +240,12 @@ pub struct Scan {
 }
 
 struct Context {
-    storage: ScopedStorage,
+    storage: RootStorage,
     store: ScopedAuthorityStore,
     scope: String,
     allocation: Allocation,
     cache: Mutex<Cache>,
+    witness: Arc<Witness>,
 }
 
 /// One indexed root with its own bounded cache of immutable data.
@@ -276,10 +293,18 @@ enum Need {
     Pages,
 }
 
+#[derive(Clone, Copy)]
+enum RootCheck {
+    All,
+    InlineOnly,
+}
+
 /// One pinned HEAD with everything an operation reads or stages below it.
 struct Session {
     read_paths: Option<BTreeSet<String>>,
     immutable_reads: Option<ScopedAuthorityStore>,
+    // Logical dependency, independent of immutable cache hits and per-command resets.
+    used_pack: bool,
     head: Head,
     version: String,
     /// Revision being staged, whose pages are in `pending`.
@@ -302,6 +327,7 @@ impl Session {
         Self {
             read_paths: None,
             immutable_reads: None,
+            used_pack: false,
             head,
             version,
             staging: None,
@@ -324,11 +350,24 @@ impl Session {
     /// Gives the next command its own budget and forgets what the last one read.
     fn next_command(&mut self) {
         self.budget = POINT_BUDGET;
+        self.forget_reads();
+    }
+
+    fn forget_reads(&mut self) {
         self.indexes.clear();
         self.forget_packs();
         if let Some(kept) = &mut self.kept {
             kept.clear();
         }
+    }
+
+    /// A repeated digest in HEAD does not relocate a packed page.
+    fn inline(&self, page: &Ref) -> bool {
+        self.head
+            .metadata
+            .recent
+            .first()
+            .is_some_and(|first| page.revision >= first.revision)
     }
 
     fn forget_packs(&mut self) {
@@ -354,19 +393,24 @@ pub struct VerifiedHeadSnapshot {
 }
 
 impl Authority {
-    /// Binds one workspace or metastore root. No global backend or cache exists.
+    /// Binds one workspace, metastore or tenant identity root. No global cache exists.
     ///
     /// `allocation` is the identity that the caller expects. A HEAD, capture or
     /// token of another one is refused with [`Error::OtherAllocation`].
-    pub fn new(storage: ScopedStorage, allocation: Allocation) -> Self {
+    pub fn new(storage: impl Into<RootStorage>, allocation: Allocation) -> Self {
+        Self::bind(storage.into(), allocation, Arc::default())
+    }
+
+    fn bind(storage: RootStorage, allocation: Allocation, witness: Arc<Witness>) -> Self {
         let scope = storage.scope().prefix();
         Self {
             context: Arc::new(Context {
-                store: ScopedAuthorityStore::new(storage.clone().into()),
+                store: ScopedAuthorityStore::new(storage.clone()),
                 storage,
                 scope,
                 allocation,
                 cache: Mutex::default(),
+                witness,
             }),
             token_keys: None,
         }
@@ -378,7 +422,7 @@ impl Authority {
         self
     }
 
-    /// The same root with an empty cache.
+    /// The same root as a new server sees it: nothing cached and no HEAD seen.
     fn cold(&self) -> Self {
         Self {
             token_keys: self.token_keys.clone(),
@@ -390,15 +434,42 @@ impl Authority {
         &self.context.scope
     }
 
+    fn is_identity(&self) -> bool {
+        matches!(
+            self.context.storage.scope().root(),
+            AuthorityRoot::TenantIdentity
+        )
+    }
+
+    /// The digest of a value that a row stores, bound to this root's scope.
+    #[must_use]
+    pub fn record_digest(&self, kind: RecordDigest, bytes: &[u8]) -> String {
+        let domain = match kind {
+            RecordDigest::Principal => "principal",
+            RecordDigest::Subject => "subject",
+            RecordDigest::Request => "request",
+            RecordDigest::Operation => "operation",
+        };
+        format::digest(self.scope(), domain, bytes)
+    }
+
     /// Checks backend identity, prefix and scope before sharing gate evidence.
     pub fn matches_storage(&self, storage: &ScopedStorage) -> bool {
+        self.context
+            .storage
+            .as_legacy_scoped()
+            .is_some_and(|root| root.same_root(storage))
+    }
+
+    /// Checks the physical binding of any root, including a tenant identity.
+    pub fn matches_root(&self, storage: &RootStorage) -> bool {
         self.context.storage.same_root(storage)
     }
 
     /// Reads a fresh selection and authenticates its root pages.
     /// This does not check every descendant or retained revision.
     pub async fn verify_current_root(&self) -> Result<Work> {
-        self.verify_head_snapshot(MAX_HEAD)
+        self.verify_head_snapshot(MAX_HEAD, RootCheck::All)
             .await
             .map(|(_, work)| work)
     }
@@ -411,25 +482,67 @@ impl Authority {
     }
 
     /// Verifies HEAD and reports whether its root pages are inside the snapshot.
-    /// Call on a fresh authority to verify without reusing cached immutable pages.
+    /// Use an empty page cache on every check so a missing pack is visible.
+    /// Keep this binding's witness even if the new physical read fails or is
+    /// cancelled before the caller receives the snapshot.
     pub async fn verified_head_with_root_location(
         &self,
         max_bytes: usize,
     ) -> Result<VerifiedHeadSnapshot> {
-        self.verify_head_snapshot(max_bytes)
+        self.fresh_reader()
+            .verify_head_snapshot(max_bytes, RootCheck::All)
             .await
             .map(|(snapshot, _)| snapshot)
     }
 
-    async fn verify_head_snapshot(&self, max_bytes: usize) -> Result<(VerifiedHeadSnapshot, Work)> {
-        let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
-        let mut session = self.head_session(&bytes, meta.version.clone())?;
-        let root = session.head.metadata.current.clone();
-        let mut root_inline = true;
-        for tree in root.trees() {
-            root_inline &= session.head.pages().contains_key(&tree.digest);
-            self.page(tree, &mut session).await?;
+    /// Pins a fresh tenant identity HEAD for a read, checking inline bytes and
+    /// allowing already authenticated content to satisfy packed root reads.
+    /// This proves the selected content, not continued physical availability.
+    /// Use [`Self::verified_head_with_root_location`] for physical verification
+    /// at startup and before mutation.
+    pub async fn verified_identity_head_with_root_location(
+        &self,
+        max_bytes: usize,
+    ) -> Result<VerifiedHeadSnapshot> {
+        if !self.is_identity() {
+            return Err(Error::Unsupported("tenant identity read on catalog root"));
         }
+        self.verify_head_snapshot(max_bytes, RootCheck::All)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Witnesses HEAD and authenticates the root pages carried inline. This
+    /// lets a metastore-level refusal precede access to packed tree data.
+    /// History proofs required by the rollback witness still run. If
+    /// `root_inline` is false the caller must authenticate the packed roots
+    /// before using the trees, for example via [`PointTxn::verify_pinned_roots`].
+    pub async fn witnessed_head_with_root_location(
+        &self,
+        max_bytes: usize,
+    ) -> Result<VerifiedHeadSnapshot> {
+        self.fresh_reader()
+            .verify_head_snapshot(max_bytes, RootCheck::InlineOnly)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Discard cache evidence but preserve rollback evidence.
+    fn fresh_reader(&self) -> Self {
+        Self::bind(
+            self.context.storage.clone(),
+            self.context.allocation,
+            Arc::clone(&self.context.witness),
+        )
+    }
+
+    async fn verify_head_snapshot(
+        &self,
+        max_bytes: usize,
+        check: RootCheck,
+    ) -> Result<(VerifiedHeadSnapshot, Work)> {
+        let (bytes, meta, mut session) = self.pin_snapshot(max_bytes).await?;
+        let root_inline = self.verify_roots(&mut session, check).await?;
         Ok((
             VerifiedHeadSnapshot {
                 bytes,
@@ -438,6 +551,22 @@ impl Authority {
             },
             session.work,
         ))
+    }
+
+    /// Authenticates the requested roots at this selection and reports their location.
+    async fn verify_roots(&self, session: &mut Session, check: RootCheck) -> Result<bool> {
+        let root = session.head.metadata.current.clone();
+        let mut root_inline = true;
+        for tree in root.trees() {
+            if !session.inline(tree) {
+                root_inline = false;
+                if matches!(check, RootCheck::InlineOnly) {
+                    continue;
+                }
+            }
+            self.page_with_location(tree, session, true).await?;
+        }
+        Ok(root_inline)
     }
 
     /// Checks the format, scope and allocation of HEAD bytes that are not stored yet.
@@ -464,8 +593,27 @@ impl Authority {
 
     /// Every reader, writer and maintenance step opens HEAD here.
     async fn pin(&self) -> Result<Session> {
-        let (bytes, meta) = self.read_head_snapshot(MAX_HEAD).await?;
-        self.head_session(&bytes, meta.version)
+        let (_, _, session) = self.pin_snapshot(MAX_HEAD).await?;
+        Ok(session)
+    }
+
+    /// Reads HEAD and refuses one that goes back behind anything this process saw.
+    /// A reply that a newer one overtook is read once more.
+    async fn pin_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta, Session)> {
+        let mut overtaken = None;
+        loop {
+            let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
+            let mut session = self.head_session(&bytes, meta.version.clone())?;
+            if let Some(work) = &overtaken {
+                session.work.add(work);
+            }
+            if self.witnessed(&mut session).await? {
+                return Ok((bytes, meta, session));
+            }
+            if overtaken.replace(session.work).is_some() {
+                return Err(invalid("HEAD is older than one seen before"));
+            }
+        }
     }
 
     async fn read_head_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {
@@ -485,10 +633,49 @@ impl Authority {
     /// No other code turns HEAD bytes into a selection.
     fn open_head(&self, bytes: &Bytes) -> Result<Head> {
         let head = Head::decode(self.scope(), bytes)?;
-        if head.metadata.allocation != self.context.allocation {
+        let meta = &head.metadata;
+        if meta.allocation != self.context.allocation {
             return Err(Error::OtherAllocation);
         }
+        if self.is_identity() {
+            if meta.restore_generation != 0
+                || meta.permissions.is_some()
+                || meta.permission_checkpoint.is_some()
+                || meta.history.oldest != 0
+            {
+                return Err(invalid("tenant identity HEAD"));
+            }
+            for root in meta.recent.iter().chain([&meta.current]) {
+                Self::check_identity_root(root)?;
+            }
+        }
         Ok(head)
+    }
+
+    /// Tenant identity starts empty and writes only the non-restorable records tree.
+    fn check_identity_root(root: &Root) -> Result<()> {
+        if root.catalog.revision != 0
+            || root.catalog.count != 0
+            || (root.revision == 0 && root.records.count != 0)
+        {
+            return Err(invalid("tenant identity root"));
+        }
+        Ok(())
+    }
+
+    /// The common format allows a trimmed prefix. Identity must keep every
+    /// root, including when packing history together for maintenance.
+    fn check_pack_roots(&self, index: &PackIndex) -> Result<()> {
+        if self.is_identity() {
+            // The decoder already verified contiguity and the end of the range.
+            if index.roots.first().map(|root| root.revision) != Some(index.first) {
+                return Err(invalid("trimmed tenant identity pack"));
+            }
+            for root in &index.roots {
+                Self::check_identity_root(root)?;
+            }
+        }
+        Ok(())
     }
 
     fn head_session(&self, bytes: &Bytes, version: String) -> Result<Session> {
@@ -584,6 +771,7 @@ impl Authority {
             let path = format::pack_path(&pack.object);
             let bytes = self.range(&path, 0..pack.index_bytes, session).await?;
             let index = Arc::new(format::decode_pack_index(self.scope(), pack, &bytes)?);
+            self.check_pack_roots(&index)?;
             self.remember(
                 &pack.index_digest,
                 pack.index_bytes,
@@ -600,6 +788,7 @@ impl Authority {
         let path = format::pack_path(&pack.object);
         let bytes = self.range(&path, 0..pack.bytes, session).await?;
         let (index, pages) = format::decode_pack(self.scope(), pack, &bytes)?;
+        self.check_pack_roots(&index)?;
         let index = Arc::new(index);
         self.remember(
             &pack.index_digest,
@@ -668,6 +857,7 @@ impl Authority {
 
     /// The only pack that covers a revision older than the recent roots.
     async fn pack_for(&self, revision: u64, session: &mut Session) -> Result<PackRef> {
+        session.used_pack = true;
         let covers = |first: u64, last: u64| (first..=last).contains(&revision);
         if let Some(pack) = session
             .head
@@ -701,6 +891,16 @@ impl Authority {
 
     /// Finds a page by its creating revision first and its digest second.
     async fn page(&self, page: &Ref, session: &mut Session) -> Result<Arc<Node>> {
+        let inventory = session.read_paths.is_some();
+        self.page_with_location(page, session, inventory).await
+    }
+
+    async fn page_with_location(
+        &self,
+        page: &Ref,
+        session: &mut Session,
+        exact_location: bool,
+    ) -> Result<Arc<Node>> {
         if session.staging == Some(page.revision) {
             let bytes = session
                 .pending
@@ -708,21 +908,27 @@ impl Authority {
                 .ok_or_else(|| invalid("staged page is missing"))?;
             return Ok(Arc::new(format::decode_page(self.scope(), page, bytes)?));
         }
-        if let Some(item) = self.known(&page.digest, session)?
+        let inline = session.inline(page);
+        session.used_pack |= !inline;
+        // Identity read pins may use this authority's warm cache for packed
+        // pages. Always check bytes carried in the fresh HEAD itself.
+        let verify_inline = exact_location && self.is_identity() && inline;
+        if !verify_inline
+            && let Some(item) = self.known(&page.digest, session)?
             && let Item::Page(owner, node) = &item
         {
             if !format::same_page(owner, node, page) {
                 return Err(invalid("page differs from its reference"));
             }
-            // An inventory needs the place of this page, not of an equal older one.
-            if session.read_paths.is_none() || owner.revision == page.revision {
+            // Inventories and root checks need the selected copy, even if
+            // another revision stored an equal page somewhere else.
+            if !exact_location || owner.revision == page.revision {
                 session.work.cache_hits += 1;
                 session.keep(&page.digest, &item);
                 return Ok(node.clone());
             }
         }
-        let recent = session.head.metadata.recent.first();
-        let bytes = if recent.is_some_and(|first| page.revision >= first.revision) {
+        let bytes = if inline {
             session
                 .head
                 .pages()
@@ -960,7 +1166,7 @@ impl Authority {
 }
 
 fn check_keys(keys: &[&str]) -> Result<()> {
-    if keys.is_empty() || keys.len() > 32 {
+    if keys.is_empty() || keys.len() > MAX_LOOKUP_KEYS {
         return Err(invalid("lookup key count"));
     }
     if !keys.iter().all(|key| format::is_key(key)) {

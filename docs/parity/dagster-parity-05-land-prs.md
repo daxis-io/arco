@@ -57,7 +57,7 @@ This item is explicitly about **sequencing and stability**.
     - `crates/arco-flow/tests/orchestration_parity_gates_m3.rs` (`parity_m3_global_idempotency_gate_drops_duplicate_idempotency_keys`)
 - Timer dedupe behavior
   - Timer event idempotency keys are derived from `timer_id` (`TimerRequested`/`TimerEnqueued`/`TimerFired` are deduped by key).
-  - Out-of-order timer event safety is covered by existing compactor fold regression tests (TimerEnqueued-before-TimerRequested, canonical `fire_at` handling) and is CI-gated via `cargo test -p arco-flow --features test-utils --lib`.
+  - Out-of-order timer event safety is covered by existing compactor fold regression tests (TimerEnqueued-before-TimerRequested, canonical `fire_at` handling) and runs in `test-api-flow` via `cargo test -p arco-flow --features test-utils --tests`.
   - Note: this repo’s “timer callback ingestion” appears to be an external HTTP target (emitted by `crates/arco-flow/src/bin/arco_flow_dispatcher.rs` via `ARCO_FLOW_TIMER_TARGET_URL`); no corresponding timer ingestion route was found in `crates/arco-api/src/routes/**` during this sweep.
 - `run_key` reservation/dedupe behavior
   - Strong idempotency is enforced via reservation blobs; duplicate `run_key` returns existing run, and fingerprint mismatches are detected as conflicts.

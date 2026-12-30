@@ -142,6 +142,10 @@ impl CompactorAuthConfig {
 ///
 /// Serialized diagnostics omit credential inputs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent deployment flags"
+)]
 pub struct Config {
     /// HTTP server port.
     pub http_port: u16,
@@ -258,6 +262,14 @@ pub struct Config {
     /// an indexed root. Such a server exposes no other data route.
     #[serde(default)]
     pub indexed_catalog: Option<IndexedCatalogConfig>,
+
+    /// Require the tenant's indexed identity authority on this server.
+    #[serde(default)]
+    pub indexed_tenant_identity: bool,
+
+    /// Group catalog creates in a bounded queue on the tenant-bound server.
+    #[serde(default)]
+    pub indexed_catalog_queue: bool,
 
     /// Base64-encoded 32-byte key that seals control catalog list cursors.
     ///
@@ -543,6 +555,8 @@ impl Default for Config {
             governed_catalog_read: None,
             catalog_control_v1_root: None,
             indexed_catalog: None,
+            indexed_tenant_identity: false,
+            indexed_catalog_queue: false,
             catalog_control_v1_cursor_key: None,
             catalog_control_v1_conflict_budget_ms: None,
             audit: AuditConfig::default(),
@@ -745,7 +759,32 @@ pub struct StorageConfig {
     pub managed_delta_root: Option<String>,
 }
 
+/// Reads the indexed metastore that `ARCO_INDEXED_CATALOG` names, if it is set.
+///
+/// # Errors
+///
+/// Returns an error if the value is not a valid binding.
+pub fn indexed_catalog_from_env() -> Result<Option<IndexedCatalogConfig>> {
+    std::env::var_os("ARCO_INDEXED_CATALOG")
+        .map(|value| parse_indexed_catalog(&value))
+        .transpose()
+}
+
 impl Config {
+    pub(crate) fn validate_indexed_flags(&self) -> Result<()> {
+        if self.indexed_catalog_queue && !self.indexed_tenant_identity {
+            return Err(Error::InvalidInput(
+                "ARCO_INDEXED_CATALOG_QUEUE requires ARCO_INDEXED_TENANT_IDENTITY=true".into(),
+            ));
+        }
+        if self.indexed_tenant_identity && self.indexed_catalog.is_none() {
+            return Err(Error::InvalidInput(
+                "indexed tenant identity requires ARCO_INDEXED_CATALOG".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Loads configuration from environment variables.
     ///
     /// This is the canonical runtime configuration path for Cloud Run deployments.
@@ -801,6 +840,9 @@ impl Config {
     /// - `ARCO_USAGE_TABLE_BINDINGS`
     /// - `ARCO_UNITY_CATALOG_MOUNT_PREFIX`
     /// - `ARCO_GOVERNED_CATALOG_READ` (JSON object with `tenant_id`, `workspace_id` and `table_ids`)
+    /// - `ARCO_INDEXED_CATALOG` (one indexed metastore binding)
+    /// - `ARCO_INDEXED_TENANT_IDENTITY` (default false)
+    /// - `ARCO_INDEXED_CATALOG_QUEUE` (default false, requires indexed tenant identity)
     /// - `ARCO_CATALOG_CONTROL_V1_TENANT_ID`
     /// - `ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID`
     /// - `ARCO_CATALOG_CONTROL_V1_CURSOR_KEY`
@@ -1055,9 +1097,10 @@ impl Config {
             }
         }
 
-        config.indexed_catalog = std::env::var_os("ARCO_INDEXED_CATALOG")
-            .map(|value| parse_indexed_catalog(&value))
-            .transpose()?;
+        config.indexed_catalog = indexed_catalog_from_env()?;
+        config.indexed_tenant_identity = indexed_tenant_identity_from_env()?;
+        config.indexed_catalog_queue = indexed_flag_from_env("ARCO_INDEXED_CATALOG_QUEUE")?;
+        config.validate_indexed_flags()?;
 
         let control_tenant = env_string("ARCO_CATALOG_CONTROL_V1_TENANT_ID");
         let control_workspace = env_string("ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID");
@@ -1319,6 +1362,31 @@ fn parse_indexed_catalog(value: &std::ffi::OsStr) -> Result<IndexedCatalogConfig
         .map_err(|error| Error::InvalidInput(format!("invalid ARCO_INDEXED_CATALOG: {error}")))
 }
 
+/// Whether this indexed deployment requires the tenant root.
+///
+/// # Errors
+/// Invalid flags or an unsupported build cannot turn enforcement off.
+pub fn indexed_tenant_identity_from_env() -> Result<bool> {
+    indexed_flag_from_env("ARCO_INDEXED_TENANT_IDENTITY")
+}
+
+fn indexed_flag_from_env(name: &str) -> Result<bool> {
+    parse_indexed_flag(name, std::env::var_os(name).as_deref())
+}
+
+fn parse_indexed_flag(name: &str, flag: Option<&std::ffi::OsStr>) -> Result<bool> {
+    match flag {
+        None => Ok(false),
+        Some(value) if value == "false" => Ok(false),
+        Some(value) if value == "true" && cfg!(feature = "experimental-indexed-catalog") => {
+            Ok(true)
+        }
+        Some(_) => Err(Error::InvalidInput(format!(
+            "{name} requires true or false and indexed support"
+        ))),
+    }
+}
+
 fn env_string(name: &str) -> Option<String> {
     std::env::var(name).ok().and_then(|v| {
         let trimmed = v.trim();
@@ -1543,6 +1611,24 @@ mod tests {
     use arco_catalog::CatalogAuthorityKind;
 
     use super::*;
+
+    #[test]
+    fn indexed_catalog_queue_is_strict_and_disabled_by_default() {
+        use std::ffi::OsStr;
+        let parse = |value| parse_indexed_flag("ARCO_INDEXED_CATALOG_QUEUE", value);
+        assert!(!Config::default().indexed_catalog_queue);
+        assert!(!parse(None).unwrap());
+        assert!(!parse(Some(OsStr::new("false"))).unwrap());
+        for value in ["", "1", "yes", "TRUE", " true", "false "] {
+            assert!(parse(Some(OsStr::new(value))).is_err());
+        }
+        let enabled = parse(Some(OsStr::new("true")));
+        if cfg!(feature = "experimental-indexed-catalog") {
+            assert!(enabled.unwrap());
+        } else {
+            assert!(enabled.is_err());
+        }
+    }
 
     fn secret_file(contents: &str) -> tempfile::NamedTempFile {
         use std::io::Write as _;

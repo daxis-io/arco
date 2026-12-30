@@ -24,20 +24,23 @@ extends or questions the ADR.
 - A commit that does not fit in HEAD writes one pack that holds the pages of the
   recent revisions and its own, and HEAD selects that pack. The separate object
   of ADR-049 section 3 is therefore a pack. There is no other object kind for it.
-- A checkpoint is an ordered list of packs, stored as a small tree.
+- A pack checkpoint is an ordered list of packs, stored as a small tree.
+  A separate permission checkpoint bounds permission replay (section 4).
 
 ## 2. Common encodings
 
 **JSON.** Compact, UTF-8, no insignificant whitespace, fields in the order shown
-here, every field present, absent values written as `null`. Map keys are in
-ascending byte order. Integers are unsigned decimal unless stated. A reader must
+here, every field present, absent values written as `null`. The optional
+`permission_checkpoint` field in HEAD is omitted when absent, preserving the
+original version 1 encoding. Map keys are in ascending byte order. Integers are unsigned decimal unless stated. A reader must
 refuse unknown, missing or repeated fields, and must refuse metadata or a page
 whose bytes differ from its own re-encoding.
 
 Every string in this format, including keys and event IDs, consists of the
 characters 0x21 to 0x7e without `"` and `\`. No escape ever occurs, and a reader
 refuses one. Row values are arbitrary bytes and are stored in base64. The JSON
-inside receipts and audit rows can contain any text. There the only escapes are
+inside receipts, audit rows and permission checkpoint state can contain any
+text. There the only escapes are
 `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t` and, for the other characters below 0x20,
 `\u00` with two lowercase hexadecimal digits. All other characters are plain UTF-8.
 
@@ -52,14 +55,16 @@ inside receipts and audit rows can contain any text. There the only escapes are
 
 `scope` is the authenticated storage prefix, for example
 `tenant=acme/metastore=main`. It has at most 256 bytes. The domains are `page`, `pack`, `pack-index`,
-`checkpoint-page`, `value`, `commit`, `read-token` and `principal`. A digest
+`checkpoint-page`, `value`, `commit`, `read-token`, `principal`, `request` and
+`operation`. The last three are only stored inside rows (section 11). A digest
 therefore proves scope and type as well as content.
 
 **Object ID and attempt ID.** A random UUID (version 4, 122 random bits) as 32 lowercase
 hexadecimal characters without hyphens. An ID is drawn for each attempt and never used twice. A second try of
 the same command is a new attempt, also when it uses the same HEAD version.
 
-**Frame.** Every stored object except a capture record starts with:
+**Frame.** Capture records and permission checkpoint objects are unframed.
+Other stored objects have the following header.
 
 | Bytes | Content |
 |---|---|
@@ -68,7 +73,7 @@ the same command is a new attempt, also when it uses the same HEAD version.
 | 12-15 | u32be length of the metadata |
 | 16- | JSON metadata, then the payload |
 
-**Base.** The metadata of a pack, checkpoint object and large value contains
+**Base.** The metadata of a pack, pack checkpoint and large value contains
 `"base"`: the `write.sequence` of the HEAD that the attempt had pinned. Only the
 HEAD write with sequence `base + 1` can be the first to select the object.
 Section 8 uses this to decide when an unused object is safe to delete.
@@ -79,13 +84,15 @@ lengths before it. The lengths must add up to the payload length exactly.
 
 ## 3. Names and versions
 
-All names are relative to the authenticated scope. `<id>` is an object ID.
+Names under `indexed/` are relative to the authenticated root. Names under
+`ledger/` are relative to workspace storage. `<id>` is an object ID.
 
 | Object | Name | Version is in |
 |---|---|---|
 | HEAD | `indexed/head` | frame |
 | Pack | `indexed/packs/<id>` | frame |
-| Checkpoint object | `indexed/checkpoints/<id>` | frame |
+| Pack checkpoint object | `indexed/checkpoints/<id>` | frame |
+| Permission checkpoint | `ledger/permission-checkpoints/v1/<digest>.json` | path and JSON envelope |
 | Large value (written from item 1.2) | `indexed/values/<id>` | frame, and `type` for the content |
 | Capture record and its protection (records of the present capture owner) | `indexed/captures/<digest>`, `indexed/protected/<digest>` | record |
 | Page | none, it is always inside another object | tag, for example `leaf.v1` |
@@ -97,7 +104,7 @@ of a protection record is the plain SHA-256 of its own bytes. Both are 64 lowerc
 hexadecimal characters without a file suffix. They do not use the digest input of
 section 2, because the engine never reads these records.
 
-Object names carry no format version. This matters for HEAD: a later version must
+Names under `indexed/` carry no format version. A later version of HEAD must
 replace the same object. If it used another name, an old server would keep
 reading and writing the old one.
 
@@ -123,6 +130,7 @@ other size check. Metadata:
  "write":{"sequence":u64,"attempt":id},
  "restore_generation":u64,
  "permissions":null | {"sequence":u64,"event_id":string},
+ "permission_checkpoint":{"position":{"sequence":u64,"event_id":string},"digest":string,"bytes":u64},
  "history":{"oldest":u64,"retention_ms":u64},
  "current":Root,
  "recent":[Root, ...],
@@ -131,9 +139,10 @@ other size check. Metadata:
  "pages":{digest:length, ...}}
 ```
 
-`permissions` belongs to HEAD and not to a root. One HEAD write may change it alone
-or together with a new revision, so a permission change and catalog rows can be
-published at once.
+`permissions` and the optional `permission_checkpoint` belong to HEAD. The
+permission publisher selects both in one conditional HEAD write. It cannot stage
+catalog changes in that write. Commits, packing, pack checkpoints and restores
+carry both fields forward unchanged.
 
 | Field | Meaning |
 |---|---|
@@ -143,6 +152,7 @@ published at once.
 | `write.attempt` | ID of the attempt that wrote this HEAD |
 | `restore_generation` | 0, then one more for each restore |
 | `permissions` | Last entry of the settled permission ledger prefix. The pair is how the ledger identifies an entry, and ledger entries are created once. `event_id` is 1 to 128 printable ASCII characters. `null` means that no prefix is selected, and then no request may be admitted |
+| `permission_checkpoint` | Optional immutable enforcement state for a prefix of `permissions`. Omit the field entirely when absent. An explicit `null` is invalid |
 | `history.oldest` | Oldest readable revision. It never decreases and is at most the current revision |
 | `history.retention_ms` | Promised readable time after a revision is superseded. Default 2,592,000,000 (30 days) |
 | `current` | The current root |
@@ -183,8 +193,160 @@ with both, also when the server is warm and when an unclear write is resolved. A
 mismatch is refused and proves nothing about an earlier write. The allocation record
 has no incarnation in version 1, so its owner expects 1.
 
+**A running server never goes back.** Each process remembers the newest HEAD it saw,
+before its next request, also if a later read fails or is cancelled. Its own writes
+count too. It refuses a HEAD with
+
+- a lower `write.sequence` or a lower revision,
+- the same sequence and any other content, or the same revision and another root,
+- a lower `permissions` position, the same position with another entry, or `null`
+  after a position,
+- loss of a selected permission checkpoint, a lower checkpoint sequence or a
+  different entry, digest or byte length at the same checkpoint sequence.
+  Changing a checkpoint at an unchanged permission position is allowed only
+  for the first exact backfill described below.
+
+A later HEAD must also contain the last root that the process proved, and every root
+that it saw since. If the recent roots of HEAD do not show that, the process reads
+the pack index, and checkpoint pages if needed. At most 8 roots may wait for such a
+proof. One more ends the use of this root in the process.
+
+The indexed HTTP server records a changed `permissions` position as soon as
+the allocation verifier accepts the HEAD, including at open and before reading
+any pack. A new page cache for physical validation retains the same witness.
+The ledger loader must prove the recorded entries before serving a later
+position. A failed load or view compilation leaves them pending. Up to 8
+distinct positions may await proof per binding. Losing a ninth observation
+fences that binding for its lifetime. Repeated reads of one position count once.
+
+A reply that a newer one overtook is read once more. A late success reply of an own
+write counts only if the newest HEAD contains it. A process that starts after old
+storage contents were put back cannot notice. Version 1 does not support that
+operation. **Trimming must keep the root entries that this proof needs,** also when
+the revisions themselves are no longer readable.
+
 **Carry-forward.** Every HEAD writer copies the fields it does not mean to change.
 A writer must refuse a HEAD whose fields it cannot carry forward.
+
+### Permission checkpoints
+
+**Selection.** HEAD must name a permission position whenever it selects a
+checkpoint. The checkpoint sequence must be positive, at most the named sequence
+and at most 8 entries behind it. The event ID obeys the same rules as
+`permissions.event_id`. Equal sequences require equal event IDs. The object
+length must be 1 to 1,048,576 bytes inclusive. Its name and HEAD use the same
+64 lowercase hexadecimal digits of plain SHA-256 over the exact JSON bytes.
+The envelope carries the binding directly, so this digest omits the section 2
+prefix and length fields.
+
+**Object.** The canonical envelope has the following field order. The ledger
+watermark inside it puts the event ID first. The two position pairs in HEAD put
+the sequence first.
+
+```text
+{"version":1,
+ "scope":{"tenant_id":string,"workspace_id":string,"metastore_id":string},
+ "allocation":uuid,"incarnation":u64,
+ "position":{"event_id":string,"sequence":u64},
+ "state":MetastoreState}
+```
+
+The scope must match the authenticated tenant, workspace and metastore. The
+allocation UUID and positive incarnation must match the pinned HEAD.
+The watermark must match the checkpoint position exactly and
+`state.ledger_watermark` must equal its event ID. Readers verify byte length
+and digest before decoding, then require an exact re-encoding under the expected
+binding. Unknown or duplicate fields, alternate encodings and oversized objects
+are refused.
+
+The [permission state codec](../../crates/arco-catalog/src/metastore/ledger/permission_state.rs)
+defines the compact projection of `MetastoreState`. It allows at most 4,096
+rows total across principals, principal bindings, active grants, catalog
+objects, table securables, external locations and managed roots. Principal
+lifecycle and binding evidence, table retirements and inactive legacy table
+records survive compaction. Credential material, name indexes, workspace
+bindings and event scope history are excluded. This state is only sufficient
+to compile permission checks. Catalog lookup, audit and credential vending
+must use their own authorities.
+
+**Publication.** The administrative `IndexedCatalog::publish_permissions` call
+settles the ledger and proves the prefix it publishes. The first checkpoint is
+written when the settled sequence reaches or exceeds 10. With no checkpoint,
+initial publication or backfill streams and proves the full prefix. That
+administrative work grows with history. With a checkpoint, the publisher can
+carry its reference forward through 8 later events. Crossing that limit
+requires a new checkpoint at the settled position before publishing HEAD.
+
+Create the immutable object before the HEAD compare-and-swap. An existing
+object, lost upload reply or success without provider body verification
+requires an exact read-back comparison. A retry can use the same
+content-addressed name only for identical bytes. An object that no HEAD
+selects grants no authority. A stale condition requires a fresh pin and
+proof. After an unclear reply, establish what HEAD selected before reporting
+success. A lost backfill reply cannot be settled from the permission sequence
+alone.
+
+The only permission publication at the same position adds a first checkpoint
+for that exact sequence and event ID. It increments `write.sequence`, fences
+writers pinned to the old version and leaves the catalog revision and time
+unchanged. Once selected, a checkpoint can only be replaced at a later
+permission position with a later checkpoint sequence. A replacement at the
+previously named sequence must identify the same ledger entry. The witness
+checks these rules even when a successful write reply arrives after a newer
+HEAD was observed.
+
+**Serving.** Pin HEAD and use only its selected prefix. A cold load validates
+the selected checkpoint, the active protocol and the committed bootstrap
+evidence. It rechecks the checkpoint slot and proves each later slot through
+the pinned position. Apply at most 8 later events, in order. An uncheckpointed
+prefix through sequence 9 can be proven from the start. A longer legacy prefix
+requires administrative backfill. A missing or invalid object required by the
+proof, a failed slot proof or an excessive projection withholds access. Serving
+never scans unbounded history, creates a checkpoint or falls back to another
+position.
+
+The publisher certifies the projection of the earlier prefix. Cold readers
+trust that certification under the same trusted-writer and immutable-object
+assumptions as HEAD. They do not re-audit every pre-checkpoint event for
+damage. The bootstrap batch, anchor, tail and outstanding position witnesses
+are independently checked. A checkpoint grants no permission to reclaim the
+ledger.
+
+**Warm reads.** A matching view needs no checkpoint or slot read. A forward
+refresh rechecks the known slot. For up to eight new slots it proves each one
+directly. If the checkpoint is the very next slot, it can also prove that
+slot and all eight following slots directly. Up to eight outstanding
+observations require independent proof. If their verification would erase
+the savings of a checkpoint read, the refresh proves those slots in order
+with the anchor and tail. Crossing a new checkpoint this way verifies its
+canonical length and digest from local replay, even if its stored object is
+unavailable. Larger gaps use the selected object, anchor and tail with the
+previously verified bootstrap. An overtaken read proves
+its own older pin without replacing a newer view. All paths retain the
+pending observation checks above.
+
+**Limits.** Indexed readers admit at most 64 bootstrap events, 128 bytes per
+slot reservation, 1 MiB per bootstrap or recovery receipt or ledger event,
+and 2 MiB per intent. The final compact state has the same 4,096-row and
+1 MiB bounds as the checkpoint body. An administrative backfill checks
+intermediate state every 64 slots against a separate 8,192-row and 2 MiB
+scratch budget. Tail publication proves the new slots without rebuilding
+the whole projection. If a tail exceeds the serving limits, access remains
+closed until an admissible position is published.
+
+The indexed permission cache retains at most 16 projections per tenant and
+64 per process, across sources. These correspond to at most 16 MiB and
+64 MiB of encoded projection bodies. Compiled indexes, in-flight readers,
+temporary buffers and per-binding position witnesses are separate. Hits
+require no global registry lock. Eviction releases the projection and keeps
+the witness. The next load reconstructs the selected prefix.
+
+**Rollout.** Upgrade every reader and writer, including maintenance, restore
+and capture tools, before publishing the first checkpoint. Older decoders
+reject the new HEAD field. Run the administrative publisher for existing
+long prefixes before enabling traffic on those roots. Reverting to a reader
+that cannot carry the field is unsafe after publication. Keep all checkpoints
+and ledger slots, including uploads left behind by failed attempts.
 
 ## 5. Trees and pages
 
@@ -268,7 +430,8 @@ longest key before it is used.
 **Why these are records.** Restoring any of them could bring back access that was
 withdrawn, free storage that is still in use, or pair old columns with newer files.
 
-- An **object guard** is written when a catalog, schema or table is created. It
+- An **object guard** is written when a catalog, schema or table is created. Section 11
+  has its encoding. It
   holds the current owner and, for a table, its placement, `format`, lifecycle state
   (creating, active, closing or dropped), lifecycle epoch, operation ID and release
   state. A table name resolves only when its guard is active. Authorization reads the
@@ -284,11 +447,14 @@ withdrawn, free storage that is still in use, or pair old columns with newer fil
 - A **path** row stays until the table's data is released, also after a drop or a
   restore that removes the table's name. Another table cannot take the path.
 
-**Authorization reads one HEAD.** A request takes both trees and `permissions` from
+**Authorization uses one HEAD per decision.** Each decision takes both trees and `permissions` from
 one pinned HEAD. A read of an older revision finds the data by object ID in the trees
 of that revision, including the format state of that time. It is authorized with
 the *current* guard, permissions and tenant identity. A missing guard, or one
 that says the object is released, is a refusal, also for old revisions.
+The current revision is stricter: there an object needs an *active* guard, because a
+restore can bring back the row of a dropped one. A refusal for the guard looks exactly
+like an object that does not exist. A metastore has no guard, because it is not a row.
 
 **Final check before an answer.** A successful HEAD write proves that the base was still
 current, for every command in its revision and for refusals that were checked against the
@@ -297,6 +463,17 @@ after it. Once the outcome of the write is known, current HEAD is pinned again a
 identity is read after that pin, in this order. A group that saved nothing, and any plain
 read, needs the same check, started after its last command arrived. ADR-049 section 8 has
 the complete rule. It belongs to the HEAD publisher and not to the shared checks.
+
+The experimental create adapter checks the caller binding and enforcing
+permission view again, even when the position stayed the same. It does not yet
+read tenant identity (item 1.5). A catalog create can be denied at metastore
+scope before reading packed root pages. The HEAD witness still checks ancestry.
+The adapter authenticates both root pages before using the trees.
+
+A point read checks the exact storage version and HEAD contents after resolving
+the row and guard. A changed selection invalidates the earlier allow. A reader
+must repeat the decision on the new selection or withhold the answer. A revision
+number alone misses permission advances and maintenance.
 
 **Governed paths.** The path is the canonical URI with a final `/`, as path
 normalization returns it. Normalization runs once, before this encoding, and decides
@@ -453,6 +630,19 @@ it has not failed.
   name, guard, receipt and audit cells. They only read their common parent, so they
   still share a revision.
 
+The shared create loop prepares at most 64 requests at a time, including
+refusals and replays. It stops sooner if the engine cannot open another command.
+A call publishes at most one revision and returns the untouched suffix in order.
+Preparation may read storage but performs no durable write. The publisher
+discards the whole candidate after a failed condition, then reloads permissions
+and checks receipts against a fresh base. Requests retain their generated IDs,
+timestamps and resolved parent identities across retries.
+
+A receipt staged by an earlier command has no committed token yet. It must name
+this attempt, revision, restore generation and an earlier accepted command. The
+duplicate gets the selected token only after publication. A replay or refusal
+uses no command number and writes no audit row.
+
 **Publication.**
 
 1. Collect the pages created by this revision that are reachable from its two trees.
@@ -473,6 +663,8 @@ The fallback object that is named only by page content is removed.
 ### Uploads
 
 The writer keeps the exact bytes and creates the object only if it does not exist.
+The table covers attempt-specific objects. The separate permission checkpoint
+upload rule is in section 4.
 
 | Reply | Next step |
 |---|---|
@@ -489,10 +681,21 @@ writer reads back. Nothing has to be refused at startup, and a missing statement
 always safe.
 
 Every stop here is before the HEAD write, so the command is certainly **not
-published** and is reported that way. A late upload can leave an unused object. No
-other attempt uses its name.
+published** and is reported that way. A late upload can leave an unused object.
+An attempt-specific object name is never reused.
 
 ### Writing HEAD
+
+Preflight binds the target root, HEAD bytes and original condition to one
+request. For a checked allocation it verifies the registry, claim, layout and
+proposed HEAD before submitting that request. A failed check or an already
+false condition proves this attempt sent no HEAD write. Count zero HEAD PUTs
+and zero HEAD bytes in that case. Any packs already uploaded remain unselected.
+
+The provider still checks the condition when the request arrives. Once
+submission starts, a storage error leaves the outcome unclear even if it
+has the same error type as a preflight failure. This rule covers the first
+HEAD, commits, permission advances and maintenance.
 
 Each conditional HEAD write is sent once. The client does not repeat it by itself.
 
@@ -506,14 +709,21 @@ Each conditional HEAD write is sent once. The client does not repeat it by itsel
 wrote to. The history of any other root leaves it unclear. In its own root, the
 attempt's commit ID decides:
 
-- HEAD still has the pinned version: still unclear, a delayed write can land.
+- A proof pinned at or before the base write sequence, or still at the base
+  version, leaves the attempt unclear. A delayed write can still land.
 - The root at the attempt's revision has the attempt's commit ID: published.
 - That root has another commit ID, or HEAD has another version and its revision is
   still lower: not published, and it never will be.
 - The attempt's revision is older than `history.oldest`: still unclear.
 
-This does not replace ADR-049 section 2. Each command is authorized again and its
-receipt is looked up before anything runs again.
+An ordered publisher keeps the pending attempt across a failed proof. It may
+repeat the proof but may not submit a follower until the attempt settles. An
+unpublished attempt can be prepared again after authorization and receipt
+lookup on a fresh base. A published attempt clears the gate before disclosure.
+Its proof pin cannot serve as the disclosure pin. Read HEAD again after proof,
+then evaluate each caller separately on that selection. If final evidence
+cannot be read, withhold even a refusal and return an unknown outcome. This
+does not reopen a settled publication or prevent the next group from running.
 
 **First HEAD, unclear.** It is reported as unclear, never as a storage error. The owner of
 the allocation settles it under its own fence.
@@ -531,7 +741,10 @@ objects alone.
 ### When an object may be deleted
 
 Nothing is deleted in version 1 until item 5.2 is built. These rules are fixed now
-because they depend on the format. All must hold. Age alone is never a reason.
+because they depend on the format. They apply to attempt-specific objects
+with a `base`. Permission checkpoints have no `base` and identical uploads may
+be selected later. These rules cannot authorize their deletion or any ledger
+trimming. All must hold for attempt-specific objects. Age alone is never a reason.
 
 1. **No attempt can still select it.** HEAD's `write.sequence` is higher than the
    object's `base`. The HEAD that its attempt had pinned is then gone, and that
@@ -542,7 +755,7 @@ because they depend on the format. All must hold. Age alone is never a reason.
 3. **No admitted reader needs it.** Readers that pinned an older HEAD are finished or
    protected. How this is proved is part of item 5.2.
 
-**What a successor may select.** A HEAD write may only select objects that its
+**What a successor may select.** A HEAD write may only select attempt-specific objects that its
 predecessor reaches, or that were created for this very write. The predecessor
 reaches everything that a readable revision needs, so a restore keeps to this.
 Without this rule an old, unselected object could come back after rule 1 was checked.
@@ -670,9 +883,40 @@ keep their Refs, and coverage from revision 0 keeps them findable.
   guard, format state, path and data. Only a later command can release them.
 - The engine provides step 4. Items 3.0 and 3.7 build the others.
 
-## 11. Receipts and audit rows
+## 11. Rows, receipts and audit rows
 
-PR B writes these. The encodings are fixed here.
+The encodings are fixed here. Every value is one JSON object that starts with its
+version.
+
+**Object row and name row**, in the catalog tree:
+
+```text
+object = {"version":1|2,"id":string,...}
+name   = {"version":1,"id":string}
+```
+
+An object row keeps the form that the older catalog format has for a catalog, schema or
+table, so that both formats share one interpreter. Version 2 adds the owner at the
+creation or at the last write of the row. It is information only. A name row holds only
+the ID of its object.
+
+**Object guard**, the value of `guard/<kind digit>/<ID>` for a catalog (1) or a schema (2):
+
+```text
+{"version":1,"owner":string,"state":"active"|"dropped"|"released"}
+```
+
+- `active`: in use. `dropped`: the name is gone, and old revisions and a restore can
+  still need the object. `released`: nobody can use the object again in any revision.
+- A create writes `active` with its caller as the owner. Only a command that changes
+  this object writes its guard again. A create below it only reads the guard.
+- The guard of a table (3) also has the fields of section 5. Its encoding is fixed with
+  the first command that writes a table, before any is stored.
+
+**What a create writes.** Creating a catalog or a schema writes exactly these cells and
+changes no cell that exists: the object row, its name row, its guard, a receipt if the
+request has a key, and the audit row. There is no write to the parent, no counter and no
+summary row.
 
 **Receipt**, the value of `receipt/<key>/<principal digest>`:
 
@@ -689,13 +933,18 @@ PR B writes these. The encodings are fixed here.
   Because it is part of the row key, two callers can use the same UUID, and neither
   can see or block the other.
 - `family` and `request_digest` are bound in the row. The same caller with another
-  family or body gets a conflict. The scope is bound by the page digests.
+  family or body gets a conflict. Such a request is authorized like a new one, on its own
+  target, before it learns of the conflict. The scope is bound by the page digests.
 - `target` is the immutable object on which the original request was authorized, as
   type and ID. A replay is authorized on that object, even if its name now belongs to
-  another one.
-- `result` is the complete response, frozen when the command ran. A replay returns it
-  and never builds it again. `type` includes the version of its encoding. There are
-  three forms:
+  another one. Returning the body requires current visibility of the created
+  object by its own immutable ID. If only the target is authorized, return
+  `{"status":"committed","replayed":true}` with no body fields from the object.
+  The same check applies to recovery without a key.
+- `result` is the complete response, frozen when the command ran. An authorized
+  replay returns those bytes without rebuilding them. `type` includes the version of its encoding: `catalog.v1` and
+  `schema.v1` are the JSON bodies of the API, byte for byte, and leave out an absent
+  `description`. There are three forms:
 
   | Form | `body` | Cell `object` |
   |---|---|---|
@@ -703,13 +952,41 @@ PR B writes these. The encodings are fixed here.
   | It fits without the table columns, and those are a large value | The response without its columns | The same `table-columns.v1` value that the table's format state uses. Nothing is copied |
   | Otherwise | `null` | One large value of type `receipt-result.v1` with the complete response |
 
-- A replay is authorized first. Then the receipt and any durable binding of an earlier
-  attempt are looked up. Only if there is neither can the request be admitted as new.
+- A private receipt lookup may precede authorization to identify the original
+  target. Authorize before disclosing the result, a key conflict or existence.
+  A request can start new work only in the absence of a receipt or another
+  durable binding of an earlier attempt.
 - A key without a receipt is admitted only while its own time is inside the admission
   window of ADR-049 section 7. A receipt is kept until no server can still admit its
   key and every attempt for it has settled.
-- `expires_at_ms` of the cell equals `replayable_until_ms`.
-- A request without a key gets no receipt. The server does not invent one.
+- `expires_at_ms` of the cell equals `replayable_until_ms`. Until item 1.1c sets the
+  numbers, this is 24 hours after the first attempt. A key without a receipt is admitted
+  from 23 hours before the server time to 5 minutes after it.
+- Until large values exist (item 1.2), only the first form is written. If a request has
+  a key and its receipt does not fit in 2,048 bytes, it is refused before any write, as
+  permanent.
+- A request without a key gets no receipt. The server does not invent one. Its response is
+  stored nowhere, so this limit does not apply to it.
+
+**Request digest.** The digest with the domain `request` over
+
+```text
+{"family":string,"input":{...}}
+```
+
+`input` has every value of the request that can change its result, as the caller sent
+it: names and not the IDs they resolve to, and preconditions. Keys are in ascending byte
+order on every level. An absent value is left out and never written as `null`, so a field
+that a later server adds does not change the digest of a request without it. The caller,
+the idempotency key, the request ID and the ID that the server draws for a new object
+are not in it.
+
+**Operation ID.** It names one operation across all its attempts and HTTP requests.
+
+- With a key: take the first 16 bytes of the digest with the domain `operation` over
+  `["<key>","<principal>"]`, then set the version to 8 and the variant bits as RFC 9562
+  requires. Two callers with one key have two operation IDs.
+- Without a key: a random UUID (version 4), drawn once for the request.
 
 **Audit row**, the value of `audit/<revision>/<command>`:
 
@@ -724,7 +1001,11 @@ Decision = {"id":string,"at_ms":i64,"securable":string,"privilege":string,
             "allow_via":string,"reason":string}
 ```
 
-- `identity` is the tenant identity revision and `permissions` the ledger prefix that
+- `identity` is the tenant identity revision. While a server does not read tenant
+  identity it writes the fixed value `unchecked`. The gate for making this format the
+  default must refuse a server that still writes `unchecked`, and such a row never
+  counts as proof that the caller was active.
+- `permissions` is the ledger prefix that
   the decision used. There is at least one decision, and all are allows, because a
   refused command publishes nothing.
 - Everything is structured JSON. No part is a list of byte numbers.
@@ -737,6 +1018,12 @@ may expire: its time has passed and no attempt for it is unresolved. Until then 
 stay, also when the audit row is already delivered. Without a receipt, the delivery is
 enough. Cleaning is an ordinary commit in the records tree only.
 
+**Nothing changes a stored receipt or audit row.** Their input is the frozen request, its
+own decision, and the place of the command: commit ID, revision and command number. All
+are fixed when the command is staged. A later command of the same revision gets another
+number and cannot write these cells (section 8). A command that is excluded leaves no
+cell. If the write does not happen, every record is made again from the new place.
+
 **Sizes.** These limits apply to the length after JSON encoding: `principal` 256;
 `target` and `securable` 138; `event_id` 128; `family`, `request_id`, `identity`,
 `reason` and a result `type` 64; `privilege` and `allow_via` 32; a decision `id` 26.
@@ -747,6 +1034,37 @@ enough. Cleaning is an ordinary commit in the records tree only.
   and 387 for each one. Two always fit. With IDs and names as they are today, one
   decision takes about 200 bytes, so four fit. Present commands make one. A command
   whose audit row would be larger is refused before any write, as permanent.
+
+### Example
+
+`alice` creates the schema `raw` with the comment `the "raw" data` in the catalog `sales`,
+with the scope and allocation of the example in section 13. It is command 0 of revision 7
+and its attempt is `000000000000000000000000000000b7`. The server time and the time in the
+key are 1766000000000.
+
+Request: `{"family":"create_schema","input":{"catalog":"sales","description":"the \"raw\" data","name":"raw"}}`
+
+| Item | Value |
+|---|---|
+| Request digest | `5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b` |
+| Principal digest | `2e378933400320a711b5f8c73dbfc4b707562743c45dde565e034efeeb0be0b0` |
+| Operation ID | `5d8860f2-b0e9-8c0a-8daf-60695739fb79` |
+| Name row `kv/020230313866303030302d303030302d373030302d383030302d30303030303030303030633100007261770000` | `{"version":1,"id":"019b2dcd-7c00-7000-8000-0000000000d1"}` |
+| Guard `guard/2/019b2dcd-7c00-7000-8000-0000000000d1` | `{"version":1,"owner":"alice","state":"active"}` |
+
+Receipt, `receipt/019b2dcd7c00700080000000000000aa/<principal digest>`, 635 bytes:
+
+```text
+{"version":1,"key":"019b2dcd-7c00-7000-8000-0000000000aa","principal":"alice","family":"create_schema","request_digest":"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b","commit_id":"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff","revision":7,"command":0,"restore_generation":0,"target":"CATALOG:018f0000-0000-7000-8000-0000000000c1","replayable_until_ms":1766086400000,"result":{"type":"schema.v1","body":{"id":"019b2dcd-7c00-7000-8000-0000000000d1","catalog":"sales","name":"raw","description":"the \"raw\" data","created_at":"2025-12-17T19:33:20+00:00","updated_at":"2025-12-17T19:33:20+00:00"}}}
+```
+
+Audit row, `audit/00000000000000000007/00`, 738 bytes:
+
+```text
+{"version":1,"commit_id":"b765e1a20b95632148bf7234094e77337127fef18482ffcd3f5cd651b92f87ff","revision":7,"command":0,"restore_generation":0,"receipt":"019b2dcd-7c00-7000-8000-0000000000aa","operation_id":"5d8860f2-b0e9-8c0a-8daf-60695739fb79","principal":"alice","family":"create_schema","request_id":"019b2dcd-7c00-7000-8000-0000000000e1","request_digest":"5760995ae2369be8c10db3b2de63bfd90e9056c93e90b03260b7209a7971bc5b","occurred_at_ms":1766000000000,"identity":"unchecked","permissions":{"sequence":9,"event_id":"event-9"},"decisions":[{"id":"01KCPWTZ000000000000000000","at_ms":1766000000000,"securable":"CATALOG:018f0000-0000-7000-8000-0000000000c1","privilege":"CREATE_SCHEMA","allow_via":"v2","reason":"requirements_satisfied"}]}
+```
+
+An independent encoder makes these rows in `crates/arco-catalog/vectors/indexed-records-v1.json`.
 
 ## 12. Limits
 
@@ -767,7 +1085,8 @@ enough. Cleaning is an ordinary commit in the records tree only.
 | Tree level | 7, which is 8 pages from root to leaf |
 | HEAD | 262,144 bytes, 65,536 of metadata, 512 pages, 8 recent roots, 16 packs |
 | Pack | 4,194,304 bytes, 98,304 of index, 900 pages, 64 roots |
-| Checkpoint object | 1,048,576 bytes |
+| Pack checkpoint object | 1,048,576 bytes |
+| Permission checkpoint | 1,048,576 bytes including its envelope, 4,096 projected rows, at most 8 later events |
 
 An object takes 2 cells in the catalog tree and at most 3 in the records tree (guard,
 format state and path of a table), so the format holds at least 5,000,000 objects. This is a limit of the
@@ -800,9 +1119,10 @@ Each kind of read has its own budget. HEAD reads are not included.
 | Kind | Budget | At the limit |
 |---|---|---|
 | Point: each command of a revision, or one lookup of up to 32 keys | 1,024 reads, 58,720,256 bytes | Cannot be reached by valid trees, see below |
+| Cold permission load | One selected checkpoint, its own ledger slot and at most 8 later slots, or up to 9 slots from the start. Bootstrap proof (up to 64 events) and pending witness proofs are separate. Each slot can require several storage reads | Refuse an unprovable or over-limit selection |
 | Range: one page of a list | 256 reads, 16,777,216 bytes | Returns the rows so far and a cursor. One key costs less than the budget, so each page makes progress |
 | Large values: one command or request | 4 objects, 16,777,216 bytes. A replay needs at most one | Refused before the first read, because the sizes are in the references. A list does not read them |
-| Recovery: one unclear commit | 1 HEAD read, which also serves the receipt, and one read-back for each uploaded object, then a new point budget for each command | Outcome stays unclear |
+| Recovery: one unclear commit | 1 proof pin, then a separate disclosure pin after settlement, with a fresh point budget for each command. A changed selection can require another disclosure check | Outcome stays unclear |
 | Maintenance: one checkpoint | 4 reads, 128,742 bytes. Writes at most 8 pages, 257,484 bytes | - |
 | Maintenance: one consolidation of packs in HEAD | 16 reads, 4,718,592 bytes, to find the first pair whose union meets every pack limit: indexes, or whole small packs. Then 2 reads, 8,388,608 bytes, for the two packs, which can share pages. Writes one pack | Refused as temporary if no pair fits |
 | Maintenance: one consolidation in the checkpoint | 12 reads, 8,714,366 bytes: 2 packs and 10 checkpoint pages. Writes one pack and at most 10 pages, 325,758 bytes, in one checkpoint object | Pairs whose union passes a pack limit are left alone |
@@ -844,8 +1164,10 @@ whatever HEAD holds. With 512 recent pages it has at most 742, below 900. The in
 needs at most 93,764 bytes with 900 pages, 9 roots and the longest scope.
 
 **HEAD afterwards.** With 16 packs, a checkpoint, no recent roots and no pages, HEAD
-has at most 8,896 bytes. The metadata limits cannot all be used at once: whichever is
-reached first turns the commit into a packed one.
+has at most 9,201 bytes for incarnation 1 (9,220 with a full-width incarnation).
+This includes up to 305 bytes for the optional permission checkpoint reference
+and its comma. The first metadata limit reached turns the commit into a packed
+one.
 
 **Groups.** A further command joins a revision only while recent and staged pages
 together have at most 950,272 bytes and 670 pages. A largest command then still fits.
@@ -894,15 +1216,16 @@ bound. They are not expected costs, and tests report the real counts.
 
 PR A writes and reads the complete HEAD, page, pack, checkpoint and token
 encodings. Reserved parts have their final encoding now. A PR A reader obeys them
-or refuses them, and a PR A writer carries them forward. Later steps change values,
-not encodings.
+or refuses them, and a PR A writer carries them forward. The optional permission
+checkpoint extends the original HEAD encoding under the rollout rules in section 4.
 
 | Part | PR A | Later |
 |---|---|---|
 | `allocation` | Writes the real operation ID of the allocation and incarnation 1 | PR B: every caller passes the identity it expects, and a mismatch is refused |
 | `mode`, `write` | Final | - |
 | `restore_generation` | Writes 0, carries any value | Restore (3.7) raises it |
-| `permissions` | Writes `null`, carries any value | PR B writes the settled prefix. From then on catalog routes refuse `null`. Until then only test code writes catalog commands |
+| `permissions` | Writes `null`, carries any value | PR B writes the settled prefix, and catalog routes refuse `null`. A request loads exactly the prefix of its pinned HEAD: later ledger entries grant nothing. A running server never accepts an older HEAD (section 4) |
+| `permission_checkpoint` | Absent | The administrative publisher selects a bounded projection for long prefixes. Earlier readers refuse the field |
 | Tenant identity check at admission, and again before the answer after a new HEAD pin (section 5) | Not implemented. The server has no loader for the tenant authority | 1.3 and 1.5 add both checks, before the indexed path becomes the default |
 | Two trees in each root | Final. The engine writes both and can select an earlier catalog tree | PR B puts each family in its tree. 3.0 and 3.7 build the other restore steps |
 | `history.oldest` | Writes 0, refuses reads of older revisions, carries any value | 1.1b raises it |
@@ -912,7 +1235,7 @@ not encodings.
 | Removing a key | Final, with joining and sharing of siblings | 1.2 uses it in commands |
 | Large values | Checks the reference. Refuses to return such a row, as unsupported | 1.2 |
 | Tokens | Encoding, checks and expiry rule. Issuing needs clock evidence that nothing can create yet | PR B gives the engine its key interface; 1.1b adds the clock check; 3.6 adds the setting for keys together with the API |
-| Receipts, audit rows and other row values | Opaque bytes to the engine | PR B, as in section 11. Every row value starts with a version |
+| Receipts, audit rows and other row values | Opaque bytes to the engine | PR B writes them for catalogs and schemas, as in section 11. Its audit rows have the identity `unchecked` until 1.3 and 1.5 |
 | Capture records | Moves the path | PR B |
 
 Leaving these for later cannot break stored data. A field with a value of 0 or

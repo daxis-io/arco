@@ -60,6 +60,7 @@ pub mod context;
 pub(crate) mod control_plane_transactions;
 pub mod error;
 pub(crate) mod grpc_transactions;
+pub mod indexed_permissions;
 pub mod metrics;
 pub mod openapi;
 pub(crate) mod orchestration_compaction;

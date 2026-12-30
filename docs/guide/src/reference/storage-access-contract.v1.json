@@ -667,6 +667,14 @@
           "file": "crates/arco-catalog/src/metastore/ledger/slots.rs",
           "item": "fn read_intent",
           "shows": [
+            "key",
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/permission_checkpoint.rs",
+          "item": "fn evidence_bytes",
+          "shows": [
             "read"
           ]
         },
@@ -1898,7 +1906,7 @@
         },
         {
           "file": "crates/arco-catalog/src/storage_allocation.rs",
-          "item": "fn provision",
+          "item": "fn provision_inner",
           "shows": [
             "create",
             "overwrite"
@@ -1956,7 +1964,7 @@
         },
         {
           "file": "crates/arco-catalog/src/storage_allocation.rs",
-          "item": "fn provision",
+          "item": "fn provision_inner",
           "shows": [
             "create"
           ]
@@ -4454,7 +4462,7 @@
       "code": [
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "key",
             "caller"
@@ -4528,7 +4536,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "caller"
           ]
@@ -4584,7 +4592,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "create",
             "overwrite"
@@ -5569,6 +5577,14 @@
           "file": "crates/arco-catalog/src/metastore/ledger/slots.rs",
           "item": "fn read_intent",
           "shows": [
+            "key",
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/permission_checkpoint.rs",
+          "item": "fn evidence_bytes",
+          "shows": [
             "read"
           ]
         },
@@ -5729,7 +5745,7 @@
       "code": [
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "key",
             "caller"
@@ -5792,7 +5808,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "caller"
           ]
@@ -5836,7 +5852,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "create",
             "overwrite"
@@ -6041,7 +6057,21 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
-          "item": "fn bootstrap_unfinished",
+          "item": "fn enforcing_bootstrap",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn check_bootstrap_progress",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn require_legacy_bootstrap",
           "shows": [
             "caller"
           ]
@@ -6444,7 +6474,21 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
-          "item": "fn bootstrap_unfinished",
+          "item": "fn enforcing_bootstrap",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn check_bootstrap_progress",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn require_legacy_bootstrap",
           "shows": [
             "caller"
           ]
@@ -6760,6 +6804,51 @@
           "item": "fn new_identity_principals",
           "shows": [
             "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "indexed-head",
+      "root": "metastore",
+      "prefix": "indexed/head",
+      "key_template": "indexed/head",
+      "description": "before the metastore ledger or its projection is changed, and before a reader settles an unfinished append, the ledger checks whether the metastore has an indexed root and then refuses, because the change would have no effect there; the check must be able to tell a missing key from a denied one, which on S3 also needs s3:ListBucket for this prefix; the off-by-default indexed server, which writes this key, is not part of this contract",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "metastore-bootstrap",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "const INDEXED_HEAD",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn require_publication",
+          "shows": [
+            "read"
           ]
         }
       ]

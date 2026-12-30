@@ -27,13 +27,13 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
-    MAX_TABLE_READ_BYTES, UnityCatalogError, UnityCatalogResult, dataset_descriptor_response,
-    is_lowercase_sha256, json_response, load_table, preflight_parquet_footer, sha256_hex,
-    table_fingerprint, table_read_conflict, table_read_storage_error,
+    MAX_TABLE_READ_BYTES, RequestCatalog, UnityCatalogError, UnityCatalogResult,
+    dataset_descriptor_response, is_lowercase_sha256, json_response, preflight_parquet_footer,
+    sha256_hex, table_fingerprint, table_read_conflict, table_read_storage_error,
 };
 use crate::audit;
 use crate::context::UnityCatalogRequestContext;
-use crate::routes::common::{authoritative_catalog_reader, map_catalog_error, scoped_storage};
+use crate::routes::common::{map_catalog_error, scoped_storage};
 use crate::routes::credentials::{
     AuthorizedCredentialPath, authorize_path_access, authorize_table_access,
 };
@@ -177,9 +177,9 @@ async fn disclose_snapshot(
     expected_snapshot_id: Option<&str>,
     disclosure: Disclosure,
 ) -> UnityCatalogResult<Response> {
+    let mut catalog = RequestCatalog::new(state, ctx);
     let verified = verify_snapshot(
-        state,
-        ctx,
+        &mut catalog,
         table_id,
         version,
         expected_snapshot_id,
@@ -290,11 +290,11 @@ pub async fn retain_managed_delta_input(
         return Err(bad_request("delta_read_explicit_pin_required"));
     }
     let table_id = table_id.to_string();
+    let mut catalog = RequestCatalog::new(state, ctx);
     let verified = tokio::time::timeout(
         READ_TIMEOUT,
         verify_snapshot(
-            state,
-            ctx,
+            &mut catalog,
             &table_id,
             version,
             Some(expected_snapshot_id),
@@ -303,8 +303,8 @@ pub async fn retain_managed_delta_input(
     )
     .await
     .map_err(|_| unsupported_hold())??;
-    let catalog = explicit_catalog_id(state, ctx, &verified.authority.table).await?;
-    let (table, columns) = load_table(state, ctx, &table_id).await?;
+    let catalog_id = explicit_catalog_id(&mut catalog, &verified.authority.table).await?;
+    let (table, columns) = catalog.load_table(&table_id).await?;
     if table_fingerprint(&table, &columns)?
         != table_fingerprint(&verified.authority.table, &verified.authority.columns)?
     {
@@ -318,7 +318,7 @@ pub async fn retain_managed_delta_input(
     retain_verified_snapshot(
         &storage,
         plan_id,
-        catalog,
+        catalog_id,
         verified.identity,
         verified
             .snapshot
@@ -354,16 +354,16 @@ pub async fn read_managed_delta_input(
     }
 
     let table_id = reference.table_id.to_string();
+    let mut catalog = RequestCatalog::new(state, ctx);
     let verified = verify_snapshot(
-        state,
-        ctx,
+        &mut catalog,
         &table_id,
         reference.delta_version,
         Some(&reference.snapshot_id),
         SnapshotRead::Retained,
     )
     .await?;
-    if explicit_catalog_id(state, ctx, &verified.authority.table).await? != reference.catalog_id {
+    if explicit_catalog_id(&mut catalog, &verified.authority.table).await? != reference.catalog_id {
         return Err(table_read_conflict());
     }
     let response = bundle_response(ctx, &verified)?;
@@ -376,11 +376,11 @@ pub async fn read_managed_delta_input(
 }
 
 async fn explicit_catalog_id(
-    state: &UnityCatalogState,
-    ctx: &UnityCatalogRequestContext,
+    catalog: &mut RequestCatalog<'_>,
     table: &Table,
 ) -> UnityCatalogResult<Uuid> {
-    authoritative_catalog_reader(state, ctx)
+    catalog
+        .reader()
         .await?
         .ok_or_else(unsupported_hold)?
         .explicit_table_catalog_id(&table.id, &table.namespace_id)
@@ -397,16 +397,16 @@ fn unsupported_hold() -> UnityCatalogError {
 }
 
 async fn authorize_snapshot(
-    state: &UnityCatalogState,
-    ctx: &UnityCatalogRequestContext,
+    catalog: &mut RequestCatalog<'_>,
     table_id: &str,
     read: SnapshotRead,
 ) -> UnityCatalogResult<SnapshotAuthority> {
+    let (state, ctx) = (catalog.state, catalog.ctx);
     let table_auth = authorize_table_access(state, ctx, table_id, Privilege::Select).await?;
-    let (table, columns) = load_table(state, ctx, table_id).await?;
-    let catalog = scoped_storage(state, ctx)?;
+    let (table, columns) = catalog.load_table(table_id).await?;
+    let storage = scoped_storage(state, ctx)?;
     let analytical =
-        resolve_analytical_storage(state.managed_delta_storage.as_ref(), &catalog, &table)
+        resolve_analytical_storage(state.managed_delta_storage.as_ref(), &storage, &table)
             .await
             .map_err(map_catalog_error)?;
     if matches!(read, SnapshotRead::Retained) && analytical.is_some() {
@@ -426,7 +426,7 @@ async fn authorize_snapshot(
     .await?;
     Ok(SnapshotAuthority {
         source: SnapshotSource {
-            catalog,
+            catalog: storage,
             analytical,
             root,
             fingerprint,
@@ -438,14 +438,14 @@ async fn authorize_snapshot(
 }
 
 async fn verify_snapshot(
-    state: &UnityCatalogState,
-    ctx: &UnityCatalogRequestContext,
+    catalog: &mut RequestCatalog<'_>,
     table_id: &str,
     version: i64,
     expected_snapshot_id: Option<&str>,
     read: SnapshotRead,
 ) -> UnityCatalogResult<VerifiedSnapshot> {
-    let initial = authorize_snapshot(state, ctx, table_id, read).await?;
+    let (state, ctx) = (catalog.state, catalog.ctx);
+    let initial = authorize_snapshot(catalog, table_id, read).await?;
     let snapshot = load_snapshot(
         &initial.source.catalog,
         initial.source.storage(),
@@ -461,7 +461,7 @@ async fn verify_snapshot(
     let (snapshot_id, identity) =
         snapshot.identity(ctx, &initial.table.id, &initial.source.fingerprint, version)?;
 
-    let authority = authorize_snapshot(state, ctx, table_id, read).await?;
+    let authority = authorize_snapshot(catalog, table_id, read).await?;
     if !initial.source.matches(&authority.source) {
         return Err(table_read_conflict());
     }

@@ -63,6 +63,33 @@ follow the provider.
 
 ## Revoke
 
+### Disable without table owners
+
+The [indexed tenant runner](indexed-tenant-identity-v1.md#disable-progress)
+implements the case of a principal disable with zero table owners. On one
+membership revision it checks the table and column key ranges, guards,
+create and restore intents, table paths and table records. Any hit or
+incomplete proof blocks completion. Selected permissions must also exclude
+table securables, table objects and table grants. With an empty owner set,
+one catalog HEAD CAS selects and completes the keyed barrier. A separate
+tenant HEAD CAS records progress. No permission event is added.
+
+These checks cover indexed evidence only. Legacy permission readers, the
+Delta resume path and Iceberg authority resolution check the bootstrap
+receipt. A receipt check cannot consume a previously admitted writer's
+coordinator or pointer predicate. Drain those writers and exclude direct
+storage publication before rollout. The owner protocol below remains
+required before enabling indexed tables.
+
+The barrier runs offline. Indexed admission and disclosure keep their
+existing request counts. On a settled legacy permission cache hit, two
+marker GETs, the event HEAD and a receipt GET replace five operations.
+An empty ledger still needs reservation discovery and now checks the
+receipt. A marked Iceberg or Delta resume check trades a separate marker
+HEAD for the receipt GET on backends with bounded reads. An unmarked
+scope or an adapter without this capability pays one extra receipt GET.
+Rechecks after a concurrent refresh can also require an independent GET.
+
 ### Select policy
 
 1. After privileged audit is acknowledged, CAS HEAD once to select the

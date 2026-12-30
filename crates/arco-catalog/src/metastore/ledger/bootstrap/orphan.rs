@@ -208,6 +208,7 @@ impl MetastoreLedger {
         operator: &str,
         approval: &OrphanRecovery,
     ) -> Result<OrphanRecoveryReport> {
+        self.require_publication().await?;
         let path = ORPHAN_RECOVERY_RECEIPT_PATH;
         // The orphan predicate is initiation-only. A restarted run may already have filled it.
         let existing = self.read_record::<RecoveryReceipt>(path).await?;
@@ -257,6 +258,8 @@ impl MetastoreLedger {
             operator,
             mode: &mode,
             bind: false,
+            #[cfg(feature = "experimental-indexed-capture")]
+            indexed: None,
         };
 
         self.resume_recovery_steps(&mut stored, &run, &filler)
@@ -838,7 +841,7 @@ impl MetastoreLedger {
         }
         let filler: MetastoreEvent = decode(receipt.filler.as_bytes())?;
         verify_contiguous(&bootstrap.batch, filler.sequence)?;
-        self.verify_bootstrap(&bootstrap, false).await?;
+        self.verify_bootstrap(&bootstrap, run).await?;
         Ok(bootstrap)
     }
 

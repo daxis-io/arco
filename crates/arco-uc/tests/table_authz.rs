@@ -156,6 +156,99 @@ async fn revoke(
     .await;
 }
 
+#[tokio::test]
+async fn warm_permission_receipt_guard_fits_the_settled_request_budget() {
+    use arco_catalog::metastore::ledger::bootstrap::BOOTSTRAP_RECEIPT_PATH;
+    use arco_core::storage::WritePrecondition;
+
+    let memory = Arc::new(MemoryBackend::new());
+    let storage = scoped(&memory, TENANT);
+    seed_principal(&storage, "alice").await;
+    seed_securable(&storage, "orders", "TABLE").await;
+    grant(&storage, "orders", "TABLE", "alice", "SELECT").await;
+    let backend = Arc::new(SpyBackend::new(memory));
+    let source = MetastorePermissionSource::new(backend.clone());
+    let first = source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .await
+        .expect("view");
+    // The ledger cut does not change when a binding appears. Check both
+    // absent and committed legacy receipts, then require a refusal for v2.
+    for version in [0, 1, 2] {
+        if version != 0 {
+            storage
+                .put_raw(
+                    BOOTSTRAP_RECEIPT_PATH,
+                    bytes::Bytes::from(json!({"version":version, "phase":"committed"}).to_string()),
+                    WritePrecondition::None,
+                )
+                .await
+                .expect("receipt");
+        }
+        backend.clear_ops();
+        let view = source.compiled_permissions(TENANT, WORKSPACE).await;
+        if version == 2 {
+            assert!(matches!(view,
+                Err(arco_catalog::CatalogError::PreconditionFailed { message })
+                    if message == "bootstrap_tenant_identity_mismatch"
+            ));
+        } else {
+            assert!(Arc::ptr_eq(&first, &view.expect("cache hit")));
+        }
+        // Previously 2 marker HEADs, 2 marker GETs and the event HEAD.
+        let ops = backend.ops();
+        assert_eq!(ops.len(), 4, "{ops:?}");
+        for key in ["pending.json", "watermark.json", BOOTSTRAP_RECEIPT_PATH] {
+            assert!(
+                ops.iter().any(|op| matches!(op,
+                    SpyOp::Get { path, .. } if path.ends_with(key)
+                )),
+                "{ops:?}"
+            );
+        }
+        assert!(
+            ops.iter().any(|op| matches!(op,
+                SpyOp::Head { path } if path.ends_with("/grant_alice_TABLE_orders_SELECT.json")
+            )),
+            "{ops:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn warm_permission_refresh_settles_a_landed_revoke_before_reusing_a_grant() {
+    const LATEST: &str = "ledger/metastore-latest/watermark.json";
+    let memory = Arc::new(MemoryBackend::new());
+    let storage = scoped(&memory, TENANT);
+    seed_principal(&storage, "alice").await;
+    seed_securable(&storage, "orders", "TABLE").await;
+    grant(&storage, "orders", "TABLE", "alice", "SELECT").await;
+    let source = MetastorePermissionSource::new(memory);
+    let before = source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .await
+        .expect("view");
+    let latest = storage.get_raw(LATEST).await.expect("grant watermark");
+    revoke(&storage, "orders", "TABLE", "alice", "SELECT").await;
+    // Recreate the crash window after landing the event and before advancing latest.
+    storage
+        .put_raw(LATEST, latest, arco_core::storage::WritePrecondition::None)
+        .await
+        .expect("leave revoke pending");
+    let after = source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .await
+        .expect("settled revoke");
+    assert_eq!(before.ledger_watermark, "grant_alice_TABLE_orders_SELECT");
+    assert_eq!(after.ledger_watermark, "revoke_alice_TABLE_orders_SELECT");
+    assert!(
+        !after
+            .rows()
+            .iter()
+            .any(|row| row.principal_id == "alice" && row.object_id == "orders")
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn permission_refresh_burst_shares_one_successful_replay() {
     const REQUESTS: usize = 8;

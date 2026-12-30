@@ -2,7 +2,7 @@
 //!
 //! The native (`/api/v1`) routes and the Unity Catalog facade share this one
 //! model, so the same table operation is authorized identically on either
-//! surface. Every check is evaluated with [`AuthzDecision::evaluate`] over the
+//! surface. Every check is evaluated with [`AuthzDecision::denial_reason`] over the
 //! request scope's [`CompiledPermissionSet`], the output of the grant compiler
 //! (`arco_catalog::authz::compiler`), so there is no second grant authority.
 //!
@@ -52,7 +52,7 @@
 use std::borrow::Cow;
 
 use arco_catalog::authz::compiler::CompiledPermissionSet;
-use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest, DecisionOutcome};
+use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest};
 use arco_catalog::authz::privileges::Privilege;
 
 /// Object type of the metastore root securable.
@@ -254,7 +254,7 @@ impl CatalogAccess {
         metastore_id: &str,
         request_id: &str,
     ) -> Result<(), CatalogAccessDenial> {
-        let decide = |securable: &Securable, privilege: Privilege| {
+        let denial_reason = |securable: &Securable, privilege: Privilege| {
             let request = AuthzRequest::new(
                 principal_id,
                 securable.object_id(metastore_id),
@@ -262,13 +262,13 @@ impl CatalogAccess {
                 privilege,
             )
             .with_request_id(request_id);
-            AuthzDecision::evaluate(&request, permissions)
+            AuthzDecision::denial_reason(&request, permissions)
         };
 
         let Some(denial) = self.requirements.iter().find_map(|requirement| {
-            let decision = decide(&requirement.securable, requirement.privilege);
-            (decision.outcome == DecisionOutcome::Deny).then(|| CatalogAccessDenial {
-                reason_code: decision.reason_code,
+            let reason_code = denial_reason(&requirement.securable, requirement.privilege)?;
+            Some(CatalogAccessDenial {
+                reason_code: reason_code.to_owned(),
                 privilege: requirement.privilege,
                 object_type: requirement.securable.object_type(),
             })
@@ -276,8 +276,7 @@ impl CatalogAccess {
             return Ok(());
         };
 
-        let admin = decide(&Securable::Metastore, Privilege::Manage);
-        if admin.outcome == DecisionOutcome::Allow {
+        if denial_reason(&Securable::Metastore, Privilege::Manage).is_none() {
             return Ok(());
         }
         Err(denial)
@@ -319,7 +318,7 @@ impl<'a> TableVisibility<'a> {
             privilege,
         )
         .with_request_id(self.request_id);
-        AuthzDecision::evaluate(&request, self.permissions).outcome == DecisionOutcome::Allow
+        AuthzDecision::denial_reason(&request, self.permissions).is_none()
     }
 
     /// `browse(c, C)`: `BROWSE` on the metastore or on the catalog. A metastore

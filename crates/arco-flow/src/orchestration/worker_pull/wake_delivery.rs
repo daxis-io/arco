@@ -5,8 +5,8 @@
 //! acknowledgement capability, which a separate activation publishes.
 
 use super::{
-    AcceptedIdentity, Decision, FoldState, ImmediateWake, PullError, PullResult, PullState,
-    WakeAcknowledgement, WorkerPull,
+    AcceptedIdentity, DEDUP_HORIZON, Decision, FoldState, ImmediateWake, MAX_RECEIPTS, PullError,
+    PullResult, PullState, WakeAcknowledgement, WorkerPull,
 };
 use crate::orchestration::{
     compactor::{OrchestrationManifest, manifest_supports},
@@ -39,6 +39,26 @@ pub struct AcceptedWake {
     pub generation: u64,
     /// Revision that first selected the acceptance.
     pub acceptance_revision: String,
+}
+
+/// A read-only scheduling hint from one selected revision. Only a claim grants execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeRepairPlan {
+    /// Revision of the selected Flow manifest.
+    pub observed_revision: String,
+    /// Outstanding first-delivery obligations, including already-dispatched runs.
+    pub pending_wakes: usize,
+    /// One identity to replay unchanged through the delivery route, if any.
+    pub next_wake: Option<AcceptedWake>,
+    /// Whether an owner-aware advance can make progress now.
+    pub advance_due: bool,
+    /// Earliest lease, retry or blocking receipt-capacity deadline.
+    pub next_deadline: Option<DateTime<Utc>>,
+    /// Unassigned eligible dispatches, independent of wake acknowledgement.
+    pub waiting_dispatches: usize,
+    /// Fresh pulls that currently fit available permits and receipt history.
+    pub pull_slots: usize,
 }
 
 /// The recorded result of one wake delivery. Every replay returns the same value.
@@ -147,28 +167,83 @@ impl WorkerPull {
     /// Returns a conflict for invalid wake evidence or a host without the wake draft, and
     /// an error when the selected state is unreadable.
     pub async fn pending_wakes(&self) -> PullResult<Vec<AcceptedWake>> {
+        let (manifest, _) = self.wake_projection().await?;
+        Ok(manifest
+            .worker_pull
+            .as_ref()
+            .map_or_else(Vec::new, |state| self.pending_in(state).collect()))
+    }
+
+    fn pending_in<'a>(&'a self, state: &'a PullState) -> impl Iterator<Item = AcceptedWake> + 'a {
+        state
+            .accepted_runs
+            .iter()
+            .filter(|(_, identity)| identity.wake.as_ref().is_some_and(|wake| wake.pending))
+            .filter_map(|(run_id, identity)| self.accepted_wake(run_id, identity))
+    }
+
+    async fn wake_projection(&self) -> PullResult<(OrchestrationManifest, FoldState)> {
         self.require_wake_draft()?;
         Self::before(
             Self::invocation_deadline(),
             Box::pin(async {
                 let (manifest, fold) = self.compactor.load_state().await?;
-                let Some(state) = &manifest.worker_pull else {
-                    return Ok::<_, PullError>(Vec::new());
-                };
-                self.validate_authority(&fold, state)?;
-                state.require_acknowledgement_capability(&manifest)?;
-                state
-                    .validate_wakes(&self.storage, &manifest, self.config.claim_key.expose())
-                    .await?;
-                Ok(state
-                    .accepted_runs
-                    .iter()
-                    .filter(|(_, identity)| identity.wake.as_ref().is_some_and(|wake| wake.pending))
-                    .filter_map(|(run_id, identity)| self.accepted_wake(run_id, identity))
-                    .collect())
+                if let Some(state) = &manifest.worker_pull {
+                    self.validate_authority(&fold, state)?;
+                    state.require_acknowledgement_capability(&manifest)?;
+                    state
+                        .validate_wakes(&self.storage, &manifest, self.config.claim_key.expose())
+                        .await?;
+                }
+                Ok((manifest, fold))
             }),
         )
         .await?
+    }
+
+    /// Reconstructs immediate work, deadlines and demand for workers after a lost reply.
+    /// Takes no lock, creates no pointer claim and never activates a capability.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an inactive host or workspace, invalid evidence, and uncertain reads.
+    pub async fn wake_repair_plan(&self) -> PullResult<WakeRepairPlan> {
+        self.require_wake_delivery_ready()?;
+        let (manifest, fold) = self.wake_projection().await?;
+        if !manifest_supports(&manifest, CAPABILITY) {
+            return Err(PullError::Conflict(INACTIVE));
+        }
+        let state = manifest.worker_pull.as_ref().ok_or(PullError::Conflict(
+            "activated workspace lacks worker-pull authority",
+        ))?;
+        let advance = Self::advance_reply(0, manifest.revision_ulid, &fold, state, (self.clock)());
+        let mut pending = self.pending_in(state).peekable();
+        let next_wake = pending.peek().cloned();
+        let waiting_dispatches = Self::available_dispatches(&fold, &state.receipts).count();
+        let free_permits = state.permits.iter().filter(|slot| slot.is_none()).count();
+        let free_records = MAX_RECEIPTS.saturating_sub(state.receipts.len());
+        let pull_slots = waiting_dispatches.min(free_permits).min(free_records);
+        // When all receipts are retained a worker cannot claim a dispatch yet. Include
+        // the first release of history space, even with no active leases or retries.
+        let mut next_deadline = advance.next_deadline;
+        if waiting_dispatches > 0 && free_records == 0 {
+            next_deadline = state
+                .receipts
+                .values()
+                .filter_map(|receipt| receipt.ended_at)
+                .map(|ended| ended + DEDUP_HORIZON)
+                .chain(next_deadline)
+                .min();
+        }
+        Ok(WakeRepairPlan {
+            observed_revision: advance.observed_revision,
+            pending_wakes: pending.count(),
+            next_wake,
+            advance_due: advance.immediate_work,
+            next_deadline,
+            waiting_dispatches,
+            pull_slots,
+        })
     }
 
     /// Dispatches the accepted run's ready tasks and acknowledges its wake in one selected

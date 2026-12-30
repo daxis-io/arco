@@ -568,9 +568,11 @@ Settlement steps on a workspace's metastore ledger head.
 | `action` | `rolled_forward` | A slot whose event had landed was taken into the latest watermark. Normal at a low rate: a read that overlaps an append's last write does it. A writer's own slot is not counted. With `operator`, the landed event can also be the no-op of an earlier repair. |
 | `action` | `aborted` | An abandoned slot was fenced with the no-op `append_aborted` event. |
 | `action` | `reservation_restored` | The pending watermark's sequence reservation, deleted by an older binary, was restored. |
+| `action` | `adopted` | An absent event was appended from its slot's intent, byte for byte. |
+| `action` | `filled` | The offline repair command filled an unresolved slot with a no-op event. The same repair can then also count that slot as `rolled_forward`. |
 | `trigger` | `reader` | A read of the head (`latest_watermark`). |
 | `trigger` | `writer` | An append settling up to its own slot, or the slot that took its sequence. |
-| `trigger` | `operator` | `MetastoreLedger::repair_head`. No route calls it yet. |
+| `trigger` | `operator` | `MetastoreLedger::repair_slots`, used by the offline repair command, or `MetastoreLedger::repair_head`, which no route calls yet. |
 
 No alert uses this counter. After a slot is rolled forward or aborted by
 settlement, the latest watermark can be past the published storage-governance

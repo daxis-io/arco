@@ -1865,6 +1865,15 @@ async fn schema_manager_can_distinguish_an_absent_name_but_cannot_manage_the_tab
 
 #[tokio::test]
 async fn lookup_masks_corrupt_claims_and_records() -> Result<()> {
+    use std::io::{Read, Seek};
+
+    let mut log = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(log.try_clone()?)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     for (surface, domain) in [
         (Surface::Apply, ControlPlaneTxDomain::Catalog),
         (Surface::Root, ControlPlaneTxDomain::Root),
@@ -1884,13 +1893,37 @@ async fn lookup_masks_corrupt_claims_and_records() -> Result<()> {
             .tx_id;
         let missing = lookup(&f, surface, &ulid::Ulid::new().to_string(), USER).await?;
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
-        for path in [
-            ControlPlaneTxPaths::idempotency(domain, "status"),
-            ControlPlaneTxPaths::record(domain, &id),
+        for (object, path) in [
+            ("claim", ControlPlaneTxPaths::idempotency(domain, "status")),
+            ("record", ControlPlaneTxPaths::record(domain, &id)),
         ] {
             let saved = f.storage.get_raw(&path).await?;
-            f.put(&path, b"{".to_vec()).await?;
+            f.put(&path, br#""private-sentinel""#.to_vec()).await?;
             assert_eq!(lookup(&f, surface, &id, USER).await?, missing);
+            log.rewind()?;
+            let mut logs = String::new();
+            log.read_to_string(&mut logs)?;
+            let entry = logs
+                .lines()
+                .find(|line| {
+                    line.contains("unreadable transaction lookup evidence")
+                        && line.contains(&format!("tx_id={id}"))
+                        && line.contains(&format!("object={object}"))
+                })
+                .context("missing transaction decode warning")?;
+            assert!(entry.contains("category=Data"));
+            assert!(entry.contains("line=1"));
+            assert!(entry.contains("column=18"));
+            assert!(!entry.contains("private-sentinel"));
+            assert!(!entry.contains("invalid type"));
+            assert!(!entry.contains("transactions/"));
+            let claim = ControlPlaneTxPaths::idempotency(domain, "status");
+            let hash = claim
+                .rsplit('/')
+                .next()
+                .and_then(|file| file.strip_suffix(".json"))
+                .context("claim hash")?;
+            assert!(!entry.contains(hash));
             f.put(&path, saved.to_vec()).await?;
         }
     }

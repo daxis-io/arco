@@ -2986,6 +2986,58 @@ async fn commit_root_transaction_propagates_repair_pending_when_root_commit_rece
 }
 
 #[tokio::test]
+async fn superseded_orchestration_only_root_is_visible_only_to_an_administrator() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(FailRootSuperManifestBackend::new(1));
+    let storage = scoped_storage(backend.clone());
+    seed_transaction_runs(&storage, &["run-replaced"]).await?;
+    catalog_grants::seed_metastore_admin(&storage, USER).await?;
+    catalog_grants::seed_principal(&storage, "ordinary").await?;
+    let router = test_router_with_backend(backend.clone());
+    let commit = "/api/v1/transactions/commitRootTransaction";
+    let poll = "/api/v1/transactions/getRootTransaction";
+    let key = "replaced-root";
+    let root = CommitRootTransactionRequest {
+        mutations: vec![DomainMutation {
+            kind: Some(domain_mutation::Kind::Orchestration(
+                arco_proto::arco::controlplane::v1::OrchestrationBatchSpec {
+                    events: orchestration_request(key, "first", "run-replaced").events,
+                },
+            )),
+        }],
+    };
+    let (status, _) = post_error_json(router.clone(), commit, &root, key, "first").await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let first = load_idempotency_record(backend, ControlPlaneTxDomain::Root, key).await?;
+    let lookup = GetRootTransactionRequest { tx_id: first.tx_id };
+    let ordinary = || -> Result<_> {
+        let mut request = support::protobuf_request_without_idempotency(poll, &lookup, "poll")?;
+        request
+            .headers_mut()
+            .insert("X-User-Id", "ordinary".parse()?);
+        Ok(request)
+    };
+    assert_eq!(
+        router.clone().oneshot(ordinary()?).await?.status(),
+        StatusCode::OK
+    );
+
+    let (_, retry): (_, CommitRootTransactionResponse) =
+        post_protobuf(router.clone(), commit, &root, key, "retry").await?;
+    assert_ne!(retry.receipt.context("retry receipt")?.tx_id, lookup.tx_id);
+    assert_eq!(
+        router.clone().oneshot(ordinary()?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    let (_, old): (_, GetRootTransactionResponse) =
+        post_protobuf_without_idempotency(router, poll, &lookup, "admin-poll").await?;
+    assert_eq!(
+        old.status.context("old attempt")?.status,
+        TransactionStatus::Aborted as i32
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn commit_root_transaction_retries_with_fresh_tx_id_after_super_manifest_failure()
 -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(FailRootSuperManifestBackend::new(1));

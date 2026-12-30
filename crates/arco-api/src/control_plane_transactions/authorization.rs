@@ -296,6 +296,8 @@ impl ControlPlaneTransactionService<'_> {
         let record = self
             .lookup_json::<ControlPlaneTxRecord<T>>(
                 domain,
+                id,
+                "record",
                 &ControlPlaneTxPaths::record(domain, id),
             )
             .await?
@@ -318,7 +320,7 @@ impl ControlPlaneTransactionService<'_> {
             None
         } else {
             let path = ControlPlaneTxPaths::idempotency(domain, &record.idempotency_key);
-            self.lookup_json::<ControlPlaneIdempotencyRecord>(domain, &path)
+            self.lookup_json::<ControlPlaneIdempotencyRecord>(domain, id, "claim", &path)
                 .await?
                 .filter(|claim| super::idempotency_marker_matches_transaction(claim, &record))
         };
@@ -339,14 +341,22 @@ impl ControlPlaneTransactionService<'_> {
     async fn lookup_json<T: serde::de::DeserializeOwned>(
         &self,
         domain: ControlPlaneTxDomain,
+        tx_id: &str,
+        object: &'static str,
         path: &str,
     ) -> Result<Option<T>, ApiError> {
         match self.storage.get_raw(path).await {
-            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| {
-                tracing::warn!(%domain, request_id = %self.ctx.request_id, "unreadable transaction lookup evidence");
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+                tracing::warn!(
+                    %domain, %tx_id, %object, request_id = %self.ctx.request_id,
+                    category = ?error.classify(), line = error.line(), column = error.column(),
+                    "unreadable transaction lookup evidence"
+                );
                 ApiError::not_found(format!("{domain} transaction not found"))
             }),
-            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => Ok(None),
+            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
+                Ok(None)
+            }
             Err(error) => Err(ApiError::from(error)),
         }
     }

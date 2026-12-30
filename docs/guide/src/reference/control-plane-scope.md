@@ -117,8 +117,9 @@ registration needs its usual grants. A different request needs metastore `MANAGE
 to be told of the conflict, unless the claim is for a completed root without a
 catalog operation.
 
-All three transaction lookups accept canonical ULIDs. Invalid IDs, missing
-transactions and unreadable records return `404` (`NOT_FOUND`).
+All three transaction lookups accept canonical ULIDs. Invalid IDs and missing
+transactions return `404` (`NOT_FOUND`). An empty ID now returns `404` instead
+of `400`, and a record that cannot be decoded returns `404` instead of `500`.
 
 `GetCatalogTransaction` and `GetRootTransaction` require a principal and check
 current grants against the matching claim's recorded scope. A missing principal
@@ -127,11 +128,16 @@ an unavailable permission view returns `503` (`UNAVAILABLE`) whether or not
 the transaction exists. A root whose receipt or matching claim establishes
 that it has no catalog operation requires no catalog grant.
 
-A lookup has no operation body to identify a legacy scope. Only a metastore
-administrator with `MANAGE` can read a catalog attempt whose claim has no
-recorded scope, is missing or has been superseded by a retry. Other callers
-receive `404` even if they initiated the earlier attempt. An unreadable claim
+For catalog attempts, and root attempts without a receipt, only a caller
+with metastore `MANAGE` can read the attempt if its claim is missing, lacks
+a recorded scope or has been replaced by a retry. Other callers receive
+`404` even if they initiated the attempt. This includes orchestration-only
+roots that aborted and were replaced, and unfinished roots claimed by an
+older version without a recorded scope. A claim that cannot be decoded
 returns `404` for everyone.
+
+A storage failure while reading a claim can return `500` even though a
+missing transaction ID returns `404`.
 
 Drain all older replicas before relying on these rules. After a rollback, older
 binaries can read the new records but do not enforce these grants or preserve

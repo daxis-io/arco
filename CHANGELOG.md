@@ -155,10 +155,14 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   gRPC), and a catalog operation without a principal is refused. An update or
   drop binds the table ID it was authorized on, and gets `412`
   (`FAILED_PRECONDITION`) if the name refers to another table at commit.
-  All transaction lookups require a canonical ULID. `GetCatalogTransaction`
-  and `GetRootTransaction` return `404` (`NOT_FOUND`) without a principal or
-  the required grants. Catalog attempts with missing, legacy unscoped or
-  superseded claims return `404` to callers without metastore `MANAGE`.
+  All transaction lookups require a canonical ULID. An empty ID now returns
+  `404` instead of `400`, and a record that cannot be decoded returns `404`
+  instead of `500`. `GetCatalogTransaction` and `GetRootTransaction` return
+  `404` (`NOT_FOUND`) without a principal or the required grants. For catalog
+  attempts, and root attempts without a receipt, callers without metastore
+  `MANAGE` receive `404` if the claim is missing, lacks a recorded scope or
+  has been replaced by a retry. This includes aborted orchestration-only
+  roots whose claims were replaced and unfinished roots with legacy claims.
   An unavailable permission view returns `503` (`UNAVAILABLE`) for valid IDs
   with a principal, including missing transactions. Native and transaction
   update and drop denials and Unity Catalog table delete denials preserve the

@@ -10,8 +10,9 @@ use arco_catalog::{
     CatalogAuthorityBinding, CatalogAuthorityBindings, CatalogWriter, ColumnDefinition,
     RegisterTableInSchemaRequest, Tier1Compactor, WriteOptions,
 };
-use arco_core::ScopedStorage;
-use arco_core::storage::{MemoryBackend, WritePrecondition};
+use arco_core::storage::{MemoryBackend, WritePrecondition, WriteResult};
+use arco_core::{DeltaPaths, ScopedStorage};
+use arco_delta::{CommitDeltaRequest, DeltaCommitCoordinator};
 use arco_uc::{UnityCatalogState, unity_catalog_router};
 use axum::Router;
 use axum::body::Body;
@@ -21,6 +22,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/delta_commit.rs"]
+mod delta_commit;
 #[path = "support/delta_preview.rs"]
 mod delta_preview;
 
@@ -595,5 +598,170 @@ async fn uc_delta_preview_rejects_table_uri_mismatch_against_catalog_location() 
     );
     assert_no_delta_side_effects(&harness.storage, table_id).await?;
 
+    Ok(())
+}
+
+const ORDERS_URI: &str = "gs://bucket/orders";
+const ORDERS_LOG_V1: &str = "orders/_delta_log/00000000000000000001.json";
+
+fn add_action() -> Value {
+    json!({"add": {
+        "path": "part-0001.parquet", "partitionValues": {}, "size": 10,
+        "modificationTime": 1, "dataChange": true
+    }})
+}
+
+fn remove_action() -> Value {
+    json!({"remove": {"path": "part-0000.parquet", "deletionTimestamp": 1, "dataChange": true}})
+}
+
+/// Writes a commit file for version 1 where a client stages it, then registers it
+/// twice with one key. A success must mean that the published log holds the
+/// client's bytes, and a refusal must be typed and leave storage as it was.
+async fn assert_registration_is_refused_without_writes(
+    file_name: &str,
+    actions: &[Value],
+) -> Result<(), String> {
+    let (harness, table_id) = managed_orders_harness(&[Privilege::Modify]).await?;
+    delta_commit::commit_version(&harness.storage, table_id, ORDERS_URI, 0).await?;
+    let lines = actions.iter().map(Value::to_string).collect::<Vec<_>>();
+    let commit_file = format!("{}\n", lines.join("\n"));
+    harness
+        .storage
+        .put_raw(
+            &format!("orders/_delta_log/_staged_commits/{file_name}"),
+            Bytes::from(commit_file.clone()),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .map_err(|err| format!("write client commit file: {err}"))?;
+    let before = stored_object_versions(&harness.storage).await?;
+    let mut info = commit_info(1);
+    info["file_name"] = json!(file_name);
+    info["file_size"] = json!(commit_file.len());
+    let key = Uuid::now_v7().to_string();
+
+    for request_id in ["req-register", "req-register-retry"] {
+        let response = uc_request(
+            &harness.router,
+            Method::POST,
+            "/delta/preview/commits",
+            json!({"table_id": table_id, "table_uri": ORDERS_URI, "commit_info": info}),
+            Some(&key),
+            Some(request_id),
+        )
+        .await?;
+        if response.status == StatusCode::OK {
+            let log = harness
+                .storage
+                .get_raw(ORDERS_LOG_V1)
+                .await
+                .map_err(|err| format!("read published log: {err}"))?;
+            assert_eq!(
+                String::from_utf8_lossy(&log),
+                commit_file,
+                "the route returned 200 but did not publish the client's file actions"
+            );
+        }
+        assert_commit_unsupported(&response, request_id);
+        assert_eq!(stored_object_versions(&harness.storage).await?, before);
+    }
+    Ok(())
+}
+
+fn assert_commit_unsupported(response: &UcResponse, request_id: &str) {
+    assert_error(
+        response,
+        StatusCode::NOT_IMPLEMENTED,
+        "NOT_SUPPORTED",
+        request_id,
+    );
+    assert!(
+        response
+            .body
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.starts_with("delta_preview_commit_unsupported")),
+        "{}",
+        response.body_text
+    );
+}
+
+#[tokio::test]
+async fn registering_a_commit_with_an_add_is_refused_without_writes() -> Result<(), String> {
+    assert_registration_is_refused_without_writes("00000000000000000001.json", &[add_action()])
+        .await
+}
+
+#[tokio::test]
+async fn registering_a_commit_with_a_remove_is_refused_without_writes() -> Result<(), String> {
+    assert_registration_is_refused_without_writes("00000000000000000001.json", &[remove_action()])
+        .await
+}
+
+#[tokio::test]
+async fn registering_a_uuid_named_commit_is_refused_without_writes() -> Result<(), String> {
+    let file_name = format!("00000000000000000001.{}.json", Uuid::new_v4());
+    assert_registration_is_refused_without_writes(&file_name, &[add_action(), remove_action()])
+        .await
+}
+
+/// Earlier releases committed their own object for a registered commit and kept
+/// a receipt. A retry of such a request must not report success from it.
+#[tokio::test]
+async fn an_earlier_commit_receipt_does_not_replay_as_success() -> Result<(), String> {
+    let (harness, table_id) = managed_orders_harness(&[Privilege::Modify]).await?;
+    let storage = &harness.storage;
+    let paths = DeltaPaths::from_table_location(table_id, Some(ORDERS_URI), TENANT, WORKSPACE)
+        .map_err(|err| format!("resolve table root: {err}"))?;
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), paths);
+    coordinator
+        .ensure_root_authority()
+        .await
+        .map_err(|err| format!("bind table root: {err}"))?;
+    let key = Uuid::now_v7().to_string();
+    let staged_path = format!("delta/staging/{table_id}/{key}.json");
+    let payload = json!({"commitInfo": commit_info(0), "tableUri": ORDERS_URI});
+    let WriteResult::Success { version } = storage
+        .put_raw(
+            &staged_path,
+            Bytes::from(format!("{payload}\n")),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .map_err(|err| format!("stage earlier payload: {err}"))?
+    else {
+        return Err("staged payload already exists".to_string());
+    };
+    coordinator
+        .commit(
+            CommitDeltaRequest {
+                read_version: -1,
+                staged_path: staged_path.clone(),
+                staged_version: version,
+                idempotency_key: key.clone(),
+            },
+            chrono::Utc::now(),
+        )
+        .await
+        .map_err(|err| format!("commit earlier payload: {err}"))?;
+    storage
+        .delete(&staged_path)
+        .await
+        .map_err(|err| format!("clean staged payload: {err}"))?;
+    let before = stored_object_versions(storage).await?;
+
+    let replay = uc_request(
+        &harness.router,
+        Method::POST,
+        "/delta/preview/commits",
+        json!({"table_id": table_id, "table_uri": ORDERS_URI, "commit_info": commit_info(0)}),
+        Some(&key),
+        Some("req-earlier-receipt"),
+    )
+    .await?;
+
+    assert_commit_unsupported(&replay, "req-earlier-receipt");
+    assert_eq!(stored_object_versions(storage).await?, before);
     Ok(())
 }

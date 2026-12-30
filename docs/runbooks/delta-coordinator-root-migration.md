@@ -42,14 +42,19 @@ that pinned reads depend on, and their Unity Catalog preview commits write under
 `tables/{table_id}` again. Upgrade with a drained cutover:
 
 1. Stop routing requests to every 0.3.0 API replica, then wait out the
-   platform's request timeout so that requests already in progress finish.
-2. Route traffic to the new revision only once no 0.3.0 replica is serving.
-3. Let reservations that 0.3.0 left behind expire: the coordinator's reservation
+   platform's request timeout so that requests already in progress finish. Pause
+   native and preview writes, migration applies and engine backfills. Keep them
+   all paused until step 3 is complete.
+2. Let reservations that 0.3.0 left behind expire: the coordinator's reservation
    time to live is 300 seconds. The migration refuses a live reservation with
    `delta_root_migration_inflight_live`.
-4. If the deployment ever ran with `ARCO_UNITY_CATALOG_ENABLED=true`, check for
-   [unfinished preview reservations](#unfinished-unity-catalog-preview-reservations)
-   and decide what to do with each before a new replica serves.
+3. If the deployment ever ran with `ARCO_UNITY_CATALOG_ENABLED=true`, complete
+   the inventory of
+   [unfinished preview reservations](#unfinished-unity-catalog-preview-reservations).
+   Do not go on while a table is unresolved or a candidate has no reviewed
+   decision.
+4. Route traffic to the new revision only once no 0.3.0 replica is serving and
+   step 3 is complete.
 5. Migrate each affected table (sections 3 to 7).
 
 If a 0.3.0 replica serves a table after you migrate it, for example after a
@@ -111,53 +116,63 @@ report `ready`, and an apply after the adoption reports `already_bound` or
 
 Earlier releases accepted `POST /delta/preview/commits` with a `commit_info`
 object. They reserved a version and then published a JSON object that Arco built,
-without the client's `add` and `remove` actions. The new release refuses these
-requests, but it does not cancel a reservation that an earlier process left
-unfinished. Once the reservation expires, the next native commit or root
-migration apply publishes that object as the reserved version. A native commit
-that triggers this gets a 409 for its stale `read_version` and must be retried
-on the new head.
+without the client's `add` and `remove` actions. If a process stopped before it
+finished, the reservation can still exist, with or without a log at its version.
+Once it expires, a later native commit or a migration apply can publish Arco's
+object as that version. In the tested case, the native commit that triggered
+this got a 409 for its stale `read_version`.
 
-Do this check before you upgrade any deployment that ever enabled the route,
-also when its tables are already bound. Searching the published logs for
-`tableUri` is not enough: an unfinished reservation has no published log yet.
+Do this inventory before you upgrade any deployment that ever enabled the route,
+also when its tables are already bound. Searching published logs for `tableUri`
+does not find a reservation that has no log yet.
 
-1. Stop the route on every replica (`ARCO_UNITY_CATALOG_ENABLED=false`, or the
-   drained cutover in section 1), and stop native commits to the tables you
-   check. Wait 300 seconds so that open reservations expire.
-2. List the reservations whose staged object is one JSON object with a top-level
-   `tableUri`. The staged object is in the same workspace root:
+1. Pause native and preview writes, migration applies and engine backfills in
+   every workspace you check, and wait 300 seconds.
+2. Run the read-only inventory from the repository root, once per workspace
+   root. Give it three small executables for your storage provider that list
+   keys, read an object and report its `e_tag` and `version`. Each must exit
+   nonzero on any failure, so set `pipefail` in shell wrappers, and the listing
+   must return every page:
 
    ```bash
-   list_keys "${WORKSPACE_ROOT}/delta/coordinator/" | while read -r key; do
-     state="$(read_object "${key}")"
-     staged="$(jq -r '.inflight.staged_path // empty' <<<"${state}")"
-     case "${staged}" in delta/staging/*) ;; *) continue ;; esac
-     if ! payload="$(read_object "${WORKSPACE_ROOT}/${staged}")"; then
-       echo "unreadable staged object: ${key} ${staged}" >&2
-       continue
-     fi
-     if jq -se 'length == 1 and (.[0] | type == "object" and has("tableUri"))' \
-       <<<"${payload}" >/dev/null 2>&1; then
-       jq -c --arg key "${key}" '{key: $key, table_root, latest_version, inflight}' \
-         <<<"${state}"
-     fi
-   done
+   python3 scripts/find_preview_reservations.py \
+     --workspace-root "${WORKSPACE_ROOT}" \
+     --list-command ./list_keys \
+     --read-command ./read_object \
+     --version-command ./object_version
    ```
 
-3. For each table listed, check whether the log of `inflight.version` exists,
-   under the registered root and under `tables/{table_id}`, and decide with the
-   table's owner:
+   | Exit status | Meaning |
+   |---|---|
+   | 0 | The inventory is complete and found no candidate |
+   | 3 | The inventory is complete and found candidates |
+   | Any other | The inventory is incomplete. The output names each unresolved table |
 
-| Situation | Decision |
-|---|---|
-| The log exists and equals the staged object | The bad version is already published. Recovery only finalizes it. |
-| The log exists and differs | It may be the client's own commit with its real file actions. Do not remove it as a foreign file, although other sections of this runbook say so for a differing file: recovery would then publish Arco's object in its place. Commits stay blocked with a 409. Get a reviewed plan. |
-| No log, and a version without the client's changes is acceptable | Let recovery publish it. The table accepts commits again. Pinned reads fail from that version on, and other Delta readers were not tested. The client must submit its changes again through the native API, on the new head. |
-| No log, that is not acceptable, and the state has no `table_root` | Confirm that no receipt exists for `inflight.commit_id`. Archive the staged object outside `delta/staging/`, then remove it. After the upgrade, migrate the table with `abandon_unrecoverable_inflight` (section 6). The version stays free. |
-| No log, that is not acceptable, and the state has a `table_root` | There is no supported way to abandon a bound reservation. Keep native commits and migration applies away from the table and get a reviewed plan. Do not remove the staged object: every later commit would then fail. |
+   **Do not upgrade while any table is unresolved or any candidate has no
+   reviewed decision.** Compare the reported number of states with the number of
+   Delta tables you expect.
+3. Stop for every candidate and every unresolved table, and get a reviewed plan.
+   Preserve everything: do not remove, replace, move or edit the coordinator
+   state, the staged object, the receipts or any log, and do not request
+   abandonment. Keep the table's writes, migration applies and backfills paused
+   until the plan says otherwise.
 
-Do not edit the coordinator state by hand in any of these cases.
+A candidate is not proof. Native staging uses the same prefix and accepts the
+caller's own bytes, so a native payload can look the same. For the review,
+collect copies of:
+
+- the coordinator state, the staged object and their object versions;
+- any receipt for `inflight.commit_id` under `delta/idempotency/{table_id}/`;
+- the log at `inflight.version` under both the root that the table resolves to
+  and the default root `tables/{table_id}`. For a table with a managed placement,
+  read the workspace's scope under `ARCO_MANAGED_DELTA_ROOT`: its logs are there
+  and not in the catalog bucket.
+
+**A log at either root that differs from the staged object is a stop condition
+that overrides everything else in this runbook.** It can be the client's own
+commit with its real file actions. Missing evidence, a changed object version, an
+unexpected receipt, roots that disagree and unknown provenance are also reasons
+to stop.
 
 ## 4) Enable the operator route
 
@@ -207,6 +222,11 @@ MIGRATION_URL="${ARCO_API_URL}/internal/delta/tables/${TABLE_ID}/root-migration"
 ```
 
 ## 6) Dry run, then apply
+
+Stop first if the table has a reservation that is a candidate or unresolved in
+the [preview reservation inventory](#unfinished-unity-catalog-preview-reservations),
+or if that inventory was needed and is not complete. Nothing below applies to
+such a table: preserve every object and get a reviewed plan.
 
 A dry run verifies the history and reports what an apply would do. It writes
 nothing:
@@ -333,13 +353,18 @@ returns 404.
 
 ## Refusal codes
 
+Stop first if the table has a reservation that is a candidate or unresolved in
+the [preview reservation inventory](#unfinished-unity-catalog-preview-reservations),
+or if that inventory was needed and is not complete. Nothing below applies to
+such a table: preserve every object and get a reviewed plan.
+
 | Response | Meaning | Remedy |
 |---|---|---|
 | 409 `delta_root_migration_inflight_live` | A reservation is still within its time to live, and a 0.3.0 replica may still finalize it | Finish the drained cutover, wait until the reservation expires, and re-run |
 | 409 `delta_root_migration_history_incomplete` | A committed version has no log under the registered root, or under the default root for a relocation | Restore the missing log from backup; never write a log the coordinator did not commit. When log cleanup removed it, see [Known limits](#known-limits) |
 | 409 `delta_root_migration_legacy_logs_present` | Logs exist under `tables/{table_id}` for a table registered elsewhere | Review a dry run with `relocate_legacy_logs`, then apply with it |
-| 409 `delta_root_migration_log_conflict` | A log exists beyond the committed head or the reservation's version, a version differs between the two roots, or a log at the reservation's version differs from its staged payload | Before you remove anything, identify the foreign objects as [Identify foreign objects](#identify-foreign-objects) describes: the foreign logs, and the checkpoints, checksums and `_last_checkpoint` written with them, which the migration does not check. The request path adopts a table whose foreign log is two or more versions beyond its head, so a request may have adopted the table and committed to it since the refusal, and the dry run in that procedure then reports `already_bound`. Then archive and remove the foreign objects as that procedure describes, also on a bound table, and re-run. For versions that differ between roots, see [Known limits](#known-limits) |
-| 409 `delta_root_migration_inflight_unrecoverable` | An expired reservation's staged payload is gone or was replaced, and abandonment was not requested, or a log exists at its version, or a receipt exists for its commit id | With no log and no receipt, re-run with `abandon_unrecoverable_inflight`. With either, the commit may have been acknowledged, so restore the staged payload from backup instead |
+| 409 `delta_root_migration_log_conflict` | A log exists beyond the committed head or the reservation's version, a version differs between the two roots, or a log at the reservation's version differs from its staged payload | If the state has a reservation that the preview route may have made, stop and preserve everything: see [unfinished preview reservations](#unfinished-unity-catalog-preview-reservations). Otherwise, before you remove anything, identify the foreign objects as [Identify foreign objects](#identify-foreign-objects) describes: the foreign logs, and the checkpoints, checksums and `_last_checkpoint` written with them, which the migration does not check. The request path adopts a table whose foreign log is two or more versions beyond its head, so a request may have adopted the table and committed to it since the refusal, and the dry run in that procedure then reports `already_bound`. Then archive and remove the foreign objects as that procedure describes, also on a bound table, and re-run. For versions that differ between roots, see [Known limits](#known-limits) |
+| 409 `delta_root_migration_inflight_unrecoverable` | An expired reservation's staged payload is gone or was replaced, and abandonment was not requested, or a log exists at its version, or a receipt exists for its commit id | If the preview route may have made the reservation, stop and preserve everything: see [unfinished preview reservations](#unfinished-unity-catalog-preview-reservations). Otherwise, with no log and no receipt, re-run with `abandon_unrecoverable_inflight`. With either, the commit may have been acknowledged, so restore the staged payload from backup instead |
 | 409 `delta_root_migration_digest_mismatch` | A log no longer matches the digest recorded when it was committed | Restore the original log bytes from backup; never edit the recorded digests |
 | 409 `delta_root_migration_log_only_history` | Logs exist, but the coordinator has no committed history: a reused location, lost coordinator state, or an orphaned event-stream bootstrap log | When coordinator state was lost, the logs are the table's own history: do not remove them, but restore the coordinator state object (section 3) from a backup whose `latest_version` is the newest log version, or whose expired reservation (`inflight`) is at that version with its staged payload intact, and re-run. Write it only while the state object is still absent, as a create-if-absent write; if the table has been bound since the refusal, get a reviewed plan instead. An older backup makes the table's newer logs look foreign. Without a backup that qualifies, the migration keeps refusing and the table needs a reviewed plan, although at `tables/{table_id}` first use can still adopt a log that holds neither version 0 nor `_last_checkpoint` (see [Known limits](#known-limits)). Otherwise, before you remove anything, identify the foreign objects as [Identify foreign objects](#identify-foreign-objects) describes: a first write may have adopted the table since the refusal, as the request path does at `tables/{table_id}` over a log that holds neither version 0 nor `_last_checkpoint` (see [Known limits](#known-limits)). Then archive and remove them as that procedure describes, also on a bound table. Only for objects at a registered location other than `tables/{table_id}`, while the table is still unbound, can you instead register the table at a new location: wherever the table is registered, its coordinator also checks `tables/{table_id}/_delta_log/` |
 | 409 `delta_root_migration_history_too_long` | More than 1,000,000 committed versions, or more than 4,000,000 objects under one `_delta_log/` | One call cannot verify the history; the table stays unbound |
@@ -353,6 +378,11 @@ returns 404.
 | 404 | The route is not mounted, or the table is not in the catalog | Enable the route (section 4). A dropped table has no registered root to bind |
 
 ### Identify foreign objects
+
+Stop first if the table has a reservation that is a candidate or unresolved in
+the [preview reservation inventory](#unfinished-unity-catalog-preview-reservations),
+or if that inventory was needed and is not complete. Nothing below applies to
+such a table: preserve every object and get a reviewed plan.
 
 A dry run of a bound table reports `already_bound` without verifying its
 history, and a request that adopts an unbound table on first use checks less
@@ -472,10 +502,6 @@ this order, whether the table is bound or not:
    have received an error for a commit that will land: treat the table as
    blocked, as described below.
 
-If the reservation came from the Unity Catalog preview route, do not remove a
-differing file at `inflight.version`. It may be the client's own commit: see
-[unfinished preview reservations](#unfinished-unity-catalog-preview-reservations).
-
 A foreign version file blocks a bound table when its commits reach that version:
 the commit of that version, and every commit after it, fails. Native Delta
 commits return the 409 conflict `delta log version already
@@ -495,7 +521,8 @@ so a retry of the same event or publication replays it.
 
 ## Known limits
 
-- **Split roots with engine backfills.** 0.3.0 Unity Catalog preview commits
+- **Split roots with engine backfills.** This remedy is only for a table without a
+  candidate or unresolved [preview reservation](#unfinished-unity-catalog-preview-reservations). 0.3.0 Unity Catalog preview commits
   wrote Arco's own commit payloads under `tables/{table_id}/_delta_log/`. When
   the engine also backfilled the same versions at the registered location, the
   two copies differ byte for byte, and the migration refuses with

@@ -563,8 +563,8 @@ async fn crash_after_reservation_before_delta_log_write_replays_same_version_and
 /// Characterizes today's behaviour, which is not the wanted end state. The old
 /// Unity Catalog preview route staged an object that Arco built, without the
 /// client's file actions. If it stopped after the reservation, an unrelated
-/// native commit still publishes that object. The native writer gets a conflict
-/// and loses nothing. Follow-up in #894: inventory unfinished legacy
+/// native commit can publish that object. In this case the native writer gets a
+/// conflict for its stale read version and no stored bytes are replaced. Follow-up in #894: inventory unfinished legacy
 /// reservations and decide how to retire them.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
@@ -661,12 +661,14 @@ async fn a_native_commit_publishes_an_expired_legacy_preview_reservation() {
     // Today's behaviour: the table gains a version without any file action.
     assert_eq!(storage.get_raw(&log_v1).await.expect("version 1"), envelope);
 
-    // The native writer's own bytes land on the new head. Nothing is replaced.
+    // A caller refreshes the head, revalidates its transaction and sends a new
+    // key: the HTTP API binds a key to a digest that includes read_version.
     request.read_version = 1;
+    request.idempotency_key = Uuid::now_v7().to_string();
     let committed = coordinator
         .commit(request, now)
         .await
-        .expect("native retry on the new head");
+        .expect("native commit on the new head");
     assert_eq!(committed.version, 2);
     for (version, expected) in [(0, first_payload), (1, envelope), (2, native_payload)] {
         assert_eq!(

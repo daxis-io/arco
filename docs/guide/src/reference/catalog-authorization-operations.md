@@ -59,31 +59,39 @@ catalog objects. Do not put credentials or tokens in the file.
 For an indexed metastore, set `ARCO_INDEXED_CATALOG` for `bootstrap-metastore` and
 `metastore-ledger-repair` as for its server. Each command then also publishes the
 permissions in the indexed HEAD before it reports success. Without the setting it
-refuses and changes nothing. If a command reports that publication could not be
-confirmed, the new permissions may or may not be in effect, because the write can
-succeed and its answer get lost. Run bootstrap again with `--recover` until it reports
-success. For the repair, see below. Do not rely on a grant or a revoke before that.
-`--metastore`, orphan recovery and `--reconcile-table-securables` are not available
-for an indexed metastore.
+refuses and changes nothing, but only while HEAD exists. **If HEAD is missing, a command
+without the setting takes the metastore for one that is not indexed, and can change its
+ledger.** A repair could then fill the slot of a published revoke, and the revoke would
+be gone once HEAD is restored. So never run these commands on an indexed metastore
+without the setting. If HEAD is missing, restore it first.
 
-Before you repair an indexed metastore, stop every writer and every publisher of it:
-servers, `bootstrap-metastore` and other repairs. Keep them stopped until the repair
-has ended. Repair reads HEAD before and after it fills a slot, but it does not lock
-HEAD. If a publisher moves HEAD meanwhile, repair can only report the damage.
+If a command reports that publication could not be confirmed, the new permissions may or
+may not be in effect, because the write can succeed and its answer get lost. Run
+bootstrap again with `--recover` until it reports success. For the repair, see below. Do
+not rely on a grant or a revoke before that. `--metastore`, orphan recovery and
+`--reconcile-table-securables` are not available for an indexed metastore.
 
-Repair succeeds only if HEAD covers every slot that it repaired. It never fills a slot
-that HEAD already covers, and fills nothing while HEAD is missing or unusable. If it
-fails, keep its output, because a new run does not know what an earlier one repaired:
+Before you repair an indexed metastore, stop its servers and every writer and publisher
+of it, including `bootstrap-metastore` and other repairs. Keep them stopped until you
+have verified the repair or the restoration, also after a failed repair. Repair refuses
+to fill a slot that is covered by the HEAD it reads before the fill, and reads HEAD again
+after it. This does not serialize the fill with publication: a publisher that still runs
+can move HEAD over the slot between the two reads, which repair reports, or after the
+second one, which it cannot see.
+
+Repair succeeds only if HEAD covers every slot that it repaired. With the setting, it
+fills nothing while HEAD is missing or unusable. If it fails, keep its output, because a
+new run does not know what an earlier one repaired:
 
 - **Publication could not be confirmed.** The message names slots and events. Check that
   the ledger still has the reservation, intent and event of each of them, and that HEAD
   exists. Then run the repair again. If one is gone or differs, stop: the next run could
   succeed without it.
 - **Stop and restore.** Do this if HEAD covers a slot that lost its intent and event, if
-  HEAD covers a slot that was just filled, if HEAD is missing or unusable, or if the
-  ledger was replaced during the repair. Restore the original objects. Do not repair
-  again before that, because a second run can take a filler for the original entry and
-  report success.
+  a filler was or may have been written to a slot that HEAD covers, if HEAD is missing or
+  unusable, or if the ledger was replaced during the repair. Restore the original
+  objects. Do not repair again before that, because a second run can take a filler for
+  the original entry and report success.
 
 The first publication or an upgrade of a long prefix without a checkpoint can
 read the whole ledger. A cold server checks bootstrap evidence, the selected
@@ -106,6 +114,10 @@ Storage access for this differs by command:
   the credentials of the writer, and expect 404. A HEAD request carries no `prefix`
   parameter, so an `s3:ListBucket` grant that is limited by an `s3:prefix` condition
   may still give 403. AWS does not document this case.
+- **A reader that settles an unfinished append** needs the same access. This applies to
+  the existing routes, which read the newest permissions. If the request is denied or
+  fails, the read fails. Earlier versions ignored this and served the settled position,
+  so a deployment without this access can start to fail when an append was interrupted.
 - **A server that runs as `serve-enrolled`** makes the same request. It is the only
   key outside its workspace root that it asks for, and only for its metadata.
 - **A command with `ARCO_INDEXED_CATALOG`** also reads the allocation record in the

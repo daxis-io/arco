@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use arco_catalog::catalog_authority::CatalogAuthorityBindings;
 use arco_catalog::metastore::ledger::{
     MetastoreLedger, MetastoreLedgerSlotRepair, MetastoreLedgerSlotRepairOutcome,
-    MetastoreLedgerWatermark,
+    MetastoreLedgerSlotState, MetastoreLedgerWatermark,
 };
 use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
 use arco_core::{ControlPlaneScope, ScopedStorage};
@@ -101,8 +101,11 @@ The reconciliation mode processes 1 to 32 selected legacy workspace-alias events
     Ok(exit)
 }
 
-/// Every entry that the repair decided, and the last ones it saw before and
-/// after. HEAD must cover all of them before the command succeeds.
+/// Every entry that the repair decided or settled, and the last ones it saw before
+/// and after. HEAD must cover all of them before the command succeeds.
+///
+/// Settling a no-op that an earlier run left is not an action of the report, so
+/// the landed slots from before the repair count as well, up to the first gap.
 ///
 /// # Errors
 /// Refuses two entries for one slot: the ledger was replaced during the repair.
@@ -115,8 +118,19 @@ fn repaired_entries(report: &MetastoreLedgerSlotRepair) -> Result<Vec<MetastoreL
         .into_iter()
         .filter_map(|head| head.watermark.as_ref())
         .map(|entry| (entry.sequence, &entry.event_id));
+    let settled = report.before.watermark.as_ref().map_or(0, |w| w.sequence);
+    let landed = (settled.saturating_add(1)..)
+        .zip(&report.before.slots)
+        .take_while(|(next, slot)| slot.sequence == *next)
+        .filter(|(_, slot)| {
+            matches!(
+                slot.state,
+                MetastoreLedgerSlotState::Committed | MetastoreLedgerSlotState::Aborted
+            )
+        })
+        .map(|(sequence, slot)| (sequence, &slot.event_id));
     let mut entries = BTreeMap::new();
-    for (sequence, event_id) in decided.chain(seen) {
+    for (sequence, event_id) in decided.chain(landed).chain(seen) {
         let first = *entries.entry(sequence).or_insert(event_id);
         if first != event_id {
             bail!(

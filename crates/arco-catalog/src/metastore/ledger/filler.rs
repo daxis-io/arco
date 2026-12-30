@@ -297,35 +297,42 @@ impl MetastoreLedger {
             },
         )
         .await?;
-        let written = self.put_exact(&path, &Bytes::from(intent.event_json)).await;
+        let filler = Bytes::from(intent.event_json);
+        let written = self.put_exact(&path, &filler).await;
+        // A lost reply hides that this write landed: the slot then holds its bytes.
+        let filled = match &written {
+            Ok(ExactPut::Created) => true,
+            Ok(ExactPut::Occupied(occupant)) => *occupant == filler,
+            Err(_) => false,
+        };
         let overtaken = match self.covered_by_head(sequence).await {
             Ok(false) => None,
             Ok(true) => Some("HEAD now covers it".to_owned()),
             Err(error) => Some(format!("HEAD could not be checked again: {error}")),
         };
         if let Some(reason) = overtaken {
+            let certainty = if filled { "was" } else { "may have been" };
             return Err(CatalogError::InvariantViolation {
                 message: format!(
-                    "a filler was written to ledger slot {sequence} (event {owner}), and {reason}. \
-                     The filler may have replaced a published entry. Stop, do not repair again, \
-                     and restore the original intent and event of the slot"
+                    "a filler {certainty} written to ledger slot {sequence} (event {owner}), and \
+                     {reason}. It may stand in for a published entry. Stop, do not repair \
+                     again, and restore the original intent and event of the slot"
                 ),
             });
         }
-        match written? {
-            ExactPut::Created => {
-                self.record_action(
-                    Trigger::Operator,
-                    MetastoreLedgerRepairKind::Filled,
-                    sequence,
-                    &owner,
-                    actions,
-                );
-                Ok(Fill::Filled)
-            }
+        written?;
+        if !filled {
             // Re-read the occupant against the intent before settling it.
-            ExactPut::Occupied(_) => Ok(Fill::Changed),
+            return Ok(Fill::Changed);
         }
+        self.record_action(
+            Trigger::Operator,
+            MetastoreLedgerRepairKind::Filled,
+            sequence,
+            &owner,
+            actions,
+        );
+        Ok(Fill::Filled)
     }
 
     /// The pre-marker filler for slot `sequence` reserved by `owner`, or

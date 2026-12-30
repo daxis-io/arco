@@ -565,7 +565,7 @@ Settlement steps on a workspace's metastore ledger head.
 
 | Label | Value | Meaning |
 |-------|-------|---------|
-| `action` | `rolled_forward` | A slot whose event had landed was taken into the latest watermark. Normal at a low rate: a read that overlaps an append's last write does it. A writer's own slot is not counted. |
+| `action` | `rolled_forward` | A slot whose event had landed was taken into the latest watermark. Normal at a low rate: a read that overlaps an append's last write does it. A writer's own slot is not counted. With `operator`, the landed event can also be the no-op of an earlier repair. |
 | `action` | `aborted` | An abandoned slot was fenced with the no-op `append_aborted` event. |
 | `action` | `reservation_restored` | The pending watermark's sequence reservation, deleted by an older binary, was restored. |
 | `trigger` | `reader` | A read of the head (`latest_watermark`). |

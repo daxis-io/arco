@@ -149,7 +149,8 @@ impl MetastoreLedgerBlockReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetastoreLedgerRepairKind {
-    /// A slot whose event had landed was taken into the latest watermark.
+    /// A slot whose event had landed was taken into the latest watermark. Under
+    /// the slot-ownership protocol, operator repair reports a landed no-op too.
     RolledForward,
     /// An abandoned slot was fenced with an `AppendAborted` no-op.
     Aborted,

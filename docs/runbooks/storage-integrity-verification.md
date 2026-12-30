@@ -8,7 +8,7 @@ This runbook covers running storage integrity checks against live Arco workspace
 - **Domain manifests**: Pointer-resolved catalog, lineage, executions, and search manifests are well-formed
 - **Manifest history**: Catalog immutable manifest ancestry links correctly through `previous_manifest_path`
 - **Snapshot files**: Checksums match, sizes are correct, no missing files
-- **Lock freshness**: No stale/expired locks blocking operations
+- **Lock records**: Existing catalog domain lock records are readable and well-formed
 
 ## Quick Reference
 
@@ -18,7 +18,7 @@ This runbook covers running storage integrity checks against live Arco workspace
 | Domain manifests | Pointer-resolved heads readable | Critical |
 | Catalog manifest history | Immutable predecessor chain integrity | Critical |
 | Snapshot files | Data integrity | Critical |
-| Lock freshness | No stale locks | Warning (< 1h), Error (> 1h) |
+| Lock records | Existing records are readable and valid | Error. Active locks warn by default and fail with `--lock-strict`. Expired locks are informational. |
 
 ## Running Integrity Checks
 
@@ -113,7 +113,8 @@ Verifying catalog integrity...
   Lineage snapshot... [ok]
   Executions state... [ok]
   Search state... [ok]
-  Lock freshness... [ok]
+  Lock records... [ok]
+    [info] Lock 'locks/catalog.lock.json' expired 3h 45m ago. The next acquirer takes over and increments the fencing sequence.
 
 All integrity checks passed!
 ```
@@ -174,39 +175,30 @@ Errors:
 2. Check if previous snapshot version is healthy
 3. May need to re-compact from ledger events
 
-#### 4. Stale Locks
+#### 4. Domain Lock Records
 
-```
-Lock freshness... [FAIL]
-Errors:
-  - Lock 'locks/catalog.lock.json' expired 3h 45m ago (stale - consider cleanup)
-```
+Never delete a catalog domain lock record, even after it expires. Exclude
+these records from storage lifecycle rules that delete objects. Releasing
+a lock expires the record in place, preserving its `sequenceNumber`. The
+next acquirer takes over the expired record and increments that fencing
+sequence. A missing record starts again at sequence 1, which can reuse a
+fence or leave a Tier-1 writer below the published pointer epoch and unable
+to commit.
 
-**Cause**: Process crashed while holding lock, very old debris.
+An expired record needs no action, including in `--lock-strict` mode.
+Investigate unreadable or malformed records. Use `--lock-strict` during
+maintenance windows when an active holder should fail the check.
 
-**Resolution**:
-1. View the lock contents (`.../locks/catalog.lock.json`)
-2. If it is safe to clean up (no active operations), delete that lock object
+If a catalog domain lock record has already been deleted, stop writers for
+the affected workspace and escalate to the platform team. The pointer's
+epoch records the last published fence. A later acquisition can have
+issued a higher sequence without publishing, so the pointer alone cannot
+establish a safe replacement sequence.
 
-This applies only to the catalog domain locks this check reads. Never delete
-the orchestration compaction lock record, `locks/orchestration.compaction.lock.json`
-at the root of the bucket, however long ago it expired: releasing that lock
-leaves an expired record on purpose, and its `sequenceNumber` is the fencing
-sequence that orchestration writers, the flow compactor and the sweeper's
-freshness check depend on. The `arco_flow_sweeper` storage access notes in the
-[split-services topology runbook](split-services-topology.md) describe how to
-clear a stuck holder and how to recover a deleted or corrupted record.
-
-#### 5. Recently Expired Lock (Warning)
-
-```
-Warnings:
-  - Lock 'locks/catalog.lock.json' expired 5m ago (likely crashed process)
-```
-
-**Cause**: Recent process crash, normal operational debris.
-
-**Resolution**: Usually no action needed. TTL cleanup or next writer will take over. Only investigate if locks consistently appear.
+Never delete the bucket-wide orchestration compaction lock record,
+`locks/orchestration.compaction.lock.json`, either. See the
+[split-services topology runbook](split-services-topology.md) for that lock's
+recovery guidance.
 
 ## Scheduled Verification
 

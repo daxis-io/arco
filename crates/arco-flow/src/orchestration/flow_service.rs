@@ -419,7 +419,7 @@ async fn append_with_guard(
     if let Err(error) = guard.release().await {
         tracing::warn!(
             error = %error,
-            "failed to release orchestration compaction lock; relying on TTL cleanup"
+            "failed to release orchestration compaction lock; relying on lease expiry"
         );
     }
     result

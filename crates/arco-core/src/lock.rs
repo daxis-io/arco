@@ -146,7 +146,7 @@ struct LockRecord {
         deserialize_with = "workspaces::lenient",
         skip_serializing_if = "Option::is_none"
     )]
-    workspaces: Option<WorkspaceAppends>,
+    workspaces: Option<Box<WorkspaceAppends>>,
 }
 
 impl LockRecord {
@@ -239,9 +239,25 @@ pub struct DistributedLock<S: StorageBackend + ?Sized> {
     holder_id: String,
     bounded_records: bool,
     acquisition_identity: bool,
-    /// Hashed identity of the workspace this lock is taken for.
-    workspace: Option<String>,
+    /// Boxed so that locks without it, and the futures holding them, stay small.
+    tracking: Option<Box<LockTracking>>,
+}
+
+/// The workspace a lock is taken for.
+#[derive(Debug, Clone)]
+struct LockTracking {
+    /// Hashed workspace identity.
+    key: String,
     append_free: bool,
+}
+
+/// What a guard knows about its workspace's entry.
+#[derive(Debug, Clone)]
+struct GuardTracking {
+    key: String,
+    /// The entry in the record this acquisition replaced.
+    preceding: Option<WorkspaceAppend>,
+    closing: Closing,
 }
 
 // Manual Clone implementation to avoid requiring S: Clone
@@ -254,8 +270,7 @@ impl<S: StorageBackend + ?Sized> Clone for DistributedLock<S> {
             holder_id: self.holder_id.clone(),
             bounded_records: self.bounded_records,
             acquisition_identity: self.acquisition_identity,
-            workspace: self.workspace.clone(),
-            append_free: self.append_free,
+            tracking: self.tracking.clone(),
         }
     }
 }
@@ -272,8 +287,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
             holder_id: crate::fresh_nonce().to_string(),
             bounded_records: false,
             acquisition_identity: false,
-            workspace: None,
-            append_free: false,
+            tracking: None,
         }
     }
 
@@ -287,7 +301,10 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     /// A lock built without this drops all entries when it acquires, as older binaries do.
     #[must_use]
     pub fn with_workspace_appends(mut self, tenant: &str, workspace: &str) -> Self {
-        self.workspace = Some(workspaces::key(tenant, workspace));
+        self.tracking = Some(Box::new(LockTracking {
+            key: workspaces::key(tenant, workspace),
+            append_free: false,
+        }));
         self
     }
 
@@ -302,20 +319,34 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         self
     }
 
+    fn workspace_key(&self) -> Option<&str> {
+        self.tracking.as_ref().map(|tracking| tracking.key.as_str())
+    }
+
+    fn guard_tracking(&self, preceding: Option<WorkspaceAppend>) -> Option<Box<GuardTracking>> {
+        self.tracking.as_ref().map(|tracking| {
+            Box::new(GuardTracking {
+                key: tracking.key.clone(),
+                preceding,
+                closing: Closing::Unconfirmed,
+            })
+        })
+    }
+
     fn new_record(
         &self,
         ttl: Duration,
         sequence: u64,
         operation: Option<String>,
-        workspaces: Option<WorkspaceAppends>,
+        workspaces: Option<Box<WorkspaceAppends>>,
     ) -> LockRecord {
         let mut info = LockInfo::new(&self.holder_id, ttl, sequence);
         info.operation = operation;
         LockRecord {
             info,
             acquisition_id: self.acquisition_identity.then(Uuid::new_v4),
-            workspaces: self.workspace.as_ref().and_then(|key| {
-                if self.append_free {
+            workspaces: self.tracking.as_ref().and_then(|tracking| {
+                if tracking.append_free {
                     return workspaces;
                 }
                 let mut workspaces = workspaces.unwrap_or_default();
@@ -323,7 +354,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                     sequence,
                     published: false,
                 };
-                workspaces.set(key, Some(open));
+                workspaces.set(&tracking.key, Some(open));
                 Some(workspaces)
             }),
         }
@@ -368,7 +399,9 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         max_retries: u32,
     ) -> Result<AppendFreeGuard<S>> {
         let mut lock = self.clone();
-        lock.append_free = true;
+        if let Some(tracking) = &mut lock.tracking {
+            tracking.append_free = true;
+        }
         lock.acquire(ttl, max_retries).await.map(AppendFreeGuard)
     }
 
@@ -493,9 +526,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                     confirms_renewals: false,
                     released: false,
                     bounded_records: self.bounded_records,
-                    workspace: self.workspace.clone(),
-                    preceding: None,
-                    closing: Closing::Unconfirmed,
+                    tracking: self.guard_tracking(None),
                 });
             }
             WriteResult::PreconditionFailed { .. } => {
@@ -564,7 +595,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
 
         let preceding = existing
             .as_ref()
-            .and_then(|record| record.append_of(self.workspace.as_deref()));
+            .and_then(|record| record.append_of(self.workspace_key()));
         match existing.map(|record| (record.info, record.workspaces)) {
             Some((info, workspaces))
                 if info.is_expired()
@@ -616,9 +647,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                         confirms_renewals: false,
                         released: false,
                         bounded_records: self.bounded_records,
-                        workspace: self.workspace.clone(),
-                        preceding,
-                        closing: Closing::Unconfirmed,
+                        tracking: self.guard_tracking(preceding),
                     }),
                     WriteResult::PreconditionFailed { .. } => {
                         // Someone else took it or lock changed - retry
@@ -726,7 +755,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
             read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records)
                 .await?
                 .map(|record| WorkspaceLockInfo {
-                    append: record.append_of(self.workspace.as_deref()),
+                    append: record.append_of(self.workspace_key()),
                     info: record.info,
                 }),
         )
@@ -806,10 +835,7 @@ pub struct LockGuard<S: StorageBackend + ?Sized> {
     confirms_renewals: bool,
     released: bool,
     bounded_records: bool,
-    workspace: Option<String>,
-    /// This workspace's entry in the record this acquisition replaced.
-    preceding: Option<WorkspaceAppend>,
-    closing: Closing,
+    tracking: Option<Box<GuardTracking>>,
 }
 
 /// A held lock whose holder promised to append nothing.
@@ -851,9 +877,10 @@ impl<S: StorageBackend + ?Sized> AppendFreeGuard<S> {
     /// # Errors
     ///
     /// Returns an error if the lock could not be released.
-    pub async fn release_republished(mut self, previous_epoch: u64) -> Result<()> {
-        self.0.closing = Closing::Republished(previous_epoch);
-        self.0.release().await
+    pub async fn release_republished(self, previous_epoch: u64) -> Result<()> {
+        self.0
+            .release_as(Closing::Republished(previous_epoch))
+            .await
     }
 }
 
@@ -896,7 +923,7 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
     /// Returns what the replaced record knew about this workspace, for [`is_settled`].
     #[must_use]
     pub fn preceding_append(&self) -> Option<WorkspaceAppend> {
-        self.preceding
+        self.tracking.as_ref()?.preceding
     }
 
     /// Releases the lock and records that everything appended under it is published.
@@ -906,9 +933,8 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
     /// # Errors
     ///
     /// Returns an error if the lock could not be released.
-    pub async fn release_published(mut self) -> Result<()> {
-        self.closing = Closing::Published;
-        self.release().await
+    pub async fn release_published(self) -> Result<()> {
+        self.release_as(Closing::Published).await
     }
 
     /// Releases the lock and restores the workspace's preceding entry.
@@ -918,18 +944,26 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
     /// # Errors
     ///
     /// Returns an error if the lock could not be released.
-    pub async fn release_unappended(mut self) -> Result<()> {
-        self.closing = Closing::Unappended;
+    pub async fn release_unappended(self) -> Result<()> {
+        self.release_as(Closing::Unappended).await
+    }
+
+    async fn release_as(mut self, closing: Closing) -> Result<()> {
+        if let Some(tracking) = &mut self.tracking {
+            tracking.closing = closing;
+        }
         self.release().await
     }
 
     /// Applies what this holder can say about its workspace to its own record.
     fn close(&self, record: &mut LockRecord) {
+        let Some(tracking) = &self.tracking else {
+            return;
+        };
         let sequence = self.fencing_token.sequence();
-        let own = record.append_of(self.workspace.as_deref());
-        let (Some(key), Some(workspaces), Some(own)) =
-            (&self.workspace, &mut record.workspaces, own)
-        else {
+        let key = tracking.key.as_str();
+        let own = record.append_of(Some(key));
+        let (Some(workspaces), Some(own)) = (&mut record.workspaces, own) else {
             return;
         };
         let published = Some(WorkspaceAppend {
@@ -937,9 +971,9 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
             published: true,
         });
         let is_open = !own.published && own.sequence == sequence;
-        match self.closing {
+        match tracking.closing {
             Closing::Published if is_open => workspaces.set(key, published),
-            Closing::Unappended if is_open => workspaces.set(key, self.preceding),
+            Closing::Unappended if is_open => workspaces.set(key, tracking.preceding),
             Closing::Republished(epoch) if own.published && own.sequence == epoch => {
                 workspaces.set(key, published);
             }
@@ -1413,9 +1447,7 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
                     // This is the last attempt. Its own drop must not start another.
                     released: true,
                     bounded_records: false,
-                    workspace: self.workspace.clone(),
-                    preceding: self.preceding,
-                    closing: self.closing,
+                    tracking: self.tracking.clone(),
                 };
                 handle.spawn(async move {
                     let _ = unsettled.release_renewed().await;

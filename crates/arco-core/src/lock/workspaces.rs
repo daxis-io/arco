@@ -77,7 +77,7 @@ impl WorkspaceAppends {
 /// A malformed map is dropped. It must not make the lock itself unreadable.
 pub(super) fn lenient<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<WorkspaceAppends>, D::Error> {
+) -> Result<Option<Box<WorkspaceAppends>>, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).ok())
 }

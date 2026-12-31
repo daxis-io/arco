@@ -234,6 +234,7 @@ impl MicroCompactor {
             self.storage.backend().clone(),
             orchestration_compaction_lock_path(),
         )
+        .with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())
         .with_acquisition_identity();
         if let Some(floor) =
             claim::prepare_lock_floor_at_least(&self.storage, floor, async |_| Ok(())).await?

@@ -1871,7 +1871,7 @@ fn lock_families() -> Vec<Family> {
                     Read,
                     FLOW_SERVICE,
                     Item::Fn("ledger_freshness_witness"),
-                    "let record = match lock.read_lock_info().await {",
+                    "let record = match lock.read_workspace_lock_info().await {",
                 ),
                 caller(
                     FLOW_AUTOMATION_RECONCILER,
@@ -1896,12 +1896,12 @@ fn lock_families() -> Vec<Family> {
                 caller(
                     API_ORCHESTRATION_COMPACTION,
                     Item::Fn("acquire_compaction_lease"),
-                    "let lock = DistributedLock::new(storage.backend().clone(), lock_path);",
+                    "let lock = DistributedLock::new(storage.backend().clone(), lock_path)",
                 ),
                 caller(
                     FLOW_STATE,
                     Item::Fn("cancel_run"),
-                    "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
+                    "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path)",
                 ),
                 does(
                     Read,

@@ -5,6 +5,7 @@ use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock, LockGuard};
 use arco_core::storage::StorageBackend;
 use arco_core::{ScopedStorage, VisibilityStatus};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arco_flow::compaction_client::compact_orchestration_events_fenced_requiring;
 use arco_flow::error::Error as FlowError;
@@ -189,6 +190,8 @@ pub struct CompactionLease<'a> {
     config: &'a Config,
     storage: ScopedStorage,
     guard: LockGuard<dyn StorageBackend>,
+    /// Set while a batch appended under this lease is not known to be published.
+    unpublished: AtomicBool,
 }
 
 /// Only a lock that stays held is a conflict. A lock that cannot be read or
@@ -216,7 +219,8 @@ pub async fn acquire_compaction_lease(
     storage: ScopedStorage,
 ) -> Result<CompactionLease<'_>, ApiError> {
     let lock_path = orchestration_compaction_lock_path();
-    let lock = DistributedLock::new(storage.backend().clone(), lock_path);
+    let lock = DistributedLock::new(storage.backend().clone(), lock_path)
+        .with_workspace_appends(storage.tenant_id(), storage.workspace_id());
     let guard = lock
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await
@@ -225,6 +229,7 @@ pub async fn acquire_compaction_lease(
         config,
         storage,
         guard,
+        unpublished: AtomicBool::new(false),
     })
 }
 
@@ -262,6 +267,7 @@ impl CompactionLease<'_> {
         let required_fold_capabilities = fold_capabilities::required_by(&events);
         let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
         let ledger = LedgerWriter::new(self.storage.clone());
+        let earlier = self.unpublished.swap(true, Ordering::Relaxed);
         ledger.append_all(events).await.map_err(|e| {
             OrchestrationCommitError::Definite(ApiError::internal(format!(
                 "failed to append orchestration events: {e}"
@@ -287,6 +293,8 @@ impl CompactionLease<'_> {
                 event_json: None,
             },
         })?;
+        // A later batch does not publish an earlier one that failed.
+        self.unpublished.store(earlier, Ordering::Relaxed);
 
         Ok(OrchestrationCommitOutcome {
             event_paths,
@@ -303,7 +311,12 @@ impl CompactionLease<'_> {
 
     /// Releases the lock, or leaves it to expire if that fails.
     pub async fn release(self) {
-        if let Err(error) = self.guard.release().await {
+        let released = if self.unpublished.into_inner() {
+            self.guard.release().await
+        } else {
+            self.guard.release_published().await
+        };
+        if let Err(error) = released {
             tracing::warn!(
                 error = %error,
                 "failed to release orchestration compaction lock after compaction; relying on TTL cleanup"
@@ -331,7 +344,8 @@ pub async fn compact_event_paths_with_result(
     }
 
     let lock_path = orchestration_compaction_lock_path();
-    let lock = DistributedLock::new(storage.backend().clone(), lock_path);
+    let lock = DistributedLock::new(storage.backend().clone(), lock_path)
+        .with_workspace_appends(storage.tenant_id(), storage.workspace_id());
     let guard = lock
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await
@@ -356,7 +370,12 @@ pub async fn compact_event_paths_with_result(
         Err(error) => Err(error),
     };
 
-    if let Err(error) = guard.release().await {
+    let released = if publish_result.is_ok() {
+        guard.release_published().await
+    } else {
+        guard.release().await
+    };
+    if let Err(error) = released {
         tracing::warn!(
             error = %error,
             "failed to release orchestration compaction lock after repair compaction; relying on TTL cleanup"
@@ -898,6 +917,53 @@ mod tests {
             state.runs.contains_key("run_inline_visible"),
             "default API append+compact must leave the emitted event visible to readers"
         );
+    }
+
+    #[tokio::test]
+    async fn a_lease_confirms_its_workspace_only_if_every_batch_was_published() {
+        let event = |run_id: &str| {
+            OrchestrationEvent::new(
+                "tenant",
+                "workspace",
+                OrchestrationEventData::RunTriggered {
+                    run_id: run_id.to_string(),
+                    plan_id: format!("plan_{run_id}"),
+                    trigger: TriggerInfo::Manual {
+                        user_id: "tester".to_string(),
+                    },
+                    root_assets: vec![],
+                    run_key: None,
+                    labels: std::collections::HashMap::new(),
+                    code_version: None,
+                },
+            )
+        };
+        let config = Config::default();
+        let storage = sample_storage();
+        let lock = DistributedLock::new(
+            storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        )
+        .with_workspace_appends("tenant", "workspace");
+        for (first_batch_fails, published) in [(false, true), (true, false)] {
+            let lease = acquire_compaction_lease(&config, storage.clone())
+                .await
+                .expect("lease");
+            if first_batch_fails {
+                let mut refused = event("refused");
+                refused.event_id = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ".to_string();
+                let result = lease.append_and_compact(vec![refused], None).await;
+                assert!(result.is_err(), "beyond the append horizon");
+            }
+            lease
+                .append_and_compact(vec![event("later")], None)
+                .await
+                .expect("publish");
+            lease.release().await;
+            let record = lock.read_workspace_lock_info().await.expect("read");
+            let append = record.expect("record").append.expect("entry");
+            assert_eq!(append.published, published);
+        }
     }
 
     #[tokio::test]

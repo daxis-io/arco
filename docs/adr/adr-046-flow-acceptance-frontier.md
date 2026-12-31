@@ -64,6 +64,29 @@ at least once. External side effects need idempotency keys scoped to run, task,
 and operation, not attempt ID. A healthy heartbeat thread alone does not bound
 how long the actual work runs.
 
+## Freshness witness on the shared lock
+
+One compaction lock record serves the whole bucket. It carries a bounded map from
+a hashed workspace identity to the last acquisition under which that workspace may
+have appended, and whether its holder confirmed the publish. The acquiring write
+marks the workspace open, before any append is possible. A holder that promises
+not to append takes a separate guard type that appending code does not accept, and
+leaves the entry alone.
+
+A workspace is current past later acquisitions only if its entry is a confirmed
+publish at its manifest epoch. The map does not record the sequence from which it is
+complete, because a missing entry never counts as evidence: binaries that do not
+know the map drop all of it when they acquire, eviction removes single entries, and
+both leave only the comparison of the lock sequence with the epoch. A start sequence
+would let a missing entry mean "no append", which is false after the record is
+deleted and its sequence restarts below older epochs.
+
+Takeover, renewal, release and force-break keep the entries of other workspaces. A
+force-broken holder's entry stays open. The witness still cannot see an append made
+outside the lock or after its lease ended, and a later ordinary publish still hides
+an earlier unpublished append of the same workspace. With a confirmed entry, that
+now holds after other workspaces acquire the lock too.
+
 ## Staged plan
 
 1. Add precondition-checked expiry and reader-first rollout, bounded reaping,

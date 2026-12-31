@@ -649,12 +649,14 @@ impl OrchestrationStateService {
             requested_by,
         } = request;
         let lock_path = orchestration_compaction_lock_path();
-        let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);
+        let lock = DistributedLock::new(self.storage.backend().clone(), lock_path)
+            .with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id());
         let guard = lock
             .acquire(DEFAULT_LOCK_TTL, 10)
             .await
             .map_err(crate::error::Error::from)?;
 
+        let (mut appending, mut published) = (false, false);
         let outcome = async {
             let (_, state) = MicroCompactor::new(self.storage.clone())
                 .load_state_for_legacy_effects()
@@ -701,6 +703,7 @@ impl OrchestrationStateService {
                 },
             );
             let event_paths = vec![LedgerWriter::event_path(&event)];
+            appending = true;
             ledger.append_all(vec![event]).await?;
             self.compact_event_paths_visible(
                 event_paths,
@@ -708,6 +711,7 @@ impl OrchestrationStateService {
                 lock_path,
             )
             .await?;
+            published = true;
 
             let (_, state) = self.load_state().await?;
             let run = run_detail_from_state(&state, &run_id).ok_or_else(|| {
@@ -724,7 +728,14 @@ impl OrchestrationStateService {
         }
         .await;
 
-        if let Err(error) = guard.release().await {
+        let released = if published {
+            guard.release_published().await
+        } else if appending {
+            guard.release().await
+        } else {
+            guard.release_unappended().await
+        };
+        if let Err(error) = released {
             tracing::warn!(
                 error = %error,
                 "failed to release orchestration compaction lock after state service cancel"

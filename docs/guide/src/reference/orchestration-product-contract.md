@@ -115,9 +115,11 @@ automation rejects each invalid key separately.
 Backfill automation admits at most one batch per published cut, limited to the
 remaining `maxConcurrentRuns` slots visible at that cut. A later repair can
 fold a previously appended batch after a newer cut has admitted work.
-An empty fenced compaction repairs a released acquisition that advanced past
-the published epoch. Sustained writes from another workspace can still exhaust
-the retry budget because the compaction lock is bucket-wide. Each attempt
+An empty fenced compaction repairs a released acquisition that may have appended
+to this workspace after the published epoch. Acquisitions by other workspaces do
+not count while the lock record has an entry for this one. Sustained writes from
+another workspace can still exhaust the retry budget because the compaction lock
+is bucket-wide. Each attempt
 with plannable work can acquire that lock for repair and publish an empty
 manifest. Chunk planning and run admission each have a retry budget, so one
 activation can perform up to `2 × (ARCO_FLOW_BACKFILL_CAS_RETRIES + 1)`

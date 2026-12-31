@@ -26,7 +26,6 @@ pub use reconciler::{
     OrchestrationReconciler, OrchestrationReconciliationPolicy, OrchestrationReconciliationReport,
     OrchestrationRepairResult, OrchestrationRepairScope,
 };
-pub(in crate::orchestration) use service::changes_state;
 pub use service::{
     CompactionResult, CompactionVisibility, DurabilityMode, MicroCompactor, RetentionLimits,
 };

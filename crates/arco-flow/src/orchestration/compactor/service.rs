@@ -3446,22 +3446,6 @@ fn delta_from_states(base: &FoldState, current: &FoldState) -> FoldState {
     delta
 }
 
-/// Whether folding `events` onto `base` changes any row.
-pub(in crate::orchestration) fn changes_state(
-    base: &FoldState,
-    events: &[OrchestrationEvent],
-) -> bool {
-    if events.is_empty() {
-        return false;
-    }
-    let mut state = base.clone();
-    for event in events {
-        state.fold_event(event);
-    }
-    !delta_state_is_empty(&delta_from_states(base, &state))
-        || !deletions_from_states(base, &state).is_empty()
-}
-
 /// Returns keys present in `base` but absent from `current`, sorted for
 /// deterministic tombstone artifacts.
 fn deleted_keys<K, V>(

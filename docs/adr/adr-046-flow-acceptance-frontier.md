@@ -153,10 +153,12 @@ without a freshness condition, as before. There is one stricter case: conditiona
 planning also refuses a changed manifest revision, which differs only after the lock
 record was lost.
 
-The older rule does not rule out a legacy expiry after a lost completion. For a RUNNING
-backfill with a retry left, a stale cut is first closed by an empty compaction, which
-leaves the watermark alone. The planned batch then has newer event IDs and refreshes it.
-The map neither adds to that nor prevents it.
+The older rule does not rule out a legacy expiry after a lost completion. When the
+planner of a RUNNING backfill reads a stale cut, on its first attempt or on a retry, it
+closes the cut with an empty compaction, which leaves the watermark alone. The planned
+batch then has newer event IDs and refreshes it, and the next sweep can fail the task.
+The map neither adds to that nor prevents it. Checked expiry does not end it either, as
+the next paragraph says.
 
 Checked expiry compares the row version when it folds. That protects a task whose
 completion or heartbeat was folded in the meantime. It does not protect a completion that

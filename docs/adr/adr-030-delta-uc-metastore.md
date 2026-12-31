@@ -93,6 +93,14 @@ atomic operations on `_delta_log`.
 commit coordination under `/delta/preview/commits` (a "commit coordinator" API). Arco
 targets this surface as the compatibility contract for managed-table writes.
 
+**Current support:** `GET` lists finalized versions and `POST` records
+`latest_backfilled_version`. A `POST` with a `commit_info` object returns `501`
+(`NOT_SUPPORTED`, `delta_preview_commit_unsupported`) and writes nothing. Some
+Delta clients retry a `501` a limited number of times before they report it. Arco
+does not yet read, validate and publish the commit file that the client
+registers, so accepting it would lose the client's `add` and `remove` actions
+(#894). Managed-table writes use the native Delta commit API.
+
 #### "Unbackfilled commits" mapping
 
 Unity Catalog's commit coordinator model implies an **"unbackfilled commits" queue**:

@@ -72,6 +72,21 @@ impl IndexedCatalog {
     /// Refuses a ledger that cannot be settled or proven. If the outcome of the
     /// HEAD write stays unknown, the entries may or may not have an effect yet.
     pub async fn publish_permissions(&self) -> Result<MetastoreLedgerWatermark> {
+        self.publish_permissions_with(&[]).await
+    }
+
+    /// As [`Self::publish_permissions`], and only succeeds if the published prefix
+    /// has every entry of `required`. Without them, a ledger that was put back or
+    /// replaced before the first attempt would be published, or confirmed, although
+    /// it lacks an entry that the caller added.
+    ///
+    /// # Errors
+    /// As [`Self::publish_permissions`]. Also refuses a ledger that ends before an
+    /// entry of `required` or has another one in its place.
+    pub async fn publish_permissions_with(
+        &self,
+        required: &[MetastoreLedgerWatermark],
+    ) -> Result<MetastoreLedgerWatermark> {
         let ledger = &self.permission_ledger;
         if !ledger.is_for(&self.scope)? {
             return Err(unavailable("the ledger belongs to another metastore"));
@@ -89,6 +104,12 @@ impl IndexedCatalog {
             let settled = Box::pin(ledger.recover_slots())
                 .await?
                 .ok_or_else(|| unavailable("the ledger is empty"))?;
+            for entry in required {
+                if entry.sequence > settled.sequence {
+                    return Err(unavailable("the ledger ends before a required entry"));
+                }
+                Box::pin(ledger.enforcing_successor(entry, entry)).await?;
+            }
             // Retrying a lost reply must still cover the first settled entry.
             // Check the point directly, never materialize an arbitrary suffix.
             let target = target.get_or_insert_with(|| settled.clone());

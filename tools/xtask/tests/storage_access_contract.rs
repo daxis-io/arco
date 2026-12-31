@@ -1662,7 +1662,7 @@ fn ledger_families() -> Vec<Family> {
                 caller(
                     METASTORE_LEDGER_HEAD,
                     Item::Fn("persist_settled_watermark"),
-                    ".update_watermark_marker(METASTORE_LEDGER_LATEST_WATERMARK, settled.clone())",
+                    "METASTORE_LEDGER_LATEST_WATERMARK,",
                 ),
             ],
             note: "the permission compile reads the latest and pending watermarks; appends advance both by version match, and while the pending watermark is ahead any read of the ledger head settles it, as does a writer that collides with an idle reservation, advancing the latest watermark the same way and raising the pending watermark over a slot before it fences that slot",

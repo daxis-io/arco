@@ -224,6 +224,51 @@ impl MetastoreLedger {
         Ok(self.exact_scope()? == *scope)
     }
 
+    /// The root of the metastore that this ledger belongs to.
+    fn indexed_root(&self) -> Result<ScopedStorage> {
+        Ok(ScopedStorage::new_metastore_scoped(
+            Arc::clone(self.storage.backend()),
+            &self.exact_scope()?,
+        )?)
+    }
+
+    /// Whether HEAD of the indexed root covers slot `sequence`.
+    ///
+    /// Only a handle that is [`Self::published_by_caller`] asks HEAD. It was opened
+    /// for an indexed root, so a missing HEAD is damage and an error, as is one that
+    /// cannot be read or decoded. On any other handle [`Self::require_publication`]
+    /// refuses each write once there is an indexed root.
+    async fn covered_by_head(&self, sequence: u64) -> Result<bool> {
+        if !self.published_by_caller {
+            return Ok(false);
+        }
+        let position = self.published_position().await?;
+        Ok(position.is_some_and(|position| position >= sequence))
+    }
+
+    #[cfg(feature = "experimental-indexed-capture")]
+    async fn published_position(&self) -> Result<Option<u64>> {
+        let unusable = |error: String| CatalogError::InvariantViolation {
+            message: format!("HEAD of the indexed root is missing or unusable: {error}"),
+        };
+        let root = self.indexed_root()?;
+        let (bytes, _) = root
+            .get_bounded_with_meta(INDEXED_HEAD, arco_indexed_state::MAX_HEAD_BYTES)
+            .await
+            .map_err(|error| unusable(error.to_string()))?;
+        let named = arco_indexed_state::head_permissions(&root.scope().prefix(), &bytes)
+            .map_err(|error| unusable(error.to_string()))?;
+        Ok(named.map(|position| position.sequence))
+    }
+
+    #[cfg(not(feature = "experimental-indexed-capture"))]
+    #[allow(clippy::unused_async, reason = "same signature as with the feature")]
+    async fn published_position(&self) -> Result<Option<u64>> {
+        Err(CatalogError::InvariantViolation {
+            message: "this build cannot read HEAD of an indexed root".into(),
+        })
+    }
+
     /// Refuses any change to the ledger of an indexed metastore, unless the
     /// caller publishes it. Such a change would be reported, and HEAD would not
     /// cover it.
@@ -240,10 +285,7 @@ impl MetastoreLedger {
         if self.published_by_caller {
             return Ok(());
         }
-        let root = ScopedStorage::new_metastore_scoped(
-            Arc::clone(self.storage.backend()),
-            &self.exact_scope()?,
-        )?;
+        let root = self.indexed_root()?;
         if root.head_raw(INDEXED_HEAD).await?.is_none() {
             return Ok(());
         }
@@ -773,6 +815,7 @@ impl MetastoreLedger {
         path: &str,
         candidate: MetastoreLedgerWatermark,
     ) -> Result<()> {
+        self.require_publication().await?;
         self.update_watermark_marker_inner(path, candidate, false)
             .await
     }
@@ -782,17 +825,19 @@ impl MetastoreLedger {
         path: &str,
         candidate: MetastoreLedgerWatermark,
     ) -> Result<()> {
+        self.require_publication().await?;
         self.update_watermark_marker_inner(path, candidate, true)
             .await
     }
 
+    /// The write alone. The caller has passed [`Self::require_publication`], so an
+    /// error from here is never that of the check.
     async fn update_watermark_marker_inner(
         &self,
         path: &str,
         candidate: MetastoreLedgerWatermark,
         allow_stale_pending_replacement: bool,
     ) -> Result<()> {
-        self.require_publication().await?;
         let bytes = Bytes::from(serde_json::to_vec_pretty(&candidate).map_err(|err| {
             CatalogError::Serialization {
                 message: format!("failed to serialize metastore watermark marker: {err}"),

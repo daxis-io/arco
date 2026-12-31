@@ -888,7 +888,20 @@ impl MetastoreLedger {
                 }
                 Ok(SlotStep::Settled(owner))
             }
-            SlotEvent::Aborted => Ok(SlotStep::Settled(owner)),
+            SlotEvent::Aborted => {
+                // A repair must account for every slot it settles. Its publisher
+                // checks them against the ledger.
+                if walk.trigger == Trigger::Operator {
+                    self.record_action(
+                        walk.trigger,
+                        MetastoreLedgerRepairKind::RolledForward,
+                        sequence,
+                        &owner,
+                        actions,
+                    );
+                }
+                Ok(SlotStep::Settled(owner))
+            }
             SlotEvent::Mismatch => Ok(SlotStep::Blocked(BlockedSlot {
                 sequence,
                 reason: MetastoreLedgerBlockReason::SlotMismatch,

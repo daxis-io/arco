@@ -1456,6 +1456,55 @@ async fn post_marker_filler_repair_writes_the_dedicated_no_op() {
     assert_one_event_per_slot(&fixture).await;
 }
 
+/// A repair of a ledger without an indexed root still settles the no-op of an
+/// earlier run, and reports it. A reader settles it to the same position.
+#[tokio::test]
+async fn repair_reports_the_no_op_of_an_earlier_run() {
+    let fixture = fixture_with_unresolved_slot().await;
+    publish_marker(&fixture.storage).await;
+    let older = read(&fixture.storage, LATEST).await.expect("watermark");
+    fixture
+        .ledger
+        .repair_slots("operator")
+        .await
+        .expect("first repair");
+    let filler = read(&fixture.storage, &event_key("evt-legacy")).await;
+    let rewind = || async {
+        fixture
+            .storage
+            .put_raw(LATEST, older.clone(), WritePrecondition::None)
+            .await
+            .expect("rewind");
+    };
+
+    rewind().await;
+    let repair = fixture
+        .ledger
+        .repair_slots("operator")
+        .await
+        .expect("second repair");
+    assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
+    let settled = Some(watermark("evt-legacy", 2));
+    assert_eq!(repair.after.watermark, settled);
+    let actions: Vec<_> = repair
+        .actions
+        .iter()
+        .map(|action| (action.action, action.sequence, action.event_id.as_str()))
+        .collect();
+    assert_eq!(
+        actions,
+        [(MetastoreLedgerRepairKind::RolledForward, 2, "evt-legacy")]
+    );
+
+    rewind().await;
+    let read_back = fixture.ledger.latest_watermark().await.expect("reader");
+    assert_eq!(read_back, settled);
+    assert_eq!(
+        read(&fixture.storage, &event_key("evt-legacy")).await,
+        filler
+    );
+}
+
 /// Stage a valid owned append that has planned but has not yet claimed its
 /// intent. Install the test's stranded legacy reservation at that boundary.
 async fn compete_for_stranded_slot(

@@ -407,9 +407,28 @@ async fn refresh_fold_capability_handler(
         });
     }
     if !manifest_supports(&manifest, LEASE_EXPIRY_V1) {
-        publish_lease_expiry_marker(&state.storage, &state.compactor).await?;
+        publish_lease_expiry_marker(&state.storage, &state.compactor)
+            .await
+            .map_err(report_refresh_failure)?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Logs why the marker was not published. The storage access contract lets this
+/// service only read the compaction lock, so a storage failure here is expected
+/// under exact grants, and the answer names the service that publishes instead.
+fn report_refresh_failure(error: Error) -> ApiError {
+    let storage_failed = matches!(error, Error::Core(arco_core::Error::Storage { .. }));
+    let mut answer = ApiError::from(error);
+    if storage_failed {
+        answer.message.push_str(
+            ". If this service may only read the compaction lock, run a sweeper or automation \
+             reconciler with ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true: it takes the lock and \
+             publishes the marker through /compact",
+        );
+    }
+    tracing::warn!(error = %answer.message, "lease expiry marker was not published");
+    answer
 }
 
 async fn refresh_verified_output_handler(
@@ -1091,6 +1110,10 @@ fn start(lifecycle: &Lifecycle) -> Result<FlowService> {
 }
 
 #[cfg(test)]
+#[path = "arco_flow_compactor/lease_expiry_rollout_tests.rs"]
+mod lease_expiry_rollout_tests;
+
+#[cfg(test)]
 // Advisory lint scope for test code (#331): the allowed pedantic/nursery
 // lints conflict with test ergonomics here; production code keeps them active.
 #[allow(clippy::iter_on_single_items)]
@@ -1161,6 +1184,10 @@ mod tests {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
         futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        test_state_with(storage)
+    }
+
+    pub fn test_state_with(storage: ScopedStorage) -> AppState {
         AppState {
             compactor: MicroCompactor::new(storage.clone()),
             storage,
@@ -1169,7 +1196,7 @@ mod tests {
         }
     }
 
-    fn test_internal_auth_state() -> Arc<InternalAuthState> {
+    pub fn test_internal_auth_state() -> Arc<InternalAuthState> {
         let config = InternalOidcConfig::hs256_for_tests(
             "https://accounts.google.com",
             "https://flow-compactor.internal",
@@ -1667,7 +1694,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    fn test_internal_authorization() -> String {
+    pub fn test_internal_authorization() -> String {
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
             &serde_json::json!({
@@ -1682,7 +1709,7 @@ mod tests {
         format!("Bearer {token}")
     }
 
-    fn refresh_request(authenticated: bool) -> Request<Body> {
+    pub fn refresh_request(authenticated: bool) -> Request<Body> {
         let mut request = Request::post("/internal/refresh-fold-capability");
         if authenticated {
             request = request.header("authorization", test_internal_authorization());

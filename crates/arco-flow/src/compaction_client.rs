@@ -23,8 +23,29 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Why a remote compactor did not refresh a fold capability.
+#[derive(Debug)]
+pub(crate) struct RefreshFailure {
+    pub(crate) error: Error,
+    /// The compactor itself answered 500: it supports the refresh, tried it, and
+    /// failed. A compactor denied the compaction lock answers this way.
+    pub(crate) attempted: bool,
+}
+
+impl From<Error> for RefreshFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            attempted: false,
+        }
+    }
+}
+
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-pub(crate) async fn refresh_remote_capability(url: &str, route: &str) -> Result<()> {
+pub(crate) async fn refresh_remote_capability(
+    url: &str,
+    route: &str,
+) -> std::result::Result<(), RefreshFailure> {
     let client = shared_http_client()?;
     let (compact_endpoint, bearer_token) = build_compactor_endpoint(url)?;
     let auth = build_auth_header(client, &compact_endpoint, bearer_token, METADATA_TIMEOUT).await?;
@@ -42,20 +63,29 @@ pub(crate) async fn refresh_remote_capability(url: &str, route: &str) -> Result<
         .send()
         .await
         .map_err(|error| Error::dispatch(format!("capability refresh request failed: {error}")))?;
-    if !response.status().is_success() {
-        return Err(Error::dispatch(format!(
-            "capability refresh returned {}",
-            response.status()
-        )));
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
     }
-    Ok(())
+    let body = response.text().await.unwrap_or_default();
+    Err(RefreshFailure {
+        // A proxy's 500 does not carry the compactor's error body.
+        attempted: status == reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            && serde_json::from_str::<serde_json::Value>(&body)
+                .is_ok_and(|body| body.get("error").is_some_and(serde_json::Value::is_string)),
+        error: Error::dispatch(format!(
+            "capability refresh returned {status}: {}",
+            extract_error_message(status, &body)
+        )),
+    })
 }
 
 #[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
-pub(crate) async fn refresh_remote_capability(_url: &str, _route: &str) -> Result<()> {
-    Err(Error::configuration(
-        "orchestration compaction requires an HTTP client feature",
-    ))
+pub(crate) async fn refresh_remote_capability(
+    _url: &str,
+    _route: &str,
+) -> std::result::Result<(), RefreshFailure> {
+    Err(Error::configuration("orchestration compaction requires an HTTP client feature").into())
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]

@@ -85,9 +85,23 @@ pub async fn refresh_lease_expiry_support(
     }
 
     let refreshed = async {
-        // A remote controller must not take a fence an older compactor cannot publish.
         if let Some(url) = orch_compactor_url {
-            refresh_remote_capability(url, "refresh-fold-capability").await?;
+            // Ask first, without the lock: a remote controller must not take a
+            // fence an older compactor cannot publish, and a compactor that is
+            // not ready changes nothing.
+            if let Err(failure) = refresh_remote_capability(url, "refresh-fold-capability").await {
+                if !failure.attempted {
+                    return Err(failure.error);
+                }
+                // The storage access contract lets the compactor only read the
+                // lock. This service may write it, as it does for every append.
+                tracing::info!(
+                    error = %failure.error,
+                    "the remote compactor could not publish the lease expiry marker; \
+                     retrying under this service's own lock"
+                );
+                publish_remote_lease_expiry_marker(storage, compactor, url).await?;
+            }
         } else {
             publish_lease_expiry_marker(storage, compactor).await?;
         }
@@ -95,7 +109,13 @@ pub async fn refresh_lease_expiry_support(
     }
     .await;
     let error = match &refreshed {
-        Ok((manifest, _)) if manifest_supports(manifest, LEASE_EXPIRY_V1) => return refreshed.ok(),
+        Ok((manifest, _)) if manifest_supports(manifest, LEASE_EXPIRY_V1) => {
+            tracing::info!(
+                manifest_id = %manifest.manifest_id,
+                "checked lease expiry is active for this workspace"
+            );
+            return refreshed.ok();
+        }
         Ok(_) => "refreshed manifest does not advertise lease_expiry.v1".to_owned(),
         Err(error) => error.to_string(),
     };
@@ -190,6 +210,63 @@ pub async fn publish_lease_expiry_marker(
         ));
     }
     Ok(())
+}
+
+/// Publishes the lease expiry marker through a remote compactor, under a lock
+/// this service takes and a fence it passes, as every append does.
+///
+/// The replica that answers may not be ready, although another one was. It must
+/// then neither leave a current workspace with an open epoch, which stops idle
+/// repairs, nor close an epoch whose append may be unpublished, which would let
+/// a legacy expiry beat a lost completion. So the request names the capability,
+/// and is refused without a publication, unless every earlier acquisition has
+/// published. In that case it is an ordinary empty compaction: a ready compactor
+/// adds the marker to it, and any other one just closes the epoch.
+async fn publish_remote_lease_expiry_marker(
+    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
+    url: &str,
+) -> Result<()> {
+    let guard = orchestration_compaction_lock(storage)
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await?;
+    let fence = guard.fencing_token().sequence();
+    let result = async {
+        let manifest = compactor.load_current_manifest_for_legacy_effects().await?;
+        let required = if follows_published_epoch(&manifest, fence) {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([LEASE_EXPIRY_V1.to_owned()])
+        };
+        publish_fenced_compaction(
+            url,
+            &[],
+            fence,
+            orchestration_compaction_lock_path(),
+            None,
+            &required,
+        )
+        .await
+    }
+    .await;
+    if let Err(error) = guard.release().await {
+        tracing::warn!(%error, "failed to release compaction lock after feature refresh");
+    }
+    if result?.visibility_status != arco_core::VisibilityStatus::Visible {
+        return Err(crate::error::Error::dispatch(
+            "feature refresh did not become visible",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `fence` directly follows a published, nonzero epoch, so that every
+/// earlier acquisition of the compaction lock has published.
+fn follows_published_epoch(manifest: &OrchestrationManifest, fence: u64) -> bool {
+    let watermarks = &manifest.watermarks;
+    manifest.epoch != 0
+        && manifest.epoch.checked_add(1) == Some(fence)
+        && watermarks.last_committed_event_id == watermarks.last_visible_event_id
 }
 
 /// Publishes an empty compaction under a held acquisition of the orchestration
@@ -457,11 +534,7 @@ pub(super) async fn publish_unless_hiding(
                 "use the worker-pull host for this workspace",
             ));
         }
-        let watermarks = &manifest.watermarks;
-        if manifest.epoch != 0
-            && manifest.epoch.checked_add(1) == Some(fence)
-            && watermarks.last_committed_event_id == watermarks.last_visible_event_id
-        {
+        if follows_published_epoch(&manifest, fence) {
             return Ok(true);
         }
         Ok(may_hide(

@@ -325,11 +325,17 @@ class GovernedDeltaDataFusionReaderTests(unittest.TestCase):
             "S3_ENDPOINT",
             "GOOGLE_APPLICATION_CREDENTIALS",
             "AZURE_STORAGE_KEY",
+            "R2_ACCESS_KEY_ID",
+            "r2_secret_access_key",
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "CF_API_TOKEN",
             "HTTP_PROXY",
             "https_proxy",
         ):
-            with self.assertRaises(reader.AmbientCredentialError):
-                reader.ensure_no_ambient_storage_credentials({"PATH": "/usr/bin", key: "value"})
+            with self.subTest(key=key), self.assertRaises(reader.AmbientCredentialError) as refused:
+                reader.ensure_no_ambient_storage_credentials({"PATH": "/usr/bin", key: "hidden-value"})
+            self.assertNotIn("hidden-value", str(refused.exception))
 
     def test_sql_and_table_name_validation(self) -> None:
         self.assertEqual(

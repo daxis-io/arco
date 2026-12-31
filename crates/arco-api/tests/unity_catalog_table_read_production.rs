@@ -59,6 +59,12 @@ mod local_governed_delta_preview;
 #[cfg(feature = "test-utils")]
 #[path = "support/mounted_s3_table_read.rs"]
 mod mounted_s3_table_read;
+#[cfg(feature = "aws")]
+#[path = "support/r2_catalog_lifecycle.rs"]
+mod r2_catalog_lifecycle;
+#[cfg(feature = "aws")]
+#[path = "support/r2_governed_range.rs"]
+mod r2_governed_range;
 #[path = "support/table_securable_lifecycle.rs"]
 mod table_securable_lifecycle;
 #[path = "support/table_select_admin.rs"]

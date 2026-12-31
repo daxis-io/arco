@@ -57,7 +57,7 @@ FORBIDDEN_ENV_EXACT = frozenset(
         "ALL_PROXY",
     }
 )
-FORBIDDEN_ENV_PREFIXES = ("AWS_", "S3_", "AZURE_STORAGE_")
+FORBIDDEN_ENV_PREFIXES = ("AWS_", "S3_", "AZURE_STORAGE_", "R2_", "CLOUDFLARE_", "CF_")
 
 
 class ProofError(RuntimeError):

@@ -57,6 +57,102 @@ cargo test --locked -p arco-api --features aws,test-utils \
   "$receipt/build.jsonl" "$receipt/cases"
 ```
 
+## Governed Delta range reads on an R2 emulation
+
+The `Governed Delta range (R2 emulation)` job runs the `r2_governed_range`
+cases of `unity_catalog_table_read_production`. An external delta-rs and
+DataFusion engine reads one exact Delta version through the
+`delta-preview/{table}/prepare` and `/objects` routes. Arco's S3 adapter runs
+in its R2 mode.
+
+**This is an emulation, not R2.** `scripts/storage-emulators/r2_governed_range.py`
+puts a TLS origin with a synthetic R2 account hostname in front of the pinned
+MinIO image. A pass qualifies no provider. The origin changes only these
+behaviours:
+
+| Behaviour | Source | Emulated as |
+|-----------|--------|-------------|
+| PUT returns a version ID that HEAD omits | Live R2 campaign, `docs/runbooks/provider-qualification-030.md` | A new opaque ID for each upload |
+| No object versioning | `GetBucketVersioning` is listed as unimplemented in the [S3 compatibility table](https://developers.cloudflare.com/r2/api/s3/api/) | Version-addressed requests return 501 |
+| Whether a full GET and a ranged GET return a version ID | Not documented | Both omit it: `get-omits-version`. Both return it: `get-returns-version`. Only one does: `only-full-get-returns-version` and `only-range-get-returns-version` |
+| Whether `If-Match` applies to a ranged GET | Both headers are listed for `GetObject`; the combination is not documented | Enforced, except in profile `range-ignores-if-match` |
+
+`prepare` takes each object's identity from a full GET, and every range
+compares the ETag, size and version ID in its own response with it. HEAD and
+LIST are not used, so the ID they omit does not matter. A changed object is
+denied even if the store ignores `If-Match`.
+
+**Open live qualification question.** Ranges work only if full and ranged GETs
+agree about the version ID header. If R2 sends it on just one of them,
+preparation succeeds and every range is denied with
+`delta_read_object_identity_mismatch`. That is safe but unusable, and it would
+need an R2-specific change. The two `only-` profiles check the denial. Only a
+live R2 run can show which behaviour applies.
+
+**Content identity.** A preparation binds authorized content, not one upload of
+it. Changed bytes are always denied, including changes that keep the size. A
+re-upload of identical bytes is content-equivalent: it is served when GET
+returns no version ID, and denied when GET returns one. `prepare` checks the
+SHA-256 of each object. A range cannot, so on that path content identity rests
+on the provider's ETag.
+
+**Denials.** While a denied or revoked principal calls the routes, the test
+compares every storage request with an exact list of control-plane reads that
+the authorization decision needs. The origin logs a request when it arrives, so
+a transport fault cannot hide one. Any other request fails the case and is
+reported by method and key.
+
+**Published evidence.** The job prints and uploads one JSON receipt per case,
+built from named fields: result, storage requests, audit fields and the
+governed read. Each receipt is scanned for the fixture credentials, tokens and
+signatures first. Raw output from the test, Docker and MinIO stays in a private
+temporary directory and is deleted.
+
+### Catalog table lifecycle on the same emulation
+
+The same job, origin and receipts also run the `r2_catalog_lifecycle` cases on
+every profile. They use the Legacy catalog authority:
+
+| Case | Checks |
+|------|--------|
+| `keyed_create_replays_one_table_and_refuses_a_changed_body` | A keyed create replays one table ID, also on a new server. A changed body gets 409. A create held after its durable key claim meets duplicates with the same key and with another key, and one table results |
+| `update_drop_and_grant_bind_the_authorized_table_id` | An update, drop or grant for an old table ID never reaches the table that now has its name. A principal with MANAGE on the old ID only is refused on the new table, also while both tables are registered and that grant is effective |
+| `interrupted_registration_and_retirement_recover_once_after_a_restart` | A registration, SELECT grant or retirement cut off at a durable step ends as one ledger event. An interrupted grant event is recovered under its own ID |
+| `managed_commits_are_fenced_by_etag_and_lost_responses_are_recovered` | A stale commit loses with 412 on `If-Match`. A commit whose response is lost is recovered under its key, with one log write |
+| `retirement_evidence_with_hold_records_copied_to_a_co_located_store_deletes_nothing` | Collecting retirement evidence only reads, and reports that it has no deletion authority. The active hold is a copy of a real hold's records in a co-located store |
+| `full_request_log_has_no_version_request_and_only_allowed_deletes` | The full log of a managed table's lifecycle |
+| `audit_evidence_covers_allow_deny_create_and_drop_without_secrets` | Audit events for allow and deny, and catalog events for create and drop |
+
+A crash is a cut at the origin just before or after one exact PUT lands. The
+case then drops the client and opens new backends and servers.
+
+**Every lifecycle case checks its full request log**, and the driver checks it
+again after the test process ends. A version-addressed request fails the case.
+So does a delete outside the commented list in `r2_governed_range.py`, which
+holds one entry: the temporary object of the managed storage probe.
+
+**Not covered.**
+
+- Physical deletion of table data, root reuse, drop and drain policy, and the
+  ADR-045 cutover. An ordinary delete on R2 is permanent, because there is no
+  older version to restore.
+- Observing a reader hold in the layout the server deploys. The managed root has
+  a prefix and the catalog store has none, so evidence reports `SeparateStorage`
+  on every provider, not only on R2. That is a limit of the evidence, not a
+  permission: every report also says that it has no deletion authority. The case
+  sees an active hold only in records that it copied into a co-located store.
+- An audit event for a refused table create or drop. On every provider, the
+  routes return 403 and emit no deny event. The deny evidence here comes from a
+  refused table read and a rejected token.
+
+To reproduce, build `build.jsonl` as in the previous section, then:
+
+```bash
+cargo build --locked --manifest-path experiments/governed-delta-datafusion/Cargo.toml
+python3.12 scripts/storage-emulators/r2_governed_range.py "$receipt/build.jsonl" \
+  experiments/governed-delta-datafusion/target/debug/governed-delta-datafusion "$receipt/r2"
+```
+
 ## Semantics Arco relies on
 
 Arco's state kernel publishes authority heads with conditional writes and

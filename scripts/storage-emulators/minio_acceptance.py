@@ -20,7 +20,28 @@ R2_RETENTION = "worker_pull_freezes_the_exact_managed_delta_snapshot_on_r2_profi
 RETENTION_DRIVER = (
     Path(__file__).resolve().parents[2] / "crates/arco-api/tests/hosted_delta_reader_retention_minio.py"
 )
+R2_GOVERNED_RANGE = tuple(f"r2_governed_range::{case}" for case in (
+    "preparation_is_bound_to_tenant_workspace_and_table_uuid",
+    "denied_principal_is_audited_and_reads_no_table_object",
+    "delta_rs_and_datafusion_read_the_authorized_version_through_arco_ranges",
+    "replaced_objects_and_paths_outside_the_snapshot_are_denied",
+    "identical_reupload_is_served_only_as_content_equivalent",
+    "object_replaced_while_a_range_is_in_flight_is_denied",
+    "select_revocation_denies_ranges_and_preparations_until_regrant",
+))
+R2_ASYMMETRIC_VERSION = "r2_governed_range::version_id_on_only_one_get_kind_denies_every_range"
+R2_CATALOG_LIFECYCLE = tuple(f"r2_catalog_lifecycle::{case}" for case in (
+    "keyed_create_replays_one_table_and_refuses_a_changed_body",
+    "update_drop_and_grant_bind_the_authorized_table_id",
+    "interrupted_registration_and_retirement_recover_once_after_a_restart",
+    "managed_commits_are_fenced_by_etag_and_lost_responses_are_recovered",
+    "retirement_evidence_with_hold_records_copied_to_a_co_located_store_deletes_nothing",
+    "full_request_log_has_no_version_request_and_only_allowed_deletes",
+    "audit_evidence_covers_allow_deny_create_and_drop_without_secrets",
+))
 EXCLUSIONS = (
+    *((case, "The governed-range job runs this case with r2_governed_range.py on an R2 emulation.")
+      for case in (*R2_GOVERNED_RANGE, R2_ASYMMETRIC_VERSION, *R2_CATALOG_LIFECYCLE)),
     ("datafusion_delta_read::external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http",
      "The governed-delta-preview workflow runs this in-memory proof with pinned DataFusion wheels."),
     ("event_streams::performance::event_stream_append_cost",

@@ -28,6 +28,9 @@ class MinioAcceptanceTest(unittest.TestCase):
             "local_governed_delta_preview::local_governed_delta_preview_minio",
             "event_streams::performance::event_stream_append_cost",
             "event_streams::production_event_stream_replays_legacy_logfood_minio",
+            *acceptance.R2_GOVERNED_RANGE,
+            acceptance.R2_ASYMMETRIC_VERSION,
+            *acceptance.R2_CATALOG_LIFECYCLE,
         )
         runnable = (
             "packaged_logfood::packaged_logfood_put_output",
@@ -38,7 +41,7 @@ class MinioAcceptanceTest(unittest.TestCase):
         names = acceptance.discover("\n".join([
             *(f"{name}: test" for name in (*skipped, *runnable)),
             "",
-            "9 tests, 0 benchmarks",
+            f"{len(skipped) + len(runnable)} tests, 0 benchmarks",
         ]))
         excluded = acceptance.select(names, acceptance.EXCLUSIONS)
         self.assertEqual(set(names) - excluded.keys(), set(runnable))

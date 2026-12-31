@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use arco_catalog::authz::formats::{FormatAccess, load_legacy_format_gate};
+use arco_catalog::authz::object_access::{CallerView, CatalogAccess};
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
 
@@ -15,7 +16,7 @@ use crate::state::IcebergState;
 /// They carry the request's verified principal as the catalog caller
 /// (ADR-045 phase P2): the write records it as actor and, after the scope's
 /// format-capability marker, as the owner of a create, and binds the receipt.
-/// They change no allow or deny decision.
+/// They change no allow or deny decision: [`require`] makes it first.
 pub(super) fn write_options(
     state: &IcebergState,
     ctx: &IcebergRequestContext,
@@ -43,6 +44,46 @@ pub(super) fn caller(
         ctx.user_id.as_deref(),
         &ctx.request_id,
     )
+}
+
+/// The catalog whose schemas are the Iceberg namespaces.
+pub(super) const NATIVE_CATALOG: &str = "default";
+
+/// Requires `access` for a change by the request's principal.
+pub(super) async fn require(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    access: &CatalogAccess,
+    operation: &'static str,
+) -> IcebergResult<()> {
+    state
+        .object_authorizer
+        .require(ctx, access, operation)
+        .await
+}
+
+/// Requires `MODIFY` on the table a commit is for. An absent table is decided
+/// at its schema, so only a principal that manages the schema learns that it
+/// is absent.
+pub(super) async fn require_commit(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    namespace: &str,
+    table_id: Option<&str>,
+) -> IcebergResult<()> {
+    let access = table_id.map_or_else(
+        || CatalogAccess::manage_schema(NATIVE_CATALOG, namespace),
+        |id| CatalogAccess::commit_table(NATIVE_CATALOG, namespace, id),
+    );
+    require(state, ctx, &access, "commit_table_denied").await
+}
+
+/// The view that this request's table reads are filtered by.
+pub(super) async fn read_view(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+) -> IcebergResult<CallerView> {
+    state.object_authorizer.read_view(ctx).await
 }
 
 pub(super) fn is_control_v1(state: &IcebergState, ctx: &IcebergRequestContext) -> bool {
@@ -158,7 +199,8 @@ mod tests {
 
     #[tokio::test]
     async fn tenant_bound_bootstrap_blocks_iceberg_disclosure_and_publication() {
-        let state = IcebergState::new(Arc::new(MemoryBackend::new()));
+        let state = IcebergState::new(Arc::new(MemoryBackend::new()))
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess));
         let ctx = IcebergRequestContext {
             tenant: "acme".into(),
             workspace: "analytics".into(),

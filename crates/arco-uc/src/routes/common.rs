@@ -397,8 +397,8 @@ pub(crate) async fn require_authz(
     Ok(())
 }
 
-/// Authorizes a table DDL operation against the request scope's compiled
-/// permission view.
+/// Authorizes a catalog, schema or table DDL operation against the request
+/// scope's compiled permission view.
 ///
 /// Every requirement of `access` must be met (see [`crate::catalog_access`]).
 /// A missing principal, an unavailable or stale view, or any unmet requirement
@@ -430,12 +430,55 @@ pub(crate) async fn require_catalog_access(
             &ctx.request_id,
         )
         .map_err(|denial| {
+            // Which table requirement is unmet depends on name resolution.
             if message_prefix == "delete_table_denied" {
                 denied(denial.mutation_reason().to_owned())
             } else {
                 denied(denial.reason())
             }
         })
+}
+
+/// Which catalogs and schemas a read may show in full.
+///
+/// Properties and storage roots are shown only to a caller that may manage the
+/// object. Everyone else gets the fields of the native catalog reads.
+pub(crate) struct DetailView(Option<crate::catalog_access::CallerView>);
+
+impl DetailView {
+    /// Resolves the view, unless `needed` says there is nothing to withhold.
+    /// Without an admitted principal or a fresh view every detail is withheld.
+    pub(crate) async fn resolve(
+        state: &UnityCatalogState,
+        ctx: &UnityCatalogRequestContext,
+        needed: bool,
+    ) -> Result<Self, UnityCatalogError> {
+        if !needed {
+            return Ok(Self(None));
+        }
+        let Some(principal_id) = ctx.user_id.as_deref().filter(|id| !id.is_empty()) else {
+            return Ok(Self(None));
+        };
+        let scope = control_plane_scope(ctx)?;
+        Ok(Self(
+            resolve_compiled_permissions(state, ctx)
+                .await
+                .filter(|permissions| permissions.fresh)
+                .map(|permissions| {
+                    crate::catalog_access::CallerView::new(
+                        permissions,
+                        principal_id,
+                        scope.metastore_id(),
+                        &ctx.request_id,
+                    )
+                }),
+        ))
+    }
+
+    /// Whether the caller meets `access`, the right to manage the object.
+    pub(crate) fn shows(&self, access: &crate::catalog_access::CatalogAccess) -> bool {
+        self.0.as_ref().is_some_and(|view| view.allows(access))
+    }
 }
 
 /// Resolves the permission view that a table read or listing is evaluated on.

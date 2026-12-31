@@ -1094,6 +1094,13 @@ pub struct ControlPlaneIdempotencyRecord {
 pub enum ClaimCatalogScope {
     /// A root without a catalog operation.
     NoCatalogOperation,
+    /// A new catalog in the metastore.
+    NewCatalog,
+    /// A schema created in this catalog.
+    NewSchema {
+        /// Catalog name.
+        catalog: String,
+    },
     /// A table registered in this schema.
     NewTable {
         /// Catalog name.
@@ -1101,14 +1108,14 @@ pub enum ClaimCatalogScope {
         /// Schema name.
         schema: String,
     },
-    /// An update or drop whose name did not resolve in this schema.
+    /// An update, rename or drop whose name did not resolve in this schema.
     Schema {
         /// Catalog name.
         catalog: String,
         /// Schema name.
         schema: String,
     },
-    /// An update or drop of this table.
+    /// An update, rename or drop of this table.
     Table {
         /// Catalog name.
         catalog: String,

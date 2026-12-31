@@ -373,11 +373,10 @@ async fn table_operations_need_their_grant() -> Result<()> {
     Ok(())
 }
 
-/// No privilege is defined for these on this service, so not even a metastore
-/// administrator may run them.
+/// Creating a catalog or schema and renaming a table: refused with nothing
+/// written for a caller without the grant, and applied for one that has it.
 #[tokio::test]
-async fn operations_without_a_privilege_model_are_refused() -> Result<()> {
-    let fixture = Fixture::new().await?;
+async fn catalog_schema_and_rename_operations_need_their_grant() -> Result<()> {
     for surface in SURFACES {
         for (prefix, request) in [
             (
@@ -393,16 +392,39 @@ async fn operations_without_a_privilege_model_are_refused() -> Result<()> {
                 catalog_rename_table_request("", "", "default", SCHEMA, TABLE, "renamed"),
             ),
         ] {
-            for user in [Some(ADMIN), Some(USER), None] {
+            let fixture = Fixture::new().await?;
+            let denied = match prefix {
+                "create_catalog_denied" => {
+                    "authz_absence_of_allow:requires_CREATE_CATALOG_on_METASTORE"
+                }
+                "create_schema_denied" => {
+                    "authz_absence_of_allow:requires_CREATE_SCHEMA_on_CATALOG"
+                }
+                _ => "authz_absence_of_allow",
+            };
+            for (user, reason) in [(Some(USER), denied), (None, "unauthenticated_principal")] {
                 fixture
                     .assert_refused(
                         surface,
                         &request,
                         prefix,
                         user,
-                        &format!("{prefix}:no_privilege_model"),
+                        &format!("{prefix}:{reason}"),
                     )
                     .await?;
+            }
+            // The refusals left the key free.
+            let what = format!("{surface:?} {prefix}");
+            send(&fixture.router, surface, &request, prefix, Some(ADMIN))
+                .await?
+                .assert_ok(&what);
+            if prefix == "rename_table_denied" {
+                assert!(fixture.table(TABLE).await?.is_none(), "{what}");
+                assert_eq!(
+                    fixture.table("renamed").await?.context("renamed table")?.id,
+                    fixture.table_id,
+                    "{what}"
+                );
             }
         }
     }

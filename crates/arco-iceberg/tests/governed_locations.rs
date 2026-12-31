@@ -406,6 +406,7 @@ fn crud_state(backend: Arc<dyn StorageBackend>) -> IcebergState {
         ..Default::default()
     };
     IcebergState::with_config(backend, config)
+        .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
         .with_compactor_factory(Arc::new(Tier1CompactorFactory))
 }
 
@@ -855,6 +856,7 @@ fn commit_state(backend: Arc<dyn StorageBackend>) -> IcebergState {
         ..Default::default()
     };
     IcebergState::with_config(backend, config)
+        .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
         .with_compactor_factory(Arc::new(Tier1CompactorFactory))
 }
 

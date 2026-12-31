@@ -178,6 +178,11 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
             },
         )?;
         owner.provision().await?;
+        arco_test_utils::seed_metastore_admin(
+            &ScopedStorage::new(data.clone(), "test-tenant", "test-workspace")?,
+            support::ADMIN_PRINCIPAL,
+        )
+        .await;
         let backend: Arc<dyn StorageBackend> = if guarded {
             owner.open().await?
         } else {
@@ -199,7 +204,7 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
         ] {
             data.take_calls();
             registry.take_calls();
-            let request = support::helpers::make_anonymous_request(
+            let request = support::helpers::make_request(
                 method,
                 "/api/v1/namespaces",
                 name.map(|name| serde_json::json!({"name": name})),
@@ -335,6 +340,7 @@ async fn enrolled_restore_advance_fences_open_backends_and_reopens_the_older_cut
         ScopedStorage::new(backend, &allocation.tenant, &allocation.workspace)
     };
     let prefix = scope(live.clone())?.scope().prefix();
+    arco_test_utils::seed_metastore_admin(&scope(live.clone())?, support::ADMIN_PRINCIPAL).await;
     let claim_key = format!("{prefix}/{IDENTITY_CLAIM}");
     let registry_key = format!("{prefix}/{ALLOCATION_RECORD}");
     let (ready, ready_meta) = registry
@@ -488,7 +494,7 @@ async fn namespace_request(
     } else {
         (Method::GET, StatusCode::OK)
     };
-    let request = support::helpers::make_anonymous_request(
+    let request = support::helpers::make_request(
         method,
         "/api/v1/namespaces",
         name.map(|name| serde_json::json!({ "name": name })),

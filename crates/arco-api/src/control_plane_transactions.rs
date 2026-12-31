@@ -4101,7 +4101,7 @@ impl CatalogMutation {
         }
     }
 
-    /// Runs the operation. An update or drop applies only while the name still
+    /// Runs the operation. An update, rename or drop applies only while the name still
     /// resolves as `target` admits.
     async fn apply(
         &self,
@@ -4200,7 +4200,9 @@ impl CatalogMutation {
                 new_table,
             } => {
                 writer
-                    .rename_table_in_schema_transaction(catalog, schema, table, new_table, options)
+                    .rename_table_in_schema_transaction_expecting(
+                        catalog, schema, table, new_table, target, options,
+                    )
                     .await
             }
         }

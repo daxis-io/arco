@@ -281,6 +281,9 @@ try:
                      aws_secret_access_key='local-test', region_name='us-east-1',
                      config=Config(proxies={})).create_bucket(Bucket='arco-local-proof')
     seed('provision-workspace')
+    # The catalog requests below are sent as this principal.
+    subprocess.run([str(BIN / 'arco-api'), 'grant-first-admin', TENANT, WORKSPACE, 'local-proof',
+                    '--principal', 'reference-operator'], env=env, check=True, timeout=NETWORK_TIMEOUT)
     start('fixture', [sys.executable, str(SOURCE / 'crates/arco-flow/tests/pilot_flow_http_fixture.py')])
     ready(CONTROL + '/state')
     api = start('api', [str(BIN / 'arco-api')])

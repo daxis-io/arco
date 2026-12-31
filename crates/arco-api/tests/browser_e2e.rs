@@ -132,6 +132,7 @@ async fn test_router() -> Result<axum::Router> {
         }
         Err(err) => return Err(anyhow::Error::new(err)).context("create HttpSignedUrlBackend"),
     };
+    seed_browser_admin(&inner).await?;
     Ok(Server::with_storage_backend(test_config(), backend).test_router())
 }
 
@@ -147,20 +148,27 @@ async fn test_router_with_fallback_storage() -> Result<(axum::Router, Arc<Memory
         }
         Err(err) => return Err(anyhow::Error::new(err)).context("create HttpSignedUrlBackend"),
     };
+    seed_browser_admin(&inner).await?;
     Ok((
         Server::with_storage_backend(test_config(), backend).test_router(),
         inner,
     ))
 }
 
-async fn test_router_with_storage() -> Result<Option<(axum::Router, Arc<MemoryBackend>)>> {
-    let inner = Arc::new(MemoryBackend::new());
-    // The lifecycle test registers a table as this administrator (ADR-045 3.6).
+/// Every request in this file is sent as this administrator, which creates the
+/// namespaces and tables (ADR-045 3.6).
+async fn seed_browser_admin(storage: &Arc<MemoryBackend>) -> Result<()> {
     arco_test_utils::seed_metastore_admin(
-        &arco_core::ScopedStorage::new(inner.clone(), "test-tenant", "test-workspace")?,
+        &arco_core::ScopedStorage::new(storage.clone(), "test-tenant", "test-workspace")?,
         BROWSER_ADMIN,
     )
     .await;
+    Ok(())
+}
+
+async fn test_router_with_storage() -> Result<Option<(axum::Router, Arc<MemoryBackend>)>> {
+    let inner = Arc::new(MemoryBackend::new());
+    seed_browser_admin(&inner).await?;
     let backend = match HttpSignedUrlBackend::new(inner.clone()).await {
         Ok(backend) => Arc::new(backend),
         Err(err) if is_local_bind_not_permitted(&err) => {
@@ -620,6 +628,7 @@ mod signed_url_security {
         use arco_core::{CatalogDomain, ScopedStorage};
 
         let (router, inner, signer) = dummy_router_with_storage();
+        seed_browser_admin(&inner).await?;
         let create_ns = CreateNamespaceRequest {
             name: "dedup_test_ns".to_string(),
             description: None,
@@ -662,6 +671,7 @@ mod signed_url_security {
         use arco_core::{CatalogDomain, ScopedStorage};
 
         let (router, inner, signer) = dummy_router_with_storage();
+        seed_browser_admin(&inner).await?;
         let create_ns = CreateNamespaceRequest {
             name: "cap_test_ns".to_string(),
             description: None,

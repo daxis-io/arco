@@ -7617,13 +7617,41 @@ impl CatalogWriter {
     /// - Source and destination namespaces differ (cross-namespace rename not supported)
     /// - A table with the destination name already exists
     /// - Lock acquisition or storage operations fail
-    #[allow(clippy::too_many_lines)]
     pub async fn rename_table(
         &self,
         source_namespace: &str,
         source_name: &str,
         dest_namespace: &str,
         dest_name: &str,
+        opts: WriteOptions,
+    ) -> Result<Table> {
+        self.rename_table_expecting(
+            source_namespace,
+            source_name,
+            dest_namespace,
+            dest_name,
+            &TableExpectation::Unchecked,
+            opts,
+        )
+        .await
+    }
+
+    /// Renames a table within the same namespace only if `source_name` still
+    /// resolves as `expect` admits, checked under the lock that serializes the
+    /// commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same errors as [`Self::rename_table`].
+    #[allow(clippy::too_many_lines)]
+    pub async fn rename_table_expecting(
+        &self,
+        source_namespace: &str,
+        source_name: &str,
+        dest_namespace: &str,
+        dest_name: &str,
+        expect: &TableExpectation,
         opts: WriteOptions,
     ) -> Result<Table> {
         opts.reject_legacy_decision()?;
@@ -7690,14 +7718,20 @@ impl CatalogWriter {
                     name: source_namespace.to_string(),
                 })?;
 
-            let table = state
+            let observed = state
                 .tables
                 .iter()
-                .find(|t| t.namespace_id == ns.id && t.name == source_name)
-                .ok_or_else(|| CatalogError::NotFound {
-                    entity: "table".into(),
-                    name: format!("{}.{}", source_namespace, source_name),
-                })?;
+                .find(|t| t.namespace_id == ns.id && t.name == source_name);
+            if let Err(error) =
+                expect.admit(observed.map(|table| (table.id.as_str(), table.format.as_deref())))
+            {
+                guard.release().await?;
+                return Err(error);
+            }
+            let table = observed.ok_or_else(|| CatalogError::NotFound {
+                entity: "table".into(),
+                name: format!("{}.{}", source_namespace, source_name),
+            })?;
 
             let out = Table::try_from(table.clone())?;
             guard.release().await?;
@@ -7769,11 +7803,17 @@ impl CatalogWriter {
         let namespace_id = ns.id.clone();
 
         // Find source table
-        let Some(table) = state
+        let observed = state
             .tables
             .iter()
-            .find(|t| t.namespace_id == namespace_id && t.name == source_name)
-        else {
+            .find(|t| t.namespace_id == namespace_id && t.name == source_name);
+        if let Err(error) =
+            expect.admit(observed.map(|table| (table.id.as_str(), table.format.as_deref())))
+        {
+            guard.release().await?;
+            return Err(error);
+        }
+        let Some(table) = observed else {
             guard.release().await?;
             return Err(CatalogError::NotFound {
                 entity: "table".into(),
@@ -7854,13 +7894,41 @@ impl CatalogWriter {
     /// - The source table doesn't exist
     /// - A different table with the destination name already exists
     /// - Lock acquisition or storage operations fail
-    #[allow(clippy::too_many_lines)]
     pub async fn rename_table_in_schema_transaction(
         &self,
         catalog: &str,
         schema: &str,
         old_name: &str,
         new_name: &str,
+        opts: WriteOptions,
+    ) -> Result<CatalogTransactionCommit> {
+        self.rename_table_in_schema_transaction_expecting(
+            catalog,
+            schema,
+            old_name,
+            new_name,
+            &TableExpectation::Unchecked,
+            opts,
+        )
+        .await
+    }
+
+    /// Renames a table in a catalog/schema only if `old_name` still resolves as
+    /// `expect` admits, checked under the lock that serializes the commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same errors as
+    /// [`Self::rename_table_in_schema_transaction`].
+    #[allow(clippy::too_many_lines)]
+    pub async fn rename_table_in_schema_transaction_expecting(
+        &self,
+        catalog: &str,
+        schema: &str,
+        old_name: &str,
+        new_name: &str,
+        expect: &TableExpectation,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
         opts.reject_legacy_decision()?;
@@ -7957,11 +8025,17 @@ impl CatalogWriter {
             })?;
         let namespace_id = namespace.id.clone();
 
-        let Some(table) = state
+        let observed = state
             .tables
             .iter()
-            .find(|candidate| candidate.namespace_id == namespace_id && candidate.name == old_name)
-        else {
+            .find(|candidate| candidate.namespace_id == namespace_id && candidate.name == old_name);
+        if let Err(error) =
+            expect.admit(observed.map(|table| (table.id.as_str(), table.format.as_deref())))
+        {
+            guard.release().await?;
+            return Err(error);
+        }
+        let Some(table) = observed else {
             guard.release().await?;
             return Err(CatalogError::NotFound {
                 entity: "table".into(),

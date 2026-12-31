@@ -467,48 +467,82 @@ async fn grpc_apply_catalog_ddl_and_lookup_round_trip() -> Result<()> {
     Ok(())
 }
 
+/// Creating a catalog or schema and renaming a table over gRPC: refused with
+/// nothing written until the caller administers the metastore, then applied
+/// under the same key. A location change is refused even then.
 #[tokio::test]
-async fn grpc_apply_catalog_ddl_refuses_operations_without_a_privilege_model() -> Result<()> {
+async fn grpc_catalog_schema_and_rename_operations_need_their_grant() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
-    seed_catalog(&backend).await?;
+    let storage = scoped_storage(backend.clone());
+    catalog_grants::seed_table_fixture(&storage, SCHEMA, TEST_USER_ID).await?;
+    catalog_grants::register_table(&storage, SCHEMA, "events", TEST_USER_ID).await?;
     let (mut client, handle) = spawn_grpc_client(backend.clone()).await?;
-    client
-        .apply_catalog_ddl(attach_transport_metadata(
-            catalog_request("idem-grpc-reg", "req-grpc-reg", "events"),
-            TENANT,
-            WORKSPACE,
-            "idem-grpc-reg",
-            "req-grpc-reg",
-        ))
-        .await?;
+    let cases = || {
+        [
+            (
+                "create_catalog_denied",
+                catalog_create_catalog_request("", "", "governed"),
+            ),
+            (
+                "create_schema_denied",
+                catalog_create_schema_request("", "", "default", "bronze"),
+            ),
+            (
+                "rename_table_denied",
+                catalog_rename_table_request("", "", "default", SCHEMA, "events", "renamed"),
+            ),
+        ]
+    };
 
     let before = catalog_grants::store_cut(&backend).await?;
-    for (key, request, message) in [
-        (
-            "idem-grpc-create-catalog",
-            catalog_create_catalog_request("", "", "governed"),
-            "create_catalog_denied:no_privilege_model",
-        ),
-        (
-            "idem-grpc-create-schema",
-            catalog_create_schema_request("", "", "default", "bronze"),
-            "create_schema_denied:no_privilege_model",
-        ),
-        (
-            "idem-grpc-rename",
-            catalog_rename_table_request("", "", "default", SCHEMA, "events", "renamed"),
-            "rename_table_denied:no_privilege_model",
-        ),
-    ] {
+    for (key, request) in cases() {
         let error = client
             .apply_catalog_ddl(attach_transport_metadata(
                 request, TENANT, WORKSPACE, key, key,
             ))
             .await
-            .expect_err("an operation without a privilege model is refused");
+            .expect_err("an operation without its grant is refused");
         assert_eq!(error.code(), Code::PermissionDenied, "{key}");
-        assert_eq!(error.message(), message);
+        assert!(error.message().starts_with(key), "{}", error.message());
     }
+    assert_eq!(catalog_grants::store_cut(&backend).await?, before);
+
+    let scope = arco_core::ControlPlaneScope::workspace_alias(TENANT, WORKSPACE)?;
+    catalog_grants::grant(
+        &storage,
+        TEST_USER_ID,
+        "MANAGE",
+        ("METASTORE", scope.metastore_id()),
+    )
+    .await?;
+    for (key, request) in cases() {
+        client
+            .apply_catalog_ddl(attach_transport_metadata(
+                request, TENANT, WORKSPACE, key, key,
+            ))
+            .await
+            .with_context(|| format!("{key} with its grant"))?;
+    }
+
+    let before = catalog_grants::store_cut(&backend).await?;
+    let mut request = catalog_request("", "", "unused");
+    request.ddl = Some(CatalogDdlOperation {
+        op: Some(catalog_ddl_operation::Op::UpdateTable(UpdateTableOp {
+            catalog: "default".to_string(),
+            schema: SCHEMA.to_string(),
+            table: "renamed".to_string(),
+            description: None,
+            location: Some("warehouse/elsewhere".to_string()),
+            format: None,
+        })),
+    });
+    let error = client
+        .apply_catalog_ddl(attach_transport_metadata(
+            request, TENANT, WORKSPACE, "move", "move",
+        ))
+        .await
+        .expect_err("a location change is refused");
+    assert_eq!(error.code(), Code::InvalidArgument);
     assert_eq!(catalog_grants::store_cut(&backend).await?, before);
 
     handle.abort();

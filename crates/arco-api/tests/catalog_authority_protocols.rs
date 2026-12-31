@@ -359,8 +359,11 @@ async fn native_uc_and_iceberg_reads_resolve_one_control_v1_authority() -> Resul
     assert_eq!(uc_value["tables"][0]["data_source_format"], "ICEBERG");
     assert!(!String::from_utf8_lossy(&uc_body).contains("StateToken"));
 
-    let iceberg =
-        iceberg_router(IcebergState::new(backend).with_catalog_authority_bindings(bindings));
+    let iceberg = iceberg_router(
+        IcebergState::new(backend)
+            .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
+            .with_catalog_authority_bindings(bindings),
+    );
     let (status, iceberg_body) = call(
         iceberg,
         Method::GET,
@@ -419,6 +422,7 @@ async fn iceberg_parent_filtered_pages_retain_the_parent_cut_and_bind_the_filter
                 ..IcebergConfig::default()
             },
         )
+        .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
         .with_catalog_authority_bindings(bindings),
     );
 
@@ -552,6 +556,7 @@ async fn every_protocol_mutates_one_authority_while_unbound_roots_remain_legacy(
                 ..IcebergConfig::default()
             },
         )
+        .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
         .with_catalog_authority_bindings(bindings),
     );
 
@@ -1130,7 +1135,9 @@ async fn native_warmth_is_reused_by_first_uc_and_iceberg_requests() -> Result<()
         UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
     );
     let iceberg = iceberg_router(
-        IcebergState::new(backend.clone()).with_catalog_authority_bindings(bindings),
+        IcebergState::new(backend.clone())
+            .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
+            .with_catalog_authority_bindings(bindings),
     );
     let (status, _) = call(native.clone(), Method::GET, "/catalogs", None).await?;
     assert_eq!(status, StatusCode::OK);

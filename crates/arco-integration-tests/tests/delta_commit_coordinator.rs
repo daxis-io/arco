@@ -51,6 +51,9 @@ struct CreatedTableResponse {
     format: String,
 }
 
+/// Creates the catalog and schema, and nothing else.
+const CATALOG_ADMIN: &str = "catalog_admin";
+
 fn make_test_state() -> Arc<AppState> {
     let config = Config {
         debug: true,
@@ -72,6 +75,7 @@ async fn seed_table_writer(
     let backend = state.storage_backend().expect("backend");
     let storage = ScopedStorage::new(backend, tenant, workspace).expect("scoped storage");
     arco_test_utils::seed_table_creator(&storage, catalog, schema, DELTA_WRITER).await;
+    arco_test_utils::seed_metastore_admin(&storage, CATALOG_ADMIN).await;
 }
 
 async fn create_catalog_and_schema(
@@ -85,6 +89,7 @@ async fn create_catalog_and_schema(
         .method("POST")
         .uri("/catalogs")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", CATALOG_ADMIN)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .body(Body::from(
@@ -98,6 +103,7 @@ async fn create_catalog_and_schema(
         .method("POST")
         .uri(format!("/catalogs/{catalog}/schemas"))
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", CATALOG_ADMIN)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .body(Body::from(
@@ -155,8 +161,8 @@ async fn delta_commit_writes_delta_log_enforces_occ_and_replays_idempotency() {
 
     let tenant = "acme";
     let workspace = "analytics";
-    create_catalog_and_schema(&app, tenant, workspace, "analytics", "sales").await;
     seed_table_writer(&state, tenant, workspace, "analytics", "sales").await;
+    create_catalog_and_schema(&app, tenant, workspace, "analytics", "sales").await;
     let created = create_table_in_schema(
         &app,
         tenant,
@@ -303,8 +309,8 @@ async fn expired_inflight_commit_is_recovered_but_not_acked_for_unrelated_idempo
 
     let tenant = "acme";
     let workspace = "analytics";
-    create_catalog_and_schema(&app, tenant, workspace, "analytics", "sales").await;
     seed_table_writer(&state, tenant, workspace, "analytics", "sales").await;
+    create_catalog_and_schema(&app, tenant, workspace, "analytics", "sales").await;
     let created = create_table_in_schema(
         &app,
         tenant,
@@ -453,8 +459,8 @@ async fn delta_commit_stage_rejects_non_delta_table() {
 
     let tenant = "acme";
     let workspace = "analytics";
-    create_catalog_and_schema(&app, tenant, workspace, "analytics", "sales").await;
     seed_table_writer(&state, tenant, workspace, "analytics", "sales").await;
+    create_catalog_and_schema(&app, tenant, workspace, "analytics", "sales").await;
     let created = create_table_in_schema(
         &app,
         tenant,

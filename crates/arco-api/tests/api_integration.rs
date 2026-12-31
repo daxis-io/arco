@@ -125,6 +125,9 @@ async fn test_server_uses_provided_storage_backend() -> Result<()> {
         objects.is_empty(),
         "expected empty storage backend before requests"
     );
+    let shared: Arc<dyn StorageBackend> = backend.clone();
+    seed_test_admin(&shared).await;
+    let seeded = backend.list("").await?.len();
 
     let router = ServerBuilder::new()
         .debug(true)
@@ -148,7 +151,7 @@ async fn test_server_uses_provided_storage_backend() -> Result<()> {
         .list("tenant=test-tenant/workspace=test-workspace/")
         .await?;
     assert!(
-        !objects.is_empty(),
+        objects.len() > seeded,
         "expected writes to go to the provided backend"
     );
 

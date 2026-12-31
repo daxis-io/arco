@@ -6,10 +6,14 @@
 //! catalog operations and never reach it.
 //!
 //! The rules and denial messages are those of the native table routes:
-//! [`CatalogAccess`] evaluated by [`catalog_authz::require`]. An operation the
-//! shared rules do not cover is refused for every caller.
+//! [`CatalogAccess`] evaluated by [`catalog_authz::require`].
+//!
+//! A table keeps the location it was registered with. An update that names one
+//! is refused for every caller, because a grant on the table follows its stable
+//! ID and would reach whatever the new location holds.
 
 use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
+use arco_catalog::metastore::publish::validate_governed_location_if_configured;
 use arco_catalog::{
     CatalogAuthorityKind, CatalogDdlEvent, CatalogError, CatalogReader, TableExpectation,
 };
@@ -35,73 +39,113 @@ use super::{
 /// neither the claim's state nor whether the request matches it.
 const CLAIM_DENIED: &str = "idempotency_key_denied";
 
-/// The table a catalog operation names, and how its refusals are labelled.
+/// What a catalog operation acts on.
+enum Target<'a> {
+    NewCatalog,
+    NewSchema {
+        catalog: &'a str,
+    },
+    NewTable {
+        catalog: &'a str,
+        schema: &'a str,
+    },
+    /// A table that already exists, if its name resolves.
+    Table {
+        catalog: &'a str,
+        schema: &'a str,
+        table: &'a str,
+    },
+}
+
+/// The object a catalog operation names, and how its refusals are labelled.
 struct Subject<'a> {
     operation: &'static str,
-    catalog: &'a str,
-    schema: &'a str,
-    table: &'a str,
-    /// Whether the operation changes a table that already exists.
-    changes_existing: bool,
+    target: Target<'a>,
 }
 
 impl<'a> Subject<'a> {
-    /// The subject of `command`, or a refusal when no privilege covers it.
-    fn of(command: &'a CatalogMutation) -> Result<Self, ApiError> {
-        let (operation, catalog, schema, table, changes_existing) = match command {
+    fn of(command: &'a CatalogMutation) -> Self {
+        let (operation, target) = match command {
+            CatalogMutation::CreateCatalog { .. } => ("create_catalog_denied", Target::NewCatalog),
+            CatalogMutation::CreateSchema { catalog, .. } => {
+                ("create_schema_denied", Target::NewSchema { catalog })
+            }
             CatalogMutation::RegisterTable {
-                catalog,
-                schema,
-                table,
-                ..
-            } => ("create_table_denied", catalog, schema, table, false),
+                catalog, schema, ..
+            } => ("create_table_denied", Target::NewTable { catalog, schema }),
             CatalogMutation::UpdateTable {
                 catalog,
                 schema,
                 table,
                 ..
-            } => ("update_table_denied", catalog, schema, table, true),
+            } => (
+                "update_table_denied",
+                Target::Table {
+                    catalog,
+                    schema,
+                    table,
+                },
+            ),
+            CatalogMutation::RenameTable {
+                catalog,
+                schema,
+                table,
+                ..
+            } => (
+                "rename_table_denied",
+                Target::Table {
+                    catalog,
+                    schema,
+                    table,
+                },
+            ),
             CatalogMutation::DropTable {
                 catalog,
                 schema,
                 table,
-            } => ("drop_table_denied", catalog, schema, table, true),
-            CatalogMutation::CreateCatalog { .. } => {
-                return Err(no_privilege_model("create_catalog_denied"));
-            }
-            CatalogMutation::CreateSchema { .. } => {
-                return Err(no_privilege_model("create_schema_denied"));
-            }
-            CatalogMutation::RenameTable { .. } => {
-                return Err(no_privilege_model("rename_table_denied"));
-            }
+            } => (
+                "drop_table_denied",
+                Target::Table {
+                    catalog,
+                    schema,
+                    table,
+                },
+            ),
         };
-        Ok(Self {
-            operation,
-            catalog,
-            schema,
-            table,
-            changes_existing,
-        })
+        Self { operation, target }
+    }
+
+    /// Whether the operation changes a table that already exists.
+    const fn changes_existing(&self) -> bool {
+        matches!(self.target, Target::Table { .. })
     }
 
     /// The scope of this operation when its name resolves to `table_id`.
     fn scope(&self, table_id: Option<String>) -> ClaimCatalogScope {
-        let (catalog, schema) = (self.catalog.to_string(), self.schema.to_string());
-        match table_id {
-            _ if !self.changes_existing => ClaimCatalogScope::NewTable { catalog, schema },
-            Some(table_id) => ClaimCatalogScope::Table {
-                catalog,
-                schema,
-                table_id,
+        match self.target {
+            Target::NewCatalog => ClaimCatalogScope::NewCatalog,
+            Target::NewSchema { catalog } => ClaimCatalogScope::NewSchema {
+                catalog: catalog.to_string(),
             },
-            None => ClaimCatalogScope::Schema { catalog, schema },
+            Target::NewTable { catalog, schema } => ClaimCatalogScope::NewTable {
+                catalog: catalog.to_string(),
+                schema: schema.to_string(),
+            },
+            Target::Table {
+                catalog, schema, ..
+            } => {
+                let (catalog, schema) = (catalog.to_string(), schema.to_string());
+                match table_id {
+                    Some(table_id) => ClaimCatalogScope::Table {
+                        catalog,
+                        schema,
+                        table_id,
+                    },
+                    None => ClaimCatalogScope::Schema { catalog, schema },
+                }
+            }
         }
     }
-}
-
-fn no_privilege_model(operation: &str) -> ApiError {
-    ApiError::forbidden(format!("{operation}:no_privilege_model"))
 }
 
 /// The native rule for a scope. A claim whose scope is not known takes the
@@ -109,6 +153,10 @@ fn no_privilege_model(operation: &str) -> ApiError {
 fn required_access(scope: Option<&ClaimCatalogScope>) -> Option<CatalogAccess> {
     match scope {
         Some(ClaimCatalogScope::NoCatalogOperation) => None,
+        Some(ClaimCatalogScope::NewCatalog) => Some(CatalogAccess::create_catalog()),
+        Some(ClaimCatalogScope::NewSchema { catalog }) => {
+            Some(CatalogAccess::create_schema(catalog))
+        }
         Some(ClaimCatalogScope::NewTable { catalog, schema }) => {
             Some(CatalogAccess::create_table(catalog, schema))
         }
@@ -147,7 +195,7 @@ impl AuthorizedCatalogMutation {
         &self.scope
     }
 
-    /// The identity an update or drop must bind at commit.
+    /// The identity an update, rename or drop must bind at commit.
     pub(super) fn target(&self) -> TableExpectation {
         match &self.scope {
             ClaimCatalogScope::Table { table_id, .. } => {
@@ -191,7 +239,16 @@ impl ControlPlaneTransactionService<'_> {
             .await
             .map_err(ApiError::from)?;
 
-        let subject = Subject::of(&command)?;
+        let subject = Subject::of(&command);
+        // A rename also creates a name in the schema. No table scope covers
+        // that, so it is required here for a first attempt and a retry alike.
+        if let CatalogMutation::RenameTable {
+            catalog, schema, ..
+        } = &command
+        {
+            let access = CatalogAccess::create_table(catalog, schema);
+            catalog_authz::require(self.state, &self.ctx, &access, subject.operation).await?;
+        }
         // Resolve the name before looking for a claim, so that a name which a
         // concurrent attempt already dropped always has a claim to find.
         let current = self.authorize_current(&subject).await?;
@@ -245,7 +302,32 @@ impl ControlPlaneTransactionService<'_> {
             Some(scope) => scope,
             None => current?,
         };
+        self.require_locations(&command).await?;
         Ok(AuthorizedCatalogMutation { command, scope })
+    }
+
+    /// Refuses a table location that this service may not record. It runs after
+    /// the decision, so only a caller that may make the change learns of it, and
+    /// before a claim, so the key stays free.
+    async fn require_locations(&self, command: &CatalogMutation) -> Result<(), ApiError> {
+        match command {
+            CatalogMutation::UpdateTable {
+                location: Some(_), ..
+            } => Err(ApiError::bad_request(
+                "a table's location cannot be changed after registration",
+            )),
+            CatalogMutation::RegisterTable {
+                location: Some(location),
+                ..
+            } => validate_governed_location_if_configured(
+                &self.storage,
+                &self.ctx.workspace,
+                location,
+            )
+            .await
+            .map_err(ApiError::from),
+            _ => Ok(()),
+        }
     }
 
     /// Authorizes the catalog operation of a root transaction, if it has one.
@@ -328,7 +410,7 @@ impl ControlPlaneTransactionService<'_> {
             .as_ref()
             .and_then(|claim| claim.catalog_scope.as_ref());
         let allowed = match required_access(scope) {
-            Some(access) => view.allows(&access, &self.ctx.request_id),
+            Some(access) => view.allows(&access),
             None => domain == ControlPlaneTxDomain::Root && record.result.is_none(),
         };
         if !allowed {
@@ -377,7 +459,7 @@ impl ControlPlaneTransactionService<'_> {
         claim: &ControlPlaneIdempotencyRecord,
         same: bool,
     ) -> Result<(), ApiError> {
-        let subject = held.map(|held| Subject::of(held.command())).transpose()?;
+        let subject = held.map(|held| Subject::of(held.command()));
         let held = held.map(AuthorizedCatalogMutation::scope);
         let scope = self
             .cover_claim(subject.as_ref(), held, domain, meta, claim, same)
@@ -450,9 +532,14 @@ impl ControlPlaneTransactionService<'_> {
         &self,
         subject: &Subject<'_>,
     ) -> Result<Result<ClaimCatalogScope, ApiError>, ApiError> {
-        let table = if subject.changes_existing {
+        let table = if let Target::Table {
+            catalog,
+            schema,
+            table,
+        } = subject.target
+        {
             match CatalogReader::new(self.storage.clone())
-                .get_table_in_schema(subject.catalog, subject.schema, subject.table)
+                .get_table_in_schema(catalog, schema, table)
                 .await
             {
                 Ok(table) => table.map(|table| table.id),
@@ -526,7 +613,7 @@ impl ControlPlaneTransactionService<'_> {
             let Some(subject) = subject else {
                 return Some(ClaimCatalogScope::NoCatalogOperation);
             };
-            if !subject.changes_existing {
+            if !subject.changes_existing() {
                 return Some(subject.scope(None));
             }
             return match self.recorded_table(domain, meta, claim).await {

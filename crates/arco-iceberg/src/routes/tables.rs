@@ -20,6 +20,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tracing::instrument;
 
+use arco_catalog::authz::object_access::{CallerView, CatalogAccess};
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{RegisterTableInSchemaRequest, TableExpectation};
 use arco_core::TableFormat;
@@ -41,6 +42,7 @@ use crate::idempotency::canonical_request_hash;
 use crate::paths::resolve_metadata_path;
 use crate::pointer::{IcebergTablePointer, UpdateSource, resolve_effective_metadata_location};
 use crate::pointer_store::IcebergPointerStore;
+use crate::routes::authority::NATIVE_CATALOG;
 use crate::routes::publish_table::{TablePublication, live_replayed_table};
 use crate::routes::utils::{
     catalog_list_request, commit_idempotency_key, ensure_prefix, is_iceberg_table, join_namespace,
@@ -130,11 +132,16 @@ async fn list_tables(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
+    let view = authority::read_view(&state, &ctx).await?;
     let catalog = authority::read(&state, &ctx).await?;
+    if !view.tables().may_list(NATIVE_CATALOG, &namespace_name) {
+        return Err(IcebergError::namespace_not_found(&namespace_name));
+    }
 
     let (tables, next) = if authority::is_control_v1(&state, &ctx) {
         list_control_tables_page(
             &catalog,
+            &view,
             &namespace_name,
             &namespace_ident,
             query.page_token,
@@ -147,7 +154,12 @@ async fn list_tables(
             .await
             .map_err(IcebergError::from)?
             .into_iter()
-            .filter(|table| is_iceberg_table(table.format.as_deref()))
+            .filter(|table| {
+                is_iceberg_table(table.format.as_deref())
+                    && view
+                        .tables()
+                        .table_visible(NATIVE_CATALOG, &namespace_name, &table.id)
+            })
             .map(|table| TableIdent::new(namespace_ident.clone(), table.name))
             .collect::<Vec<_>>();
         tables.sort_by(|left, right| left.name.cmp(&right.name));
@@ -162,6 +174,7 @@ async fn list_tables(
 
 async fn list_control_tables_page(
     catalog: &arco_catalog::CatalogAuthority,
+    view: &CallerView,
     namespace_name: &str,
     namespace_ident: &NamespaceIdent,
     mut page_token: Option<String>,
@@ -184,7 +197,12 @@ async fn list_control_tables_page(
         tables.extend(
             page.into_items()
                 .into_iter()
-                .filter(|table| is_iceberg_table(table.format.as_deref()))
+                .filter(|table| {
+                    is_iceberg_table(table.format.as_deref())
+                        && view
+                            .tables()
+                            .table_visible(NATIVE_CATALOG, namespace_name, &table.id)
+                })
                 .map(|table| TableIdent::new(namespace_ident.clone(), table.name)),
         );
         if tables.len() == page_limit || next.is_none() {
@@ -242,6 +260,13 @@ async fn create_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
+    authority::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_table(NATIVE_CATALOG, &namespace_name),
+        "create_table_denied",
+    )
+    .await?;
     let catalog = authority::write(&state, &ctx).await?;
 
     let mut options = authority::write_options(&state, &ctx);
@@ -453,13 +478,19 @@ async fn load_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
+    let view = authority::read_view(&state, &ctx).await?;
     let catalog = authority::read(&state, &ctx).await?;
 
     let table = catalog
         .get_native_table(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
+        .filter(|table| {
+            is_iceberg_table(table.format.as_deref())
+                && view
+                    .tables()
+                    .table_loadable(NATIVE_CATALOG, &namespace_name, &table.id)
+        })
         .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
 
     let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
@@ -607,13 +638,19 @@ async fn head_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
+    let view = authority::read_view(&state, &ctx).await?;
     let catalog = authority::read(&state, &ctx).await?;
 
     let table = catalog
         .get_native_table(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()));
+        .filter(|table| {
+            is_iceberg_table(table.format.as_deref())
+                && view
+                    .tables()
+                    .table_visible(NATIVE_CATALOG, &namespace_name, &table.id)
+        });
 
     let exists = if let Some(table) = table {
         let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
@@ -727,8 +764,15 @@ async fn commit_table(
         .get_native_table(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
-        .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
+        .filter(|table| is_iceberg_table(table.format.as_deref()));
+    authority::require_commit(
+        &state,
+        &ctx,
+        &namespace_name,
+        table.as_ref().map(|table| table.id.as_str()),
+    )
+    .await?;
+    let table = table.ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
 
     let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
         message: format!("Invalid table UUID: {}", table.id),
@@ -891,8 +935,13 @@ async fn drop_table(
         .get_native_table(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
-        .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
+        .filter(|table| is_iceberg_table(table.format.as_deref()));
+    let access = table.as_ref().map_or_else(
+        || CatalogAccess::manage_schema(NATIVE_CATALOG, &namespace_name),
+        |table| CatalogAccess::manage_table(NATIVE_CATALOG, &namespace_name, &table.id),
+    );
+    authority::require(&state, &ctx, &access, "drop_table_denied").await?;
+    let table = table.ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
 
     #[cfg(test)]
     tests::pause_after_drop_lookup().await;
@@ -978,13 +1027,19 @@ async fn get_credentials(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
+    let view = authority::read_view(&state, &ctx).await?;
     let catalog = authority::read(&state, &ctx).await?;
 
     let table = catalog
         .get_native_table(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
+        .filter(|table| {
+            is_iceberg_table(table.format.as_deref())
+                && view
+                    .tables()
+                    .table_loadable(NATIVE_CATALOG, &namespace_name, &table.id)
+        })
         .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
 
     let credentials = maybe_vended_credentials(
@@ -1053,13 +1108,19 @@ async fn report_metrics(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
+    let view = authority::read_view(&state, &ctx).await?;
     let catalog = authority::read_for_write(&state, &ctx).await?;
 
     catalog
         .get_native_table(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
+        .filter(|table| {
+            is_iceberg_table(table.format.as_deref())
+                && view
+                    .tables()
+                    .table_visible(NATIVE_CATALOG, &namespace_name, &table.id)
+        })
         .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
 
     Response::builder()
@@ -1116,6 +1177,14 @@ async fn register_table(
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
 
+    authority::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_table(NATIVE_CATALOG, &namespace_name),
+        "create_table_denied",
+    )
+    .await?;
+
     let metadata_path = resolve_metadata_path(&req.metadata_location, &ctx.tenant, &ctx.workspace)?;
     let metadata_bytes =
         storage
@@ -1145,6 +1214,12 @@ async fn register_table(
         });
     }
 
+    if let Some(existing) = &existing {
+        // An overwrite also drops the table that has the name now.
+        let access = CatalogAccess::manage_table(NATIVE_CATALOG, &namespace_name, &existing.id);
+        authority::require(&state, &ctx, &access, "drop_table_denied").await?;
+    }
+
     // #358: a registered metadata file is entirely client-controlled and is
     // persisted wholesale, so both of its location channels must satisfy
     // storage governance when it is enabled for this scope. Validating only
@@ -1172,9 +1247,14 @@ async fn register_table(
         options = options.with_idempotency_key(key);
     }
 
-    if existing.is_some() && req.overwrite {
+    if let Some(existing) = existing {
         catalog
-            .drop_native_table(&namespace_name, &req.name, options.clone())
+            .drop_native_table_expecting(
+                &namespace_name,
+                &req.name,
+                TableExpectation::Existing(existing.id),
+                options.clone(),
+            )
             .await
             .map_err(IcebergError::from)?;
     }
@@ -1478,6 +1558,7 @@ mod tests {
     fn build_state() -> IcebergState {
         let storage = Arc::new(MemoryBackend::new());
         IcebergState::new(storage)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
     }
 
     fn build_state_with_write_enabled() -> IcebergState {
@@ -1487,6 +1568,7 @@ mod tests {
             ..Default::default()
         };
         IcebergState::with_config(storage, config)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
     }
 
     fn build_state_with_table_crud_enabled() -> IcebergState {
@@ -1496,6 +1578,7 @@ mod tests {
             ..Default::default()
         };
         IcebergState::with_config(storage, config)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(crate::state::Tier1CompactorFactory))
     }
 
@@ -1507,6 +1590,7 @@ mod tests {
             ..Default::default()
         };
         IcebergState::with_config(storage, config)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(crate::state::Tier1CompactorFactory))
     }
 
@@ -2096,7 +2180,8 @@ mod tests {
         use serde_json::{Value, json};
 
         let backend = Arc::new(TracingMemoryBackend::new());
-        let state = IcebergState::new(backend.clone());
+        let state = IcebergState::new(backend.clone())
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess));
         let uuid = uuid::Uuid::parse_str(&seed_table(&state, "sales", "orders").await).unwrap();
         let storage = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics").unwrap();
         let path = "warehouse/table/metadata/2-upgrade.metadata.json";
@@ -2194,7 +2279,8 @@ mod tests {
         use serde_json::{Value, json};
 
         let backend = Arc::new(TracingMemoryBackend::new());
-        let state = IcebergState::new(backend.clone());
+        let state = IcebergState::new(backend.clone())
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess));
         let uuid = uuid::Uuid::parse_str(&seed_table(&state, "sales", "orders").await).unwrap();
         let storage = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics").unwrap();
         let previous_path =
@@ -2392,7 +2478,8 @@ mod tests {
         use serde_json::{Value, json};
 
         let backend = Arc::new(TracingMemoryBackend::new());
-        let state = IcebergState::new(backend.clone());
+        let state = IcebergState::new(backend.clone())
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess));
         let uuid = uuid::Uuid::parse_str(&seed_table(&state, "sales", "orders").await).unwrap();
         let storage = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics").unwrap();
         let path = "warehouse/table/metadata/00000.metadata.json";
@@ -2497,6 +2584,7 @@ mod tests {
                 ..Default::default()
             },
         )
+        .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
         .with_compactor_factory(Arc::new(crate::state::Tier1CompactorFactory));
         seed_namespace_only(&state, "sales").await;
         let storage = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics").unwrap();
@@ -2583,7 +2671,8 @@ mod tests {
         use serde_json::{Value, json};
 
         let backend = Arc::new(TracingMemoryBackend::new());
-        let state = IcebergState::new(backend.clone());
+        let state = IcebergState::new(backend.clone())
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess));
         let uuid = uuid::Uuid::parse_str(&seed_table(&state, "sales", "orders").await).unwrap();
         let storage = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics").unwrap();
         // Registration preserves the trailing slash. Both commit writers trim it.
@@ -4343,6 +4432,7 @@ mod tests {
             ..Default::default()
         };
         let state = IcebergState::with_config(storage, config)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(crate::state::Tier1CompactorFactory));
 
         seed_namespace_only(&state, "conflict_ns").await;
@@ -4399,6 +4489,7 @@ mod tests {
             ..Default::default()
         };
         let state = IcebergState::with_config(storage, config)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(crate::state::Tier1CompactorFactory));
 
         let scoped = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics")

@@ -1258,6 +1258,7 @@ impl BoundedCatalogTestCommand {
                 schema,
                 name,
                 new_name,
+                expect: TableExpectation::Unchecked,
             },
             Self::DropTable {
                 catalog,
@@ -1410,6 +1411,8 @@ enum FrozenCommand {
         schema: String,
         name: String,
         new_name: String,
+        /// The live table precondition, which is not part of the receipt digest.
+        expect: TableExpectation,
     },
     DropTable {
         catalog: String,
@@ -4628,6 +4631,58 @@ impl CatalogAuthority {
         }
     }
 
+    /// Renames a table through the native API's `default` catalog only if
+    /// `table` still resolves as `expect` admits, checked by the commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the selected authority's mutation errors.
+    pub async fn rename_native_table_expecting(
+        &self,
+        namespace: &str,
+        table: &str,
+        new_name: &str,
+        expect: TableExpectation,
+        opts: WriteOptions,
+    ) -> Result<Table> {
+        match self {
+            Self::Legacy { writer, .. } => {
+                writer
+                    .rename_table_expecting(namespace, table, namespace, new_name, &expect, opts)
+                    .await
+            }
+            Self::ControlV1(authority) => {
+                authority
+                    .rename_table_expecting("default", namespace, table, new_name, expect, opts)
+                    .await
+            }
+        }
+    }
+
+    /// Looks up the keyed replay of a native table rename. The legacy authority
+    /// keeps no receipt for a rename, so it has nothing to replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns receipt decoding and replay admission errors.
+    pub async fn keyed_native_rename_replay(
+        &self,
+        namespace: &str,
+        table: &str,
+        new_name: &str,
+        opts: WriteOptions,
+    ) -> Result<Option<KeyedTableReplay>> {
+        match self {
+            Self::Legacy { .. } => Ok(None),
+            Self::ControlV1(authority) => {
+                authority
+                    .keyed_rename_replay("default", namespace, table, new_name, opts)
+                    .await
+            }
+        }
+    }
+
     /// Drops a table and all column records.
     ///
     /// # Errors
@@ -4916,9 +4971,9 @@ fn response_deleted(response: &MutationResponseV1) -> Result<()> {
 /// The table identity a table mutation carries into its commit, if it has one.
 fn table_expectation(command: &FrozenCommand) -> Option<&TableExpectation> {
     match command {
-        FrozenCommand::UpdateTable { expect, .. } | FrozenCommand::DropTable { expect, .. } => {
-            Some(expect)
-        }
+        FrozenCommand::UpdateTable { expect, .. }
+        | FrozenCommand::RenameTable { expect, .. }
+        | FrozenCommand::DropTable { expect, .. } => Some(expect),
         _ => None,
     }
 }
@@ -5105,6 +5160,7 @@ fn command_value(command: &FrozenCommand) -> serde_json::Value {
             schema,
             name,
             new_name,
+            expect: _,
         } => serde_json::json!({
             "type": "rename_table",
             "catalog": catalog,
@@ -5432,6 +5488,7 @@ async fn apply_command(
             schema,
             name,
             new_name,
+            expect,
         } => {
             rename_table(
                 txn,
@@ -5441,6 +5498,7 @@ async fn apply_command(
                 new_name,
                 occurred_at_ms,
                 owners_allowed,
+                expect,
             )
             .await
         }
@@ -5793,11 +5851,13 @@ async fn rename_table(
     new_name: &str,
     occurred_at_ms: i64,
     owners_allowed: bool,
+    expect: &TableExpectation,
 ) -> Result<MutationResponseV1> {
     validate_name(new_name, "table")?;
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let (_, schema_record) = resolve_schema(txn, &catalog_record.id, schema).await?;
-    let (old_index, mut record) = resolve_table(txn, &schema_record.id, name).await?;
+    let (old_index, mut record) =
+        resolve_table_expecting(txn, &schema_record.id, name, expect).await?;
     ensure_record_writable(&record, owners_allowed)?;
     if new_name != record.name {
         let next_index = name_index_key(TABLE_KIND, Some(&schema_record.id), new_name);
@@ -5891,17 +5951,6 @@ async fn resolve_schema(
     let index_key = name_index_key(SCHEMA_KIND, Some(catalog_id), name);
     let id = require_index(txn, &index_key, "schema", name).await?;
     let record = require_record(txn, &object_key(SCHEMA_KIND, &id), "schema", name).await?;
-    Ok((index_key, record))
-}
-
-async fn resolve_table(
-    txn: &mut ControlMvpTxn,
-    schema_id: &str,
-    name: &str,
-) -> Result<(Vec<u8>, TableRecordV1)> {
-    let index_key = name_index_key(TABLE_KIND, Some(schema_id), name);
-    let id = require_index(txn, &index_key, "table", name).await?;
-    let record = require_record(txn, &object_key(TABLE_KIND, &id), "table", name).await?;
     Ok((index_key, record))
 }
 
@@ -6902,11 +6951,63 @@ impl ControlCatalogAuthority {
         new_name: &str,
         opts: WriteOptions,
     ) -> Result<Table> {
+        self.rename_table_expecting(
+            catalog,
+            schema,
+            name,
+            new_name,
+            TableExpectation::Unchecked,
+            opts,
+        )
+        .await
+    }
+
+    /// Looks up the keyed replay of a rename, without writing anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns receipt decoding and replay admission errors.
+    pub async fn keyed_rename_replay(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+        new_name: &str,
+        opts: WriteOptions,
+    ) -> Result<Option<KeyedTableReplay>> {
         let command = FrozenCommand::RenameTable {
             catalog: catalog.to_string(),
             schema: schema.to_string(),
             name: name.to_string(),
             new_name: new_name.to_string(),
+            expect: TableExpectation::Unchecked,
+        };
+        self.keyed_table_replay("rename_table", &command, opts)
+            .await
+    }
+
+    /// Renames a table only if `name` still resolves as `expect` admits,
+    /// checked in the commit's own transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same errors as [`Self::rename_table`].
+    pub async fn rename_table_expecting(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+        new_name: &str,
+        expect: TableExpectation,
+        opts: WriteOptions,
+    ) -> Result<Table> {
+        let command = FrozenCommand::RenameTable {
+            catalog: catalog.to_string(),
+            schema: schema.to_string(),
+            name: name.to_string(),
+            new_name: new_name.to_string(),
+            expect,
         };
         let response = self
             .execute(freeze_mutation("rename_table", &command, opts)?)

@@ -1,20 +1,24 @@
-//! Object-level authorization for native table routes.
+//! Object-level authorization for the catalog routes.
 //!
-//! Native table DDL and table reads authorize against the same compiled
+//! Native catalog, schema and table DDL and table reads authorize against the same compiled
 //! permission view and table model as the Unity Catalog facade, through
 //! `AppState::catalog_permissions` and [`arco_uc::catalog_access`]. The native
 //! API addresses schemas as namespaces of the implicit [`NATIVE_CATALOG`]
 //! catalog, so a native namespace `ns` is the schema securable `default.ns`.
 //!
 //! The control-plane transaction service authorizes its catalog operations with
-//! the same [`require`], over HTTP, gRPC and root transactions.
+//! the same [`require`], over HTTP, gRPC and root transactions, and so do the
+//! Iceberg REST routes through [`IcebergAuthorizer`].
 
 use std::sync::Arc;
 
-use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_catalog::{CatalogAuthority, CatalogError, KeyedTableReplay, TableExpectation};
 use arco_core::ControlPlaneScope;
-use arco_uc::catalog_access::{CatalogAccess, TableVisibility};
+use arco_iceberg::context::IcebergRequestContext;
+use arco_iceberg::error::{IcebergError, IcebergResult};
+use arco_iceberg::state::ObjectAuthorizer;
+use arco_uc::catalog_access::{CallerView, CatalogAccess};
+use axum::http::StatusCode;
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
@@ -59,7 +63,10 @@ pub async fn require(
         )
         .map_err(|denial| match operation {
             // The unmet requirement depends on whether the name resolved.
-            "update_table_denied" | "drop_table_denied" => denied(denial.mutation_reason()),
+            "update_table_denied"
+            | "drop_table_denied"
+            | "rename_table_denied"
+            | "commit_table_denied" => denied(denial.mutation_reason()),
             _ => denied(&denial.reason()),
         })
 }
@@ -69,12 +76,7 @@ pub async fn require(
 /// Built before any object is consulted, so the response does not depend on
 /// whether the object exists. A missing principal is `403`; a view that is
 /// unavailable or not fresh is `503`.
-pub struct TableReadView {
-    permissions: Arc<CompiledPermissionSet>,
-    principal: String,
-    metastore_id: String,
-    request_id: String,
-}
+pub struct TableReadView(CallerView);
 
 impl TableReadView {
     /// Resolves the read view for the request scope.
@@ -94,46 +96,78 @@ impl TableReadView {
         )
         .await;
         match permissions {
-            Some(permissions) if permissions.fresh => Ok(Self {
+            Some(permissions) if permissions.fresh => Ok(Self(CallerView::new(
                 permissions,
-                principal: principal.to_string(),
-                metastore_id: scope.metastore_id().to_string(),
-                request_id: ctx.request_id.clone(),
-            }),
+                principal,
+                scope.metastore_id(),
+                &ctx.request_id,
+            ))),
             _ => Err(ApiError::table_authorization_unavailable()),
         }
     }
 
-    pub(crate) fn allows(&self, access: &CatalogAccess, request_id: &str) -> bool {
-        access
-            .evaluate(
-                &self.permissions,
-                &self.principal,
-                &self.metastore_id,
-                request_id,
-            )
-            .is_ok()
-    }
-
-    fn visibility(&self) -> TableVisibility<'_> {
-        TableVisibility::new(
-            &self.permissions,
-            &self.principal,
-            &self.metastore_id,
-            &self.request_id,
-        )
+    pub(crate) fn allows(&self, access: &CatalogAccess) -> bool {
+        self.0.allows(access)
     }
 
     /// Whether the caller may list tables in the schema.
     #[must_use]
     pub fn may_list(&self, catalog: &str, schema: &str) -> bool {
-        self.visibility().may_list(catalog, schema)
+        self.0.tables().may_list(catalog, schema)
     }
 
     /// Whether the caller may see the table on a point read or listing.
     #[must_use]
     pub fn table_visible(&self, catalog: &str, schema: &str, table_id: &str) -> bool {
-        self.visibility().table_visible(catalog, schema, table_id)
+        self.0.tables().table_visible(catalog, schema, table_id)
+    }
+}
+
+/// Decides the Iceberg REST routes with the same rules and permission view as
+/// the native ones.
+pub(crate) struct IcebergAuthorizer(pub(crate) Arc<AppState>);
+
+fn native_context(ctx: &IcebergRequestContext) -> RequestContext {
+    RequestContext {
+        tenant: ctx.tenant.clone(),
+        workspace: ctx.workspace.clone(),
+        user_id: ctx.user_id.clone(),
+        groups: Vec::new(),
+        request_id: ctx.request_id.clone(),
+        idempotency_key: ctx.idempotency_key.clone(),
+    }
+}
+
+fn iceberg_error(error: &ApiError) -> IcebergError {
+    let message = error.message().to_string();
+    match error.status() {
+        StatusCode::FORBIDDEN => IcebergError::Forbidden { message },
+        StatusCode::SERVICE_UNAVAILABLE => IcebergError::ServiceUnavailable {
+            message,
+            retry_after_seconds: Some(5),
+        },
+        _ => IcebergError::Internal { message },
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectAuthorizer for IcebergAuthorizer {
+    async fn require(
+        &self,
+        ctx: &IcebergRequestContext,
+        access: &CatalogAccess,
+        operation: &'static str,
+    ) -> IcebergResult<()> {
+        require(&self.0, &native_context(ctx), access, operation)
+            .await
+            .map_err(|error| iceberg_error(&error))
+    }
+
+    async fn read_view(&self, ctx: &IcebergRequestContext) -> IcebergResult<CallerView> {
+        TableReadView::resolve(&self.0, &native_context(ctx))
+            .await
+            .map(|view| view.0)
+            .map_err(|error| iceberg_error(&error))
     }
 }
 

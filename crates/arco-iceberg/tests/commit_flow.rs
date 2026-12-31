@@ -4954,6 +4954,7 @@ impl SingleTableHttpFixture {
             ..Default::default()
         };
         let state = IcebergState::with_config(storage_backend, config)
+            .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(Tier1CompactorFactory));
         let state = if enabled {
             state.with_selected_publication_receipts()
@@ -5138,6 +5139,7 @@ impl MultiTableHttpFixture {
 
         let storage_backend: Arc<dyn StorageBackend> = backend.clone();
         let state = IcebergState::with_config(storage_backend.clone(), config)
+            .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(Tier1CompactorFactory));
 
         let catalog_storage =

@@ -160,6 +160,29 @@ struct JsonResponse {
     body: Value,
 }
 
+/// Creates a catalog, schema or namespace as an administrator, so the smoke
+/// principal keeps only the grants of each flow.
+async fn create_as_admin(
+    router: &axum::Router,
+    storage: &ScopedStorage,
+    uri: &str,
+    body: Value,
+) -> StatusCode {
+    const ADMIN: &str = "catalog_admin";
+    arco_test_utils::seed_metastore_admin(storage, ADMIN).await;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Tenant-Id", storage.tenant_id())
+        .header("X-Workspace-Id", storage.workspace_id())
+        .header("X-User-Id", ADMIN)
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let response = router.clone().oneshot(request).await.expect("response");
+    response.status()
+}
+
 async fn send_json(
     router: &axum::Router,
     method: Method,
@@ -370,32 +393,26 @@ async fn run_engine_flow(engine: &str) {
     let table_root = format!("warehouse/{catalog_name}/{schema_name}/{table_name}");
     let storage_location = format!("gs://smoke/tenant={tenant}/workspace={workspace}/{table_root}");
 
-    let create_catalog = send_json(
+    let create_catalog = create_as_admin(
         &router,
-        Method::POST,
+        &creator_storage,
         &format!("{uc_prefix}/catalogs"),
-        tenant,
-        workspace,
         json!({ "name": &catalog_name }),
-        None,
     )
     .await;
-    assert_eq!(create_catalog.status, StatusCode::OK);
+    assert_eq!(create_catalog, StatusCode::OK);
 
-    let create_schema = send_json(
+    let create_schema = create_as_admin(
         &router,
-        Method::POST,
+        &creator_storage,
         &format!("{uc_prefix}/schemas"),
-        tenant,
-        workspace,
         json!({
             "name": &schema_name,
             "catalog_name": &catalog_name
         }),
-        None,
     )
     .await;
-    assert_eq!(create_schema.status, StatusCode::OK);
+    assert_eq!(create_schema, StatusCode::OK);
 
     let create_table = send_json(
         &router,
@@ -497,19 +514,16 @@ async fn run_engine_flow(engine: &str) {
         SMOKE_PRINCIPAL,
     )
     .await;
-    let native_create_namespace = send_json(
+    let native_create_namespace = create_as_admin(
         &router,
-        Method::POST,
+        &catalog_storage,
         &format!("{native_prefix}/namespaces"),
-        tenant,
-        workspace,
         json!({
             "name": &native_namespace
         }),
-        None,
     )
     .await;
-    assert_eq!(native_create_namespace.status, StatusCode::CREATED);
+    assert_eq!(native_create_namespace, StatusCode::CREATED);
 
     let native_table_name = format!("{engine}_native_events");
     let native_create_table = send_json(

@@ -132,15 +132,15 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Table authorization on native and Unity Catalog routes (ADR-045):** table
   reads, listings and table DDL are now enforced against the
   scope's compiled grants on both surfaces through one shared rule
-  (`arco_uc::catalog_access`). A principal without the required grants gets
+  (`arco_catalog::authz::object_access`). A principal without the required grants gets
   `403` for DDL and `404` for a hidden table, which is the same answer as a
   missing one. Table DDL and reads now also require `USE_CATALOG` and
   `USE_SCHEMA`. A missing or stale permission view fails closed with `503`.
   Governed discovery (`/extensions/tables`) keeps its existing predicate in this
   slice.
   Clients that relied on authentication alone must receive grants, or metastore
-  `MANAGE`, before they can read or change tables. Catalog, schema, lineage and
-  browser routes are not changed by this entry.
+  `MANAGE`, before they can read or change tables. Lineage and browser routes are
+  not changed by this entry.
 - **Table authorization on the transaction routes:** `ApplyCatalogDdl` and the
   catalog participants of `CommitRootTransaction`, over HTTP and gRPC, now apply
   the same rule as the native table routes. Registering a table needs
@@ -168,8 +168,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   with a principal, including missing transactions. Native and transaction
   update and drop denials and Unity Catalog table delete denials preserve the
   authorization reason without naming the required privilege or object type.
-  Creating catalogs and schemas and renaming tables have no privilege on these
-  routes yet, so they are refused for every caller. A `control/v1` scope keeps
+  Creating a catalog or schema and renaming a table need the grants listed in
+  the next entry. A `control/v1` scope keeps
   its existing `503`, which a root with a catalog operation now returns before it
   claims its key. Durable transaction handles, which no route exposes, refuse
   catalog operations until they have a permission model and a caller.
@@ -179,6 +179,34 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   An update or drop that an older version claimed, and whose table its recorded
   event does not identify, can be retried on that key only by a metastore
   administrator. Other callers use a new key.
+- **Catalog and schema authorization on every route:** creating, updating,
+  renaming and dropping catalogs and schemas is now enforced on the native,
+  transaction, Unity Catalog and Iceberg REST routes, with the rule that the
+  table routes use. Creating a catalog needs `CREATE_CATALOG` on the metastore;
+  creating a schema needs `USE_CATALOG` and `CREATE_SCHEMA` on its catalog;
+  changing or dropping either, also with `force`, needs `MANAGE` on it.
+  Renaming a table needs `MANAGE` on the table and `CREATE_TABLE` on its schema.
+  Setting a catalog or schema `storage_root` also needs metastore `MANAGE`.
+  Metastore `MANAGE` satisfies every rule, and today only it can create a
+  catalog, because compiled permissions do not read `CREATE_CATALOG` and
+  `CREATE_SCHEMA` grants yet. Unity Catalog catalog and schema reads show
+  `properties` and `storage_root` only to a caller with `MANAGE` on the object.
+- **Iceberg REST authorization:** these routes checked only the workspace. They
+  now apply the same grants. Listing and `HEAD` show visible tables, loading a
+  table or its credentials needs `SELECT` or `MODIFY`, and a commit needs
+  `MODIFY` on every table in it. A registration that overwrites also needs
+  `MANAGE` on the table it replaces. **Breaking Rust API:** an `IcebergState`
+  refuses catalog requests until `with_object_authorizer` is called.
+- **Table locations are fixed at registration:** `UpdateTable` with a `location`
+  is refused with `400` on the transaction routes, and `RegisterTable` there now
+  validates its location against governed storage as the native routes do.
+  Table grants follow the table ID, so a movable location let the owner of one
+  table read the files of another.
+- **First administrator:** `arco-api grant-first-admin TENANT WORKSPACE OPERATOR
+  --principal ID` makes the first metastore administrator of a workspace whose
+  ledger protocol is not active. **Upgrade note:** run it, or make sure that an
+  administrator exists, before upgrading. Without one every catalog change is
+  refused. Drain older replicas, which do not enforce these rules.
 - **Breaking Rust API:** `BackfillController::reconcile` now takes
   `LedgerFreshness`, and `BackfillController::with_defaults` no longer accepts
   a compaction-lag argument. Update callers to supply the ledger-cut witness.

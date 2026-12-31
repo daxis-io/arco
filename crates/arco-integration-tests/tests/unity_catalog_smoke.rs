@@ -20,7 +20,14 @@ fn uc_enabled_config() -> Config {
 
 #[tokio::test]
 async fn mount_path_auth_and_fallback_semantics() {
-    let server = ServerBuilder::new().config(uc_enabled_config()).build();
+    let backend = std::sync::Arc::new(arco_core::storage::MemoryBackend::new());
+    let storage =
+        arco_core::ScopedStorage::new(backend.clone(), "acme", "analytics").expect("storage");
+    arco_test_utils::seed_metastore_admin(&storage, "smoke_admin").await;
+    let server = ServerBuilder::new()
+        .config(uc_enabled_config())
+        .storage_backend(backend)
+        .build();
     let router = server.test_router();
 
     let openapi = Request::builder()
@@ -48,6 +55,7 @@ async fn mount_path_auth_and_fallback_semantics() {
         .header("content-type", "application/json")
         .header("X-Tenant-Id", "acme")
         .header("X-Workspace-Id", "analytics")
+        .header("X-User-Id", "smoke_admin")
         .body(Body::from(r#"{"name":"smoke_catalog"}"#))
         .expect("request");
     let known_response = router.clone().oneshot(known_path).await.expect("response");

@@ -201,6 +201,7 @@ impl Fixture {
             ..Default::default()
         };
         let mut state = IcebergState::with_config(shared, config)
+            .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(Tier1CompactorFactory));
         let catalog = if control_v1 {
             let bindings = Arc::new(

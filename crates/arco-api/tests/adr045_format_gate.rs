@@ -90,6 +90,12 @@ async fn call(
     )
 }
 
+/// alice creates a catalog or namespace on every protocol, so she administers
+/// the metastore.
+async fn seed_admin(backend: &Arc<dyn StorageBackend>) {
+    arco_test_utils::seed_metastore_admin(&storage(backend, WORKSPACE), "alice").await;
+}
+
 async fn writes(router: &Router) -> Vec<(&'static str, StatusCode, Value)> {
     let mut results = Vec::new();
     for (name, uri, body) in [
@@ -130,6 +136,7 @@ async fn reads(router: &Router) -> Vec<(&'static str, StatusCode)> {
 async fn without_a_marker_every_protocol_serves_and_writes_as_before() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let router = router(&backend);
+    seed_admin(&backend).await;
     for (name, status, body) in writes(&router).await {
         assert!(status.is_success(), "{name}: {status} {body}");
     }
@@ -142,6 +149,7 @@ async fn without_a_marker_every_protocol_serves_and_writes_as_before() {
 async fn a_marker_above_this_writer_serves_reads_and_refuses_every_protocol_write() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let router = router(&backend);
+    seed_admin(&backend).await;
     // Seed objects to read before the marker.
     for (name, status, body) in writes(&router).await {
         assert!(status.is_success(), "{name}: {status} {body}");
@@ -193,6 +201,7 @@ async fn invalid_or_foreign_markers_refuse_reads_and_writes() {
     for case in ["invalid", "foreign"] {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         let router = router(&backend);
+        seed_admin(&backend).await;
         let scope = storage(&backend, WORKSPACE);
         let bytes = if case == "invalid" {
             Bytes::from_static(b"{\"version\": 9}")
@@ -480,6 +489,7 @@ async fn an_unreadable_marker_is_the_documented_error_with_no_side_effect() {
 async fn iceberg_refusals_carry_the_stable_code() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let router = router(&backend);
+    seed_admin(&backend).await;
     publish_format_marker(&storage(&backend, WORKSPACE), &marker(WORKSPACE))
         .await
         .expect("publish");

@@ -6,6 +6,24 @@ endpoint. Use the separate bootstrap storage role for the named root in the
 [storage access contract](./storage-access-contract.md). `OPERATOR` is an audit
 label, not an authentication credential.
 
+## Before the ledger-slot protocol is active
+
+No released command activates that protocol yet, so on a workspace today use:
+
+```sh
+arco-api grant-first-admin TENANT WORKSPACE OPERATOR --principal PRINCIPAL_ID
+```
+
+It reads `ARCO_STORAGE_BUCKET` and uses the same offline storage role. It
+registers the principal if needed and grants it `MANAGE` on the metastore. The
+principal ID is the value of the token claim that the server uses as the user
+(`ARCO_JWT_USER_CLAIM`). That principal can then create the first catalog and
+schema on any route. Repeating the command changes nothing and finishes an
+interrupted run. It refuses a workspace that already has an active
+administrator, has an indexed metastore, or has the ledger-slot protocol active.
+
+## After it is active
+
 The ledger-slot protocol must already be active. Bootstrap does not activate
 or retire it. Every run must name the identity configuration that the
 administrators sign in with: the token issuer and the claim that holds the

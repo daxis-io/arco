@@ -17,6 +17,9 @@ const USAGE: &str = "arco-api bootstrap-metastore TENANT WORKSPACE OPERATOR --pr
 arco-api bootstrap-metastore --config FILE [--recover]
 arco-api bootstrap-metastore --config FILE --recover-orphaned-slot --accept-forward-only";
 
+const FIRST_ADMIN_USAGE: &str =
+    "arco-api grant-first-admin TENANT WORKSPACE OPERATOR --principal ID";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -275,5 +278,25 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     }
     serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
     writeln!(io::stdout().lock())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Makes the first administrator of a workspace whose ledger protocol is not
+/// active yet, without starting the HTTP server.
+pub async fn grant_first_administrator(args: impl Iterator<Item = String>) -> Result<ExitCode> {
+    let args = args.collect::<Vec<_>>();
+    let [tenant, workspace, operator, flag, principal] = args.as_slice() else {
+        bail!("usage: {FIRST_ADMIN_USAGE}");
+    };
+    ensure!(flag == "--principal", "usage: {FIRST_ADMIN_USAGE}");
+    let bucket = std::env::var("ARCO_STORAGE_BUCKET")
+        .context("grant-first-admin requires ARCO_STORAGE_BUCKET")?;
+    let backend = arco_storage::from_bucket(&bucket)?;
+    let ledger = MetastoreLedger::new(ScopedStorage::new(backend, tenant, workspace)?)?;
+    let changed = ledger
+        .grant_first_administrator(principal, operator)
+        .await?;
+    let report = serde_json::json!({ "principal": principal, "changed": changed });
+    writeln!(io::stdout().lock(), "{report}")?;
     Ok(ExitCode::SUCCESS)
 }

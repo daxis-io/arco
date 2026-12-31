@@ -1,10 +1,10 @@
-//! Object-level privileges for table DDL and table metadata reads.
+//! Object-level privileges for catalog DDL and table metadata reads.
 //!
-//! The native (`/api/v1`) routes and the Unity Catalog facade share this one
-//! model, so the same table operation is authorized identically on either
-//! surface. Every check is evaluated with [`AuthzDecision::denial_reason`] over the
+//! The native (`/api/v1`) routes, the transaction service, the Unity Catalog
+//! facade and the Iceberg REST routes share this one model, so the same
+//! operation is authorized identically on every surface. Every check is evaluated with [`AuthzDecision::denial_reason`] over the
 //! request scope's [`CompiledPermissionSet`], the output of the grant compiler
-//! (`arco_catalog::authz::compiler`), so there is no second grant authority.
+//! ([`crate::authz::compiler`]), so there is no second grant authority.
 //!
 //! # Securable identity
 //!
@@ -30,6 +30,14 @@
 //!   does not imply privileges on its schemas or tables.
 //! - A metastore administrator (`MANAGE` on `METASTORE`) satisfies every DDL
 //!   requirement.
+//! - Catalogs and schemas are keyed by name, so a decision on one covers
+//!   whatever the name resolves to when the change commits. A table is keyed by
+//!   its stable ID, so its change must also bind that ID at commit.
+//! - Dropping a catalog or schema with its contents needs `MANAGE` on that
+//!   object only.
+//! - The compiler of this arm ignores grants that name `CREATE_CATALOG` or
+//!   `CREATE_SCHEMA`. Until it accepts them, `MANAGE` on the parent, or on the
+//!   metastore, is what satisfies those requirements.
 //!
 //! # Table visibility (ADR-045 section 10.1)
 //!
@@ -50,10 +58,11 @@
 //! distinguishable from a missing one.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use arco_catalog::authz::compiler::CompiledPermissionSet;
-use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest};
-use arco_catalog::authz::privileges::Privilege;
+use crate::authz::compiler::CompiledPermissionSet;
+use crate::authz::decision::{AuthzDecision, AuthzRequest};
+use crate::authz::privileges::Privilege;
 
 /// Object type of the metastore root securable.
 pub const METASTORE_OBJECT_TYPE: &str = "METASTORE";
@@ -127,7 +136,7 @@ pub struct Requirement {
     pub privilege: Privilege,
 }
 
-/// A denied table DDL decision.
+/// A denied catalog DDL decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogAccessDenial {
     /// Stable decision reason code, such as `absence_of_allow`.
@@ -161,7 +170,7 @@ impl CatalogAccessDenial {
     }
 }
 
-/// The privileges a table DDL operation requires; every requirement must be met.
+/// The privileges a catalog operation requires; every requirement must be met.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogAccess {
     requirements: Vec<Requirement>,
@@ -192,6 +201,50 @@ impl CatalogAccess {
         }
     }
 
+    fn table(table_id: &str) -> Securable {
+        Securable::Table {
+            table_id: table_id.to_string(),
+        }
+    }
+
+    /// Create a catalog: `CREATE_CATALOG` on the metastore.
+    #[must_use]
+    pub fn create_catalog() -> Self {
+        Self::ddl(vec![Self::requirement(
+            Securable::Metastore,
+            Privilege::CreateCatalog,
+        )])
+    }
+
+    /// Alter, rename or drop a catalog: `MANAGE` (ownership) on the catalog.
+    #[must_use]
+    pub fn manage_catalog(catalog: &str) -> Self {
+        Self::ddl(vec![Self::requirement(
+            Self::catalog(catalog),
+            Privilege::Manage,
+        )])
+    }
+
+    /// Create a schema: `USE_CATALOG` and `CREATE_SCHEMA` on the catalog.
+    #[must_use]
+    pub fn create_schema(catalog: &str) -> Self {
+        Self::ddl(vec![
+            Self::requirement(Self::catalog(catalog), Privilege::UseCatalog),
+            Self::requirement(Self::catalog(catalog), Privilege::CreateSchema),
+        ])
+    }
+
+    /// Adds the requirement of a request that sets or clears a storage root:
+    /// `MANAGE` on the metastore, which governs storage.
+    #[must_use]
+    pub fn with_storage_root(mut self, changed: bool) -> Self {
+        if changed {
+            self.requirements
+                .push(Self::requirement(Securable::Metastore, Privilege::Manage));
+        }
+        self
+    }
+
     /// Create or register a table: `USE_CATALOG`, `USE_SCHEMA`, and
     /// `CREATE_TABLE` on the parent schema.
     #[must_use]
@@ -210,17 +263,36 @@ impl CatalogAccess {
         Self::ddl(vec![
             Self::requirement(Self::catalog(catalog), Privilege::UseCatalog),
             Self::requirement(Self::schema(catalog, schema), Privilege::UseSchema),
-            Self::requirement(
-                Securable::Table {
-                    table_id: table_id.to_string(),
-                },
-                Privilege::Manage,
-            ),
+            Self::requirement(Self::table(table_id), Privilege::Manage),
         ])
     }
 
-    /// Update or drop a table that does not resolve: `USE_CATALOG` and
-    /// `MANAGE` (ownership) on the parent schema.
+    /// Rename a table inside its schema: the requirements of
+    /// [`Self::manage_table`], and `CREATE_TABLE` on the schema for the new
+    /// name.
+    #[must_use]
+    pub fn rename_table(catalog: &str, schema: &str, table_id: &str) -> Self {
+        let mut access = Self::manage_table(catalog, schema, table_id);
+        access.requirements.push(Self::requirement(
+            Self::schema(catalog, schema),
+            Privilege::CreateTable,
+        ));
+        access
+    }
+
+    /// Commit table data or metadata: `USE_CATALOG`, `USE_SCHEMA`, and `MODIFY`
+    /// on the table.
+    #[must_use]
+    pub fn commit_table(catalog: &str, schema: &str, table_id: &str) -> Self {
+        Self::ddl(vec![
+            Self::requirement(Self::catalog(catalog), Privilege::UseCatalog),
+            Self::requirement(Self::schema(catalog, schema), Privilege::UseSchema),
+            Self::requirement(Self::table(table_id), Privilege::Modify),
+        ])
+    }
+
+    /// Alter, rename or drop a schema, or change a table that does not
+    /// resolve: `USE_CATALOG` and `MANAGE` (ownership) on the schema.
     ///
     /// An absent table is authorized at its schema, so the authority's
     /// not-found outcome is reachable only by a principal that could manage
@@ -350,9 +422,7 @@ impl<'a> TableVisibility<'a> {
 
     /// `holds(c, t)`: `SELECT`, `MODIFY` or `MANAGE` on the table.
     fn holds(&self, table_id: &str) -> bool {
-        let table = Securable::Table {
-            table_id: table_id.to_string(),
-        };
+        let table = CatalogAccess::table(table_id);
         [Privilege::Select, Privilege::Modify, Privilege::Manage]
             .into_iter()
             .any(|privilege| self.allows(&table, privilege))
@@ -371,12 +441,72 @@ impl<'a> TableVisibility<'a> {
     pub fn table_visible(&self, catalog: &str, schema: &str, table_id: &str) -> bool {
         self.browse(catalog) || (self.gates(catalog, schema) && self.holds(table_id))
     }
+
+    /// Whether the caller may load the table's full metadata, storage fields
+    /// and credentials: both usage gates, and `SELECT` or `MODIFY` on the
+    /// table. `BROWSE` is not enough. A metastore administrator may.
+    #[must_use]
+    pub fn table_loadable(&self, catalog: &str, schema: &str, table_id: &str) -> bool {
+        self.allows(&Securable::Metastore, Privilege::Manage)
+            || (self.gates(catalog, schema) && self.holds(table_id))
+    }
+}
+
+/// One admitted caller on one compiled view, for a request that reads.
+#[derive(Debug, Clone)]
+pub struct CallerView {
+    permissions: Arc<CompiledPermissionSet>,
+    principal_id: String,
+    metastore_id: String,
+    request_id: String,
+}
+
+impl CallerView {
+    /// Creates the view of `principal_id` in the metastore scope.
+    #[must_use]
+    pub fn new(
+        permissions: Arc<CompiledPermissionSet>,
+        principal_id: impl Into<String>,
+        metastore_id: impl Into<String>,
+        request_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            permissions,
+            principal_id: principal_id.into(),
+            metastore_id: metastore_id.into(),
+            request_id: request_id.into(),
+        }
+    }
+
+    /// Whether the caller meets every requirement of `access`.
+    #[must_use]
+    pub fn allows(&self, access: &CatalogAccess) -> bool {
+        access
+            .evaluate(
+                &self.permissions,
+                &self.principal_id,
+                &self.metastore_id,
+                &self.request_id,
+            )
+            .is_ok()
+    }
+
+    /// The caller's table visibility.
+    #[must_use]
+    pub fn tables(&self) -> TableVisibility<'_> {
+        TableVisibility::new(
+            &self.permissions,
+            &self.principal_id,
+            &self.metastore_id,
+            &self.request_id,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arco_catalog::authz::compiler::CompiledPermissionRow;
+    use crate::authz::compiler::CompiledPermissionRow;
 
     const METASTORE_ID: &str = "metastore_acme";
     const TABLE_ID: &str = "0190d6a4-0000-7000-8000-000000000001";
@@ -411,6 +541,82 @@ mod tests {
         principal: &'a str,
     ) -> TableVisibility<'a> {
         TableVisibility::new(permissions, principal, METASTORE_ID, "req")
+    }
+
+    fn allowed(access: &CatalogAccess, rows: Vec<CompiledPermissionRow>) -> bool {
+        access
+            .evaluate(&view(rows), "alice", METASTORE_ID, "req")
+            .is_ok()
+    }
+
+    #[test]
+    fn catalog_and_schema_ddl_needs_the_object_or_the_metastore() {
+        let on = |id: &str, kind: &str, privilege| row("alice", id, kind, privilege);
+        let manage_catalog = || on("main", "CATALOG", Privilege::Manage);
+        let admin = || on(METASTORE_ID, "METASTORE", Privilege::Manage);
+        for access in [
+            CatalogAccess::create_catalog(),
+            CatalogAccess::manage_catalog("main"),
+            CatalogAccess::create_schema("main"),
+            CatalogAccess::manage_schema("main", "sales"),
+            CatalogAccess::manage_catalog("main").with_storage_root(true),
+        ] {
+            assert!(!allowed(&access, vec![]));
+            assert!(!allowed(
+                &access,
+                vec![on("other", "CATALOG", Privilege::Manage)]
+            ));
+            assert!(allowed(&access, vec![admin()]));
+        }
+        assert!(allowed(
+            &CatalogAccess::manage_catalog("main"),
+            vec![manage_catalog()]
+        ));
+        assert!(allowed(
+            &CatalogAccess::create_schema("main"),
+            vec![manage_catalog()]
+        ));
+        assert!(!allowed(
+            &CatalogAccess::create_schema("main"),
+            vec![on("main", "CATALOG", Privilege::UseCatalog)]
+        ));
+        // A catalog grant reaches neither the metastore nor the schemas.
+        for access in [
+            CatalogAccess::create_catalog(),
+            CatalogAccess::manage_schema("main", "sales"),
+            CatalogAccess::manage_catalog("main").with_storage_root(true),
+        ] {
+            assert!(!allowed(&access, vec![manage_catalog()]));
+        }
+    }
+
+    #[test]
+    fn rename_needs_the_table_and_creation_in_its_schema() {
+        let base = || {
+            vec![
+                row("alice", "main", "CATALOG", Privilege::UseCatalog),
+                row("alice", "main.sales", "SCHEMA", Privilege::UseSchema),
+            ]
+        };
+        let access = CatalogAccess::rename_table("main", "sales", TABLE_ID);
+        let manage = row("alice", TABLE_ID, "TABLE", Privilege::Manage);
+        let create = row("alice", "main.sales", "SCHEMA", Privilege::CreateTable);
+        let with = |extra: &[CompiledPermissionRow]| {
+            let mut rows = base();
+            rows.extend_from_slice(extra);
+            rows
+        };
+        assert!(!allowed(&access, with(&[manage.clone()])));
+        assert!(!allowed(&access, with(&[create.clone()])));
+        assert!(allowed(&access, with(&[manage, create])));
+    }
+
+    #[test]
+    fn browse_shows_a_table_but_does_not_load_it() {
+        let permissions = view(vec![row("alice", "main", "CATALOG", Privilege::Browse)]);
+        let tables = visible(&permissions, "alice");
+        assert!(tables.table_visible("main", "sales", TABLE_ID));
+        assert!(!tables.table_loadable("main", "sales", TABLE_ID));
     }
 
     #[test]

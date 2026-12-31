@@ -76,12 +76,25 @@ over HTTP and gRPC:
 |---|---|
 | Register table | `USE_CATALOG`, `USE_SCHEMA` and `CREATE_TABLE` on the schema |
 | Update or drop table | `USE_CATALOG`, `USE_SCHEMA` and `MANAGE` on the table; if the name does not resolve, `USE_CATALOG` and `MANAGE` on the schema |
-| Create catalog, create schema, rename table | Refused for every caller: no privilege is defined on these routes yet |
+| Rename table | The grants to update it, and `CREATE_TABLE` on the schema |
+| Create schema | `USE_CATALOG` and `CREATE_SCHEMA` on the catalog |
+| Create catalog | `CREATE_CATALOG` on the metastore |
 
-Metastore `MANAGE` satisfies every row except the last. A refusal is `403`
+Metastore `MANAGE` satisfies every row, and `MANAGE` on a catalog satisfies the
+schema row. Compiled permissions do not read `CREATE_CATALOG` and
+`CREATE_SCHEMA` grants yet, so today these are the only ways to meet the last two
+rows.
+
+A table keeps the location it was registered with. An update that names a
+`location` gets `400` from a caller who may update the table, and stores
+nothing. Grants follow the table ID and not its files, so an owner who could move
+a table could read another table through it. A registered location must be
+governed, as on the native routes.
+
+A refusal is `403`
 (`PERMISSION_DENIED` on gRPC) and stores nothing, including no idempotency
 claim. A root checks all of its catalog operations before any participant runs.
-An update or drop applies only to the table ID it was authorized on; if the name
+An update, rename or drop applies only to the table ID it was authorized on; if the name
 refers to another table at commit, the request gets `412`
 (`FAILED_PRECONDITION`).
 
@@ -104,7 +117,7 @@ A used idempotency key records what its catalog operation was authorized on: the
 table and its catalog and schema, or the schema alone. A caller who does not hold
 that authority gets one `403`, `idempotency_key_denied:authz_absence_of_allow`,
 whatever state the earlier transaction is in and whatever the request contains.
-(An operation that is refused for every caller is refused before the key is read.)
+(A rename without `CREATE_TABLE` on the schema is refused before the key is read.)
 A root without a catalog operation is held to this too when its key was used by a
 root with one. A key used without a catalog operation needs no catalog grant.
 

@@ -1206,6 +1206,13 @@
           ]
         },
         {
+          "file": "crates/arco-flow/src/orchestration/flow_service.rs",
+          "item": "fn append_events_on_entry",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
           "file": "crates/arco-flow/src/orchestration/sweeper_service.rs",
           "item": "fn run_handler",
           "shows": [

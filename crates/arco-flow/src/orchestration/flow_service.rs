@@ -31,7 +31,8 @@ use crate::error::Result;
 use crate::orchestration::LedgerWriter;
 use crate::orchestration::compactor::manifest::OrchestrationManifest;
 use crate::orchestration::compactor::{
-    CompactionVisibility, FoldState, LEASE_EXPIRY_V1, MicroCompactor, manifest_supports,
+    CompactionVisibility, FoldState, LEASE_EXPIRY_V1, MicroCompactor, changes_state,
+    manifest_supports,
 };
 use crate::orchestration::controllers::LedgerFreshness;
 use crate::orchestration::events::OrchestrationEvent;
@@ -369,10 +370,16 @@ pub(super) async fn load_repaired_cut(
 /// unpublished append that `may_hide` does not allow. Returns whether it was
 /// admitted.
 ///
-/// `repairs` are appended whatever the check says, ahead of `guarded` in the
-/// same batch. They cannot vouch for it: a repair that another writer already
-/// recorded folds to nothing and publishes nothing, so `guarded` alone would
-/// close the epoch. One that does change the state publishes either way.
+/// `repairs` are appended whether or not `guarded` is admitted, ahead of it in
+/// the same batch. They cannot vouch for it: a repair that another writer
+/// already recorded folds to nothing, so `guarded` alone would close the epoch.
+/// If `guarded` is declined, repairs that all fold to nothing are appended but
+/// not compacted. Compacting one whose event ID is above the watermark would
+/// close the epoch too. Repairs that do change the state publish either way.
+///
+/// If the check itself fails, nothing is appended or published. That includes a
+/// workspace that moved to a claimed pointer or to worker pull while this waited
+/// for the lock: compaction would refuse it, but only after the append.
 ///
 /// A check made before taking the lock proves nothing about what is published
 /// under it: another writer can publish and then lose an append in between. So
@@ -382,14 +389,15 @@ pub(super) async fn load_repaired_cut(
 /// still win the pointer write if the pointer has not changed. The same is true
 /// of every unclaimed publish.
 ///
-/// - The fence follows the published epoch directly. Every earlier acquisition
-///   has published, so there is no unpublished epoch to hide.
-/// - Otherwise an earlier acquisition did not publish here, and `may_hide`
-///   decides on the state this publish would build on.
+/// - The fence follows a published, nonzero epoch directly. Every earlier
+///   acquisition has published, so there is no unpublished epoch to hide.
+/// - Otherwise an earlier acquisition did not publish here, or no fenced publish
+///   has happened yet (epoch 0), and `may_hide` decides on the state this
+///   publish would build on.
 ///
-/// Declining with no `repairs` releases the lock without publishing. That
-/// happens only when an epoch is already open, so it never makes a current
-/// workspace stale.
+/// Declining can release the lock without publishing. That happens only when an
+/// epoch is already open or no fenced publish has happened, so it never makes a
+/// current workspace stale.
 pub(super) async fn publish_unless_hiding(
     ledger: &LedgerWriter,
     compactor: &MicroCompactor,
@@ -403,30 +411,43 @@ pub(super) async fn publish_unless_hiding(
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
     let fence = guard.fencing_token().sequence();
-    let admitted: Result<bool> = async {
-        let manifest = compactor.load_current_manifest_only().await?;
+    // Whether `guarded` is admitted, and whether the batch is compacted.
+    let checked: Result<(bool, bool)> = async {
+        let manifest = compactor.load_current_manifest_for_legacy_effects().await?;
+        if manifest.uses_worker_pull() {
+            return Err(crate::error::Error::configuration(
+                "use the worker-pull host for this workspace",
+            ));
+        }
         let watermarks = &manifest.watermarks;
-        if manifest.epoch.checked_add(1) == Some(fence)
+        if manifest.epoch != 0
+            && manifest.epoch.checked_add(1) == Some(fence)
             && watermarks.last_committed_event_id == watermarks.last_visible_event_id
         {
-            return Ok(true);
+            return Ok((true, true));
         }
-        Ok(may_hide(
-            &compactor.load_manifest_projection(&manifest).await?,
-        ))
+        let state = compactor.load_manifest_projection(&manifest).await?;
+        let admitted = may_hide(&state);
+        Ok((admitted, admitted || changes_state(&state, &repairs)))
     }
     .await;
-    let publishes_guarded = matches!(admitted, Ok(true));
     let mut events = repairs;
-    if publishes_guarded {
-        events.extend(guarded);
-    }
-    if publishes_guarded || !events.is_empty() {
-        append_with_guard(ledger, orch_compactor_url, events, guard, compactor).await?;
-    } else if let Err(error) = guard.release().await {
+    let declined = match checked {
+        Ok((admitted, true)) => {
+            if admitted {
+                events.extend(guarded);
+            }
+            append_with_guard(ledger, orch_compactor_url, events, guard, compactor).await?;
+            return Ok(admitted);
+        }
+        // Compacting these would change nothing but could still close the epoch.
+        Ok((_, false)) => ledger.append_all(events).await.map(|()| false),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = guard.release().await {
         tracing::warn!(%error, "failed to release compaction lock after declining to publish");
     }
-    admitted
+    declined
 }
 
 fn repairable_unpublished_cut(

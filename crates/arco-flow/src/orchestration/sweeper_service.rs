@@ -3567,8 +3567,8 @@ mod tests {
             }
             append_unpublished(&state, lost.clone()).await;
 
-            // The dispatch is now past its ten-minute timeout.
-            let clock = Utc::now() + chrono::Duration::minutes(11);
+            // The ledger lags, but the dispatch is inside its ten-minute timeout.
+            let clock = Utc::now() + chrono::Duration::minutes(9);
             let mut skipped = Vec::new();
             for _ in 0..2 {
                 let (status, summary) = post_run_summary(at(&state, clock)).await;
@@ -3598,6 +3598,150 @@ mod tests {
             assert_eq!(other_task(&fold_state).state, expected);
             assert!(queue.envelopes.lock().expect("queue lock").is_empty());
         }
+    }
+
+    /// The delivery of an unrelated task was lost, and only another workspace
+    /// advances the shared lock. Every sweep then finds this workspace stale and
+    /// lagging, so it cannot redispatch that task. Once the dispatch times out it
+    /// no longer holds up the cancellation, and that lets both runs move on.
+    #[tokio::test]
+    async fn a_lost_delivery_does_not_hold_up_a_cancellation_for_good() {
+        for checked_expiry in [false, true] {
+            let queue = Arc::new(RecordingQueue::default());
+            let state = SweeperServiceState {
+                task_queue: queue.clone(),
+                ..test_state(memory_storage(), SweeperClock::system())
+            };
+            seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+            plan_other_run(&state, 3_600).await;
+            dispatch_ready_attempts(&state).await;
+            if checked_expiry {
+                enable_lease_expiry(&state).await;
+            }
+            let other =
+                ScopedStorage::new(state.storage.backend().clone(), TENANT, "other-workspace")
+                    .expect("scoped storage");
+            MicroCompactor::provision_workspace(&other).await.unwrap();
+            let other = LedgerWriter::new(other);
+            let start = Utc::now();
+            let sweep_at = |minute| at(&state, start + chrono::Duration::minutes(minute));
+
+            for minute in [6, 8, 9, 11, 12] {
+                let publish = in_run(&format!("run_{minute}"), run_triggered());
+                let publish = OrchestrationEvent::new(TENANT, "other-workspace", publish.data);
+                append_events_and_compact(&other, None, vec![publish])
+                    .await
+                    .expect("publish in the other workspace");
+                let (status, summary) = post_run_summary(sweep_at(minute)).await;
+                assert_eq!(status, StatusCode::OK, "{summary}");
+                let expected = usize::from(minute > 10);
+                assert_eq!(settlement_count(&state).await, expected, "minute {minute}");
+            }
+            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+            assert_eq!(run_row(&fold_state).state, RunState::Cancelled);
+            assert_eq!(other_task(&fold_state).state, TaskState::Dispatched);
+            assert!(queue.envelopes.lock().expect("queue lock").is_empty());
+
+            // The settlement closed the epoch, and once the ledger
+            // is current again the delivery is repeated.
+            append_and_compact(&state, vec![in_run("run_later", run_triggered())]).await;
+            let (status, summary) = post_run_summary(sweep_at(13)).await;
+            assert_eq!(status, StatusCode::OK, "{summary}");
+            assert_eq!(queue.envelopes.lock().expect("queue lock").len(), 1);
+        }
+    }
+
+    /// Past the timeout a settlement can hide a start and a success. The attempt
+    /// may then be delivered again, with the same identity. The worker's retried
+    /// success still counts, and the extra delivery cannot undo it.
+    #[tokio::test]
+    async fn a_success_hidden_past_the_dispatch_timeout_costs_one_extra_delivery() {
+        let queue = Arc::new(RecordingQueue::default());
+        let state = SweeperServiceState {
+            task_queue: queue.clone(),
+            ..test_state(memory_storage(), SweeperClock::system())
+        };
+        seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+        plan_other_run(&state, 3_600).await;
+        let (_, attempt, attempt_id) = dispatch_ready_attempts(&state)
+            .await
+            .pop()
+            .expect("dispatched attempt");
+        let started = OrchestrationEvent::new(
+            TENANT,
+            WORKSPACE,
+            OrchestrationEventData::TaskStarted {
+                run_id: OTHER_RUN_ID.to_string(),
+                task_key: TASK_KEY.to_string(),
+                attempt,
+                attempt_id: attempt_id.clone(),
+                worker_id: "worker-1".to_string(),
+            },
+        );
+        let success = in_other_run(completed(TASK_KEY, attempt, attempt_id.clone()));
+        append_unpublished(&state, vec![started, success.clone()]).await;
+
+        let clock = Utc::now() + chrono::Duration::minutes(11);
+        for _ in 0..2 {
+            let (status, summary) = post_run_summary(at(&state, clock)).await;
+            assert_eq!(status, StatusCode::OK, "{summary}");
+        }
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(run_row(&fold_state).state, RunState::Cancelled);
+        {
+            let envelopes = queue.envelopes.lock().expect("queue lock");
+            assert_eq!(envelopes.len(), 1);
+            assert_eq!(envelopes[0].attempt_id, attempt_id);
+        }
+
+        let retry = OrchestrationEvent::new(TENANT, WORKSPACE, success.data.clone());
+        append_and_compact(&state, vec![retry]).await;
+        let mut failure = success;
+        if let OrchestrationEventData::TaskFinished { outcome, .. } = &mut failure.data {
+            *outcome = TaskOutcome::Failed;
+        }
+        let failure = OrchestrationEvent::new(TENANT, WORKSPACE, failure.data);
+        append_and_compact(&state, vec![failure]).await;
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(other_task(&fold_state).state, TaskState::Succeeded);
+        assert_eq!(queue.envelopes.lock().expect("queue lock").len(), 1);
+    }
+
+    /// A sweep that finds the ledger current records a due retry even in an idle
+    /// workspace. If the settlement beside it is declined, dropping the retry too
+    /// would strand it: the ledger is now stale and lagging, so no later sweep
+    /// would plan it, and a silent RUNNING task keeps the settlement waiting.
+    #[tokio::test]
+    async fn a_declined_settlement_does_not_strand_the_repairs_beside_it() {
+        let (backend, storage, inspection) = list_denied_storage();
+        let state = test_state(storage, SweeperClock::system());
+        let worker = test_state(inspection, SweeperClock::system());
+        seed_failure_after_cancel(&worker, &[TASK_KEY]).await;
+        seed_due_retry(&worker).await;
+        start_other_run(&worker, 3_600).await;
+
+        let clock = lagging_clock(&worker).await;
+        let (sweep, release) =
+            hold_sweep_at_lock_read(&backend, at(&state, clock), SETTLEMENT_ACQUISITION).await;
+        append_unpublished(&worker, Vec::new()).await;
+        release.notify_one();
+        let (status, first) = sweep.await.expect("sweeper task");
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["skipped_due_to_lag"], 1, "{first}");
+        assert_eq!(settlement_count(&worker).await, 0);
+
+        for minutes in 1..=3 {
+            let later = clock + chrono::Duration::minutes(minutes);
+            let (status, summary) = post_run_summary(at(&state, later)).await;
+            assert_eq!(status, StatusCode::OK, "{summary}");
+        }
+        let (_, fold_state) = worker.compactor.load_state().await.expect("load state");
+        let retried = task_in(&fold_state, RETRYING_RUN_ID);
+        assert_eq!((retried.state, retried.attempt), (TaskState::Dispatched, 2));
+        assert_eq!(run_row(&fold_state).state, RunState::Cancelled);
+        assert_eq!(other_task(&fold_state).state, TaskState::Running);
     }
 
     /// A cancelled run's own DISPATCHED task is what the settlement cancels, so

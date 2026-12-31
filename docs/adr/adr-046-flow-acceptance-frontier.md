@@ -80,6 +80,9 @@ how long the actual work runs.
 Idle time is no longer evidence of an unsafe expiry once its precondition is
 checked at acceptance. Competing expiries and a changed row become observable
 no-ops. This does not stop an expired worker or fence external side effects.
+A checked expiry compares the proposal with the selected row only. A completion
+that was saved to the ledger and never published has not changed that row, so the
+attempt can still be expired.
 The per-activation reap limit is a rate limit; it does not detect a callback outage.
 Deploy readers before emitters and retain the guarded legacy path until the
 manifest declares support. Raw ledger order is not a substitute for the selected
@@ -111,13 +114,18 @@ capabilities are enabled through the same path, which adds the name to
 enabling:
 
 - Compactors configured as ready (`ARCO_FLOW_LEASE_EXPIRY_FOLD_READY`) enable
-  `lease_expiry.v1`, and writers refresh it through the compactor. A remote
-  compactor may only read the compaction lock (storage access contract), so
-  when its refresh fails, the sweeper or automation reconciler takes the lock
-  and passes its fence to `/compact`. No other path enables it: a compaction
-  request, local or a remote fenced `/compact`, that names `lease_expiry.v1`
-  while the marker is absent is refused (400) by a compactor that is not ready,
-  and nothing is folded or published.
+  `lease_expiry.v1` with their next publication, whatever that publication is
+  for. A controller with the setting can also ask for a publication. Without a
+  remote compactor it publishes in process. With one, it calls the compactor's
+  refresh endpoint, which takes the compaction lock itself. The storage access
+  contract lets the compactor only read that lock, so under those grants the
+  endpoint fails and writes nothing. The controller then keeps the legacy
+  semantics: it takes no lock and sends no compaction, because an acquisition
+  can make a current workspace look stale, and a publication can hide an earlier
+  unpublished append. The endpoint names the failed step in a response header,
+  which is for logs only. No other path enables the marker: a compaction request, local or a remote fenced `/compact`, that
+  names `lease_expiry.v1` while the marker is absent is refused (400) by a
+  compactor that is not ready, and nothing is folded or published.
 - The writer that binds the first run enables
   `dependency_release.verified_output.v1`. Before it writes any bound event, it
   requests a capability-only fenced compaction, either locally or as a remote
@@ -145,8 +153,11 @@ an upgraded API or automation reconciler binds its first run to
 2. the other state readers: dispatcher, sweeper and other controllers;
 3. the writers that bind runs: the API and the automation reconciler.
 
-Set `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` only after all three steps are done,
-first on the compactors and then on the sweeper and the automation reconciler.
+Set `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` only after all three steps are done, on
+the compactors and on any component that compacts in process. Leave it off on
+controllers that use a remote compactor: they follow the selected marker, not
+their own setting. An otherwise idle workspace gets the marker with its next new
+run or new manifest deploy. The split-services cutover runbook has the steps.
 v0.3.0 and older releases predate the barrier and support neither capability.
 Once any workspace carries a marker, never roll a reader back to a release
 before #548: it would read the projection without validating the schema and

@@ -198,10 +198,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   side effects, never `attempt_id`. The 30-second clock-skew budget is one-sided:
   it limits how far the reaper clock may be ahead of the heartbeat receiver.
   Upgrade all state readers before setting `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true`
-  on the compactors, and then set it on the sweeper and the automation
-  reconciler, which publish the marker in idle workspaces. Verify
-  `lease_expiry.v1` on the selected manifest. v0.3.0 and older releases do not
-  support it. See the
+  on the compactors. Leave it off on controllers that use a remote compactor.
+  The next publication through a ready compactor selects the permanent
+  `lease_expiry.v1` marker, so a new run or a new manifest deploy activates an
+  otherwise idle workspace. With in-process compaction, the sweeper can publish
+  the marker itself after readers are upgraded. A completion that was saved but
+  never published can still be expired. v0.3.0 and older releases do not support
+  the marker. See the
   [split-services cutover runbook](docs/runbooks/split-services-cutover.md).
   Once the marker is visible, heartbeat writers emit server heartbeat version 2,
   which folds timestamps monotonically. Events without the version retain their
@@ -401,14 +404,14 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Fixed
 
-- Checked lease expiry can be turned on with only the documented storage
-  access. The remote Flow compactor's refresh endpoint takes the compaction
-  lock, which the storage access contract lets it only read, so an idle
-  workspace never got the `lease_expiry.v1` marker. When the compactor reports
-  such a failure, the sweeper or automation reconciler now takes the lock itself
-  and publishes through `/compact`. No grant changes, and compactors from #548
-  onward accept the request. A failed refresh now logs the compactor's reason.
-  The setting is still off by default.
+- The lease expiry rollout steps no longer prescribe a manual
+  `POST /internal/refresh-fold-capability`. The remote Flow compactor takes the
+  compaction lock there, which the storage access contract lets it only read, so
+  the request fails under the documented grants. The endpoint now names the step
+  that ended it in the `x-arco-lease-expiry-refresh` response header, and the
+  compactor logs that code with its own error. Statuses and bodies are unchanged.
+  The sweeper and the automation reconciler log only a known code, or
+  `unclassified`, and the numeric status. No grant and no default changes.
 - **Breaking for Unity Catalog Delta clients:** `POST /api/2.1/unity-catalog/delta/preview/commits`
   with a `commit_info` object returns 501 `delta_preview_commit_unsupported` and writes
   nothing. It used to return 200 after publishing a log version that Arco built

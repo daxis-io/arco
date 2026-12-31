@@ -77,9 +77,11 @@ payloads and envelopes that predate these members.
 
 ## Lease expiry rollout
 
-The setting is off by default, and turning it on cannot be undone for a
-workspace that has the marker. It needs no storage access beyond the
+The setting is off by default. It needs no storage access beyond the
 [storage access contract](../guide/src/reference/storage-access-contract.md).
+**The marker is permanent.** Once a workspace has it, checked expiry stays on
+there, whatever the setting says on any component. Clearing the setting only
+keeps other workspaces from getting the marker.
 
 1. Upgrade every component that loads state, in the order ADR-046 gives
    ("Deployment order"): compactors, then the dispatcher, sweeper, timer ingest
@@ -89,44 +91,84 @@ workspace that has the marker. It needs no storage access beyond the
    marker, and their other readers do not check it and can misread the state.
 2. Set `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true` on every remote compactor and
    wait until no replica without it is left. Only the value `true`, in any
-   case, turns it on; `1` and `yes` do not. From here the next event compacted
-   in a workspace publishes its marker.
-3. Set the same variable on the sweeper and the automation reconciler. Their
-   next activation publishes the marker in an idle workspace, so keep the
-   sweeper's schedule running. They first ask the remote compactor. If it
-   cannot take the compaction lock, which the contract lets it only read, they
-   take the lock themselves and publish through its `/compact` route. A
-   component without a remote compactor URL compacts in process: set the
-   variable there too, including on the API, dispatcher and timer ingest.
+   case, turns it on; `1` and `yes` do not. From here the next publication in
+   any workspace that these compactors serve selects its marker.
+3. Leave the setting off on every component that uses a remote compactor,
+   including the sweeper and the automation reconciler. They follow the selected
+   marker, not their own setting. With the setting, they only add a refresh
+   request that fails under the contract's grants. A component without a remote
+   compactor URL compacts in process: set it there. The sweeper then publishes
+   the marker itself.
 4. Confirm the marker in every workspace. Read
    `state/orchestration/manifest.pointer.json` under the workspace root, then
    the object its `manifest_path` names, and check that `fold_capabilities`
-   contains `lease_expiry.v1`. The service that publishes it also logs
-   `checked lease expiry is active for this workspace`.
+   contains `lease_expiry.v1`.
+
+### Workspaces that stay idle
+
+A workspace without the marker keeps legacy expiry until something is published
+there. One of these activates an otherwise idle workspace:
+
+- **A new run.** Its submission is a publication.
+- **A new manifest deploy**, even if no schedule changes. It also makes the
+  deployed manifest the live one, and automation plans new runs from it. A range
+  or filter backfill that is still running can be rejected if the new manifest drops
+  its asset or changes that asset's partitioning in an incompatible way. Repeating
+  a finished deploy with its idempotency key publishes nothing.
+
+Repeating a run cancellation does not help. The first request is a publication;
+a repeated one takes the compaction lock and publishes nothing. That leaves the
+workspace stale until something else is published there, and meanwhile the
+sweeper can withhold retries.
+
+### What the marker changes
 
 Until the marker is visible, writes and guarded reaps keep their legacy
 behavior. Once it is visible, heartbeat writers emit server heartbeat version 2
 and fold the maximum timestamp. Older heartbeat events retain overwrite
 behavior on replay. A sweep then expires a silent worker's attempt. If its run
-was cancelled, the same sweep settles the run.
+was cancelled, the same sweep settles the run, or the next one if the workspace
+was stale.
 
-If the marker does not appear, the sweeper or reconciler logs
-`lease expiry refresh failed; continuing with legacy semantics` with the cause
-and increments `arco_flow_lease_expiry_refresh_failed_total`. The rest of the
-activation runs as before, and each process tries again at most once a minute.
-`refreshed manifest does not advertise lease_expiry.v1` means that the compactor
-which answered does not have the setting. A single failure while compactor
-replicas are being replaced is harmless.
+Checked expiry compares the proposal with the published task state only. A
+completion that was saved to the ledger but never published is not part of that
+state, so its attempt can still be expired. A caller that did not get a success
+for its completion should retry it promptly.
 
-You can also call the compactor's authenticated
-`POST /internal/refresh-fold-capability` endpoint. It takes the lock itself, so
-under the contract's grants it answers 500 and names step 3 as the remedy. It
-answers 204 without publishing when the compactor does not have the setting,
-and 409 for a worker-pull workspace.
+### The refresh endpoint
 
-The marker is permanent. Clearing the variable stops only workspaces without
-the marker from getting it: a workspace that has it keeps checked expiry,
-whatever the variable says on any component.
+`POST /internal/refresh-fold-capability` on the compactor takes the compaction
+lock itself. Under the contract's grants the compactor may only read that lock,
+so the request fails with 500 and writes nothing. Do not use it as a rollout
+step, and do not widen the grant for it. A deployment whose compactor can write
+the lock can still use it, with one caution: it does not check for an earlier
+append that was never published, and its publication hides such an append from the
+freshness check.
+
+The response header `x-arco-lease-expiry-refresh` names how the request ended.
+The compactor logs the same code, with its own error on failure.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `disabled` | 204 | This compactor does not have the setting. Nothing was read or written |
+| `already_selected` | 204 | The workspace has the marker |
+| `published` | 204 | This request published the marker |
+| `worker_pull` | 409 | Worker-pull workspaces have no refresh |
+| `load_failed` | error | The selected manifest could not be loaded |
+| `lock_contended` | 500 | Another holder kept the lock for the whole wait, about 20 seconds |
+| `lock_failed` | 500 | Taking the lock failed. The compactor log has the cause |
+| `publish_unconfirmed` | error | The lock was taken and the publication returned an error. Read the selected manifest to see whether it is visible |
+| `not_visible` | 500 | The publication did not become visible |
+
+A sweeper or automation reconciler that has the setting and a remote compactor
+asks at most once a minute per process. If the marker is still missing, it logs
+`lease expiry refresh failed; continuing with legacy semantics` with the code and
+the status, and increments `arco_flow_lease_expiry_refresh_failed_total`. The
+rest of the activation runs as before. `unclassified` means that the answer had
+no single known code, for example from an older compactor or a proxy. These
+callers wait six seconds, so they report a held lock as a timeout.
+
+### After activation
 
 The capability schema causes older compactors to halt on rollback. Other older
 state readers do not fail closed. Restore a capable compactor before resuming

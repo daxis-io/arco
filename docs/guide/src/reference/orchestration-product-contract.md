@@ -335,11 +335,14 @@ capability marker, in this order:
 2. the other state readers: dispatcher, sweeper and other controllers;
 3. the writers that bind runs: the API and the automation reconciler.
 
-Enable lease-expiry readiness only after that, first on the compactors and then
-on the sweeper and the automation reconciler, which publish the marker in idle
-workspaces. It is off by default. v0.3.0 and older releases do not support it.
-The split-services cutover runbook ("Lease expiry rollout") has the steps and
-the way to confirm the marker. ADR-046 ("Deployment order") explains the order. Rolling a compactor back after a barrier exists halts compaction
+Enable lease-expiry readiness only after that, on the compactors and on any
+component that compacts in process. It is off by default. Leave it off on
+controllers that use a remote compactor. The next publication through a ready
+compactor then selects the marker, so a new run or a new manifest deploy
+activates an otherwise idle workspace. With the marker, a completion that was
+saved but never published can still be expired. v0.3.0 and older releases do not
+support the marker. The split-services cutover runbook ("Lease expiry rollout")
+has the steps, and ADR-046 ("Deployment order") explains the order. Rolling a compactor back after a barrier exists halts compaction
 for that workspace until the compactor is upgraded again. It never folds
 capability-dependent work under the old rules. Once any workspace carries a
 marker, never roll a reader back to a release before #548. Such a reader loads

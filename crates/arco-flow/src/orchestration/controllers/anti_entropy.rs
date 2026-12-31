@@ -448,17 +448,6 @@ impl AntiEntropySweeper {
         })
     }
 
-    /// Whether a DISPATCHED task with this outbox row has waited so long that a
-    /// current projection would have it delivered again. That includes one
-    /// without a row, whose dispatch is recreated at once.
-    pub(crate) fn dispatch_is_overdue(
-        &self,
-        dispatch: Option<&DispatchOutboxRow>,
-        now: DateTime<Utc>,
-    ) -> bool {
-        dispatch.is_none_or(|dispatch| now - dispatch.created_at > self.dispatch_timeout)
-    }
-
     /// Checks a DISPATCHED task for stuck dispatch.
     fn check_dispatched_task(
         &self,
@@ -481,7 +470,7 @@ impl AntiEntropySweeper {
         };
 
         // Check if dispatch has been pending/created for too long
-        if !self.dispatch_is_overdue(Some(dispatch), now) {
+        if now - dispatch.created_at <= self.dispatch_timeout {
             return None;
         }
 

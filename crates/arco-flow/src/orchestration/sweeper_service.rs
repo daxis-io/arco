@@ -271,14 +271,14 @@ async fn run_handler(
         &manifest,
         crate::orchestration::compactor::LEASE_EXPIRY_V1,
     );
-    let can_settle =
-        |fold: &FoldState| can_settle_on_stale_ledger(fold, &sweeper, now, lease_expiry_supported);
     // Only a cancellation settlement may rely on the epoch being closed here.
     // Everything else in this pass keeps the freshness seen before that.
     let mut settlement_freshness = ledger_freshness;
     let mut settlement_failed = false;
-    if ledger_freshness == LedgerFreshness::Stale && can_settle(&fold_state) {
-        match close_unpublished_epoch(&state, can_settle).await {
+    if ledger_freshness == LedgerFreshness::Stale
+        && can_settle_on_stale_ledger(&fold_state, lease_expiry_supported)
+    {
+        match close_unpublished_epoch(&state, lease_expiry_supported).await {
             Ok(current) => (manifest, fold_state, settlement_freshness) = current,
             Err(error) => {
                 settlement_failed = true;
@@ -322,7 +322,8 @@ async fn run_handler(
     // The settlement publishes too, so it needs the same condition as the repair.
     // Its append checks again under the lock.
     if sweeper.withholds_for_lag(&manifest.watermarks, settlement_freshness, now)
-        || (settlement_freshness != LedgerFreshness::Current && !can_settle(&fold_state))
+        || (settlement_freshness != LedgerFreshness::Current
+            && !can_settle_on_stale_ledger(&fold_state, lease_expiry_supported))
     {
         skipped_due_to_lag += unsettled.len();
     } else if !settlement_failed {
@@ -598,7 +599,7 @@ async fn run_handler(
             compactor_url,
             events,
             requests,
-            can_settle,
+            |fold| can_settle_on_stale_ledger(fold, lease_expiry_supported),
         )
         .await?;
         if admitted {
@@ -646,51 +647,22 @@ fn awaits_cancellation(fold: &FoldState, task: &TaskRow) -> bool {
 /// Whether a cancellation waits that may be settled while an append could be
 /// unpublished.
 ///
-/// That append may hold the start, heartbeat or completion of an attempt that
-/// is out with a worker. Any publish hides it: the epoch then matches and the
-/// watermark is recent, so this sweep or a later one could act on the attempt.
-/// Wait while a task may have such an attempt, until something else publishes:
-///
-/// - DISPATCHED, until its dispatch is overdue: its start may be hidden, and it
-///   could be delivered again. A cancelled run's own task does not count. It is
-///   not redispatched, and cancelling it is the point of the settlement.
-///
-///   An overdue dispatch stops counting, because its delivery may be lost. If
-///   only other workspaces take the shared lock, this one stays stale and
-///   lagging. Then neither the redispatch nor the settlement could ever happen.
-///   Its start may still be hidden, so this can cost an extra delivery of the
-///   same attempt, as any other publish can. The settlement does not touch the
-///   attempt itself, and a success that has been published stays.
-/// - RUNNING without checked expiry: its completion may be hidden, and an
-///   unconditional expiry could fail it for good. A lease that has not expired
-///   yet counts too, because it can expire before the lost append is retried.
-///   Checked expiry acts on a stale projection anyway, so a publish exposes
-///   nothing more.
-fn can_settle_on_stale_ledger(
-    fold: &FoldState,
-    sweeper: &AntiEntropySweeper,
-    now: chrono::DateTime<Utc>,
-    lease_expiry_supported: bool,
-) -> bool {
-    let mut waits = false;
-    for task in fold.tasks.values() {
-        if awaits_cancellation(fold, task) {
-            waits = true;
-            continue;
-        }
-        let blocks = match task.state {
-            TaskState::Dispatched => {
-                let id = DispatchOutboxRow::dispatch_id(&task.run_id, &task.task_key, task.attempt);
-                !sweeper.dispatch_is_overdue(fold.dispatch_outbox.get(&id), now)
-            }
-            TaskState::Running => !lease_expiry_supported,
-            _ => false,
-        };
-        if blocks {
-            return false;
-        }
-    }
-    waits
+/// That append may be the completion or heartbeat of a task that still looks
+/// RUNNING. Any publish hides it: the epoch then matches and the watermark is
+/// recent, so this sweep or a later one could fail the task for good with an
+/// unconditional expiry. Without checked expiry, wait until no task is RUNNING
+/// or something else publishes. A lease that has not expired yet counts too,
+/// because it can expire before the lost append is retried. Checked expiry acts
+/// on a stale projection anyway, so a publish exposes nothing more.
+fn can_settle_on_stale_ledger(fold: &FoldState, lease_expiry_supported: bool) -> bool {
+    fold.tasks
+        .values()
+        .any(|task| awaits_cancellation(fold, task))
+        && (lease_expiry_supported
+            || fold
+                .tasks
+                .values()
+                .all(|task| task.state != TaskState::Running))
 }
 
 /// Closes an append epoch that never published, so a waiting cancellation can
@@ -702,13 +674,13 @@ fn can_settle_on_stale_ledger(
 /// ledger.
 async fn close_unpublished_epoch(
     state: &SweeperServiceState,
-    can_settle: impl Fn(&FoldState) -> bool + Send + Sync,
+    lease_expiry_supported: bool,
 ) -> Result<(OrchestrationManifest, FoldState, LedgerFreshness), RunError> {
     match load_repaired_cut(
         &state.ledger,
         &state.compactor,
         state.orch_compactor_url.as_ref().map(Redacted::expose_str),
-        can_settle,
+        |fold| can_settle_on_stale_ledger(fold, lease_expiry_supported),
     )
     .await
     {
@@ -2665,11 +2637,6 @@ mod tests {
         assert_cancelled_for_good(&state, 1).await;
     }
 
-    /// Dispatches the retry of a cancelled run, as the sweeper once did.
-    async fn dispatch_retry_after_cancel(state: &SweeperServiceState) {
-        dispatch_retry(state, RUN_ID).await;
-    }
-
     async fn dispatch_retry(state: &SweeperServiceState, run_id: &str) {
         let dispatch_id = DispatchOutboxRow::dispatch_id(run_id, TASK_KEY, 2);
         append_and_compact(
@@ -2704,7 +2671,26 @@ mod tests {
             ..test_state(memory_storage(), SweeperClock::system())
         };
         seed_failure_after_cancel(&state, &[TASK_KEY]).await;
-        dispatch_retry_after_cancel(&state).await;
+        let dispatch_id = DispatchOutboxRow::dispatch_id(RUN_ID, TASK_KEY, 2);
+        append_and_compact(
+            &state,
+            vec![OrchestrationEvent::new(
+                TENANT,
+                WORKSPACE,
+                OrchestrationEventData::DispatchRequested {
+                    run_id: RUN_ID.to_string(),
+                    task_key: TASK_KEY.to_string(),
+                    attempt: 2,
+                    attempt_id: deterministic_attempt_id(&dispatch_id),
+                    worker_queue: "default-queue".to_string(),
+                    dispatch_id: dispatch_id.clone(),
+                },
+            )],
+        )
+        .await;
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        let stuck = task_row(&fold_state, TASK_KEY);
+        assert_eq!((stuck.state, stuck.attempt), (TaskState::Dispatched, 2));
 
         let clock = Utc::now() + chrono::Duration::minutes(11);
         let (status, summary) = post_run_summary(at(&state, clock)).await;
@@ -3475,187 +3461,6 @@ mod tests {
         assert_eq!(other_task(&fold_state).state, TaskState::Running);
     }
 
-    /// The unpublished append may be the start of a task that still looks
-    /// DISPATCHED. Closing the epoch would let the next sweep deliver that
-    /// attempt again while it runs, or after it finished. The settlement waits
-    /// until the worker's events are published.
-    #[tokio::test]
-    async fn cancel_settlement_never_exposes_an_unpublished_start_to_redispatch() {
-        for (checked_expiry, finishes) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
-            let queue = Arc::new(RecordingQueue::default());
-            let state = SweeperServiceState {
-                task_queue: queue.clone(),
-                ..test_state(memory_storage(), SweeperClock::system())
-            };
-            seed_failure_after_cancel(&state, &[TASK_KEY]).await;
-            plan_other_run(&state, 3_600).await;
-            let (_, attempt, attempt_id) = dispatch_ready_attempts(&state)
-                .await
-                .pop()
-                .expect("dispatched attempt");
-            if checked_expiry {
-                enable_lease_expiry(&state).await;
-            }
-            let mut lost = vec![OrchestrationEvent::new(
-                TENANT,
-                WORKSPACE,
-                OrchestrationEventData::TaskStarted {
-                    run_id: OTHER_RUN_ID.to_string(),
-                    task_key: TASK_KEY.to_string(),
-                    attempt,
-                    attempt_id: attempt_id.clone(),
-                    worker_id: "worker-1".to_string(),
-                },
-            )];
-            if finishes {
-                lost.push(in_other_run(completed(TASK_KEY, attempt, attempt_id)));
-            }
-            append_unpublished(&state, lost.clone()).await;
-
-            // The ledger lags, but the dispatch is inside its ten-minute timeout.
-            let clock = Utc::now() + chrono::Duration::minutes(9);
-            let mut skipped = Vec::new();
-            for _ in 0..2 {
-                let (status, summary) = post_run_summary(at(&state, clock)).await;
-                assert_eq!(status, StatusCode::OK, "{summary}");
-                assert_eq!(
-                    summary["redispatch_attempted"], 0,
-                    "the unrelated attempt already started: {summary}"
-                );
-                skipped.push(summary["skipped_due_to_lag"].clone());
-            }
-            assert_eq!(skipped, [2, 2]);
-            assert_eq!(settlement_count(&state).await, 0);
-
-            for event in lost {
-                let retry = OrchestrationEvent::new(TENANT, WORKSPACE, event.data);
-                append_and_compact(&state, vec![retry]).await;
-            }
-            let (status, summary) = post_run_summary(at(&state, clock)).await;
-            assert_eq!(status, StatusCode::OK, "{summary}");
-            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
-            assert_eq!(run_row(&fold_state).state, RunState::Cancelled);
-            let expected = if finishes {
-                TaskState::Succeeded
-            } else {
-                TaskState::Running
-            };
-            assert_eq!(other_task(&fold_state).state, expected);
-            assert!(queue.envelopes.lock().expect("queue lock").is_empty());
-        }
-    }
-
-    /// The delivery of an unrelated task was lost, and only another workspace
-    /// advances the shared lock. Every sweep then finds this workspace stale and
-    /// lagging, so it cannot redispatch that task. Once the dispatch times out it
-    /// no longer holds up the cancellation, and that lets both runs move on.
-    #[tokio::test]
-    async fn a_lost_delivery_does_not_hold_up_a_cancellation_for_good() {
-        for checked_expiry in [false, true] {
-            let queue = Arc::new(RecordingQueue::default());
-            let state = SweeperServiceState {
-                task_queue: queue.clone(),
-                ..test_state(memory_storage(), SweeperClock::system())
-            };
-            seed_failure_after_cancel(&state, &[TASK_KEY]).await;
-            plan_other_run(&state, 3_600).await;
-            dispatch_ready_attempts(&state).await;
-            if checked_expiry {
-                enable_lease_expiry(&state).await;
-            }
-            let other =
-                ScopedStorage::new(state.storage.backend().clone(), TENANT, "other-workspace")
-                    .expect("scoped storage");
-            MicroCompactor::provision_workspace(&other).await.unwrap();
-            let other = LedgerWriter::new(other);
-            let start = Utc::now();
-            let sweep_at = |minute| at(&state, start + chrono::Duration::minutes(minute));
-
-            for minute in [6, 8, 9, 11, 12] {
-                let publish = in_run(&format!("run_{minute}"), run_triggered());
-                let publish = OrchestrationEvent::new(TENANT, "other-workspace", publish.data);
-                append_events_and_compact(&other, None, vec![publish])
-                    .await
-                    .expect("publish in the other workspace");
-                let (status, summary) = post_run_summary(sweep_at(minute)).await;
-                assert_eq!(status, StatusCode::OK, "{summary}");
-                let expected = usize::from(minute > 10);
-                assert_eq!(settlement_count(&state).await, expected, "minute {minute}");
-            }
-            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
-            assert_eq!(run_row(&fold_state).state, RunState::Cancelled);
-            assert_eq!(other_task(&fold_state).state, TaskState::Dispatched);
-            assert!(queue.envelopes.lock().expect("queue lock").is_empty());
-
-            // The settlement closed the epoch, and once the ledger
-            // is current again the delivery is repeated.
-            append_and_compact(&state, vec![in_run("run_later", run_triggered())]).await;
-            let (status, summary) = post_run_summary(sweep_at(13)).await;
-            assert_eq!(status, StatusCode::OK, "{summary}");
-            assert_eq!(queue.envelopes.lock().expect("queue lock").len(), 1);
-        }
-    }
-
-    /// Past the timeout a settlement can hide a start and a success. The attempt
-    /// may then be delivered again, with the same identity. The worker's retried
-    /// success still counts, and the extra delivery cannot undo it.
-    #[tokio::test]
-    async fn a_success_hidden_past_the_dispatch_timeout_costs_one_extra_delivery() {
-        let queue = Arc::new(RecordingQueue::default());
-        let state = SweeperServiceState {
-            task_queue: queue.clone(),
-            ..test_state(memory_storage(), SweeperClock::system())
-        };
-        seed_failure_after_cancel(&state, &[TASK_KEY]).await;
-        plan_other_run(&state, 3_600).await;
-        let (_, attempt, attempt_id) = dispatch_ready_attempts(&state)
-            .await
-            .pop()
-            .expect("dispatched attempt");
-        let started = OrchestrationEvent::new(
-            TENANT,
-            WORKSPACE,
-            OrchestrationEventData::TaskStarted {
-                run_id: OTHER_RUN_ID.to_string(),
-                task_key: TASK_KEY.to_string(),
-                attempt,
-                attempt_id: attempt_id.clone(),
-                worker_id: "worker-1".to_string(),
-            },
-        );
-        let success = in_other_run(completed(TASK_KEY, attempt, attempt_id.clone()));
-        append_unpublished(&state, vec![started, success.clone()]).await;
-
-        let clock = Utc::now() + chrono::Duration::minutes(11);
-        for _ in 0..2 {
-            let (status, summary) = post_run_summary(at(&state, clock)).await;
-            assert_eq!(status, StatusCode::OK, "{summary}");
-        }
-        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
-        assert_eq!(run_row(&fold_state).state, RunState::Cancelled);
-        {
-            let envelopes = queue.envelopes.lock().expect("queue lock");
-            assert_eq!(envelopes.len(), 1);
-            assert_eq!(envelopes[0].attempt_id, attempt_id);
-        }
-
-        let retry = OrchestrationEvent::new(TENANT, WORKSPACE, success.data.clone());
-        append_and_compact(&state, vec![retry]).await;
-        let mut failure = success;
-        if let OrchestrationEventData::TaskFinished { outcome, .. } = &mut failure.data {
-            *outcome = TaskOutcome::Failed;
-        }
-        let failure = OrchestrationEvent::new(TENANT, WORKSPACE, failure.data);
-        append_and_compact(&state, vec![failure]).await;
-        let (status, summary) = post_run_summary(at(&state, clock)).await;
-        assert_eq!(status, StatusCode::OK, "{summary}");
-        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
-        assert_eq!(other_task(&fold_state).state, TaskState::Succeeded);
-        assert_eq!(queue.envelopes.lock().expect("queue lock").len(), 1);
-    }
-
     /// A sweep that finds the ledger current records a due retry even in an idle
     /// workspace. If the settlement beside it is declined, dropping the retry too
     /// would strand it: the ledger is now stale and lagging, so no later sweep
@@ -3689,22 +3494,5 @@ mod tests {
         assert_eq!((retried.state, retried.attempt), (TaskState::Dispatched, 2));
         assert_eq!(run_row(&fold_state).state, RunState::Cancelled);
         assert_eq!(other_task(&fold_state).state, TaskState::Running);
-    }
-
-    /// A cancelled run's own DISPATCHED task is what the settlement cancels, so
-    /// it never holds the settlement up, even in an idle workspace that lost an
-    /// append (#900).
-    #[tokio::test]
-    async fn a_cancelled_runs_own_dispatched_task_settles_after_a_lost_append() {
-        let state = test_state(memory_storage(), SweeperClock::system());
-        seed_failure_after_cancel(&state, &[TASK_KEY]).await;
-        dispatch_retry_after_cancel(&state).await;
-        append_unpublished(&state, Vec::new()).await;
-
-        let clock = Utc::now() + chrono::Duration::minutes(11);
-        let (status, summary) = post_run_summary(at(&state, clock)).await;
-        assert_eq!(status, StatusCode::OK, "{summary}");
-        assert_eq!(summary["redispatch_attempted"], 0, "{summary}");
-        assert_cancelled_for_good(&state, 2).await;
     }
 }

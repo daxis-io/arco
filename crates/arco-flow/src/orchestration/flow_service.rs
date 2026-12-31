@@ -361,10 +361,10 @@ pub async fn load_backfill_cut(
 /// the caller cannot list the ledger to find it. No push writer reports success
 /// before its batch is visible, but it may still be waiting, may have crashed,
 /// or may retry the same paths later. Like any other publish here, this makes
-/// later sweeps read the workspace as current, so they can expire or redispatch
-/// an attempt whose events are in the lost batch. The sweeper's `needs_cut`
-/// rules that out; backfill planning accepts it. The repair evaluates
-/// `needs_cut` again under the lock, see [`publish_unless_hiding`].
+/// later sweeps read the workspace as current, so a legacy lease expiry can beat
+/// a completion in the lost batch. The sweeper's `needs_cut` rules that out;
+/// backfill planning accepts it. The repair evaluates `needs_cut` again under
+/// the lock, see [`publish_unless_hiding`].
 pub(super) async fn load_repaired_cut(
     ledger: &LedgerWriter,
     compactor: &MicroCompactor,

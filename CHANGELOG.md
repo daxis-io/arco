@@ -198,11 +198,10 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   side effects, never `attempt_id`. The 30-second clock-skew budget is one-sided:
   it limits how far the reaper clock may be ahead of the heartbeat receiver.
   Upgrade all state readers before setting `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true`
-  on the compactors. For an idle workspace with a remote compactor, call its
-  authenticated `POST /internal/refresh-fold-capability` route, then verify
-  `lease_expiry.v1` on the selected manifest before enabling the flag on the
-  sweeper and reconciler. With in-process compaction, the sweeper can publish
-  the marker itself after readers are upgraded. See the
+  on the compactors, and then set it on the sweeper and the automation
+  reconciler, which publish the marker in idle workspaces. Verify
+  `lease_expiry.v1` on the selected manifest. v0.3.0 and older releases do not
+  support it. See the
   [split-services cutover runbook](docs/runbooks/split-services-cutover.md).
   Once the marker is visible, heartbeat writers emit server heartbeat version 2,
   which folds timestamps monotonically. Events without the version retain their
@@ -401,6 +400,15 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+
+- Checked lease expiry can be turned on with only the documented storage
+  access. The remote Flow compactor's refresh endpoint takes the compaction
+  lock, which the storage access contract lets it only read, so an idle
+  workspace never got the `lease_expiry.v1` marker. When the compactor reports
+  such a failure, the sweeper or automation reconciler now takes the lock itself
+  and publishes through `/compact`. No grant changes, and compactors from #548
+  onward accept the request. A failed refresh now logs the compactor's reason.
+  The setting is still off by default.
 - **Breaking for Unity Catalog Delta clients:** `POST /api/2.1/unity-catalog/delta/preview/commits`
   with a `commit_info` object returns 501 `delta_preview_commit_unsupported` and writes
   nothing. It used to return 200 after publishing a log version that Arco built

@@ -77,22 +77,56 @@ payloads and envelopes that predate these members.
 
 ## Lease expiry rollout
 
-1. Upgrade every component that loads state: the API (including callbacks
-   and read routes), timer ingest, dispatcher, sweeper, reconciler, and
-   compactors.
-2. Set `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true` on every remote and in-process
-   compactor. For idle workspaces with a remote compactor, use its
-   authenticated `POST /internal/refresh-fold-capability` endpoint to publish
-   the marker without waiting for an event. The endpoint applies only to push
-   workspaces and returns HTTP 409 for worker-pull workspaces when enabled.
-   With in-process compaction, setting the same variable on the sweeper after
-   step 1 lets its activation publish the marker itself.
-3. Confirm the selected workspace manifest advertises `lease_expiry.v1`
-   before setting the flag on the sweeper and automation reconciler when they
-   use a remote compactor. Until the marker is visible, writes and guarded reaps
-   keep their legacy behavior. Once it is visible, heartbeat writers emit
-   server heartbeat version 2 and fold the maximum timestamp. Older heartbeat
-   events retain overwrite behavior on replay.
+The setting is off by default, and turning it on cannot be undone for a
+workspace that has the marker. It needs no storage access beyond the
+[storage access contract](../guide/src/reference/storage-access-contract.md).
+
+1. Upgrade every component that loads state, in the order ADR-046 gives
+   ("Deployment order"): compactors, then the dispatcher, sweeper, timer ingest
+   and other controllers, then the API (including callbacks and read routes)
+   and the automation reconciler. **v0.3.0 and older releases do not support
+   checked lease expiry.** Their compactors refuse a manifest that carries the
+   marker, and their other readers do not check it and can misread the state.
+2. Set `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true` on every remote compactor and
+   wait until no replica without it is left. Only the value `true`, in any
+   case, turns it on; `1` and `yes` do not. From here the next event compacted
+   in a workspace publishes its marker.
+3. Set the same variable on the sweeper and the automation reconciler. Their
+   next activation publishes the marker in an idle workspace, so keep the
+   sweeper's schedule running. They first ask the remote compactor. If it
+   cannot take the compaction lock, which the contract lets it only read, they
+   take the lock themselves and publish through its `/compact` route. A
+   component without a remote compactor URL compacts in process: set the
+   variable there too, including on the API, dispatcher and timer ingest.
+4. Confirm the marker in every workspace. Read
+   `state/orchestration/manifest.pointer.json` under the workspace root, then
+   the object its `manifest_path` names, and check that `fold_capabilities`
+   contains `lease_expiry.v1`. The service that publishes it also logs
+   `checked lease expiry is active for this workspace`.
+
+Until the marker is visible, writes and guarded reaps keep their legacy
+behavior. Once it is visible, heartbeat writers emit server heartbeat version 2
+and fold the maximum timestamp. Older heartbeat events retain overwrite
+behavior on replay. A sweep then expires a silent worker's attempt. If its run
+was cancelled, the same sweep settles the run.
+
+If the marker does not appear, the sweeper or reconciler logs
+`lease expiry refresh failed; continuing with legacy semantics` with the cause
+and increments `arco_flow_lease_expiry_refresh_failed_total`. The rest of the
+activation runs as before, and each process tries again at most once a minute.
+`refreshed manifest does not advertise lease_expiry.v1` means that the compactor
+which answered does not have the setting. A single failure while compactor
+replicas are being replaced is harmless.
+
+You can also call the compactor's authenticated
+`POST /internal/refresh-fold-capability` endpoint. It takes the lock itself, so
+under the contract's grants it answers 500 and names step 3 as the remedy. It
+answers 204 without publishing when the compactor does not have the setting,
+and 409 for a worker-pull workspace.
+
+The marker is permanent. Clearing the variable stops only workspaces without
+the marker from getting it: a workspace that has it keeps checked expiry,
+whatever the variable says on any component.
 
 The capability schema causes older compactors to halt on rollback. Other older
 state readers do not fail closed. Restore a capable compactor before resuming

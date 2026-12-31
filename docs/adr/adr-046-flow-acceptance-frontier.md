@@ -111,10 +111,13 @@ capabilities are enabled through the same path, which adds the name to
 enabling:
 
 - Compactors configured as ready (`ARCO_FLOW_LEASE_EXPIRY_FOLD_READY`) enable
-  `lease_expiry.v1`, and writers refresh it through the compactor. No other path
-  enables it: a compaction request, local or a remote fenced `/compact`, that
-  names `lease_expiry.v1` while the marker is absent is refused (400) by a
-  compactor that is not ready, and nothing is folded or published.
+  `lease_expiry.v1`, and writers refresh it through the compactor. A remote
+  compactor may only read the compaction lock (storage access contract), so
+  when its refresh fails, the sweeper or automation reconciler takes the lock
+  and passes its fence to `/compact`. No other path enables it: a compaction
+  request, local or a remote fenced `/compact`, that names `lease_expiry.v1`
+  while the marker is absent is refused (400) by a compactor that is not ready,
+  and nothing is folded or published.
 - The writer that binds the first run enables
   `dependency_release.verified_output.v1`. Before it writes any bound event, it
   requests a capability-only fenced compaction, either locally or as a remote
@@ -142,7 +145,9 @@ an upgraded API or automation reconciler binds its first run to
 2. the other state readers: dispatcher, sweeper and other controllers;
 3. the writers that bind runs: the API and the automation reconciler.
 
-Set `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` only after all three steps are done.
+Set `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` only after all three steps are done,
+first on the compactors and then on the sweeper and the automation reconciler.
+v0.3.0 and older releases predate the barrier and support neither capability.
 Once any workspace carries a marker, never roll a reader back to a release
 before #548: it would read the projection without validating the schema and
 merge ordered deltas by event ID. A reader from #548 onward that lacks one of

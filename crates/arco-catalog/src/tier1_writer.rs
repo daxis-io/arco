@@ -1912,6 +1912,10 @@ impl Tier1Writer {
     /// 4. Compactor writes Parquet + publishes manifest
     /// 5. API releases lock
     ///
+    /// `Ok` means the event is stored in the ledger, not published. The caller
+    /// must complete steps 3 to 5. No automatic pass publishes
+    /// [`CatalogDomain::Catalog`] events.
+    ///
     /// # Errors
     ///
     /// Returns an error if serialization or storage fails.
@@ -1933,6 +1937,9 @@ impl Tier1Writer {
     /// Multi-event mutations compact by lexicographic event ID. Threading the
     /// previously allocated ID through the batch keeps event application order
     /// deterministic even when the visible manifest watermark has not advanced.
+    ///
+    /// `Ok` means the event is stored, not published. See
+    /// [`Self::append_ledger_event`] for the steps that publish it.
     ///
     /// # Errors
     ///

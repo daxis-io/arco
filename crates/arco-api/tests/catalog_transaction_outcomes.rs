@@ -596,7 +596,7 @@ async fn a_pending_event_never_overwrites_a_change_it_did_not_see() -> Result<()
     let before = harness.version().await?;
 
     let status = harness.apply_error("ahead", &request).await?;
-    assert!(status.is_client_error(), "{status}");
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
     assert_eq!(harness.version().await?, before);
     assert_open(&harness.record("ahead").await?);
     assert!(

@@ -382,6 +382,20 @@ impl Session {
     }
 }
 
+/// The permission position that a checked HEAD of the root `scope` names.
+///
+/// For a check that has no [`Allocation`] to expect. It proves nothing about the
+/// entries of the ledger and gives no authority to read or publish.
+///
+/// # Errors
+/// Refuses bytes that are not a valid HEAD of this scope.
+pub fn head_permissions(scope: &str, bytes: &Bytes) -> Result<Option<Permissions>> {
+    Ok(Head::decode(scope, bytes)?.metadata.permissions)
+}
+
+/// The largest HEAD that [`head_permissions`] accepts.
+pub const MAX_HEAD_BYTES: usize = MAX_HEAD;
+
 /// One bounded HEAD snapshot and the place of its current root pages.
 pub struct VerifiedHeadSnapshot {
     /// Original HEAD bytes.

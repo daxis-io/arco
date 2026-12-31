@@ -32,7 +32,7 @@ use arco_core::orchestration_compaction::{
 };
 use arco_core::repair_backlog::RepairBacklogEntry;
 use arco_core::{InternalOidcConfig, InternalOidcError, InternalOidcVerifier, ScopedStorage};
-use arco_flow::error::{Error, Result};
+use arco_flow::error::{CONCURRENT_PUBLISH_CODE, Error, Result};
 use arco_flow::metrics::{
     record_orch_compactor_contract_rejection, record_orch_repair_automation_findings,
     record_orch_repair_automation_run, record_orch_repair_completion_latency,
@@ -204,6 +204,7 @@ struct ReconcileResponse {
 struct ApiError {
     status: StatusCode,
     message: String,
+    conflict_code: &'static str,
 }
 
 impl From<Error> for ApiError {
@@ -212,6 +213,7 @@ impl From<Error> for ApiError {
             Error::MissingManifestPointer { .. }
             | Error::StaleFencingToken { .. }
             | Error::FencingLockUnavailable { .. }
+            | Error::ConcurrentPublish
             | Error::Core(arco_core::Error::PreconditionFailed { .. }) => StatusCode::CONFLICT,
             Error::Core(
                 arco_core::Error::InvalidInput(_)
@@ -226,6 +228,11 @@ impl From<Error> for ApiError {
         Self {
             status,
             message: error.to_string(),
+            conflict_code: if matches!(error, Error::ConcurrentPublish) {
+                CONCURRENT_PUBLISH_CODE
+            } else {
+                "CONFLICT"
+            },
         }
     }
 }
@@ -233,7 +240,10 @@ impl From<Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if self.status == StatusCode::CONFLICT {
-            return arco_flow::service::flow_conflict_response(&self.message);
+            return arco_flow::service::flow_conflict_response_with_code(
+                self.conflict_code,
+                &self.message,
+            );
         }
         (
             self.status,
@@ -346,12 +356,14 @@ where
         return Err(ApiError {
             status: StatusCode::BAD_REQUEST,
             message,
+            conflict_code: "CONFLICT",
         });
     }
 
     let request = serde_json::from_value(raw).map_err(|error| ApiError {
         status: StatusCode::BAD_REQUEST,
         message: format!("invalid request body: {error}"),
+        conflict_code: "CONFLICT",
     })?;
 
     Ok(request)
@@ -391,6 +403,7 @@ async fn refresh_fold_capability_handler(
         return Err(ApiError {
             status: StatusCode::CONFLICT,
             message: "fold capability refresh is not supported for worker-pull workspaces".into(),
+            conflict_code: "CONFLICT",
         });
     }
     if !manifest_supports(&manifest, LEASE_EXPIRY_V1) {
@@ -413,6 +426,7 @@ async fn refresh_verified_output_handler(
         return Err(ApiError {
             status: StatusCode::CONFLICT,
             message: "fold capability refresh is not supported for worker-pull workspaces".into(),
+            conflict_code: "CONFLICT",
         });
     }
     if !manifest_supports(&manifest, CAPABILITY) {
@@ -446,6 +460,7 @@ async fn compact_handler(
                 "compaction requires fold capability '{capability}', which this compactor does \
                  not implement"
             ),
+            conflict_code: "CONFLICT",
         });
     }
 
@@ -496,6 +511,7 @@ async fn salvage_rebuild_handler(
             message: format!(
                 "invalid salvage_manifest_path: expected '{REBUILD_MANIFEST_PREFIX}*.json'"
             ),
+            conflict_code: "CONFLICT",
         });
     }
 
@@ -541,6 +557,7 @@ async fn restore_handler(
         return Err(ApiError {
             status: StatusCode::BAD_REQUEST,
             message: format!("invalid retained_cut_path: expected '{RETAINED_CUT_PREFIX}*.json'"),
+            conflict_code: "CONFLICT",
         });
     }
     let cut = state
@@ -553,6 +570,7 @@ async fn restore_handler(
         return Err(ApiError {
             status: StatusCode::BAD_REQUEST,
             message: "retained cut digest does not match the trusted recovery inventory".into(),
+            conflict_code: "CONFLICT",
         });
     }
     let CompactionResult {
@@ -594,6 +612,7 @@ async fn export_handler(State(state): State<AppState>) -> std::result::Result<Re
         .map_err(|error| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("failed to build retained-cut response: {error}"),
+            conflict_code: "CONFLICT",
         })
 }
 
@@ -1435,6 +1454,20 @@ mod tests {
         });
         let api_error = ApiError::from(error);
         assert_eq!(api_error.status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn lost_publish_race_is_a_conflict_with_its_own_code() {
+        let response = ApiError::from(Error::ConcurrentPublish).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 4096)
+            .await
+            .expect("read body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("parse body");
+        assert_eq!(body["code"], CONCURRENT_PUBLISH_CODE);
+
+        let storage = ApiError::from(Error::storage("disk unavailable"));
+        assert_eq!(storage.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

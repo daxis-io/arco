@@ -25,7 +25,9 @@ use utoipa::ToSchema;
 
 use crate::context::RequestContext;
 use crate::error::{ApiError, ApiErrorBody};
-use crate::orchestration_compaction::append_events_and_compact;
+use crate::orchestration_compaction::{
+    CompactionLease, OrchestrationCommitError, acquire_compaction_lease,
+};
 use crate::paths::{
     MANIFEST_IDEMPOTENCY_PREFIX, MANIFEST_LATEST_INDEX_PATH, MANIFEST_PREFIX,
     manifest_idempotency_path, manifest_path,
@@ -263,6 +265,8 @@ pub struct ListManifestsResponse {
     pub manifests: Vec<ManifestListItem>,
 }
 
+type ScheduleDefinitions = std::collections::HashMap<String, ScheduleDefinitionRow>;
+
 const MAX_MANIFEST_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -282,6 +286,34 @@ struct ManifestIdempotencyRecord {
     fingerprint: String,
     asset_count: u32,
     deployed_at: DateTime<Utc>,
+    #[serde(default)]
+    starting_index: StartingIndex,
+}
+
+/// The latest-manifest index as read before a keyed deploy stored anything.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum StartingIndex {
+    /// The record was written before this was recorded.
+    #[default]
+    Unknown,
+    /// There was no index.
+    Missing,
+    /// While the index still has this version, no other deploy has replaced it.
+    Version(String),
+}
+
+impl From<ManifestIdempotencyRecord> for DeployManifestResponse {
+    fn from(record: ManifestIdempotencyRecord) -> Self {
+        Self {
+            manifest_id: record.manifest_id,
+            workspace_id: record.workspace_id,
+            code_version_id: record.code_version_id,
+            fingerprint: record.fingerprint,
+            asset_count: record.asset_count,
+            deployed_at: record.deployed_at,
+        }
+    }
 }
 
 // ============================================================================
@@ -468,15 +500,261 @@ async fn load_idempotency_record(
     }
 }
 
-async fn upsert_schedule_definitions(
-    state: &AppState,
-    storage: ScopedStorage,
-    ctx: &RequestContext,
-    manifest_id: &str,
-    code_version_id: &str,
-    schedules: &[ScheduleEntry],
-    definitions: &std::collections::HashMap<String, ScheduleDefinitionRow>,
+fn ensure_same_manifest(
+    record: &ManifestIdempotencyRecord,
+    fingerprint: &str,
 ) -> Result<(), ApiError> {
+    if record.fingerprint == fingerprint {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "idempotency key already used for a different manifest",
+    ))
+}
+
+/// Which index a deploy may replace.
+#[derive(Clone, Copy)]
+enum Replaces<'a> {
+    /// Only the one the deploy started from.
+    Starting(&'a StartingIndex),
+    /// Whatever is there: a deploy without a key replaces the latest one.
+    Any,
+}
+
+/// A stored manifest that is to become the latest one.
+struct Publication<'a> {
+    manifest_id: &'a str,
+    code_version_id: &'a str,
+    deployed_at: DateTime<Utc>,
+    replaces: Replaces<'a>,
+}
+
+impl<'a> From<&'a ManifestIdempotencyRecord> for Publication<'a> {
+    fn from(record: &'a ManifestIdempotencyRecord) -> Self {
+        Self {
+            manifest_id: &record.manifest_id,
+            code_version_id: &record.code_version_id,
+            deployed_at: record.deployed_at,
+            replaces: Replaces::Starting(&record.starting_index),
+        }
+    }
+}
+
+enum IndexDecision {
+    /// The index already names this manifest.
+    Current,
+    /// The index may be written under this condition.
+    Write(WritePrecondition),
+}
+
+/// Decides whether a deploy may make its manifest the latest one.
+///
+/// The order of two deploys is decided by the index version each one started
+/// from, never by comparing timestamps or ULIDs.
+async fn decide_manifest_index(
+    storage: &ScopedStorage,
+    publication: &Publication<'_>,
+) -> Result<IndexDecision, ApiError> {
+    // Read the version before the content: if the version has moved past the
+    // starting one, any later content already shows who replaced it.
+    let Some(meta) = storage
+        .head_raw(MANIFEST_LATEST_INDEX_PATH)
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to read manifest index: {e}")))?
+    else {
+        return match publication.replaces {
+            Replaces::Any | Replaces::Starting(StartingIndex::Missing) => {
+                Ok(IndexDecision::Write(WritePrecondition::DoesNotExist))
+            }
+            // An index was lost, or may have been. It could have named a newer
+            // manifest, so this deploy must not take its place.
+            Replaces::Starting(StartingIndex::Version(_) | StartingIndex::Unknown) => {
+                Err(ApiError::conflict(format!(
+                    "manifest {} cannot be made live: the latest-manifest index is missing, and it may have named a newer manifest; deploy again with a new idempotency key to replace it",
+                    publication.manifest_id
+                )))
+            }
+        };
+    };
+    let replaceable = match publication.replaces {
+        Replaces::Starting(StartingIndex::Version(version)) => *version == meta.version,
+        Replaces::Starting(StartingIndex::Missing | StartingIndex::Unknown) => false,
+        Replaces::Any => true,
+    };
+    if replaceable {
+        return Ok(IndexDecision::Write(WritePrecondition::MatchesVersion(
+            meta.version,
+        )));
+    }
+
+    let bytes = storage
+        .get_raw(MANIFEST_LATEST_INDEX_PATH)
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to read manifest index: {e}")))?;
+    let index: LatestManifestIndex = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::internal(format!("failed to parse manifest index: {e}")))?;
+    if index.latest_manifest_id == publication.manifest_id {
+        return Ok(IndexDecision::Current);
+    }
+    Err(ApiError::conflict(format!(
+        "manifest {} is not live: manifest {} is the latest one; deploy again with a new idempotency key to replace it",
+        publication.manifest_id, index.latest_manifest_id
+    )))
+}
+
+/// Applies an index decision. Returns false if the write was not applied.
+async fn write_manifest_index(
+    storage: &ScopedStorage,
+    publication: &Publication<'_>,
+    decision: IndexDecision,
+) -> Result<bool, ApiError> {
+    let IndexDecision::Write(precondition) = decision else {
+        return Ok(true);
+    };
+    let index = LatestManifestIndex {
+        latest_manifest_id: publication.manifest_id.to_string(),
+        deployed_at: publication.deployed_at,
+    };
+    let index_json = serde_json::to_vec(&index)
+        .map_err(|e| ApiError::internal(format!("failed to serialize manifest index: {e}")))?;
+    let result = storage
+        .put_raw(
+            MANIFEST_LATEST_INDEX_PATH,
+            Bytes::from(index_json),
+            precondition,
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to store manifest index: {e}")))?;
+    Ok(matches!(result, WriteResult::Success { .. }))
+}
+
+async fn load_schedule_definitions(
+    state: &AppState,
+    storage: &ScopedStorage,
+    schedules: &[ScheduleEntry],
+) -> Result<ScheduleDefinitions, ApiError> {
+    if schedules.is_empty() {
+        return Ok(ScheduleDefinitions::new());
+    }
+    crate::worker_pull_pilot::require_legacy_flow_writes(&state.config)?;
+    let (_, fold) = MicroCompactor::new(storage.clone())
+        .load_state_for_legacy_effects()
+        .await
+        .map_err(|error| {
+            crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
+                ApiError::internal(format!("failed to load orchestration state: {error}"))
+            })
+        })?;
+    Ok(fold.schedule_definitions)
+}
+
+/// Makes a stored manifest the latest one and applies its schedules.
+///
+/// Every deploy does both under one acquisition of the orchestration compaction
+/// lock, including deploys that change no schedule.
+async fn publish_deploy(
+    state: &AppState,
+    storage: &ScopedStorage,
+    ctx: &RequestContext,
+    publication: &Publication<'_>,
+    schedules: &[ScheduleEntry],
+) -> Result<(), ApiError> {
+    const MAX_ATTEMPTS: usize = 5;
+
+    for _ in 0..MAX_ATTEMPTS {
+        let published = if state.config.worker_pull_pilot_path.is_some() {
+            // The pilot refuses schedules and Flow writes outside worker pull,
+            // so the index is all there is to publish.
+            let decision = decide_manifest_index(storage, publication).await?;
+            write_manifest_index(storage, publication, decision).await?
+        } else {
+            let lease = acquire_compaction_lease(&state.config, storage.clone()).await?;
+            let published =
+                publish_deploy_under_lease(state, storage, ctx, publication, schedules, &lease)
+                    .await;
+            lease.release().await;
+            published?
+        };
+        if published {
+            return Ok(());
+        }
+        // Another deploy wrote the index after this lease ended, or the store
+        // refused the write without applying it. Start over under a new lease.
+    }
+
+    Err(ApiError::conflict(
+        "manifest index is being updated; please retry",
+    ))
+}
+
+/// Returns false if the index write was not applied.
+async fn publish_deploy_under_lease(
+    state: &AppState,
+    storage: &ScopedStorage,
+    ctx: &RequestContext,
+    publication: &Publication<'_>,
+    schedules: &[ScheduleEntry],
+    lease: &CompactionLease<'_>,
+) -> Result<bool, ApiError> {
+    // Read the index before the fence. The fence fails if this lease has ended,
+    // so a deploy published under a later lease can only come after this read,
+    // and then the conditional index write fails. A refused deploy publishes
+    // nothing, so it needs no fence.
+    let decision = decide_manifest_index(storage, publication).await?;
+
+    // From here on no earlier deploy can change a schedule, even one that was
+    // paused just before its last write.
+    if let Err(error) = lease.fence_earlier_publishers().await {
+        // Without a manifest pointer nobody can publish a schedule, so a deploy
+        // without schedules needs no fence.
+        let message = error.into_missing_flow_pointer()?;
+        if !schedules.is_empty() {
+            return Err(ApiError::missing_flow_pointer(message));
+        }
+    }
+
+    let definitions = load_schedule_definitions(state, storage, schedules).await?;
+    let events = schedule_definition_events(ctx, publication, schedules, &definitions);
+    if !write_manifest_index(storage, publication, decision).await? {
+        return Ok(false);
+    }
+    if !events.is_empty() {
+        lease
+            .append_and_compact(events, None)
+            .await
+            .map_err(OrchestrationCommitError::into_api_error)?;
+    }
+    Ok(true)
+}
+
+/// Finishes a deploy that already has an idempotency record.
+async fn replay_deploy(
+    state: &AppState,
+    storage: &ScopedStorage,
+    ctx: &RequestContext,
+    record: ManifestIdempotencyRecord,
+    schedules: &[ScheduleEntry],
+    definitions: &ScheduleDefinitions,
+) -> Result<DeployManifestResponse, ApiError> {
+    let publication = Publication::from(&record);
+    // A finished or superseded deploy needs neither the lock nor a write.
+    let finished = matches!(
+        decide_manifest_index(storage, &publication).await?,
+        IndexDecision::Current
+    ) && schedule_definition_events(ctx, &publication, schedules, definitions)
+        .is_empty();
+    if !finished {
+        publish_deploy(state, storage, ctx, &publication, schedules).await?;
+    }
+    Ok(record.into())
+}
+
+fn schedule_definition_events(
+    ctx: &RequestContext,
+    publication: &Publication<'_>,
+    schedules: &[ScheduleEntry],
+    definitions: &ScheduleDefinitions,
+) -> Vec<OrchestrationEvent> {
     let normalize_asset_selection = |values: &[String]| -> Vec<String> {
         let mut values = values.to_vec();
         values.sort();
@@ -517,7 +795,7 @@ async fn upsert_schedule_definitions(
                 asset_selection: schedule.assets.clone(),
                 max_catchup_ticks,
                 enabled,
-                code_version: Some(code_version_id.to_string()),
+                code_version: Some(publication.code_version_id.to_string()),
             },
         );
 
@@ -527,17 +805,14 @@ async fn upsert_schedule_definitions(
             }
         }
 
-        event.idempotency_key = format!("sched_def_manifest:{manifest_id}:{}", schedule.id);
+        event.idempotency_key = format!(
+            "sched_def_manifest:{}:{}",
+            publication.manifest_id, schedule.id
+        );
         events.push(event);
     }
 
-    if events.is_empty() {
-        return Ok(());
-    }
-
-    append_events_and_compact(&state.config, storage, events, None).await?;
-
-    Ok(())
+    events
 }
 
 // ============================================================================
@@ -556,9 +831,12 @@ async fn upsert_schedule_definitions(
     ),
     request_body = DeployManifestRequest,
     responses(
+        (status = 200, description = "Idempotent replay: the original deploy, whose manifest is the latest one", body = DeployManifestResponse),
         (status = 201, description = "Manifest deployed", body = DeployManifestResponse),
         (status = 400, description = "Invalid manifest", body = ApiErrorBody),
         (status = 404, description = "Workspace not found", body = ApiErrorBody),
+        (status = 409, description = "Idempotency key used for a different manifest, another manifest deployed since this keyed deploy began, a latest-manifest index that has gone missing since then, orchestration state that is missing for a manifest with schedules, or an orchestration lock that stayed held or was lost during the deploy. The manifest can already be live; the API guide says how to retry", body = ApiErrorBody),
+        (status = 500, description = "Internal error, such as a storage or compactor failure. The manifest can already be live without its schedule changes; the API guide says how to retry", body = ApiErrorBody),
     ),
     tag = "Manifests",
     security(
@@ -616,54 +894,40 @@ pub(crate) async fn deploy_manifest(
         Some(key) => load_idempotency_record(&storage, key).await?,
         None => None,
     };
-    if existing
-        .as_ref()
-        .is_some_and(|record| record.fingerprint != fingerprint)
-    {
-        return Err(ApiError::conflict(
-            "idempotency key already used for a different manifest",
-        ));
+    if let Some(record) = &existing {
+        ensure_same_manifest(record, &fingerprint)?;
     }
 
-    let definitions = if request.schedules.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        crate::worker_pull_pilot::require_legacy_flow_writes(&state.config)?;
-        let (_, fold) = MicroCompactor::new(storage.clone())
-            .load_state_for_legacy_effects()
-            .await
-            .map_err(|error| {
-                crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
-                    ApiError::internal(format!("failed to load orchestration state: {error}"))
-                })
-            })?;
-        fold.schedule_definitions
-    };
+    // Refuse before writing anything if the schedules cannot be applied. A new
+    // deploy compares them again under the lock.
+    let definitions =
+        load_schedule_definitions(state.as_ref(), &storage, &request.schedules).await?;
 
-    if let Some(existing) = existing {
-        upsert_schedule_definitions(
+    if let Some(record) = existing {
+        let response = replay_deploy(
             state.as_ref(),
-            storage,
+            &storage,
             &ctx,
-            &existing.manifest_id,
-            &existing.code_version_id,
+            record,
             &request.schedules,
             &definitions,
         )
         .await?;
-
-        return Ok((
-            axum::http::StatusCode::OK,
-            Json(DeployManifestResponse {
-                manifest_id: existing.manifest_id,
-                workspace_id: existing.workspace_id,
-                code_version_id: existing.code_version_id,
-                fingerprint: existing.fingerprint,
-                asset_count: existing.asset_count,
-                deployed_at: existing.deployed_at,
-            }),
-        ));
+        return Ok((axum::http::StatusCode::OK, Json(response)));
     }
+
+    // A keyed deploy may only replace the index it started from.
+    let starting_index = if idempotency_key.is_some() {
+        storage
+            .head_raw(MANIFEST_LATEST_INDEX_PATH)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to read manifest index: {e}")))?
+            .map_or(StartingIndex::Missing, |meta| {
+                StartingIndex::Version(meta.version)
+            })
+    } else {
+        StartingIndex::Unknown
+    };
 
     // Generate IDs
     let manifest_id = Ulid::new().to_string();
@@ -716,6 +980,7 @@ pub(crate) async fn deploy_manifest(
             fingerprint: fingerprint.clone(),
             asset_count: u32::try_from(request.assets.len()).unwrap_or(u32::MAX),
             deployed_at: now,
+            starting_index,
         };
 
         let record_json = serde_json::to_string(&record).map_err(|e| {
@@ -737,34 +1002,48 @@ pub(crate) async fn deploy_manifest(
                 manifest_id = %manifest_id,
                 "idempotency record already exists after manifest write"
             );
+            // A concurrent attempt with this key recorded its manifest first,
+            // so this attempt settles on that one.
+            let winner = load_idempotency_record(&storage, &key)
+                .await?
+                .ok_or_else(|| ApiError::conflict("idempotency record changed; please retry"))?;
+            ensure_same_manifest(&winner, &fingerprint)?;
+            let response = replay_deploy(
+                state.as_ref(),
+                &storage,
+                &ctx,
+                winner,
+                &request.schedules,
+                &definitions,
+            )
+            .await?;
+            return Ok((axum::http::StatusCode::OK, Json(response)));
         }
-    }
 
-    let index = LatestManifestIndex {
-        latest_manifest_id: manifest_id.clone(),
-        deployed_at: now,
-    };
-    let index_json = serde_json::to_string(&index)
-        .map_err(|e| ApiError::internal(format!("failed to serialize manifest index: {e}")))?;
-    storage
-        .put_raw(
-            MANIFEST_LATEST_INDEX_PATH,
-            Bytes::from(index_json),
-            WritePrecondition::None,
+        publish_deploy(
+            state.as_ref(),
+            &storage,
+            &ctx,
+            &Publication::from(&record),
+            &request.schedules,
         )
-        .await
-        .map_err(|e| ApiError::internal(format!("failed to store manifest index: {e}")))?;
-
-    upsert_schedule_definitions(
-        state.as_ref(),
-        storage,
-        &ctx,
-        &manifest_id,
-        &request.code_version_id,
-        &request.schedules,
-        &definitions,
-    )
-    .await?;
+        .await?;
+    } else {
+        let publication = Publication {
+            manifest_id: &manifest_id,
+            code_version_id: &request.code_version_id,
+            deployed_at: now,
+            replaces: Replaces::Any,
+        };
+        publish_deploy(
+            state.as_ref(),
+            &storage,
+            &ctx,
+            &publication,
+            &request.schedules,
+        )
+        .await?;
+    }
 
     tracing::info!(
         manifest_id = %manifest_id,

@@ -1346,17 +1346,17 @@ async fn verify_isolation(
             "file_size": 1, "file_modification_timestamp": 1
         }
     });
-    let (status, committed) = post_json(router, PREVIEW, &token, preview_commit.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{committed}");
+    let (status, refused) = post_json(router, PREVIEW, &token, preview_commit.clone()).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{refused}");
     let preview_log = paths.delta_log_json(1).unwrap();
-    assert!(data.head_raw(&preview_log).await.unwrap().is_some());
+    assert!(data.head_raw(&preview_log).await.unwrap().is_none());
     assert!(catalog.head_raw(&preview_log).await.unwrap().is_none());
     write_proof_json(
         evidence,
         "isolation.json",
         &json!({
             "other_tenant_allocation": receipt, "changed_intent": error, "unsupported_protocol": unsupported,
-            "preview_commit": {"request": preview_commit, "status": status.as_u16(), "response": committed}
+            "preview_commit": {"request": preview_commit, "status": status.as_u16(), "response": refused}
         }),
     );
 }

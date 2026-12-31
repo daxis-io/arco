@@ -149,7 +149,8 @@ impl MetastoreLedgerBlockReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetastoreLedgerRepairKind {
-    /// A slot whose event had landed was taken into the latest watermark.
+    /// A slot whose event had landed was taken into the latest watermark. Under
+    /// the slot-ownership protocol, operator repair reports a landed no-op too.
     RolledForward,
     /// An abandoned slot was fenced with an `AppendAborted` no-op.
     Aborted,
@@ -910,14 +911,20 @@ impl MetastoreLedger {
     /// holds its one object and keeps its reservation, so any later walk
     /// computes the same prefix. A reader that loses the compare-and-swap
     /// serves the marker it lost to only when that marker covers the prefix,
-    /// and otherwise fails closed.
+    /// and otherwise fails closed. The check for an indexed root comes first and
+    /// apart from the write, because no caller may ignore its failure.
     async fn persist_settled_watermark(
         &self,
         settled: MetastoreLedgerWatermark,
         trigger: Trigger,
     ) -> Result<MetastoreLedgerWatermark> {
+        self.require_publication().await?;
         let error = match self
-            .update_watermark_marker(METASTORE_LEDGER_LATEST_WATERMARK, settled.clone())
+            .update_watermark_marker_inner(
+                METASTORE_LEDGER_LATEST_WATERMARK,
+                settled.clone(),
+                false,
+            )
             .await
         {
             Ok(()) => return Ok(settled),

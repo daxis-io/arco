@@ -30,8 +30,12 @@ use serde_json::json;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/delta_commit.rs"]
+mod delta_commit;
+
 struct SeededRouter {
     app: axum::Router,
+    storage: ScopedStorage,
     table_id: String,
     table_uri: String,
 }
@@ -116,6 +120,7 @@ async fn seeded_router() -> SeededRouter {
         ));
     SeededRouter {
         app: unity_catalog_router(state),
+        storage: scoped,
         table_id: table.id,
         table_uri: table
             .location
@@ -463,7 +468,7 @@ async fn test_delta_get_commits_unknown_table_returns_not_found() {
 }
 
 #[tokio::test]
-async fn test_delta_commit_and_get_commits_roundtrip() {
+async fn test_delta_get_commits_and_backfill_roundtrip() {
     let seeded = seeded_router().await;
     let table_id = seeded.table_id.clone();
     let table_uri = seeded.table_uri.clone();
@@ -475,40 +480,14 @@ async fn test_delta_commit_and_get_commits_roundtrip() {
     let table_uri_for_final_get = seeded.table_uri.clone();
     let app = seeded.app;
 
-    let idempotency_key = Uuid::now_v7().to_string();
-    let commit_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/delta/preview/commits")
-                .header("content-type", "application/json")
-                .header("X-Tenant-Id", "tenant1")
-                .header("X-Workspace-Id", "workspace1")
-                .header("Idempotency-Key", &idempotency_key)
-                .extension(UnityCatalogRequestContext {
-                    idempotency_key: Some(idempotency_key),
-                    ..trusted_context()
-                })
-                .body(Body::from(
-                    json!({
-                        "table_id": table_id,
-                        "table_uri": table_uri,
-                        "commit_info": {
-                            "version": 0,
-                            "timestamp": 1,
-                            "file_name": "00000000000000000000.json",
-                            "file_size": 64,
-                            "file_modification_timestamp": 1
-                        }
-                    })
-                    .to_string(),
-                ))
-                .expect("request"),
-        )
-        .await
-        .expect("response");
-    assert_eq!(commit_response.status(), StatusCode::OK);
+    delta_commit::commit_version(
+        &seeded.storage,
+        table_id.parse().expect("table UUID"),
+        &table_uri,
+        0,
+    )
+    .await
+    .expect("commit version 0");
 
     let get_response = app
         .clone()

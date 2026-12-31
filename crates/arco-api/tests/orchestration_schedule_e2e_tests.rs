@@ -27,7 +27,7 @@ use chrono::{TimeZone, Utc};
 #[path = "support/flow_workspace.rs"]
 mod flow_workspace;
 
-fn test_router(backend: Arc<MemoryBackend>) -> axum::Router {
+fn test_router(backend: Arc<dyn StorageBackend>) -> axum::Router {
     flow_workspace::provision(backend.clone());
     ServerBuilder::new()
         .debug(true)
@@ -1056,4 +1056,853 @@ async fn schedule_upsert_validates_cron_timezone_and_assets() -> Result<()> {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     Ok(())
+}
+
+mod deploy_replay {
+    //! Same-key deploy retries against the latest-manifest index.
+
+    use super::*;
+
+    use std::ops::Range;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use arco_core::lock::DistributedLock;
+    use arco_core::storage::{ListPage, ObjectMeta, WritePrecondition, WriteResult};
+    use arco_core::{ApiPaths, Error as CoreError};
+    use arco_flow::orchestration::controllers::{ReadyDispatchAction, ReadyDispatchController};
+    use bytes::Bytes;
+    use serde_json::{Value, json};
+    use tokio::sync::Notify;
+
+    const MANIFESTS: &str = "/api/v1/workspaces/test-workspace/manifests";
+    const INDEX: &str = "manifests/_index.json";
+    const RECORDS: &str = "manifests/idempotency/";
+    const LOCK: &str = "locks/orchestration.compaction.lock.json";
+    const LEDGER: &str = "ledger/orchestration/";
+    const POINTER: &str = "state/orchestration/manifest.pointer.json";
+    const CRON_A: &str = "0 0 * * *";
+    const CRON_B: &str = "0 6 * * *";
+    const CRON_C: &str = "0 12 * * *";
+    const NO_SCHEDULE: &str = "";
+
+    /// A path fragment, and how many matching calls to let through first.
+    type Fault = Mutex<Option<(&'static str, usize)>>;
+
+    /// Memory storage that can fail one read, or fail or hold back one write,
+    /// whose path contains an armed fragment.
+    #[derive(Default)]
+    struct FaultBackend {
+        inner: MemoryBackend,
+        fail_read: Fault,
+        fail_next: Fault,
+        hold_next: Fault,
+        held: Notify,
+        resume: Notify,
+    }
+
+    impl FaultBackend {
+        fn take(slot: &Fault, path: &str) -> bool {
+            slot.lock().is_ok_and(|mut armed| {
+                armed
+                    .take_if(|(part, skip)| {
+                        let due = path.contains(*part) && *skip == 0;
+                        if path.contains(*part) {
+                            *skip = skip.saturating_sub(1);
+                        }
+                        due
+                    })
+                    .is_some()
+            })
+        }
+
+        fn arm(slot: &Fault, part: &'static str) {
+            Self::arm_after(slot, part, 0);
+        }
+
+        fn arm_after(slot: &Fault, part: &'static str, skip: usize) {
+            if let Ok(mut armed) = slot.lock() {
+                *armed = Some((part, skip));
+            }
+        }
+
+        fn read_fault(&self, path: &str) -> arco_core::Result<()> {
+            if Self::take(&self.fail_read, path) {
+                return Err(CoreError::storage(format!("injected read failure: {path}")));
+            }
+            Ok(())
+        }
+
+        /// Fails one step of taking a lock that an earlier holder released.
+        fn fail_lock(&self, step: LockStep) {
+            match step {
+                LockStep::Write => Self::arm(&self.fail_next, LOCK),
+                LockStep::Head => Self::arm(&self.fail_read, LOCK),
+                LockStep::Read => Self::arm_after(&self.fail_read, LOCK, 1),
+            }
+        }
+
+        async fn wait_until_held(&self) -> Result<()> {
+            tokio::time::timeout(Duration::from_secs(20), self.held.notified())
+                .await
+                .context("the deploy never attempted the held write")
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum LockStep {
+        Write,
+        Head,
+        Read,
+    }
+
+    const LOCK_STEPS: [LockStep; 3] = [LockStep::Write, LockStep::Head, LockStep::Read];
+
+    #[async_trait::async_trait]
+    impl StorageBackend for FaultBackend {
+        async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            self.read_fault(path)?;
+            self.inner.get(path).await
+        }
+
+        async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+            self.inner.get_range(path, range).await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            precondition: WritePrecondition,
+        ) -> arco_core::Result<WriteResult> {
+            if Self::take(&self.fail_next, path) {
+                return Err(CoreError::storage(format!(
+                    "injected write failure: {path}"
+                )));
+            }
+            if Self::take(&self.hold_next, path) {
+                self.held.notify_one();
+                self.resume.notified().await;
+            }
+            self.inner.put(path, data, precondition).await
+        }
+
+        async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &str,
+            start_after: Option<&str>,
+            limit: usize,
+        ) -> arco_core::Result<ListPage> {
+            self.inner.list_page(prefix, start_after, limit).await
+        }
+
+        async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+            self.read_fault(path)?;
+            self.inner.head(path).await
+        }
+
+        async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+            self.inner.signed_url(path, expiry).await
+        }
+    }
+
+    /// A dispatched task whose worker has not reported yet.
+    struct DispatchedTask {
+        task_key: String,
+        attempt: u32,
+        attempt_id: String,
+    }
+
+    struct Workspace {
+        backend: Arc<FaultBackend>,
+        router: axum::Router,
+        storage: ScopedStorage,
+    }
+
+    impl Workspace {
+        fn new() -> Result<Self> {
+            let backend = Arc::new(FaultBackend::default());
+            Ok(Self {
+                router: test_router(backend.clone()),
+                storage: ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?,
+                backend,
+            })
+        }
+
+        async fn deploy(
+            &self,
+            code: &str,
+            cron: &str,
+            key: Option<&str>,
+        ) -> Result<(StatusCode, Value)> {
+            deploy(self.router.clone(), code, cron, key).await
+        }
+
+        /// Deploys and returns the ID of a manifest that must be accepted.
+        async fn deployed(&self, code: &str, cron: &str, key: Option<&str>) -> Result<String> {
+            let (status, body) = self.deploy(code, cron, key).await?;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            manifest_id(&body)
+        }
+
+        /// Ends the held deploy's lease, as its expiry would.
+        async fn expire_lease(&self) -> Result<()> {
+            let backend: Arc<dyn StorageBackend> = self.backend.clone();
+            DistributedLock::new(backend, LOCK).force_break().await?;
+            Ok(())
+        }
+
+        async fn live_manifest(&self) -> Result<String> {
+            let index: Value = serde_json::from_slice(&self.storage.get_raw(INDEX).await?)?;
+            Ok(index
+                .get("latestManifestId")
+                .and_then(Value::as_str)
+                .context("latestManifestId")?
+                .to_string())
+        }
+
+        async fn live_cron(&self) -> Result<String> {
+            let (_, fold) = MicroCompactor::new(self.storage.clone())
+                .load_state()
+                .await?;
+            Ok(fold
+                .schedule_definitions
+                .get("daily-users")
+                .context("schedule definition")?
+                .cron_expression
+                .clone())
+        }
+
+        async fn versions(&self) -> Result<Vec<(String, String)>> {
+            let mut versions: Vec<_> = self
+                .backend
+                .list("")
+                .await?
+                .into_iter()
+                .map(|meta| (meta.path, meta.version))
+                .collect();
+            versions.sort();
+            Ok(versions)
+        }
+
+        /// Every stored object but the compaction lock, which a deploy takes
+        /// even if it then refuses.
+        async fn versions_except_lock(&self) -> Result<Vec<(String, String)>> {
+            let mut versions = self.versions().await?;
+            versions.retain(|(path, _)| path != LOCK);
+            Ok(versions)
+        }
+
+        /// The code version that a run submitted now is planned from.
+        async fn next_run_code_version(&self) -> Result<Option<String>> {
+            let (status, body): (_, Value) = helpers::post_json_with_headers(
+                self.router.clone(),
+                "/api/v1/workspaces/test-workspace/runs",
+                json!({"selection": ["analytics.users"], "runKey": "after-retry"}),
+                &[],
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let run_id = body.get("runId").and_then(Value::as_str).context("runId")?;
+            let (_, fold) = MicroCompactor::new(self.storage.clone())
+                .load_state()
+                .await?;
+            Ok(fold.runs.get(run_id).context("run")?.code_version.clone())
+        }
+
+        /// Rewrites a key's record as one from before the starting index was
+        /// recorded.
+        async fn forget_starting_index(&self, key: &str) -> Result<()> {
+            let path = ApiPaths::manifest_idempotency_path(key);
+            let mut record: Value = serde_json::from_slice(&self.storage.get_raw(&path).await?)?;
+            record
+                .as_object_mut()
+                .context("record object")?
+                .remove("startingIndex")
+                .context("startingIndex")?;
+            self.storage
+                .put_raw(
+                    &path,
+                    Bytes::from(serde_json::to_vec(&record)?),
+                    WritePrecondition::None,
+                )
+                .await?;
+            Ok(())
+        }
+
+        /// Submits a run and dispatches its task.
+        async fn dispatch_task(&self) -> Result<DispatchedTask> {
+            self.next_run_code_version().await?;
+            let compactor = MicroCompactor::new(self.storage.clone());
+            let (manifest, fold) = compactor.load_state().await?;
+            let events: Vec<_> = ReadyDispatchController::with_defaults()
+                .reconcile(&manifest, &fold)
+                .into_iter()
+                .filter_map(ReadyDispatchAction::into_event_data)
+                .map(|data| OrchestrationEvent::new("test-tenant", "test-workspace", data))
+                .collect();
+            let task = events
+                .iter()
+                .find_map(|event| match &event.data {
+                    OrchestrationEventData::DispatchRequested {
+                        task_key,
+                        attempt,
+                        attempt_id,
+                        ..
+                    } => Some(DispatchedTask {
+                        task_key: task_key.clone(),
+                        attempt: *attempt,
+                        attempt_id: attempt_id.clone(),
+                    }),
+                    _ => None,
+                })
+                .context("dispatch request")?;
+            let paths = events.iter().map(LedgerWriter::event_path).collect();
+            LedgerWriter::new(self.storage.clone())
+                .append_all(events)
+                .await?;
+            compactor.compact_events(paths).await?;
+            Ok(task)
+        }
+
+        /// Sends the worker callback that reports the task as started.
+        async fn report_started(&self, task: &DispatchedTask) -> Result<(StatusCode, Value)> {
+            helpers::post_json_with_headers(
+                self.router.clone(),
+                &format!("/api/v1/tasks/{}/started", task.task_key),
+                json!({
+                    "attempt": task.attempt,
+                    "attemptId": task.attempt_id,
+                    "workerId": "worker-1",
+                    "startedAt": Utc::now().to_rfc3339()
+                }),
+                &[("Authorization", "Bearer test-token")],
+            )
+            .await
+        }
+    }
+
+    async fn deploy(
+        router: axum::Router,
+        code: &str,
+        cron: &str,
+        key: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
+        let schedules = if cron == NO_SCHEDULE {
+            json!([])
+        } else {
+            json!([{
+                "id": "daily-users",
+                "cron": cron,
+                "assets": ["analytics/users"],
+                "timezone": "UTC"
+            }])
+        };
+        let manifest = json!({
+            "manifestVersion": "1.0",
+            "codeVersionId": code,
+            "assets": [{
+                "key": {"namespace": "analytics", "name": "users"},
+                "id": "01HQXYZ123"
+            }],
+            "schedules": schedules
+        });
+        let headers: Vec<_> = key
+            .map(|key| ("Idempotency-Key", key))
+            .into_iter()
+            .collect();
+        helpers::post_json_with_headers(router, MANIFESTS, manifest, &headers).await
+    }
+
+    fn manifest_id(body: &Value) -> Result<String> {
+        Ok(body
+            .get("manifestId")
+            .and_then(Value::as_str)
+            .with_context(|| format!("manifestId in {body}"))?
+            .to_string())
+    }
+
+    fn assert_superseded(status: StatusCode, body: &Value) {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body.get("code").and_then(Value::as_str), Some("CONFLICT"));
+        assert!(
+            body.get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| message.contains("is not live")),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_finishes_a_deploy_whose_index_write_failed() -> Result<()> {
+        // With and without an earlier deploy, so both the replacing and the
+        // creating index write are repaired.
+        for first in [false, true] {
+            let ws = Workspace::new()?;
+            if !first {
+                ws.deployed("v1", CRON_A, None).await?;
+            }
+            FaultBackend::arm(&ws.backend.fail_next, INDEX);
+            let (status, body) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+            let (status, body) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(ws.live_manifest().await?, manifest_id(&body)?);
+            assert_eq!(ws.live_cron().await?, CRON_B);
+            assert_eq!(ws.next_run_code_version().await?.as_deref(), Some("v2"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_applies_schedules_that_failed_after_the_index_write() -> Result<()> {
+        // The schedule event cannot be stored, or it is stored but the
+        // compaction that publishes it fails. The first pointer write is the
+        // fence's.
+        for (part, skip) in [(LEDGER, 0), (POINTER, 1)] {
+            let ws = Workspace::new()?;
+            let v1 = ws.deployed("v1", CRON_A, None).await?;
+            FaultBackend::arm_after(&ws.backend.fail_next, part, skip);
+            let (status, body) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{part}: {body}");
+
+            // Until a retry, runs use the new manifest and the old schedule
+            // stays. Another publication does not apply the new one.
+            let v2 = ws.live_manifest().await?;
+            assert_ne!(v2, v1, "{part}");
+            assert_eq!(ws.live_cron().await?, CRON_A, "{part}");
+            assert_eq!(
+                ws.next_run_code_version().await?.as_deref(),
+                Some("v2"),
+                "{part}"
+            );
+            assert_eq!(ws.live_cron().await?, CRON_A, "{part}");
+
+            let (status, body) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+            assert_eq!(status, StatusCode::OK, "{part}: {body}");
+            assert_eq!(manifest_id(&body)?, v2, "{part}");
+            assert_eq!(ws.live_manifest().await?, v2, "{part}");
+            assert_eq!(ws.live_cron().await?, CRON_B, "{part}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_finishes_an_index_write_that_landed_after_the_lease() -> Result<()> {
+        // Only a worker callback takes the lock in between, so the paused index
+        // write still matches.
+        for cron in [CRON_B, NO_SCHEDULE] {
+            let ws = Workspace::new()?;
+            let v1 = ws.deployed("v1", CRON_A, None).await?;
+            let task = ws.dispatch_task().await?;
+            FaultBackend::arm(&ws.backend.hold_next, INDEX);
+            let paused = tokio::spawn(deploy(ws.router.clone(), "v2", cron, Some("k2")));
+            ws.backend.wait_until_held().await?;
+            ws.expire_lease().await?;
+            let (status, body) = ws.report_started(&task).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(ws.live_manifest().await?, v1);
+            ws.backend.resume.notify_one();
+
+            let (status, body) = paused.await??;
+            let v2 = ws.live_manifest().await?;
+            assert_ne!(v2, v1, "{body}");
+            assert_eq!(ws.live_cron().await?, CRON_A);
+            if cron == NO_SCHEDULE {
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+                assert_eq!(manifest_id(&body)?, v2);
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert!(
+                    body.get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| !message.contains("is not live")),
+                    "{body}"
+                );
+            }
+
+            let (status, body) = ws.deploy("v2", cron, Some("k2")).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(manifest_id(&body)?, v2);
+            assert_eq!(ws.live_manifest().await?, v2);
+            let expected = if cron == NO_SCHEDULE { CRON_A } else { cron };
+            assert_eq!(ws.live_cron().await?, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deploy_reports_a_lock_storage_failure_as_an_internal_error() -> Result<()> {
+        for step in LOCK_STEPS {
+            let ws = Workspace::new()?;
+            let v1 = ws.deployed("v1", CRON_A, None).await?;
+            ws.backend.fail_lock(step);
+            let (status, body) = ws.deploy("v2", NO_SCHEDULE, Some("k2")).await?;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{step:?}: {body}"
+            );
+            assert_eq!(ws.live_manifest().await?, v1, "{step:?}");
+
+            let (status, body) = ws.deploy("v2", NO_SCHEDULE, Some("k2")).await?;
+            assert_eq!(status, StatusCode::OK, "{step:?}: {body}");
+            assert_eq!(ws.live_manifest().await?, manifest_id(&body)?, "{step:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_callback_stays_retryable_when_the_lock_storage_fails() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        let task = ws.dispatch_task().await?;
+        for step in LOCK_STEPS {
+            ws.backend.fail_lock(step);
+            let (status, body) = ws.report_started(&task).await?;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{step:?}: {body}"
+            );
+        }
+        let (status, body) = ws.report_started(&task).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_retry_of_a_superseded_deploy_changes_nothing() -> Result<()> {
+        // M2 keeps M1's schedule, so its first attempt records no schedule
+        // event and a replayed one would not be dropped as a duplicate.
+        for index_write_fails in [false, true] {
+            let ws = Workspace::new()?;
+            ws.deployed("v1", CRON_A, None).await?;
+            if index_write_fails {
+                FaultBackend::arm(&ws.backend.fail_next, INDEX);
+            }
+            let (status, body) = ws.deploy("v2", CRON_A, Some("k2")).await?;
+            assert_eq!(
+                status,
+                if index_write_fails {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::CREATED
+                },
+                "{body}"
+            );
+            let m3 = ws.deployed("v3", CRON_B, Some("k3")).await?;
+            let before = ws.versions().await?;
+
+            let (status, body) = ws.deploy("v2", CRON_A, Some("k2")).await?;
+            assert_superseded(status, &body);
+            assert_eq!(ws.versions().await?, before);
+            assert_eq!(ws.live_manifest().await?, m3);
+            assert_eq!(ws.live_cron().await?, CRON_B);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_never_recreates_an_index_that_was_lost() -> Result<()> {
+        // The lost index named v3. `retry_finishes_a_deploy_whose_index_write_failed`
+        // covers a first deploy, which must still create the index.
+        for old_record in [false, true] {
+            let ws = Workspace::new()?;
+            ws.deployed("v1", CRON_A, None).await?;
+            FaultBackend::arm(&ws.backend.fail_next, INDEX);
+            let (status, body) = ws.deploy("v2", CRON_C, Some("k2")).await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            if old_record {
+                ws.forget_starting_index("k2").await?;
+            }
+            ws.deployed("v3", CRON_B, Some("k3")).await?;
+            ws.storage.delete(INDEX).await?;
+            let before = ws.versions().await?;
+
+            let (status, body) = ws.deploy("v2", CRON_C, Some("k2")).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(
+                body.get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| message.contains("index is missing")
+                        && message.contains("new idempotency key")),
+                "{body}"
+            );
+            assert_eq!(ws.versions().await?, before);
+            assert_eq!(ws.live_cron().await?, CRON_B);
+
+            // The way out that the message names.
+            let v2 = ws.deployed("v2", CRON_C, Some("k2-again")).await?;
+            assert_eq!(ws.live_manifest().await?, v2);
+            assert_eq!(ws.live_cron().await?, CRON_C);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_refused_under_the_lease_publishes_nothing() -> Result<()> {
+        // The index is lost, or names another manifest, after the retry's first
+        // check and before it holds the lock.
+        for index_lost in [true, false] {
+            let ws = Workspace::new()?;
+            ws.deployed("v1", CRON_A, None).await?;
+            FaultBackend::arm(&ws.backend.fail_next, INDEX);
+            let (status, body) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+            FaultBackend::arm(&ws.backend.hold_next, LOCK);
+            let retry = tokio::spawn(deploy(ws.router.clone(), "v2", CRON_B, Some("k2")));
+            ws.backend.wait_until_held().await?;
+            if index_lost {
+                ws.storage.delete(INDEX).await?;
+            } else {
+                ws.deployed("v3", CRON_A, None).await?;
+            }
+            let before = ws.versions_except_lock().await?;
+            ws.backend.resume.notify_one();
+
+            let (status, body) = retry.await??;
+            if index_lost {
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert!(
+                    body.get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| message.contains("index is missing")),
+                    "{body}"
+                );
+            } else {
+                assert_superseded(status, &body);
+            }
+            // This covers the manifest pointer and every snapshot.
+            assert_eq!(ws.versions_except_lock().await?, before);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn immediate_retry_and_key_reuse_change_nothing() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        let (status, original) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let before = ws.versions().await?;
+
+        let (status, replay) = ws.deploy("v2", CRON_B, Some("k2")).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay, original);
+        assert_eq!(ws.versions().await?, before);
+
+        let (status, body) = ws.deploy("other", CRON_C, Some("k2")).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["message"],
+            "idempotency key already used for a different manifest"
+        );
+        assert_eq!(ws.versions().await?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deploy_landing_during_a_replay_is_not_overwritten() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        FaultBackend::arm(&ws.backend.fail_next, INDEX);
+        let (status, _) = ws.deploy("v2", CRON_C, Some("k2")).await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        FaultBackend::arm(&ws.backend.hold_next, INDEX);
+        let replay = tokio::spawn(deploy(ws.router.clone(), "v2", CRON_C, Some("k2")));
+        ws.backend.wait_until_held().await?;
+        ws.expire_lease().await?;
+        let m3 = ws.deployed("v3", CRON_B, None).await?;
+        ws.backend.resume.notify_one();
+
+        let (status, body) = replay.await??;
+        assert_superseded(status, &body);
+        assert_eq!(ws.live_manifest().await?, m3);
+        assert_eq!(ws.live_cron().await?, CRON_B);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_first_attempt_does_not_undo_later_deploys() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        FaultBackend::arm(&ws.backend.hold_next, INDEX);
+        let stalled = tokio::spawn(deploy(ws.router.clone(), "v2", CRON_C, Some("k2")));
+        ws.backend.wait_until_held().await?;
+        ws.expire_lease().await?;
+        let (status, body) = ws.deploy("v2", CRON_C, Some("k2")).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let m3 = ws.deployed("v3", CRON_B, Some("k3")).await?;
+        ws.backend.resume.notify_one();
+
+        let (status, body) = stalled.await??;
+        assert_superseded(status, &body);
+        assert_eq!(ws.live_manifest().await?, m3);
+        assert_eq!(ws.live_cron().await?, CRON_B);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_attempts_with_one_key_settle_on_one_manifest() -> Result<()> {
+        let ws = Workspace::new()?;
+        FaultBackend::arm(&ws.backend.hold_next, RECORDS);
+        let loser = tokio::spawn(deploy(ws.router.clone(), "v1", CRON_A, Some("k1")));
+        ws.backend.wait_until_held().await?;
+        let winner = ws.deployed("v1", CRON_A, Some("k1")).await?;
+        ws.backend.resume.notify_one();
+
+        let (status, body) = loser.await??;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(manifest_id(&body)?, winner);
+        assert_eq!(ws.live_manifest().await?, winner);
+        let (status, body) = ws.deploy("v1", CRON_A, Some("k1")).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn records_without_an_index_baseline_never_replace_the_index() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        ws.deployed("v2", CRON_A, Some("k2")).await?;
+        ws.forget_starting_index("k2").await?;
+
+        let (status, body) = ws.deploy("v2", CRON_A, Some("k2")).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let m3 = ws.deployed("v3", CRON_B, None).await?;
+        let (status, body) = ws.deploy("v2", CRON_A, Some("k2")).await?;
+        assert_superseded(status, &body);
+        assert_eq!(ws.live_manifest().await?, m3);
+        assert_eq!(ws.live_cron().await?, CRON_B);
+        Ok(())
+    }
+
+    /// Pauses deploy A at `hold`, lets deploy B finish without a schedule
+    /// change, then resumes A.
+    async fn overtake_paused_deploy(
+        replay: bool,
+        hold: (&'static str, usize),
+        lease_expires: bool,
+        overtaking_cron: &'static str,
+    ) -> Result<()> {
+        let case = format!("replay={replay} hold={hold:?} overtaking={overtaking_cron:?}");
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        if replay {
+            FaultBackend::arm(&ws.backend.fail_next, INDEX);
+            let (status, _) = ws.deploy("a", CRON_B, Some("ka")).await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{case}");
+        }
+
+        FaultBackend::arm_after(&ws.backend.hold_next, hold.0, hold.1);
+        let paused = tokio::spawn(deploy(ws.router.clone(), "a", CRON_B, Some("ka")));
+        ws.backend
+            .wait_until_held()
+            .await
+            .with_context(|| case.clone())?;
+        if lease_expires {
+            ws.expire_lease().await?;
+        }
+        let b = ws.deployed("b", overtaking_cron, None).await?;
+        ws.backend.resume.notify_one();
+
+        let (status, body) = paused.await??;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        assert_eq!(ws.live_manifest().await?, b, "{case}");
+        assert_eq!(ws.live_cron().await?, CRON_A, "{case}");
+
+        let (status, body) = ws.deploy("a", CRON_B, Some("ka")).await?;
+        assert_superseded(status, &body);
+        assert_eq!(ws.live_manifest().await?, b, "{case}");
+        assert_eq!(ws.live_cron().await?, CRON_A, "{case}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deploy_paused_before_the_lease_cannot_publish_schedules_later() -> Result<()> {
+        for replay in [true, false] {
+            for cron in [CRON_A, NO_SCHEDULE] {
+                overtake_paused_deploy(replay, (LOCK, 0), false, cron).await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deploy_paused_at_schedule_publication_cannot_finish_after_its_lease() -> Result<()> {
+        // The pointer write after the fence is the last step of publishing the
+        // schedule, past every check of the lease.
+        for replay in [true, false] {
+            for hold in [(LEDGER, 0), (POINTER, 1)] {
+                for cron in [CRON_A, NO_SCHEDULE] {
+                    overtake_paused_deploy(replay, hold, true, cron).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unkeyed_deploy_that_loses_its_lease_starts_over() -> Result<()> {
+        let ws = Workspace::new()?;
+        ws.deployed("v1", CRON_A, None).await?;
+        FaultBackend::arm(&ws.backend.hold_next, INDEX);
+        let paused = tokio::spawn(deploy(ws.router.clone(), "v2", CRON_C, None));
+        ws.backend.wait_until_held().await?;
+        ws.expire_lease().await?;
+        ws.deployed("v3", CRON_B, None).await?;
+        ws.backend.resume.notify_one();
+
+        // Without a key the last deploy to publish wins, index and schedule
+        // together.
+        let (status, body) = paused.await??;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(ws.live_manifest().await?, manifest_id(&body)?);
+        assert_eq!(ws.live_cron().await?, CRON_C);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deploy_never_recreates_a_pointer_lost_during_its_fence() -> Result<()> {
+        // The pointer disappears after the fence read it and before the fence
+        // replaces it.
+        for cron in [CRON_B, NO_SCHEDULE] {
+            let ws = Workspace::new()?;
+            let v1 = ws.deployed("v1", CRON_A, None).await?;
+            FaultBackend::arm(&ws.backend.hold_next, POINTER);
+            let paused = tokio::spawn(deploy(ws.router.clone(), "v2", cron, None));
+            ws.backend.wait_until_held().await?;
+            ws.storage.delete(POINTER).await?;
+            ws.backend.resume.notify_one();
+
+            let (status, body) = paused.await??;
+            assert!(ws.storage.head_raw(POINTER).await?.is_none(), "{body}");
+            if cron == NO_SCHEDULE {
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+                assert_eq!(ws.live_manifest().await?, manifest_id(&body)?);
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert!(
+                    body.get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| message.contains("bootstrap refused")),
+                    "{body}"
+                );
+                assert_eq!(ws.live_manifest().await?, v1);
+            }
+        }
+        Ok(())
+    }
 }

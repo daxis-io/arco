@@ -181,7 +181,11 @@ pub(crate) async fn publish_fenced_compaction(
             Ok(resp) => {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                let retryable = status.as_u16() == 429 || status.is_server_error();
+                // The compactor checks the fencing token again on each attempt, so an
+                // overtaken caller is refused and a current one can still publish.
+                let retryable = status.as_u16() == 429
+                    || status.is_server_error()
+                    || is_concurrent_publish(status, &body);
 
                 if retryable && attempt < MAX_ATTEMPTS {
                     // Exponential backoff with a small deterministic cap.
@@ -232,7 +236,19 @@ fn shared_http_client() -> Result<&'static reqwest::Client> {
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+fn is_concurrent_publish(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::CONFLICT
+        && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|body| {
+            body.get("code").and_then(serde_json::Value::as_str)
+                == Some(crate::error::CONCURRENT_PUBLISH_CODE)
+        })
+}
+
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 fn map_http_error(status: reqwest::StatusCode, body: &str) -> Error {
+    if is_concurrent_publish(status, body) {
+        return Error::ConcurrentPublish;
+    }
     let message = extract_error_message(status, body);
 
     match status.as_u16() {
@@ -304,6 +320,78 @@ mod tests {
         assert_eq!(response.manifest_id, "manifest");
         assert_eq!(response.manifest_revision, "revision");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn lost_publish_race_is_retried_and_keeps_its_type() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Conflicts served before a success, the conflict code, and the
+        // requests expected.
+        for (conflicts, code, requests) in [
+            (1, crate::error::CONCURRENT_PUBLISH_CODE, 2),
+            (9, crate::error::CONCURRENT_PUBLISH_CODE, 3),
+            (9, "CONFLICT", 1),
+        ] {
+            let served = Arc::new(AtomicUsize::new(0));
+            let seen = served.clone();
+            let app = axum::Router::new().route(
+                "/compact",
+                axum::routing::post(move || {
+                    let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if attempt < conflicts {
+                            return (
+                                axum::http::StatusCode::CONFLICT,
+                                axum::Json(serde_json::json!({"code": code, "message": "lost"})),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(
+                                serde_json::to_value(OrchestrationCompactionResponse {
+                                    events_processed: 0,
+                                    delta_id: None,
+                                    manifest_id: "manifest".into(),
+                                    manifest_revision: "revision".into(),
+                                    pointer_version: "version".into(),
+                                    visibility_status: arco_core::VisibilityStatus::Visible,
+                                    repair_pending: false,
+                                })
+                                .unwrap(),
+                            ),
+                        )
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let result = publish_fenced_compaction(
+                &url,
+                &[],
+                7,
+                crate::orchestration_compaction_lock_path(),
+                None,
+                &std::collections::BTreeSet::new(),
+            )
+            .await;
+            server.abort();
+
+            assert_eq!(served.load(Ordering::SeqCst), requests);
+            if conflicts == 1 {
+                result.unwrap();
+            } else if code == crate::error::CONCURRENT_PUBLISH_CODE {
+                assert!(matches!(result, Err(Error::ConcurrentPublish)));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Core(arco_core::Error::PreconditionFailed { .. }))
+                ));
+            }
+        }
     }
 
     #[tokio::test]

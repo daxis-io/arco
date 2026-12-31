@@ -243,8 +243,8 @@ const REGISTRY: &[UcOperationSupport] = &[
         "POST",
         "/delta/preview/commits",
         "DeltaCommits",
-        "Delta commit coordinator state with idempotency key support",
-        "preview coordinator surface; stronger catalog-bound managed Delta validation remains planned",
+        "Delta commit coordinator state and per-table backfill records",
+        "records backfill progress only; a request with a `commit_info` object returns 501 without writes because Arco does not publish the registered commit file",
         true,
     ),
     known_unsupported(

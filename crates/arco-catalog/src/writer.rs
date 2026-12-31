@@ -5828,9 +5828,23 @@ impl CatalogWriter {
         req: RegisterTableInSchemaRequest,
         opts: WriteOptions,
     ) -> Result<Table> {
-        opts.reject_legacy_decision()?;
-        self.register_table_in_schema_impl(catalog, schema, req, opts, None)
+        self.register_table_in_schema_reporting(catalog, schema, req, opts)
             .await
+            .map(|(table, _)| table)
+    }
+
+    /// Registers a table like [`Self::register_table_in_schema`] and reports
+    /// whether an earlier request with the same key had already created it.
+    pub(crate) async fn register_table_in_schema_reporting(
+        &self,
+        catalog: &str,
+        schema: &str,
+        req: RegisterTableInSchemaRequest,
+        opts: WriteOptions,
+    ) -> Result<(Table, bool)> {
+        opts.reject_legacy_decision()?;
+        // Keep the registration state out of every caller's async stack frame.
+        Box::pin(self.register_table_in_schema_impl(catalog, schema, req, opts, None)).await
     }
 
     /// Allocates the owner verification fixture under a governed analytical root.
@@ -5894,7 +5908,7 @@ impl CatalogWriter {
             idempotency_key: Some(IdempotencyKey::new(allocation.operation_id.to_string())),
             ..opts
         };
-        let table = self
+        let (table, _) = self
             .register_table_in_schema_impl(
                 target.catalog,
                 target.schema,
@@ -5906,6 +5920,8 @@ impl CatalogWriter {
         ManagedDeltaPlacement::for_replay(&self.storage, root, &table, allocation).await
     }
 
+    /// The flag beside the table is true for a replay: an earlier request with
+    /// the same key created it.
     #[allow(clippy::too_many_lines)]
     async fn register_table_in_schema_impl(
         &self,
@@ -5914,9 +5930,9 @@ impl CatalogWriter {
         req: RegisterTableInSchemaRequest,
         opts: WriteOptions,
         placement: Option<(&ManagedDeltaStorage, &ManagedDeltaAllocation)>,
-    ) -> Result<Table> {
+    ) -> Result<(Table, bool)> {
         opts.reject_legacy_decision()?;
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "catalog": catalog,
             "schema": schema,
             "name": req.name.clone(),
@@ -5934,6 +5950,10 @@ impl CatalogWriter {
             })).collect::<Vec<_>>(),
             "if_match": opts.if_match.map(|version| version.as_u64()),
         });
+        // Absent when unset, so the hashes of other requests stay the same.
+        if let (Some(digest), Some(fields)) = (&opts.request_digest, request.as_object_mut()) {
+            fields.insert("request_digest".to_string(), digest.as_str().into());
+        }
         let request_hash = if let Some((root, intent)) = placement {
             Self::idempotency_request_hash(&serde_json::json!({
                 "registration": request,
@@ -5969,7 +5989,7 @@ impl CatalogWriter {
                     .recover_reserved_table(catalog, schema, &marker, &version)
                     .await?
                 {
-                    return Ok(table);
+                    return Ok((table, true));
                 }
                 Some(
                     self.refresh_stale_reserved_idempotency(
@@ -5991,6 +6011,7 @@ impl CatalogWriter {
                 .get_table_in_schema(catalog, schema, &entity_name)
                 .await?
                 .filter(|table| table.id == entity_id)
+                .map(|table| (table, true))
                 .ok_or_else(|| CatalogError::RequestFailed {
                     http_status: 409,
                     message: "managed_delta_allocation_incarnation_changed".to_string(),
@@ -6002,7 +6023,8 @@ impl CatalogWriter {
             } => {
                 return self
                     .replay_table_by_name(catalog, schema, &entity_name, &entity_id)
-                    .await;
+                    .await
+                    .map(|table| (table, true));
             }
             IdempotencyCheck::Conflict => return Err(Self::idempotency_conflict_error()),
             IdempotencyCheck::PreviousFailed {
@@ -6243,7 +6265,7 @@ impl CatalogWriter {
             )
             .await;
         }
-        outcome
+        outcome.map(|table| (table, false))
     }
 
     /// Registers a table in a catalog/schema and returns visible commit metadata.

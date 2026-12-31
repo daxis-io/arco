@@ -378,6 +378,14 @@ mod tests {
     }
 
     #[test]
+    fn timer_ingest_keeps_a_lost_publish_race_retryable() {
+        assert_eq!(
+            ApiError::from(Error::ConcurrentPublish).status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
     fn timer_ingest_maps_missing_pointer_to_conflict() {
         let response = ApiError::from(Error::MissingManifestPointer {
             reason: arco_flow::error::MissingPointerReason::CanonicalSnapshots(Vec::new()),

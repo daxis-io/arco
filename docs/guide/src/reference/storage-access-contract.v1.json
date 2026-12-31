@@ -210,7 +210,7 @@
       "root": "workspace",
       "prefix": "ledger/",
       "key_template": "ledger/{domain}/{event_id}.json",
-      "description": "legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy and repair checks and the anti-entropy job list each domain's events",
+      "description": "legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy lists lineage and executions events, and its repair checks and the anti-entropy job list the events of the domain they check",
       "conditions": {
         "create": [
           "if-absent"
@@ -1083,7 +1083,7 @@
       "root": "bucket",
       "prefix": "locks/orchestration.compaction.lock.json",
       "key_template": "locks/orchestration.compaction.lock.json",
-      "description": "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits",
+      "description": "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits",
       "conditions": {
         "create": [
           "if-absent"
@@ -1193,7 +1193,7 @@
         },
         {
           "file": "crates/arco-flow/src/orchestration/flow_service.rs",
-          "item": "fn load_repaired_cut",
+          "item": "fn publish_unless_hiding",
           "shows": [
             "caller"
           ]
@@ -1214,7 +1214,7 @@
         },
         {
           "file": "crates/arco-api/src/orchestration_compaction.rs",
-          "item": "fn append_events_and_compact_with_result",
+          "item": "fn acquire_compaction_lease",
           "shows": [
             "caller"
           ]
@@ -2544,13 +2544,13 @@
       "root": "workspace",
       "prefix": "manifests/_index.json",
       "key_template": "manifests/_index.json",
-      "description": "deploy_manifest overwrites the latest-manifest index without a precondition",
+      "description": "a deploy creates the latest-manifest index if absent or replaces it by version match; a deploy with an Idempotency-Key replaces only the version it started from and creates the index only if there was none then, and a deploy without one matches what it read under the orchestration compaction lock",
       "conditions": {
         "create": [
-          "unconditional"
+          "if-absent"
         ],
         "overwrite": [
-          "unconditional"
+          "if-match"
         ]
       },
       "access": [
@@ -2583,8 +2583,9 @@
         },
         {
           "file": "crates/arco-api/src/routes/manifests.rs",
-          "item": "fn deploy_manifest",
+          "item": "fn decide_manifest_index",
           "shows": [
+            "read",
             "create",
             "overwrite"
           ]
@@ -2662,7 +2663,7 @@
       "root": "workspace",
       "prefix": "delta/staging/",
       "key_template": "delta/staging/{table_id}/{stage_id}.json",
-      "description": "native Delta and Unity Catalog preview commits stage payloads create-only; the preview deletes its staged payload after the commit",
+      "description": "native Delta commits stage payloads create-only",
       "conditions": {
         "create": [
           "if-absent"
@@ -2677,15 +2678,6 @@
             "create"
           ],
           "when": []
-        },
-        {
-          "component": "api",
-          "operations": [
-            "delete"
-          ],
-          "when": [
-            "unity-catalog"
-          ]
         }
       ],
       "unreached_writer": null,
@@ -2703,20 +2695,6 @@
           "item": "fn stage_commit_payload",
           "shows": [
             "create"
-          ]
-        },
-        {
-          "file": "crates/arco-uc/src/routes/delta_commits.rs",
-          "item": "fn stage_payload_for_idempotency",
-          "shows": [
-            "create"
-          ]
-        },
-        {
-          "file": "crates/arco-uc/src/routes/delta_commits.rs",
-          "item": "fn handle_commit_registration",
-          "shows": [
-            "delete"
           ]
         }
       ]
@@ -4375,7 +4353,7 @@
       "root": "workspace",
       "prefix": "uc/delta_preview/",
       "key_template": "uc/delta_preview/{table_id}.json",
-      "description": "Unity Catalog Delta preview commits advance a per-table record by version match",
+      "description": "Unity Catalog Delta preview backfill reports advance a per-table record by version match",
       "conditions": {
         "create": [
           "if-absent"
@@ -4983,7 +4961,7 @@
       "root": "table",
       "prefix": "metadata/",
       "key_template": "metadata/{version}-{uuid}.metadata.json",
-      "description": "Iceberg table creation writes the first metadata file without a precondition and removes it on rollback; commits create later metadata files create-only",
+      "description": "Iceberg table creation writes the first metadata file create-only and registration writes its copy without a precondition, and each removes its own file on rollback; commits create later metadata files create-only",
       "conditions": {
         "create": [
           "if-absent",
@@ -5011,7 +4989,20 @@
           "file": "crates/arco-iceberg/src/routes/tables.rs",
           "item": "fn create_table",
           "shows": [
-            "key",
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/routes/publish_table.rs",
+          "item": "fn write_metadata",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/routes/tables.rs",
+          "item": "fn register_table",
+          "shows": [
             "create",
             "delete"
           ]
@@ -5021,6 +5012,13 @@
           "item": "fn commit_table",
           "shows": [
             "create"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/routes/publish_table.rs",
+          "item": "fn roll_back",
+          "shows": [
+            "delete"
           ]
         }
       ]

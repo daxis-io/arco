@@ -1,4 +1,8 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::workspaces::{MAX_WORKSPACES, key};
 use super::*;
@@ -230,11 +234,22 @@ async fn unusable_maps_are_dropped_and_the_lock_still_works() {
         json!({ &hash: { "sequence": 1, "published": true, "later": 1 } }),
         // Sequences that no acquisition of this record can have had.
         json!({ &hash: { "sequence": 0, "published": true } }),
-        json!({ &hash: { "sequence": 1, "published": true }, "x": { "sequence": 9, "published": true } }),
+        json!({ &hash: { "sequence": 1, "published": true }, key("t", "x"): { "sequence": 9, "published": true } }),
+        // Keys that are not a lowercase SHA-256 in hex.
+        json!({ &hash: { "sequence": 1, "published": true }, "x": { "sequence": 1, "published": true } }),
+        json!({ &hash: { "sequence": 1, "published": true }, &hash[1..]: { "sequence": 1, "published": true } }),
+        json!({ &hash: { "sequence": 1, "published": true }, format!("{hash}0"): { "sequence": 1, "published": true } }),
+        json!({ &hash: { "sequence": 1, "published": true }, "A".repeat(64): { "sequence": 1, "published": true } }),
+        json!({ &hash: { "sequence": 1, "published": true }, "g".repeat(64): { "sequence": 1, "published": true } }),
+        // A usable map in a record over the byte limit.
+        json!({ &hash: { "sequence": 1, "published": true } }),
     ] {
         let backend = Arc::new(MemoryBackend::new());
         acquire(&backend, "a").await.release().await.unwrap();
         let mut record = stored(&backend).await;
+        if map == json!({ &hash: { "sequence": 1, "published": true } }) {
+            record["operation"] = json!("x".repeat(BOUNDED_LOCK_RECORD_BYTES));
+        }
         record["workspaces"] = map.clone();
         store(&backend, &record).await;
         assert_eq!(append_of(&backend, "a").await, None, "{map}");
@@ -256,6 +271,185 @@ async fn a_lock_without_a_workspace_stores_the_old_record_bytes() {
     assert_eq!(old.acquisition_id, guard.acquisition_id());
     guard.release().await.unwrap();
     assert!(stored(&backend).await.get("workspaces").is_none());
+}
+
+/// A store whose version tokens are content hashes, so identical bytes share one token.
+/// Before each request it replaces the object with the next scripted content, as
+/// a deletion and a restore between two requests would.
+#[derive(Debug, Default)]
+struct RepeatingEtags {
+    body: Mutex<Option<Bytes>>,
+    script: Mutex<VecDeque<Bytes>>,
+    without_bound_reads: bool,
+}
+
+impl RepeatingEtags {
+    fn next(&self) -> Option<Bytes> {
+        let mut body = self.body.lock().unwrap();
+        let next = self.script.lock().unwrap().pop_front();
+        if next.is_some() {
+            *body = next;
+        }
+        body.clone()
+    }
+
+    fn meta(path: &str, body: &Bytes) -> ObjectMeta {
+        ObjectMeta {
+            path: path.into(),
+            size: body.len() as u64,
+            version: hex::encode(Sha256::digest(body)),
+            last_modified: None,
+            etag: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for RepeatingEtags {
+    async fn get_bounded_with_meta(&self, path: &str, _: usize) -> Result<(Bytes, ObjectMeta)> {
+        if self.without_bound_reads {
+            return Err(Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            });
+        }
+        let body = self.get(path).await?;
+        let meta = Self::meta(path, &body);
+        Ok((body, meta))
+    }
+
+    async fn get(&self, path: &str) -> Result<Bytes> {
+        self.next().ok_or_else(|| Error::NotFound(path.into()))
+    }
+
+    async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
+        Ok(self.next().map(|body| Self::meta(path, &body)))
+    }
+
+    async fn put(&self, path: &str, data: Bytes, on: WritePrecondition) -> Result<WriteResult> {
+        // A creation of an existing object is refused in every state of the script.
+        let current = match &on {
+            WritePrecondition::DoesNotExist => self.body.lock().unwrap().clone(),
+            _ => self.next(),
+        };
+        let current = current.map(|body| Self::meta(path, &body).version);
+        let applies = match on {
+            WritePrecondition::DoesNotExist => current.is_none(),
+            WritePrecondition::MatchesVersion(version) => current.as_ref() == Some(&version),
+            WritePrecondition::None => true,
+        };
+        if !applies {
+            return Ok(WriteResult::PreconditionFailed {
+                current_version: current.unwrap_or_default(),
+            });
+        }
+        let version = Self::meta(path, &data).version;
+        *self.body.lock().unwrap() = Some(data);
+        Ok(WriteResult::Success { version })
+    }
+
+    async fn get_range(&self, _: &str, _: std::ops::Range<u64>) -> Result<Bytes> {
+        Err(Error::UnsupportedOperation {
+            operation: "get_range",
+        })
+    }
+
+    async fn delete(&self, _: &str) -> Result<()> {
+        Err(Error::UnsupportedOperation {
+            operation: "delete",
+        })
+    }
+
+    async fn list(&self, _: &str) -> Result<Vec<ObjectMeta>> {
+        Err(Error::UnsupportedOperation { operation: "list" })
+    }
+
+    async fn signed_url(&self, _: &str, _: Duration) -> Result<String> {
+        Err(Error::UnsupportedOperation {
+            operation: "signed_url",
+        })
+    }
+}
+
+fn record_of(sequence: u64, holder: &str, append: Option<WorkspaceAppend>) -> Bytes {
+    let mut info = LockInfo::new(holder, Duration::ZERO, sequence);
+    info.expires_at = DateTime::UNIX_EPOCH;
+    let mut record = serde_json::to_value(&info).unwrap();
+    record["workspaces"] = json!({ key("t", "a"): append });
+    serde_json::to_vec(&record).unwrap().into()
+}
+
+/// The current record says that `a` lost an append at 6. An older one, restored for a
+/// moment between two requests, says that everything up to 5 is published.
+#[tokio::test]
+async fn a_record_swapped_between_two_requests_never_revives_an_older_entry() {
+    let (current, older) = (record_of(7, "x", open(6)), record_of(5, "x", published(5)));
+    for operation in ["take over", "acquire after", "force break"] {
+        for without_bound_reads in [false, true] {
+            let backend = Arc::new(RepeatingEtags {
+                body: Mutex::new(Some(current.clone())),
+                script: Mutex::new([&current, &older, &current].map(Clone::clone).into()),
+                without_bound_reads,
+            });
+            let lock = DistributedLock::new(backend.clone(), PATH).with_workspace_appends("t", "b");
+            match operation {
+                "take over" => {
+                    let guard = lock.acquire(TTL, 5).await.expect("never blocked by this");
+                    assert_eq!(guard.preceding_append(), None);
+                    guard.release_published().await.unwrap();
+                }
+                "acquire after" => while lock.try_acquire_after(TTL, 7).await.unwrap().is_none() {},
+                _ => while lock.force_break().await.is_err() {},
+            }
+            let label = format!("{operation}, without bound reads: {without_bound_reads}");
+            let body = backend.body.lock().unwrap().clone().unwrap();
+            let record = LockRecord::parse(&body).unwrap();
+            let kept = record.append_of(Some(&key("t", "a")));
+            assert_ne!(kept, published(5), "{label}");
+            if !without_bound_reads {
+                assert_eq!(kept, open(6), "{label}");
+                let sequence = record.info.sequence_number;
+                assert_eq!(sequence, if operation == "force break" { 7 } else { 8 });
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_release_never_writes_back_an_older_record_of_the_same_holder() {
+    let backend = Arc::new(RepeatingEtags::default());
+    let lock = DistributedLock::new(backend.clone(), PATH).with_workspace_appends("t", "a");
+    let first = lock.acquire(TTL, 1).await.unwrap();
+    first.release_published().await.unwrap();
+    let older = backend.body.lock().unwrap().clone().unwrap();
+    let guard = lock.acquire(TTL, 1).await.unwrap();
+    let own = backend.body.lock().unwrap().clone().unwrap();
+    *backend.script.lock().unwrap() = [older, own].into();
+    guard.release().await.unwrap();
+    let restored = backend.next().unwrap();
+    let record = LockRecord::parse(&restored).unwrap();
+    assert_eq!(record.append_of(Some(&key("t", "a"))), open(2));
+}
+
+#[tokio::test]
+async fn a_store_without_body_bound_reads_keeps_the_lock_but_no_evidence() {
+    let backend = Arc::new(RepeatingEtags {
+        without_bound_reads: true,
+        ..RepeatingEtags::default()
+    });
+    let lock = |workspace| {
+        DistributedLock::new(backend.clone(), PATH).with_workspace_appends("t", workspace)
+    };
+    for sequence in 1..4 {
+        let mut guard = lock("a").acquire(TTL, 1).await.unwrap();
+        assert_eq!(guard.fencing_token().sequence(), sequence);
+        assert_eq!(guard.preceding_append(), None);
+        guard.extend(TTL).await.unwrap();
+        guard.release_published().await.unwrap();
+        lock("b").force_break().await.unwrap();
+        let info = lock("a").read_workspace_lock_info().await.unwrap().unwrap();
+        assert!(info.info.is_expired());
+        assert_eq!(info.append, None);
+    }
 }
 
 #[test]
@@ -307,8 +501,8 @@ const STEPS: [Step; 10] = [
     Step::ForceBreakHolder,
 ];
 
-/// The state after some steps. `lost` is the truth: the workspace may have an append
-/// that no later publish of its own followed.
+/// The state after some steps. `lost` means that the workspace may have an append that
+/// no later publish of its own followed.
 #[derive(Clone, Default)]
 struct Model {
     record: Option<Bytes>,
@@ -388,8 +582,14 @@ async fn step(mut model: Model, who: usize, step: Step) -> (Model, Arc<MemoryBac
 
 /// Walks every sequence of four steps by two workspaces. The first step is always A's,
 /// because the workspaces are interchangeable.
+///
+/// It proves one thing: while every append happens inside its own lease and the record
+/// is never lost, a workspace whose newest appending acquisition did not publish is not
+/// settled. An ordinary publish clears `lost` here, although an earlier batch may still
+/// be missing. Late appends, a deleted or restored record and repeated version tokens
+/// are not modelled; other tests cover the last two.
 #[tokio::test]
-async fn no_sequence_of_new_and_old_holders_settles_a_workspace_with_an_open_append() {
+async fn an_unpublished_newest_acquisition_is_never_settled_while_leases_and_record_hold() {
     let mut outlived = 0;
     let mut pending = vec![Model::default()];
     while let Some(model) = pending.pop() {

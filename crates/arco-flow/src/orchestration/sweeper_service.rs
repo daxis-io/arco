@@ -319,8 +319,10 @@ async fn run_handler(
     let mut redispatch_failed = 0;
     let mut skipped_due_to_lag = 0;
     let mut settlements: BTreeMap<String, CancelSettlement> = BTreeMap::new();
-    // The settlement publishes too, so it needs the same condition as the repair.
-    // Its append checks again under the lock.
+    // The settlement publishes too, so it needs the same condition as the repair. It also
+    // makes the lock sequence exact again, which can allow a legacy expiry in the next
+    // sweep, so an entry for this workspace is not enough beside a running task. Its
+    // append checks again under the lock.
     if sweeper.withholds_for_lag(&manifest.watermarks, settlement_freshness, now)
         || (settlement_freshness != LedgerFreshness::Current
             && !can_settle_on_stale_ledger(&fold_state, lease_expiry_supported))
@@ -3180,6 +3182,96 @@ mod tests {
             let (_, fold_state) = state.compactor.load_state().await.expect("load state");
             assert_eq!(other_task(&fold_state).state, TaskState::Succeeded);
             assert_eq!(fold_state.runs[OTHER_RUN_ID].state, RunState::Succeeded);
+        }
+    }
+
+    /// Loses `completion` in one of the ways the per-workspace entry cannot see, and
+    /// then lets another workspace take the lock.
+    async fn lose_behind_a_confirmed_publish(
+        state: &SweeperServiceState,
+        completion: OrchestrationEvent,
+        lands_late: bool,
+    ) {
+        let lock = DistributedLock::new(
+            state.storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        )
+        .with_workspace_appends(TENANT, WORKSPACE);
+        let guard = lock.acquire(DEFAULT_LOCK_TTL, 1).await.expect("acquire");
+        if lands_late {
+            // This holder stalls before its append, and its lease ends.
+            std::mem::forget(guard);
+            lock.force_break().await.expect("end the lease");
+        } else {
+            let append = state.ledger.append(completion.clone()).await;
+            append.expect("append");
+            guard.release().await.expect("release");
+        }
+        let ordinary = in_run("run_ordinary", run_triggered());
+        append_and_compact(state, vec![ordinary]).await;
+        if lands_late {
+            state.ledger.append(completion).await.expect("late append");
+        }
+        let backend = state.storage.backend().clone();
+        let other = ScopedStorage::new(backend, TENANT, "other-workspace").expect("storage");
+        MicroCompactor::provision_workspace(&other).await.unwrap();
+        let event = OrchestrationEvent::new(TENANT, "other-workspace", run_triggered().data);
+        append_events_and_compact(&LedgerWriter::new(other), None, vec![event])
+            .await
+            .expect("publish in the other workspace");
+    }
+
+    /// Once another workspace takes the lock, its sequence no longer equals this
+    /// workspace's epoch. The entry still allows idle recovery, but a lost completion
+    /// may be hidden behind it, so an unconditional expiry must keep waiting.
+    #[tokio::test]
+    async fn a_workspace_entry_allows_idle_recovery_but_never_a_legacy_expiry() {
+        for lands_late in [true, false] {
+            let state = test_state(memory_storage(), SweeperClock::system());
+            let idle = seed_idle_retry_wait(&state, false).await;
+            let completion = start_other_run(&state, 300).await;
+            lose_behind_a_confirmed_publish(&state, completion, lands_late).await;
+
+            // The watermark is recent at first, so only the witness can hold expiry back.
+            for (now, recovered) in [(Utc::now(), 0), (idle, 1)] {
+                let (status, summary) = post_run_summary(at(&state, now)).await;
+                assert_eq!(status, StatusCode::OK, "{summary}");
+                let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+                let running = other_task(&fold_state).state;
+                assert_eq!(running, TaskState::Running, "late: {lands_late}");
+                assert_eq!(summary["repairs_created"], recovered, "{summary}");
+                assert_eq!(summary["skipped_due_to_lag"], 1, "{summary}");
+            }
+            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+            let retried = task_row(&fold_state, TASK_KEY);
+            assert_eq!((retried.state, retried.attempt), (TaskState::Dispatched, 2));
+            compact_all_ledger_events(&state).await;
+            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+            assert_eq!(other_task(&fold_state).state, TaskState::Succeeded);
+        }
+    }
+
+    /// A settlement publishes, which would make the lock sequence exact again and
+    /// let the next sweep expire the running task. It waits like the expiry does.
+    #[tokio::test]
+    async fn a_settlement_on_a_workspace_entry_never_opens_the_way_for_a_legacy_expiry() {
+        for lands_late in [true, false] {
+            let state = test_state(memory_storage(), SweeperClock::system());
+            seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+            let completion = start_other_run(&state, 300).await;
+            lose_behind_a_confirmed_publish(&state, completion, lands_late).await;
+            let recent = Utc::now() + chrono::Duration::seconds(30);
+            let lagging = lagging_clock(&state).await;
+            for now in [recent, recent, lagging, lagging] {
+                let (status, summary) = post_run_summary(at(&state, now)).await;
+                assert_eq!(status, StatusCode::OK, "{summary}");
+                let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+                assert_eq!(other_task(&fold_state).state, TaskState::Running);
+                assert_eq!(settlement_count(&state).await, 0, "late: {lands_late}");
+            }
+            compact_all_ledger_events(&state).await;
+            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+            assert_eq!(other_task(&fold_state).state, TaskState::Succeeded);
         }
     }
 

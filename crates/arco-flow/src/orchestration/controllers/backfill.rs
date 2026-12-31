@@ -318,7 +318,7 @@ impl BackfillController {
             .record(duration.as_secs_f64());
         });
 
-        if freshness != LedgerFreshness::Current {
+        if !freshness.allows_planning() {
             return Vec::new();
         }
 

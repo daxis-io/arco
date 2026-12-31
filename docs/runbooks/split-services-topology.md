@@ -142,15 +142,18 @@ Storage access:
   the lock record by exact key. The projection is current when the record's
   entry for this workspace is a confirmed publish at the `epoch` of its visible
   manifest pointer, or when the lock is free, its `sequenceNumber` equals that
-  epoch and no open entry contradicts it. The sweeper needs read access to the
-  lock object and no list permission.
+  epoch and no open entry contradicts it. The first case allows dispatch
+  recovery, retries and planning only. An unconditional lease expiry needs the
+  second. The sweeper needs read access to the lock object and no list
+  permission.
 - The optional `workspaces` field holds these entries: a SHA-256 of the tenant
   and workspace, the last `sequence` under which that workspace may have
   appended, and `published`. Taking the lock writes the entry as open, so a
   holder that dies leaves its own workspace stale and no other. Do not edit the
   field. Removing it is safe: a workspace without an entry uses the sequence
   comparison alone.
-- The record keeps the 256 workspaces that took the lock last. A workspace
+- The record keeps the 256 entries with the highest `sequence`. An acquisition
+  that appended nothing does not move its workspace's entry. A workspace
   without an entry goes stale when any other workspace takes the lock, until it
   publishes again. Binaries from before this field remove all entries each time
   they take the lock. During a rolling upgrade, or after a rollback, workspaces
@@ -160,7 +163,11 @@ Storage access:
   unpublished append, the sweeper keeps its compaction-lag guard: while
   compaction looks more than five minutes stale it skips dispatch repairs. An
   append whose compaction fails has this effect until the workspace publishes
-  again.
+  again. So does a holder, including a capability refresh, that publishes and
+  then dies before it closes its entry, once another workspace takes the lock.
+- Entries are confirmed only when the compactor reports `published` in its
+  response. Until a remote compactor is upgraded, workspaces use the sequence
+  comparison alone.
 - Once the sweeper can read the lock object, it re-drives due retries and stuck
   READY or DISPATCHED tasks in idle workspaces. It still force-fails a stale
   RUNNING task only while compaction is current by wall clock, so expect
@@ -207,7 +214,9 @@ deleted or corrupted:
    replace a held record: that ends a live holder's lease while it appends and
    fences off its compaction, so its batch is never published. If the
    conditional write fails, read the record again and repeat steps 2 and 3.
-4. Leave `workspaces` out. Each workspace then reports stale until it next
+4. Leave `workspaces` out, also when you restore a saved record. On a store with
+   content ETags, identical restored bytes look like a record that never changed,
+   so an old confirmed entry would count again. Each workspace then reports stale until it next
    publishes under the new record.
 
 ## Cross-Service Contracts

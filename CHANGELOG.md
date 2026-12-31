@@ -10,15 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The orchestration compaction lock record keeps a bounded map from hashed
-  workspace identity to the last acquisition that may have appended there. An
-  idle Flow workspace now stays current when another workspace in the bucket
-  takes the lock, and a capability refresh that dies no longer makes its
-  workspace stale. The `workspaces` field is optional. Older binaries read the
-  record and drop the field when they take the lock, and workspaces then use the
-  previous rule until they publish again. Catalog and other lock records do not
-  change. New in `arco-core`: `DistributedLock::with_workspace_appends`,
-  `acquire_append_free`, `LockGuard::release_published` and
-  `release_unappended`. See
+  workspace identity to the last acquisition that may have appended there. When
+  another workspace in the bucket takes the lock, an idle Flow workspace can now
+  still recover dispatches, retry and plan. Unconditional lease expiry keeps the
+  previous rule. A capability refresh that dies before it publishes no longer
+  makes its workspace stale; one that dies after publishing, but before it closes
+  its entry, still does until the next confirmed publish. The map keeps the 256
+  entries with the highest sequences. The `workspaces` field is optional. Older
+  binaries read the record and drop the field when they take the lock, and
+  workspaces then use the previous rule until they publish again. The compaction
+  response has a new `published` field, and only a compactor that sends it
+  confirms a publish. Catalog and other lock records do not change. New in
+  `arco-core`: `DistributedLock::with_workspace_appends`, `acquire_append_free`,
+  `LockGuard::release_published` and `release_unappended`. See
   [ADR-046](docs/adr/adr-046-flow-acceptance-frontier.md#freshness-witness-on-the-shared-lock).
 
 - A build with the default-off `experimental-indexed-catalog` feature can serve

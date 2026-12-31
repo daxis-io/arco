@@ -668,9 +668,9 @@ async fn publish_deploy(
             let decision = decide_manifest_index(storage, publication).await?;
             write_manifest_index(storage, publication, decision).await?
         } else {
-            let lease = acquire_compaction_lease(&state.config, storage.clone()).await?;
+            let mut lease = acquire_compaction_lease(&state.config, storage.clone()).await?;
             let published =
-                publish_deploy_under_lease(state, storage, ctx, publication, schedules, &lease)
+                publish_deploy_under_lease(state, storage, ctx, publication, schedules, &mut lease)
                     .await;
             lease.release().await;
             published?
@@ -694,7 +694,7 @@ async fn publish_deploy_under_lease(
     ctx: &RequestContext,
     publication: &Publication<'_>,
     schedules: &[ScheduleEntry],
-    lease: &CompactionLease<'_>,
+    lease: &mut CompactionLease<'_>,
 ) -> Result<bool, ApiError> {
     // Read the index before the fence. The fence fails if this lease has ended,
     // so a deploy published under a later lease can only come after this read,

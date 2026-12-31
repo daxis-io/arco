@@ -705,13 +705,13 @@ impl OrchestrationStateService {
             let event_paths = vec![LedgerWriter::event_path(&event)];
             appending = true;
             ledger.append_all(vec![event]).await?;
-            self.compact_event_paths_visible(
-                event_paths,
-                guard.fencing_token().sequence(),
-                lock_path,
-            )
-            .await?;
-            published = true;
+            published = self
+                .compact_event_paths_visible(
+                    event_paths,
+                    guard.fencing_token().sequence(),
+                    lock_path,
+                )
+                .await?;
 
             let (_, state) = self.load_state().await?;
             let run = run_detail_from_state(&state, &run_id).ok_or_else(|| {
@@ -856,12 +856,13 @@ impl OrchestrationStateService {
         Ok(())
     }
 
+    /// Returns whether the compaction published a manifest.
     async fn compact_event_paths_visible(
         &self,
         event_paths: Vec<String>,
         fencing_token: u64,
         lock_path: &str,
-    ) -> StateServiceResult<()> {
+    ) -> StateServiceResult<bool> {
         if let Some(url) = self
             .options
             .orchestration_compactor_url
@@ -883,7 +884,7 @@ impl OrchestrationStateService {
                 ))
                 .into());
             }
-            return Ok(());
+            return Ok(response.published);
         }
 
         let result = MicroCompactor::new(self.storage.clone())
@@ -896,7 +897,7 @@ impl OrchestrationStateService {
             ))
             .into());
         }
-        Ok(())
+        Ok(result.published)
     }
 }
 

@@ -82,10 +82,44 @@ would let a missing entry mean "no append", which is false after the record is
 deleted and its sequence restarts below older epochs.
 
 Takeover, renewal, release and force-break keep the entries of other workspaces. A
-force-broken holder's entry stays open. The witness still cannot see an append made
-outside the lock or after its lease ended, and a later ordinary publish still hides
-an earlier unpublished append of the same workspace. With a confirmed entry, that
-now holds after other workspaces acquire the lock too.
+force-broken holder's entry stays open. A holder confirms its entry only after the
+compactor reported that this request published a manifest. An explicit empty fence
+counts. A lease that did nothing restores the preceding entry, and one whose request
+found nothing to change stays open. Compactors that predate the `published` response
+field confirm only such fences, which every compactor publishes.
+
+The map, the sequence and the version for the conditional write come from one
+body-bound response. On a store that repeats version tokens, such as one with content
+ETags, separate requests could combine the token of one record with the map of
+another. Storage without such a read keeps the lock but no map. A deleted record that
+is restored with identical bytes still cannot be told from one that never changed, so
+recovery must write a record without a map.
+
+### Two answers from one read
+
+The witness cannot see an append that landed after its lease ended, and a later
+ordinary publish hides an earlier lost append of the same workspace. Before the map,
+such a workspace turned stale once another one took the lock. To keep that, a
+confirmed entry behind a later acquisition is a separate result, "current for this
+workspace", and work that settles or fails something without a check at fold time does
+not accept it.
+
+| Consumer | Rule |
+| --- | --- |
+| Sweeper: dispatch creation, redispatch, due retries | workspace entry |
+| Sweeper: unconditional (legacy) lease expiry | free lock at the exact sequence, plus the compaction-lag guard |
+| Sweeper: checked lease expiry | none; the fold checks the row version |
+| Sweeper: compaction-lag guard for a cancellation settlement | workspace entry |
+| Sweeper: cancellation settlement, and its admission under the lock | exact sequence, or nothing RUNNING, or checked expiry enabled |
+| Backfill planning, `load_backfill_cut`, `append_events_at_epoch` | workspace entry |
+| Closing an unpublished epoch (`load_repaired_cut`) | runs only if the workspace entry is not current; admission as for a settlement |
+| Automation reconciler timers | none; the compaction-lag guard alone, as before |
+
+A settlement publishes, and any publish makes the sequence exact again. That is why it
+does not accept a workspace entry beside a RUNNING task under legacy expiry. Idle
+dispatch recovery publishes too. After it, a later sweep can expire a RUNNING task
+whose completion was lost in one of the two ways above, as after any other publish of
+that workspace. Checked lease expiry removes this risk.
 
 ## Staged plan
 

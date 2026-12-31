@@ -570,7 +570,7 @@ async fn publish_at_fresh_cut(
         }
         let (cut, fold, freshness) =
             load_backfill_cut(&state.ledger, &state.compactor, url).await?;
-        if freshness != LedgerFreshness::Current {
+        if !freshness.allows_planning() {
             metrics::counter!(arco_flow::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "stale_unrepaired")
                 .increment(1);
             continue;
@@ -1368,6 +1368,7 @@ mod tests {
                             pointer_version: result.pointer_version,
                             visibility_status: result.visibility_status.into(),
                             repair_pending: result.repair_pending,
+                            published: true,
                         })
                     }
                 }

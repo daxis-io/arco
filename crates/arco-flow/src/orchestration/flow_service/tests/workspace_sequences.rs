@@ -81,6 +81,9 @@ async fn old_acquisition(storage: &ScopedStorage) -> u64 {
     record.info.sequence_number
 }
 
+/// Current by the entry of this workspace only, after another acquisition.
+const BY_ENTRY: LedgerFreshness = LedgerFreshness::CurrentForWorkspace;
+
 async fn freshness(storage: &ScopedStorage) -> LedgerFreshness {
     orchestration_ledger_freshness(storage, &load_manifest(storage).await).await
 }
@@ -90,16 +93,16 @@ async fn another_workspaces_publish_leaves_an_idle_workspace_current() {
     let (a, b) = two_workspaces().await;
     publish(&a, "a1").await;
     publish(&b, "b1").await;
-    assert_eq!(freshness(&a).await, LedgerFreshness::Current);
+    assert_eq!(freshness(&a).await, BY_ENTRY);
     assert_eq!(freshness(&b).await, LedgerFreshness::Current);
 
     // Neither a live holder nor a dead one in B says anything about A.
     let guard = acquire(&b).await;
-    assert_eq!(freshness(&a).await, LedgerFreshness::Current);
+    assert_eq!(freshness(&a).await, BY_ENTRY);
     assert_eq!(freshness(&b).await, LedgerFreshness::Stale);
     std::mem::forget(guard);
     expire(&b).await;
-    assert_eq!(freshness(&a).await, LedgerFreshness::Current);
+    assert_eq!(freshness(&a).await, BY_ENTRY);
     assert_eq!(freshness(&b).await, LedgerFreshness::Stale);
 }
 
@@ -114,7 +117,7 @@ async fn a_holder_that_died_after_acquiring_stays_open_past_another_publish() {
 
     publish(&a, "a2").await;
     publish(&b, "b2").await;
-    assert_eq!(freshness(&a).await, LedgerFreshness::Current);
+    assert_eq!(freshness(&a).await, BY_ENTRY);
 }
 
 #[tokio::test]
@@ -147,7 +150,7 @@ async fn an_old_binary_drops_the_map_and_never_makes_a_workspace_current() {
     // A's own publish under a new binary is evidence again.
     publish(&a, "a2").await;
     publish(&b, "b2").await;
-    assert_eq!(freshness(&a).await, LedgerFreshness::Current);
+    assert_eq!(freshness(&a).await, BY_ENTRY);
 }
 
 #[tokio::test]
@@ -188,7 +191,7 @@ async fn a_malformed_map_falls_back_to_the_sequence_comparison() {
 }
 
 #[tokio::test]
-async fn a_guarded_publish_ignores_other_workspaces_but_not_its_own_gap() {
+async fn a_guarded_publish_needs_the_exact_sequence_not_only_an_entry() {
     let (a, b) = two_workspaces().await;
     publish(&a, "a1").await;
     publish(&b, "b1").await;
@@ -206,7 +209,12 @@ async fn a_guarded_publish_ignores_other_workspaces_but_not_its_own_gap() {
         .await
         .expect("publish or decline")
     };
-    assert!(guarded("a2").await);
+    // The entry vouches for A, but this publish would make the sequence exact again.
+    assert_eq!(freshness(&a).await, BY_ENTRY);
+    assert!(!guarded("a2").await);
+    assert_eq!(freshness(&a).await, BY_ENTRY);
+    publish(&a, "a2").await;
+    assert!(guarded("a2b").await);
 
     acquire_and_die(&a).await;
     publish(&b, "b2").await;
@@ -226,7 +234,7 @@ async fn planning_admits_work_after_another_workspace_published() {
     let (cut, _, fresh) = load_backfill_cut(&ledger, &MicroCompactor::new(a.clone()), None)
         .await
         .expect("cut");
-    assert_eq!(fresh, LedgerFreshness::Current);
+    assert_eq!(fresh, BY_ENTRY);
     let event = |run: &str| {
         let mut event = sample_event(run);
         event.workspace_id = "a".into();
@@ -254,11 +262,11 @@ async fn an_append_free_holder_that_dies_leaves_its_workspace_current() {
         .await
         .expect("acquire");
     std::mem::forget(guard);
-    assert_eq!(freshness(&a).await, LedgerFreshness::Current);
+    assert_eq!(freshness(&a).await, BY_ENTRY);
     expire(&a).await;
-    assert_eq!(freshness(&a).await, LedgerFreshness::Current);
+    assert_eq!(freshness(&a).await, BY_ENTRY);
     publish(&b, "b1").await;
-    assert_eq!(freshness(&a).await, LedgerFreshness::Current);
+    assert_eq!(freshness(&a).await, BY_ENTRY);
 }
 
 #[tokio::test]
@@ -278,7 +286,7 @@ async fn capability_refreshes_keep_a_workspace_current_but_never_hide_its_gap() 
         publish(&a, "a1").await;
         refresh(barrier).await;
         publish(&b, "b1").await;
-        assert_eq!(freshness(&a).await, LedgerFreshness::Current, "{barrier}");
+        assert_eq!(freshness(&a).await, BY_ENTRY, "{barrier}");
 
         acquire_and_die(&a).await;
         refresh(barrier).await;
@@ -298,7 +306,7 @@ async fn a_failed_admission_check_appends_nothing_and_keeps_the_workspace_curren
         })
         .await;
     assert!(refused.is_err());
-    assert_eq!(freshness(&storage).await, LedgerFreshness::Current);
+    assert_eq!(freshness(&storage).await, BY_ENTRY);
 }
 
 #[tokio::test]
@@ -310,7 +318,7 @@ async fn an_evicted_workspace_falls_back_to_the_sequence_comparison() {
         let other = ScopedStorage::new(a.backend().clone(), "tenant", &name).expect("storage");
         acquire(&other).await.release().await.expect("release");
         let expected = if index < 255 {
-            LedgerFreshness::Current
+            BY_ENTRY
         } else {
             LedgerFreshness::Stale
         };
@@ -337,6 +345,6 @@ async fn cancels_keep_a_workspace_current_whether_or_not_they_append() {
         };
         assert_eq!(service.cancel_run(request).await.is_ok(), found);
         publish(&b, run_id).await;
-        assert_eq!(freshness(&a).await, LedgerFreshness::Current, "{run_id}");
+        assert_eq!(freshness(&a).await, BY_ENTRY, "{run_id}");
     }
 }

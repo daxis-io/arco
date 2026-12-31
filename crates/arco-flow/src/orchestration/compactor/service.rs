@@ -404,6 +404,8 @@ pub struct CompactionResult {
     pub visibility_status: CompactionVisibility,
     /// Whether post-commit side effects failed and require repair.
     pub repair_pending: bool,
+    /// Whether this request published a manifest, rather than finding nothing to change.
+    pub published: bool,
 }
 
 impl MicroCompactor {
@@ -1172,6 +1174,7 @@ impl MicroCompactor {
                     pointer_version: visible_pointer_version,
                     visibility_status,
                     repair_pending,
+                    published: previous_pointer.is_none(),
                 });
             }
 
@@ -1611,6 +1614,8 @@ impl MicroCompactor {
                             pointer_version,
                             visibility_status: CompactionVisibility::Visible,
                             repair_pending: false,
+                            // A twin with the same fence and events did.
+                            published: true,
                         });
                     }
                     if let Some(&delay_ms) = COMPACTION_PUBLISH_RETRY_DELAYS_MS.get(retry_attempt) {
@@ -1694,6 +1699,7 @@ impl MicroCompactor {
                 pointer_version: visible_pointer_version,
                 visibility_status,
                 repair_pending,
+                published: manifest_changed,
             });
         }
 

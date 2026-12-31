@@ -103,6 +103,12 @@ pub struct OrchestrationCompactionResponse {
     /// Whether post-commit repair is still pending.
     #[serde(default)]
     pub repair_pending: bool,
+
+    /// Whether this request published a manifest. A visible request can also find
+    /// nothing to change. Compactors that predate this field leave it out, which
+    /// reads as "not confirmed".
+    #[serde(default)]
+    pub published: bool,
 }
 
 #[cfg(test)]
@@ -155,5 +161,17 @@ mod tests {
             parsed.required_fold_capabilities,
             ["dependency_release.verified_output.v1"]
         );
+    }
+
+    #[test]
+    fn a_response_from_an_older_compactor_does_not_confirm_a_publication() {
+        let response: super::OrchestrationCompactionResponse =
+            serde_json::from_value(serde_json::json!({
+                "events_processed": 1,
+                "manifest_revision": "01J",
+                "visibility_status": "visible"
+            }))
+            .expect("the released response shape");
+        assert!(!response.published);
     }
 }

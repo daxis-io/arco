@@ -51,8 +51,8 @@ impl WorkspaceAppends {
         self.0.len() <= MAX_WORKSPACES
             && self
                 .0
-                .values()
-                .all(|append| (1..=sequence).contains(&append.sequence))
+                .iter()
+                .all(|(key, append)| is_key(key) && (1..=sequence).contains(&append.sequence))
     }
 
     /// Sets or removes an entry, then evicts the lowest sequences over the limit.
@@ -80,6 +80,14 @@ pub(super) fn lenient<'de, D: Deserializer<'de>>(
 ) -> Result<Option<Box<WorkspaceAppends>>, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).ok())
+}
+
+/// Whether this is a SHA-256 in the only spelling that [`key`] writes.
+fn is_key(key: &str) -> bool {
+    key.len() == 64
+        && key
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Hashes a workspace identity. The length prefix keeps tenant and workspace apart.

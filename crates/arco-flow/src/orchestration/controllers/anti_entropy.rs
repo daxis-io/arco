@@ -112,8 +112,9 @@ impl Repair {
 
 /// What a caller has established about unfolded orchestration ledger events.
 ///
-/// The three states are deliberately distinct: "checked and looks current",
-/// "checked and found behind", and "not checked". Collapsing the last two lets
+/// The states are deliberately distinct: "checked and looks current", "current as far
+/// as this workspace's own entry shows", "checked and found behind", and "not
+/// checked". Collapsing the last two lets
 /// an unchecked caller inherit the permissions of a checked one, or the
 /// reverse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +130,15 @@ pub enum LedgerFreshness {
     /// before a later one published, is invisible to it. Non-destructive
     /// repairs may run on this evidence; legacy destructive ones may not.
     Current,
+    /// The lock record keeps a confirmed publish of this workspace at the epoch of the
+    /// visible manifest, but another acquisition, held or not, followed it.
+    ///
+    /// Nothing says that this workspace is behind, so dispatch recovery, retries and
+    /// planning may run. It does not allow a repair that settles or fails work without a
+    /// check at fold time. The entry cannot see an append that landed after its lease
+    /// ended, or an earlier lost append that a later publish hid. Before the record kept
+    /// entries, the other acquisition alone withheld such repairs, and it still does.
+    CurrentForWorkspace,
     /// The check ran and did **not** find the ledger current: an append epoch
     /// is open or never published, or the witness could not be read.
     ///
@@ -139,6 +149,22 @@ pub enum LedgerFreshness {
     /// The caller did not check. Only the wall-clock compaction-lag guard
     /// applies, which is the behaviour that predates the freshness check.
     Unchecked,
+}
+
+impl LedgerFreshness {
+    /// Whether work that is safe to repeat, or is checked again before it takes effect,
+    /// may be planned from this projection.
+    #[must_use]
+    pub const fn allows_planning(self) -> bool {
+        matches!(self, Self::Current | Self::CurrentForWorkspace)
+    }
+
+    /// Whether the check withholds unconditional repairs. Without a check, only the
+    /// wall-clock guard does.
+    #[must_use]
+    pub const fn withholds_unconditional(self) -> bool {
+        matches!(self, Self::Stale | Self::CurrentForWorkspace)
+    }
 }
 
 /// Anti-entropy sweeper for detecting stuck work.
@@ -303,7 +329,7 @@ impl AntiEntropySweeper {
         // Destructive repair needs the wall-clock guard *and* the absence of
         // positive evidence that the ledger is behind. Freshness can only
         // withhold that permission, never grant it.
-        let block_destructive = lag_exceeded || ledger_freshness == LedgerFreshness::Stale;
+        let block_destructive = lag_exceeded || ledger_freshness.withholds_unconditional();
         let mut repairs = if skip_for_lag {
             // Conditional expiry remains safe when the watermark is old.
             tasks
@@ -381,7 +407,7 @@ impl AntiEntropySweeper {
         ledger_freshness: LedgerFreshness,
         now: DateTime<Utc>,
     ) -> bool {
-        ledger_freshness != LedgerFreshness::Current
+        !ledger_freshness.allows_planning()
             && now - watermarks.last_processed_at > self.max_compaction_lag
     }
 

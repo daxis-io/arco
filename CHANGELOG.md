@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `arco_catalog::state_store::tenant_identity::TenantIdentityReader` reads the
+  current tenant identity authority for servers. All requests share one verified
+  snapshot, an unchanged authority costs one storage request, and a caller can
+  require that the read started after a given moment. No route calls it yet, so
+  a disabled tenant user is not refused by this change alone.
+
 - A build with the default-off `experimental-indexed-catalog` feature can serve
   catalog create and get from one indexed metastore. See
   [configuration](docs/guide/src/reference/configuration.md#experimental-indexed-catalog-server).

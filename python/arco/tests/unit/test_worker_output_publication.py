@@ -17,7 +17,12 @@ from arco_flow.cli.config import ArcoFlowConfig
 from arco_flow.client import PARQUET_CONTENT_TYPE, ApiError, ApiResponse, ArcoFlowApiClient
 from arco_flow.context import AssetContext
 from arco_flow.types import AssetOut
-from arco_flow.worker.output import TaskOutputError, serialize_parquet
+from arco_flow.worker.output import (
+    PERMANENT_UPLOAD_CONFLICTS,
+    TaskOutputError,
+    TaskOutputUploadError,
+    serialize_parquet,
+)
 from arco_flow.worker.server import DispatchWorker, WorkerDispatchEnvelope
 
 TASK_KEY = "analytics.daily_sales"
@@ -283,27 +288,6 @@ def test_serialize_parquet_without_pyarrow_explains_the_extra(
         ),
         pytest.param(ApiError(502, "502: bad gateway"), "INFRASTRUCTURE", True, "502", id="5xx"),
         pytest.param(
-            ApiError(409, "409: bound", {"error": "publication_already_bound"}),
-            "INFRASTRUCTURE",
-            False,
-            "can no longer publish",
-            id="409-publication-already-bound",
-        ),
-        pytest.param(
-            ApiError(409, "409: terminal", {"error": "task_already_terminal"}),
-            "INFRASTRUCTURE",
-            False,
-            "task_already_terminal",
-            id="409-task-already-terminal",
-        ),
-        pytest.param(
-            ApiError(409, "409: stale", {"error": "attempt_id_mismatch"}),
-            "INFRASTRUCTURE",
-            False,
-            "attempt_id_mismatch",
-            id="409-other-attempt",
-        ),
-        pytest.param(
             ApiError(409, "409: different bytes", {"error": "output_conflict"}),
             "INFRASTRUCTURE",
             True,
@@ -334,6 +318,17 @@ def test_rejected_required_upload_fails_the_task(
     assert completed["error"]["category"] == category
     assert completed["error"]["retryable"] is retryable
     assert fragment in completed["error"]["message"]
+
+
+@pytest.mark.parametrize("code", sorted(PERMANENT_UPLOAD_CONFLICTS))
+def test_attempt_conflicts_are_classified_as_permanent(code: str) -> None:
+    """The worker treats these as a lost lease; other callers use the classification."""
+    error = TaskOutputUploadError.from_status(
+        TASK_KEY, 409, "409: refused", output_bytes=1, limit_bytes=None, error_code=code
+    )
+    assert error.retryable is False
+    assert "can no longer publish" in str(error)
+    assert code in str(error)
 
 
 # --- output not required --------------------------------------------------------

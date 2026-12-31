@@ -325,13 +325,64 @@ how to respond.
 1. Stop accepting new work
 2. Complete in-flight operations if safe (or abort)
 3. Clean up resources
-4. The Python push worker acknowledges the dispatch locally and omits output and
-   completion callbacks after observing cancellation. A worker reporting its own
-   cancellation while it still has authority can send the following payload.
+4. After the task code has stopped, report the attempt as `CANCELLED` if it still
+   holds its lease. An attempt that lost its lease reports nothing, even if it was
+   also cancelled.
+
+The Python push worker sends one `CANCELLED` report, without output or error,
+after the task code returns or raises. It never reports `CANCELLED` while task
+code is running.
+
+After the code has stopped and logs were uploaded, the worker chooses its report
+in one step, before it sends anything. That step is the boundary:
+
+- A cancel or lease loss recorded before it decides the report: `CANCELLED`, or
+  nothing after a lease loss.
+- A cancel recorded after it is ignored. The worker keeps resending the chosen
+  report, because the control plane may already have accepted it.
+- A lease loss recorded after it stops further delivery attempts.
+
+If the worker gets no acknowledgement for the `CANCELLED` report, it logs that and
+acknowledges the dispatch. The control plane may still have recorded the report,
+in which case the task is `CANCELLED`. If it did not, the task stays `RUNNING`
+until its lease expires.
+
+Heartbeats report lease loss as described in section 7. Input reads, output
+uploads and log uploads refuse an attempt that is over without a `reason`, so the
+worker also treats these exact codes from them as lease loss:
+
+| Refusal | Input read | Output upload | Log upload |
+| --- | --- | --- | --- |
+| 404 `task_not_found` | yes | yes | yes |
+| 409 `attempt_mismatch`, `attempt_id_mismatch` | yes | yes | yes |
+| 409 `attempt_already_completed` (retry wait) | yes | yes | yes |
+| 409 `attempt_not_active` | yes | yes | yes |
+| 409 `task_already_terminal` | yes | yes | — |
+| 409 `publication_already_bound` | — | yes | — |
+| 410 `task_expired` (terminal task) | — | — | yes |
+
+Every other refusal is an ordinary failure, including an unknown 409 and a 401,
+which also covers an expired token. A failed input read or required output upload
+fails the attempt. A failed log upload is not fatal.
 
 **Grace period:**
-- `cancel_grace_period_ms`: Time allowed for graceful shutdown (default: 30000)
-- After grace period, control plane marks task as FAILED with reason `CANCEL_TIMEOUT`
+- The Python push worker keeps sending heartbeats for 30 seconds after it first
+  sees `shouldCancel`, then stops sending them. A reply that lands after the 30
+  seconds does not extend the worker's local lease deadline, but it can still
+  report lease loss. The cutoff bounds only that local deadline: a heartbeat sent
+  before it can reach the control plane later and still update the liveness
+  recorded there. The value
+  is fixed in the worker (`CANCEL_GRACE_SECONDS`); the dispatch envelope does not
+  carry one.
+- Code that stops later can still be reported as `CANCELLED` until the worker's
+  local lease deadline, two thirds of the heartbeat timeout after the last
+  heartbeat acknowledged within the grace period. After that deadline the worker
+  reports nothing.
+- With the default 300-second timeout, heartbeats are 60 seconds apart. The one
+  that delivers the cancel is therefore the last, and code has 200 seconds from
+  then to stop.
+- The control plane does not enforce a grace period. A task whose worker went
+  silent stays `RUNNING` until its lease expires.
 
 **Worker response (cancelled):**
 ```json
@@ -424,7 +475,6 @@ pub struct TaskEnvelope {
     pub token_expires_at: DateTime<Utc>,
     pub heartbeat_interval_ms: u32,
     pub heartbeat_timeout_ms: u32,
-    pub cancel_grace_period_ms: u32,
 }
 ```
 
@@ -450,7 +500,7 @@ pub struct TaskEnvelope {
 
 - Provide SDK/library for worker callback handling (Python, Rust)
 - Heartbeat timeout should be generous (3x interval)
-- Force-cancel after extended grace period
+- After the cancel grace period the worker stops renewing its lease, so lease expiry can end the task
 
 ## Related ADRs
 

@@ -266,9 +266,11 @@ async fn run_handler(
     // wall-clock watermark fresh, still run non-destructive repairs such as a
     // due retry (issues #337 and #338). The witness reads the orchestration
     // compaction lock after `load_state`. An acquisition of this workspace that
-    // starts between the two reads reports Stale. One of another workspace does
-    // so only where this workspace's lock entry does not count, that is beside a
-    // RUNNING task without checked expiry.
+    // starts between the two reads reports Stale. So does one of another
+    // workspace, unless this workspace's lock entry is a confirmed publish at
+    // this manifest's epoch and counts. A missing, evicted, dropped or
+    // unconfirmed entry is no evidence, and none counts beside a RUNNING task
+    // without checked expiry.
     let ledger_freshness =
         orchestration_ledger_freshness(&state.storage, &manifest, &fold_state).await;
     let lease_expiry_supported = crate::orchestration::compactor::manifest_supports(
@@ -597,12 +599,15 @@ async fn run_handler(
     // Without the entry, the lag guard would have withheld this pass.
     let relies_on_entry = ledger_freshness == LedgerFreshness::CurrentForWorkspace
         && sweeper.withholds_for_lag(&manifest.watermarks, LedgerFreshness::Stale, now);
-    if relies_on_entry && !events.is_empty() {
+    let mut on_entry = Vec::new();
+    if relies_on_entry {
         // The lag guard never withholds a checked expiry, so that needs no entry.
-        let (expiries, on_entry): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut events).into_iter().partition(|event| {
-                matches!(event.data, OrchestrationEventData::TaskLeaseExpired { .. })
-            });
+        (events, on_entry) = events.into_iter().partition(|event| {
+            matches!(event.data, OrchestrationEventData::TaskLeaseExpired { .. })
+        });
+    }
+    if !on_entry.is_empty() {
+        let expiries = std::mem::take(&mut events);
         let expired = expiries.len();
         let admitted = append_events_on_entry(
             &state.ledger,

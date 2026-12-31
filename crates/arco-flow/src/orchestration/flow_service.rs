@@ -370,8 +370,8 @@ pub(super) async fn append_checked_events_and_compact(
 /// Publishes proposals only if their planned cut is still the latest one.
 ///
 /// `planned_from` and `fold` are that cut, loaded together. No acquisition may have
-/// followed it, or, where [`entry_counts`], none that may have appended to this
-/// workspace. The manifest must still be the selected one, so that answer still holds.
+/// followed it, or, where this workspace's lock entry counts, none that may have appended
+/// to this workspace. The manifest must still be the selected one, so that answer still holds.
 /// Returns false on contention, leaving the winning writer's epoch intact.
 ///
 /// The epoch alone cannot name a cut: after the lock record is lost, its sequence climbs
@@ -410,8 +410,9 @@ pub async fn append_events_at_epoch(
 ///
 /// `on_entry` were planned only because of the entry. They are published only if, under
 /// the lock, the entry still says the same about the same cut, `planned_from` and `fold`.
-/// `always` need no such evidence and are published either way. Returns whether
-/// `on_entry` were.
+/// `always` need no such evidence and are published either way, also if that check fails.
+/// The failure is then logged, not returned: an error would say that nothing was
+/// published. Returns whether `on_entry` were.
 pub(super) async fn append_events_on_entry(
     ledger: &LedgerWriter,
     orch_compactor_url: Option<&str>,
@@ -429,6 +430,14 @@ pub(super) async fn append_events_on_entry(
         is_selected(&compactor, planned_from).await
     } else {
         Ok(false)
+    };
+    let admitted = match admitted {
+        Err(error) if !always.is_empty() => {
+            let error: String = error.to_string().chars().take(256).collect();
+            tracing::warn!(%error, "could not check the workspace entry again; its repairs wait");
+            Ok(false)
+        }
+        admitted => admitted,
     };
     let mut events = always;
     if matches!(admitted, Ok(true)) {
@@ -562,7 +571,9 @@ pub(super) async fn load_repaired_cut(
 /// of every unclaimed publish.
 ///
 /// - No acquisition by any workspace followed the published, nonzero epoch, and no open
-///   entry contradicts that, so there is no unpublished epoch to hide. An entry that
+///   entry contradicts that, so there is no unpublished epoch to hide. Beside a RUNNING
+///   task without checked expiry the entry does not count, so an open one contradicts
+///   nothing. An entry that
 ///   only vouches for this workspace is not enough: this publish makes the sequence
 ///   exact again, and an unconditional lease expiry relies on that.
 /// - Otherwise an earlier acquisition may not have published, or no fenced publish

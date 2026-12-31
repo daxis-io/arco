@@ -132,11 +132,15 @@ witness, the conditional acquisition and the checks under the lock all use it, o
 manifest and projection that were loaded together. Where they act on an entry, they also
 check under the lock that this manifest is still the selected one, so the decision still
 holds. Nothing was RUNNING then, and a row that becomes RUNNING later does so through
-another publication, which has the same two effects by itself.
+another publication. That one makes the sequence exact by itself. It does not
+necessarily refresh the watermark: if its event IDs are older than the committed one, the
+watermark stays where the earlier publication put it.
 
 A lagging sweep separates its batch by what each event needs. A checked expiry needs
-nothing from the entry and is published either way. Dispatch creation, redispatch and
-retries are published only if the entry still holds under the lock.
+nothing from the entry and is published either way, also if the check under the lock
+fails with an error. A batch of checked expiries alone makes no such check. Dispatch
+creation, redispatch and retries are published only if the entry still holds under the
+lock.
 
 | Consumer | Where the entry counts | Beside a RUNNING task with legacy expiry |
 | --- | --- | --- |

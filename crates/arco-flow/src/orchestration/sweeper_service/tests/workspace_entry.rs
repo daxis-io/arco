@@ -1,18 +1,21 @@
 //! What a workspace entry in the shared lock record may and may not change.
 //!
-//! A bucket that never keeps the entries follows the older rule, the exact lock sequence.
-//! The same steps in both kinds of bucket show where the entry makes a difference.
+//! In a bucket whose entries are stripped from every write, the exact lock sequence
+//! decides alone. The same steps in both kinds of bucket show where the entry makes a
+//! difference. This compares two rules in this code, not two releases of it.
 
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Mutex;
 
+use arco_core::lock::LockInfo;
 use arco_core::storage::{ObjectMeta, WritePrecondition, WriteResult};
 use bytes::Bytes;
 
 use super::*;
 use crate::orchestration::events::{BackfillState, PartitionSelector};
 use crate::orchestration::flow_service::{append_events_at_epoch, load_backfill_cut};
+use crate::orchestration_manifest_pointer_path;
 
 /// An acquisition that lands between two steps of a sweep or a planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +34,24 @@ struct Bucket {
     keeps_entries: bool,
     /// The fence to run just before the given access to the lock record, counted from 1.
     pending: Mutex<Option<(usize, Fence)>>,
+    fault: Mutex<Option<Fault>>,
+}
+
+/// A failure of manifest-pointer requests while the lock is held.
+#[derive(Debug)]
+struct Fault {
+    kind: FaultKind,
+    /// Acquisitions to leave alone first.
+    skip: usize,
+    active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaultKind {
+    /// Reads between the acquisition and the first append. The compactor reads later.
+    Recheck,
+    /// Writes, so that nothing is published.
+    Publication,
 }
 
 impl Bucket {
@@ -39,6 +60,7 @@ impl Bucket {
             inner: Arc::default(),
             keeps_entries,
             pending: Mutex::new(None),
+            fault: Mutex::new(None),
         })
     }
 
@@ -52,6 +74,42 @@ impl Bucket {
 
     fn interpose(&self, access: usize, fence: Fence) {
         *self.pending.lock().expect("pending") = Some((access, fence));
+    }
+
+    fn fail(&self, kind: FaultKind, skip: usize) {
+        *self.fault.lock().expect("fault") = Some(Fault {
+            kind,
+            skip,
+            active: false,
+        });
+    }
+
+    fn check_pointer(&self, path: &str, request: FaultKind) -> arco_core::Result<()> {
+        let fault = self.fault.lock().expect("fault");
+        if path.ends_with(orchestration_manifest_pointer_path())
+            && (fault.as_ref()).is_some_and(|fault| fault.active && fault.kind == request)
+        {
+            return Err(arco_core::Error::storage("injected: throttled"));
+        }
+        drop(fault);
+        Ok(())
+    }
+
+    /// Follows the lock and the ledger, to know when the fault applies.
+    fn after_write(&self, path: &str, data: &Bytes) {
+        let mut fault = self.fault.lock().expect("fault");
+        let Some(fault) = fault.as_mut() else {
+            return;
+        };
+        if path == orchestration_compaction_lock_path() {
+            let record: LockInfo = serde_json::from_slice(data).expect("record");
+            fault.active = !record.is_expired() && fault.skip == 0;
+            if !record.is_expired() {
+                fault.skip = fault.skip.saturating_sub(1);
+            }
+        } else if fault.kind == FaultKind::Recheck && path.contains("/ledger/orchestration/") {
+            fault.active = false;
+        }
     }
 
     async fn before_access(&self, path: &str) {
@@ -74,6 +132,7 @@ impl Bucket {
                 inner: self.inner.clone(),
                 keeps_entries: self.keeps_entries,
                 pending: Mutex::new(None),
+                fault: Mutex::new(None),
             });
             Box::pin(run_fence(bucket, fence)).await;
         }
@@ -111,6 +170,7 @@ async fn run_fence(bucket: Arc<dyn StorageBackend>, fence: Fence) {
 impl StorageBackend for Bucket {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         self.before_access(path).await;
+        self.check_pointer(path, FaultKind::Recheck)?;
         self.inner.get(path).await
     }
 
@@ -120,6 +180,7 @@ impl StorageBackend for Bucket {
         max_bytes: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
         self.before_access(path).await;
+        self.check_pointer(path, FaultKind::Recheck)?;
         self.inner.get_bounded_with_meta(path, max_bytes).await
     }
 
@@ -139,7 +200,12 @@ impl StorageBackend for Bucket {
             record.as_object_mut().expect("object").remove("workspaces");
             data = serde_json::to_vec(&record).expect("record").into();
         }
-        self.inner.put(path, data, precondition).await
+        self.check_pointer(path, FaultKind::Publication)?;
+        let result = self.inner.put(path, data.clone(), precondition).await?;
+        if matches!(result, WriteResult::Success { .. }) {
+            self.after_write(path, &data);
+        }
+        Ok(result)
     }
 
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
@@ -152,6 +218,7 @@ impl StorageBackend for Bucket {
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
         self.before_access(path).await;
+        self.check_pointer(path, FaultKind::Recheck)?;
         self.inner.head(path).await
     }
 
@@ -274,6 +341,106 @@ async fn a_checked_expiry_is_published_whatever_happened_to_the_entry() {
                 now += chrono::Duration::seconds(1);
             }
         }
+    }
+}
+
+/// Only the entry-dependent repairs need the manifest read under the lock. While that read
+/// fails, a checked expiry is still published, and an expiry alone does not even make it.
+#[tokio::test]
+async fn a_failed_recheck_never_holds_back_a_checked_expiry() {
+    for beside_a_retry in [false, true] {
+        let bucket = Bucket::new(true);
+        let state = bucket.state().await;
+        if beside_a_retry {
+            seed_idle_retry_wait(&state, false).await;
+        }
+        start_other_run(&state, 300).await;
+        enable_lease_expiry(&state).await;
+        let mut now = lagging_clock(&state).await;
+        bucket.fail(FaultKind::Recheck, 0);
+        for pass in 0..3 {
+            let case = format!("retry: {beside_a_retry}, pass {pass}");
+            run_fence(bucket.clone(), Fence::Sibling).await;
+            TEST_FOLD_TIME.set(Some(now));
+            let (status, summary) = post_run_summary(at(&state, now)).await;
+            TEST_FOLD_TIME.set(None);
+            let (_, fold) = state.compactor.load_state().await.expect("state");
+            let expired = other_task(&fold).state;
+            assert_eq!(expired, TaskState::Failed, "{case}: {status} {summary}");
+            // A published expiry must not look like a failed sweep.
+            assert_eq!(status, StatusCode::OK, "{case}: {summary}");
+            if pass == 0 {
+                assert_eq!(summary["repairs_created"], 1, "{case}: {summary}");
+                let withheld = usize::from(beside_a_retry);
+                assert_eq!(summary["skipped_due_to_lag"], withheld, "{case}: {summary}");
+            }
+            if beside_a_retry {
+                // The expiry refreshed the watermark, so the next pass needs no entry.
+                let attempt = task_row(&fold, TASK_KEY).attempt;
+                assert_eq!(attempt, if pass == 0 { 1 } else { 2 }, "{case}");
+            }
+            now += chrono::Duration::seconds(1);
+        }
+        let events = read_ledger_events(&state.storage).await;
+        let expiries = events
+            .iter()
+            .filter(|event| matches!(event.data, OrchestrationEventData::TaskLeaseExpired { .. }));
+        assert_eq!(expiries.count(), 1);
+    }
+}
+
+/// A lagging sweep publishes its repairs first and the cancellation separately. If the
+/// second publication fails, a later sweep finishes the cancellation and repeats nothing.
+#[tokio::test]
+async fn a_settlement_that_fails_after_the_repairs_is_finished_by_a_later_sweep() {
+    for fault in [FaultKind::Recheck, FaultKind::Publication] {
+        let bucket = Bucket::new(true);
+        let state = bucket.state().await;
+        seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+        seed_due_retry(&state).await;
+        start_other_run(&state, 300).await;
+        enable_lease_expiry(&state).await;
+        run_fence(bucket.clone(), Fence::Sibling).await;
+        let now = lagging_clock(&state).await;
+
+        bucket.fail(fault, 1);
+        TEST_FOLD_TIME.set(Some(now));
+        let (status, _) = post_run_summary(at(&state, now)).await;
+        TEST_FOLD_TIME.set(None);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{fault:?}");
+        *bucket.fault.lock().expect("fault") = None;
+        let check_repairs = async |settled: bool| {
+            let (_, fold) = state.compactor.load_state().await.expect("state");
+            let retried = task_in(&fold, RETRYING_RUN_ID);
+            assert_eq!((retried.state, retried.attempt), (TaskState::Dispatched, 2));
+            assert_eq!(other_task(&fold).state, TaskState::Failed, "{fault:?}");
+            let cancelled = run_row(&fold).state == RunState::Cancelled;
+            assert_eq!(cancelled, settled, "{fault:?}");
+            let task = task_row(&fold, TASK_KEY).state;
+            assert_eq!(task == TaskState::Cancelled, settled, "{fault:?}");
+            let (mut expiries, mut retries) = (0, 0);
+            for event in read_ledger_events(&state.storage).await {
+                match event.data {
+                    OrchestrationEventData::TaskLeaseExpired { .. } => expiries += 1,
+                    OrchestrationEventData::DispatchRequested { attempt: 2, .. } => retries += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!((expiries, retries), (1, 1), "{fault:?}");
+        };
+        check_repairs(false).await;
+        // The failed publication left its request in the ledger, unpublished.
+        let lost = usize::from(fault == FaultKind::Publication);
+        assert_eq!(settlement_count(&state).await, lost, "{fault:?}");
+
+        for seconds in 1..=3 {
+            sweep_at(&state, now + chrono::Duration::seconds(seconds)).await;
+            check_repairs(true).await;
+            assert_eq!(settlement_count(&state).await, lost + 1, "{fault:?}");
+        }
+        // Folding the lost request later changes nothing.
+        compact_all_ledger_events(&state).await;
+        check_repairs(true).await;
     }
 }
 
@@ -557,7 +724,8 @@ async fn beside_a_task_with_legacy_expiry_the_entry_changes_nothing() {
     assert!(published > 0 && refused > 0 && expired > 0);
 }
 
-/// With checked expiry, whatever the older rule expires or settles, the entry does too.
+/// With checked expiry, whatever the exact sequence alone expires or settles, the entry
+/// does too.
 #[tokio::test]
 async fn an_entry_never_holds_back_a_checked_expiry_or_a_settlement() {
     let (mut expired, mut settled, mut by_entry) = (0, 0, 0);

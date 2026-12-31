@@ -1329,7 +1329,7 @@ fn ledger_families() -> Vec<Family> {
                     "run_auto_anti_entropy(state).await?;",
                 ),
             ],
-            note: "legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy and repair checks and the anti-entropy job list each domain's events",
+            note: "legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy lists lineage and executions events, and its repair checks and the anti-entropy job list the events of the domain they check",
         },
         Family {
             id: "orchestration-ledger-events",

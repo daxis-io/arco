@@ -220,7 +220,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 
 | Family | Root | Key template | Create | Overwrite | Notes |
 |---|---|---|---|---|---|
-| `catalog-ledger-events` | `workspace` | `ledger/{domain}/{event_id}.json` | if-absent | - | legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy and repair checks and the anti-entropy job list each domain's events |
+| `catalog-ledger-events` | `workspace` | `ledger/{domain}/{event_id}.json` | if-absent | - | legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy lists lineage and executions events, and its repair checks and the anti-entropy job list the events of the domain they check |
 | `orchestration-ledger-events` | `workspace` | `ledger/orchestration/{date}/{event_id}.json` | if-absent | - | every orchestration append creates its event and reads it back on a conflict; exact restore can create byte-identical witnessed events before its fenced install; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead |
 | `metastore-ledger-events` | `workspace` | `ledger/metastore/{event_id}.json` | if-absent | - | native Delta writes compile catalog permissions by replaying the metastore ledger, so the API lists and reads it on every deployment; Unity Catalog governance routes and the native managed-root routes append events create-only, and an append whose event never landed is settled with a no-op abort event written create-only at that append's own event key, by the failing writer or, once the slot is idle past its bound, by a later read of the ledger head or by the next writer that collides with its reservation |
 | `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/{sequence:020}.event_id` | if-absent | - | appends create an immutable sequence marker before raising the pending watermark. Settlement can restore reservations that older binaries deleted. Before a latest-watermark marker exists, permission compilation lists reservations to find the watermark. P3a retains the gated API delete grant solely for compatibility while legacy writers that require it can still run or restart. P3d withdraws it only after verifying the drain and preventing all such writers from restarting. Owned writers never delete reservations |
@@ -620,8 +620,9 @@ Listing is needed only by these components, on these families.
   If the read fails, including a provider that answers 403 for a missing key,
   the sweep does not fail: the sweeper keeps its compaction-lag guard, which
   stops it from re-driving stuck tasks in an idle workspace.
-- The compactor lists by default: its automatic anti-entropy pass runs when it
-  is idle (`ARCO_ANTI_ENTROPY_MAX_OBJECTS_PER_RUN=0` turns it off), and its
+- The compactor lists by default: its automatic anti-entropy pass covers the
+  `lineage` and `executions` ledgers, not `catalog`, and runs when it is idle
+  (`ARCO_ANTI_ENTROPY_MAX_OBJECTS_PER_RUN=0` turns it off), and its
   repair automation runs in `dry_run` mode unless
   `ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=disabled`. The flow compactor's repair
   automation defaults to `disabled`; an explicit `dry_run` or `enforce` mode

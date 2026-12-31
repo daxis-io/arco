@@ -210,7 +210,7 @@
       "root": "workspace",
       "prefix": "ledger/",
       "key_template": "ledger/{domain}/{event_id}.json",
-      "description": "legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy and repair checks and the anti-entropy job list each domain's events",
+      "description": "legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy lists lineage and executions events, and its repair checks and the anti-entropy job list the events of the domain they check",
       "conditions": {
         "create": [
           "if-absent"

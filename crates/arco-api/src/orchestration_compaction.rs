@@ -1,7 +1,8 @@
 //! Orchestration compaction helpers (sync or remote).
 
 use arco_core::control_plane_transactions::ControlPlaneDurableAppend;
-use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
+use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock, LockGuard};
+use arco_core::storage::StorageBackend;
 use arco_core::{ScopedStorage, VisibilityStatus};
 use std::collections::BTreeSet;
 
@@ -172,25 +173,95 @@ pub async fn append_events_and_compact_with_result(
         )));
     }
 
+    let lease = acquire_compaction_lease(config, storage)
+        .await
+        .map_err(OrchestrationCommitError::Definite)?;
+    let outcome = lease.append_and_compact(events, request_id).await;
+    lease.release().await;
+    outcome
+}
+
+/// One held acquisition of the bucket-wide orchestration compaction lock.
+///
+/// The lease is not renewed. A holder that outlives it cannot publish once
+/// another holder has called [`Self::fence_earlier_publishers`] or published.
+pub struct CompactionLease<'a> {
+    config: &'a Config,
+    storage: ScopedStorage,
+    guard: LockGuard<dyn StorageBackend>,
+}
+
+/// Only a lock that stays held is a conflict. A lock that cannot be read or
+/// written is an internal error.
+fn map_lock_acquisition_error(error: arco_core::Error) -> ApiError {
+    match error {
+        arco_core::Error::LockContended { .. } => ApiError::conflict(format!(
+            "failed to acquire orchestration compaction lock: {error}"
+        )),
+        arco_core::Error::Storage { .. } => error.into(),
+        _ => ApiError::internal(format!(
+            "failed to acquire orchestration compaction lock: {error}"
+        )),
+    }
+}
+
+/// Takes the orchestration compaction lock. Release the lease when done.
+///
+/// # Errors
+///
+/// Returns a conflict if the lock stays held, or an internal error if it cannot
+/// be read or written.
+pub async fn acquire_compaction_lease(
+    config: &Config,
+    storage: ScopedStorage,
+) -> Result<CompactionLease<'_>, ApiError> {
     let lock_path = orchestration_compaction_lock_path();
     let lock = DistributedLock::new(storage.backend().clone(), lock_path);
-    let guard = lock.acquire(DEFAULT_LOCK_TTL, 10).await.map_err(|e| {
-        OrchestrationCommitError::Definite(ApiError::conflict(format!(
-            "failed to acquire orchestration compaction lock: {e}"
-        )))
-    })?;
-    let fencing_token = guard.fencing_token().sequence();
+    let guard = lock
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await
+        .map_err(map_lock_acquisition_error)?;
+    Ok(CompactionLease {
+        config,
+        storage,
+        guard,
+    })
+}
 
-    let required_fold_capabilities = fold_capabilities::required_by(&events);
-    let outcome = async {
+impl CompactionLease<'_> {
+    /// Stops every earlier holder from publishing orchestration state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this lease has ended or the publication fails.
+    pub async fn fence_earlier_publishers(&self) -> Result<(), ApiError> {
+        arco_flow::orchestration::flow_service::fence_earlier_publishers(
+            &self.storage,
+            self.config
+                .orchestration_compactor_url
+                .as_ref()
+                .map(arco_core::Redacted::expose_str),
+            self.guard.fencing_token().sequence(),
+        )
+        .await
+        .map_err(map_flow_compaction_error)
+    }
+
+    /// Appends events and compacts them under this lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the append, the compaction or its visibility fails.
+    pub async fn append_and_compact(
+        &self,
+        events: Vec<OrchestrationEvent>,
+        request_id: Option<&str>,
+    ) -> Result<OrchestrationCommitOutcome, OrchestrationCommitError> {
+        let lock_path = orchestration_compaction_lock_path();
+        let fencing_token = self.guard.fencing_token().sequence();
+        let required_fold_capabilities = fold_capabilities::required_by(&events);
         let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
-        let durable_append = ControlPlaneDurableAppend {
-            event_paths: event_paths.clone(),
-            lock_path: lock_path.to_string(),
-            fencing_token,
-            event_json: None,
-        };
-        let ledger = LedgerWriter::new(storage.clone());
+        let ledger = LedgerWriter::new(self.storage.clone());
         ledger.append_all(events).await.map_err(|e| {
             OrchestrationCommitError::Definite(ApiError::internal(format!(
                 "failed to append orchestration events: {e}"
@@ -198,8 +269,8 @@ pub async fn append_events_and_compact_with_result(
         })?;
 
         let publish_result = compact_orchestration_events_requiring(
-            config,
-            storage.clone(),
+            self.config,
+            self.storage.clone(),
             event_paths.clone(),
             fencing_token,
             lock_path,
@@ -209,33 +280,36 @@ pub async fn append_events_and_compact_with_result(
         .await
         .map_err(|error| OrchestrationCommitError::AmbiguousAfterAppend {
             error,
-            durable_append: durable_append.clone(),
+            durable_append: ControlPlaneDurableAppend {
+                event_paths: event_paths.clone(),
+                lock_path: lock_path.to_string(),
+                fencing_token,
+                event_json: None,
+            },
         })?;
 
-        Ok::<_, OrchestrationCommitError>((event_paths, publish_result))
+        Ok(OrchestrationCommitOutcome {
+            event_paths,
+            lock_path: lock_path.to_string(),
+            fencing_token,
+            manifest_id: publish_result.manifest_id,
+            manifest_revision: publish_result.manifest_revision,
+            pointer_version: publish_result.pointer_version,
+            delta_id: publish_result.delta_id,
+            events_processed: publish_result.events_processed,
+            repair_pending: publish_result.repair_pending,
+        })
     }
-    .await;
 
-    if let Err(error) = guard.release().await {
-        tracing::warn!(
-            error = %error,
-            "failed to release orchestration compaction lock after compaction; relying on TTL cleanup"
-        );
+    /// Releases the lock, or leaves it to expire if that fails.
+    pub async fn release(self) {
+        if let Err(error) = self.guard.release().await {
+            tracing::warn!(
+                error = %error,
+                "failed to release orchestration compaction lock after compaction; relying on TTL cleanup"
+            );
+        }
     }
-
-    let (event_paths, publish_result) = outcome?;
-
-    Ok(OrchestrationCommitOutcome {
-        event_paths,
-        lock_path: lock_path.to_string(),
-        fencing_token,
-        manifest_id: publish_result.manifest_id,
-        manifest_revision: publish_result.manifest_revision,
-        pointer_version: publish_result.pointer_version,
-        delta_id: publish_result.delta_id,
-        events_processed: publish_result.events_processed,
-        repair_pending: publish_result.repair_pending,
-    })
 }
 
 /// Compacts already-appended orchestration event paths and returns commit metadata.
@@ -258,11 +332,10 @@ pub async fn compact_event_paths_with_result(
 
     let lock_path = orchestration_compaction_lock_path();
     let lock = DistributedLock::new(storage.backend().clone(), lock_path);
-    let guard = lock.acquire(DEFAULT_LOCK_TTL, 10).await.map_err(|e| {
-        ApiError::conflict(format!(
-            "failed to acquire orchestration compaction lock: {e}"
-        ))
-    })?;
+    let guard = lock
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await
+        .map_err(map_lock_acquisition_error)?;
     let fencing_token = guard.fencing_token().sequence();
 
     // A remote compactor must see the fold capabilities the repaired events
@@ -455,6 +528,7 @@ fn map_flow_compaction_error(error: FlowError) -> ApiError {
     match error {
         FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
+        | FlowError::ConcurrentPublish
         | FlowError::Core(arco_core::Error::PreconditionFailed { .. }) => {
             ApiError::conflict(error.to_string())
         }
@@ -724,6 +798,56 @@ mod tests {
         storage
     }
 
+    #[test]
+    fn only_a_lost_publish_race_maps_to_conflict() {
+        let lost = map_flow_compaction_error(FlowError::ConcurrentPublish);
+        assert_eq!(lost.status(), StatusCode::CONFLICT);
+        for failure in [
+            FlowError::storage("disk unavailable"),
+            FlowError::Core(arco_core::Error::storage("disk unavailable")),
+        ] {
+            assert_eq!(
+                map_flow_compaction_error(failure).status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_held_lock_maps_to_conflict() {
+        let held = || arco_core::Error::LockContended {
+            holder: "other".to_string(),
+            retries: 10,
+        };
+        assert_eq!(
+            map_lock_acquisition_error(held()).status(),
+            StatusCode::CONFLICT
+        );
+        for failure in [
+            arco_core::Error::storage("disk unavailable"),
+            arco_core::Error::Internal {
+                message: "parse lock".to_string(),
+            },
+            arco_core::Error::PreconditionFailed {
+                message: "lock fencing sequence exhausted".to_string(),
+            },
+        ] {
+            assert_eq!(
+                map_lock_acquisition_error(failure).status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+
+        // Workers retry a 500 from a task callback but treat a 409 as final.
+        let callback = callback_storage_error(map_lock_acquisition_error(held()), |error| {
+            format!("{error:?}")
+        });
+        assert!(
+            matches!(callback, CallbackStorageError::Other(_)),
+            "{callback:?}"
+        );
+    }
+
     #[tokio::test]
     async fn append_events_and_compact_rejects_empty_batch() {
         let result = append_events_and_compact(
@@ -976,6 +1100,52 @@ mod tests {
         .await;
 
         assert!(result.is_ok(), "expected bearer-auth compaction to succeed");
+    }
+
+    // Workers retry a 500 from a task callback but treat a 409 as final.
+    #[tokio::test]
+    async fn callback_writer_does_not_report_a_lost_publish_race_as_a_conflict() {
+        let url = spawn_error_server(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "code": arco_flow::error::CONCURRENT_PUBLISH_CODE,
+                "message": "lost",
+            }),
+        )
+        .await;
+        let config = Config {
+            debug: false,
+            orchestration_compactor_url: Some(url.into()),
+            ..Config::default()
+        };
+        let event = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::RunTriggered {
+                run_id: "run_callback_race".to_string(),
+                plan_id: "plan_callback_race".to_string(),
+                trigger: TriggerInfo::Manual {
+                    user_id: "tester".to_string(),
+                },
+                root_assets: vec![],
+                run_key: None,
+                labels: std::collections::HashMap::new(),
+                code_version: None,
+            },
+        );
+
+        let error = append_event_and_compact(&config, sample_storage(), event.clone(), None)
+            .await
+            .expect_err("a lost race must fail");
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+
+        let result = CompactingLedgerWriter::new(sample_storage(), config)
+            .write_callback_event(&event)
+            .await;
+        assert!(
+            matches!(result, Err(CallbackStorageError::Other(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]

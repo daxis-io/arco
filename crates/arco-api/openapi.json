@@ -4211,6 +4211,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "Idempotent replay: the original deploy, whose manifest is the latest one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeployManifestResponse"
+                }
+              }
+            }
+          },
           "201": {
             "description": "Manifest deployed",
             "content": {
@@ -4233,6 +4243,26 @@
           },
           "404": {
             "description": "Workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Idempotency key used for a different manifest, another manifest deployed since this keyed deploy began, a latest-manifest index that has gone missing since then, orchestration state that is missing for a manifest with schedules, or an orchestration lock that stayed held or was lost during the deploy. The manifest can already be live; the API guide says how to retry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error, such as a storage or compactor failure. The manifest can already be live without its schedule changes; the API guide says how to retry",
             "content": {
               "application/json": {
                 "schema": {

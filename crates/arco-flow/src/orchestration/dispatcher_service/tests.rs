@@ -275,6 +275,14 @@ fn dispatcher_rejects_attempt_cap_below_burst_cap() {
 }
 
 #[test]
+fn dispatcher_keeps_a_lost_publish_race_retryable() {
+    assert_eq!(
+        ApiError::from(Error::ConcurrentPublish).status,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+#[test]
 fn dispatcher_maps_missing_pointer_to_conflict() {
     let response = ApiError::from(Error::MissingManifestPointer {
         reason: crate::error::MissingPointerReason::CanonicalSnapshots(Vec::new()),

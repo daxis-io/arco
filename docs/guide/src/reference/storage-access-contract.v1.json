@@ -1083,7 +1083,7 @@
       "root": "bucket",
       "prefix": "locks/orchestration.compaction.lock.json",
       "key_template": "locks/orchestration.compaction.lock.json",
-      "description": "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits",
+      "description": "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits",
       "conditions": {
         "create": [
           "if-absent"
@@ -1214,7 +1214,7 @@
         },
         {
           "file": "crates/arco-api/src/orchestration_compaction.rs",
-          "item": "fn append_events_and_compact_with_result",
+          "item": "fn acquire_compaction_lease",
           "shows": [
             "caller"
           ]
@@ -2544,13 +2544,13 @@
       "root": "workspace",
       "prefix": "manifests/_index.json",
       "key_template": "manifests/_index.json",
-      "description": "deploy_manifest overwrites the latest-manifest index without a precondition",
+      "description": "a deploy creates the latest-manifest index if absent or replaces it by version match; a deploy with an Idempotency-Key replaces only the version it started from and creates the index only if there was none then, and a deploy without one matches what it read under the orchestration compaction lock",
       "conditions": {
         "create": [
-          "unconditional"
+          "if-absent"
         ],
         "overwrite": [
-          "unconditional"
+          "if-match"
         ]
       },
       "access": [
@@ -2583,8 +2583,9 @@
         },
         {
           "file": "crates/arco-api/src/routes/manifests.rs",
-          "item": "fn deploy_manifest",
+          "item": "fn decide_manifest_index",
           "shows": [
+            "read",
             "create",
             "overwrite"
           ]

@@ -126,9 +126,9 @@ in more detail.
 
 A few families are written `unconditional`: the catalog root manifest, the
 latest deploy-manifest index, the control-store worker's job records, the
-anti-entropy cursors, the first metadata file of a new Iceberg table, and a
-backfill idempotency record whose version is unknown. They need ordinary write
-access only.
+anti-entropy cursors, the metadata file written when an Iceberg table is
+registered, and a backfill idempotency record whose version is unknown. They
+need ordinary write access only.
 
 Listing is needed only by the components and families in [Listing](#listing).
 Every other access is by exact key.
@@ -285,7 +285,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `iceberg-idempotency-markers` | `workspace` | `_catalog/iceberg_idempotency/{table_uuid}/{hash_prefix}/{key_hash}.json` | if-absent | if-match | Iceberg commits claim an idempotency marker create-only and finalize it by version match |
 | `iceberg-transaction-records` | `workspace` | `_catalog/iceberg_transactions/{tx_id}.json` | if-absent | if-match | Iceberg multi-table transactions record their state create-only and advance it by version match |
 | `iceberg-commit-receipts` | `workspace` | `events/{date}/iceberg/{pending\|committed}/{commit_key}.json` | if-absent | - | Iceberg commits record pending and committed receipts create-only |
-| `iceberg-table-metadata` | `table` | `metadata/{version}-{uuid}.metadata.json` | if-absent or unconditional | - | Iceberg table creation writes the first metadata file without a precondition and removes it on rollback; commits create later metadata files create-only |
+| `iceberg-table-metadata` | `table` | `metadata/{version}-{uuid}.metadata.json` | if-absent or unconditional | - | Iceberg table creation writes the first metadata file create-only and registration writes its copy without a precondition, and each removes its own file on rollback; commits create later metadata files create-only |
 | `managed-delta-placements` | `workspace` | `delta/placements/{table_id}.json` | if-absent | - | placement markers sit in catalog storage and bind a table to the managed root create-only; native Delta stage and commit read the marker on every deployment |
 | `managed-delta-probes` | `managed-delta` | `managed-delta/probes/{operation_id}` | if-absent | - | the managed storage probe writes, reads back and deletes one object under the managed root |
 | `managed-delta-table-logs` | `managed-delta` | `tables/{table_id}/_delta_log/{version:020}.json` | if-absent | - | placed tables keep their Delta logs under the managed root; the coordinator writes them through its log storage, and the operator root migration lists them page by page |

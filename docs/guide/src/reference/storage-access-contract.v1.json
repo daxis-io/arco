@@ -4984,7 +4984,7 @@
       "root": "table",
       "prefix": "metadata/",
       "key_template": "metadata/{version}-{uuid}.metadata.json",
-      "description": "Iceberg table creation writes the first metadata file without a precondition and removes it on rollback; commits create later metadata files create-only",
+      "description": "Iceberg table creation writes the first metadata file create-only and registration writes its copy without a precondition, and each removes its own file on rollback; commits create later metadata files create-only",
       "conditions": {
         "create": [
           "if-absent",
@@ -5012,7 +5012,20 @@
           "file": "crates/arco-iceberg/src/routes/tables.rs",
           "item": "fn create_table",
           "shows": [
-            "key",
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/routes/publish_table.rs",
+          "item": "fn write_metadata",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/routes/tables.rs",
+          "item": "fn register_table",
+          "shows": [
             "create",
             "delete"
           ]
@@ -5022,6 +5035,13 @@
           "item": "fn commit_table",
           "shows": [
             "create"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/routes/publish_table.rs",
+          "item": "fn roll_back",
+          "shows": [
+            "delete"
           ]
         }
       ]

@@ -168,6 +168,8 @@ pub struct WriteOptions {
     pub(crate) caller: Option<CatalogCaller>,
     /// Sink for the write's best-effort shadow decision records.
     pub(crate) decision_sink: Option<DecisionSink>,
+    /// Digest of the request content that a table registration does not record.
+    pub(crate) request_digest: Option<String>,
     /// Records the transaction's event before it is appended.
     pub(crate) append_recorder: Option<AppendRecorder>,
 }
@@ -248,6 +250,17 @@ impl WriteOptions {
     #[must_use]
     pub fn with_decision_sink(mut self, sink: DecisionSink) -> Self {
         self.decision_sink = Some(sink);
+        self
+    }
+
+    /// Binds a table registration's idempotency key to `digest` as well.
+    ///
+    /// For a caller whose request carries more than the catalog entry records,
+    /// such as an Iceberg schema. A retry with another digest is refused like
+    /// any other changed request. Only keyed table registration reads it.
+    #[must_use]
+    pub fn with_request_digest(mut self, digest: impl Into<String>) -> Self {
+        self.request_digest = Some(digest.into());
         self
     }
 

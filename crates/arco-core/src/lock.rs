@@ -299,7 +299,8 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     /// The record holds a hash, not the names.
     ///
     /// A lock built without this drops all entries when it acquires, as older binaries do.
-    /// So does storage that cannot return a body and its version from one response.
+    /// So does storage that does not support reading a body and its version from one
+    /// response.
     ///
     /// On a store that repeats version tokens, a deleted record that is restored with
     /// identical bytes cannot be told from one that never changed. Whoever restores a
@@ -570,13 +571,15 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     /// Reads the record and the version of those exact bytes, for a workspace-tracking lock.
     ///
     /// The map, the sequence and the CAS token must describe one record. On a store that
-    /// repeats version tokens, separate requests can mix two. Without a body-bound read
-    /// the lock still works, but the map is dropped.
+    /// repeats version tokens, separate requests can mix two. An adapter that does not
+    /// support a body-bound read keeps the lock but loses the map. Its sequence can still
+    /// go down on such a store, as for a lock without tracking. Other errors propagate.
     async fn read_tracked(&self) -> Result<Option<(LockRecord, ObjectMeta)>> {
-        match read_bound(self.storage.as_ref(), &self.lock_path).await {
+        match read_bound(self.storage.as_ref(), &self.lock_path, self.read_limit()).await {
             Ok((bytes, meta)) => return Ok(Some((LockRecord::parse(&bytes)?, meta))),
             Err(Error::NotFound(_) | Error::ResourceNotFound { .. }) => return Ok(None),
-            Err(_) => {}
+            Err(Error::UnsupportedOperation { .. }) => {}
+            Err(error) => return Err(error),
         }
         let Some(meta) = self.storage.head(&self.lock_path).await? else {
             return Ok(None);
@@ -586,6 +589,10 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
             record.workspaces = None;
             (record, meta)
         }))
+    }
+
+    const fn read_limit(&self) -> usize {
+        tracked_read_limit(self.bounded_records)
     }
 
     async fn take_over_expired(
@@ -709,8 +716,8 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     /// The record is expired in place via CAS rather than deleted. This
     /// preserves its fencing sequence so the next holder always outranks the
     /// holder being broken. With [`Self::with_workspace_appends`], workspace entries are
-    /// kept too, and the broken holder's entry stays open, because it may have appended.
-    /// Otherwise they are dropped.
+    /// kept too if the storage supports body-bound reads, and the broken holder's entry
+    /// stays open, because it may have appended. Otherwise they are dropped.
     ///
     /// # Errors
     ///
@@ -1121,15 +1128,16 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
         Ok(())
     }
 
-    /// Reads the record at this guard's version. Without a body-bound read, the map that
-    /// was read may belong to another version, so it is dropped.
+    /// Reads the record at this guard's version. If the adapter does not support a
+    /// body-bound read, the map may belong to another version, so it is dropped.
     async fn read_own(&self) -> Result<Option<LockRecord>> {
-        match read_bound(self.storage.as_ref(), &self.lock_path).await {
+        let limit = tracked_read_limit(self.bounded_records);
+        match read_bound(self.storage.as_ref(), &self.lock_path, limit).await {
             Ok((bytes, meta)) if meta.version == self.version => {
                 LockRecord::parse(&bytes).map(Some)
             }
             Ok(_) | Err(Error::NotFound(_) | Error::ResourceNotFound { .. }) => Ok(None),
-            Err(_) => {
+            Err(Error::UnsupportedOperation { .. }) => {
                 let record =
                     read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records);
                 Ok(record.await?.map(|mut record| {
@@ -1137,6 +1145,7 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
                     record
                 }))
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -1405,7 +1414,12 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
     }
 
     async fn read_versioned(&self) -> Result<(Bytes, String, LockRecord)> {
-        let (bytes, meta) = read_bound(self.storage.as_ref(), &self.lock_path).await?;
+        let (bytes, meta) = read_bound(
+            self.storage.as_ref(),
+            &self.lock_path,
+            BOUNDED_LOCK_RECORD_BYTES,
+        )
+        .await?;
         let record = LockRecord::parse(&bytes)?;
         Ok((bytes, meta.version, record))
     }
@@ -1537,7 +1551,9 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
                 // Write expired record via CAS - same approach as do_release().
                 // Avoids race where delete could remove a new holder's lock.
                 let bound = if tracked {
-                    read_bound(storage.as_ref(), &path).await.ok()
+                    read_bound(storage.as_ref(), &path, BOUNDED_LOCK_RECORD_BYTES)
+                        .await
+                        .ok()
                 } else {
                     None
                 };
@@ -1588,14 +1604,23 @@ fn check_lock_record_size(bounded: bool, size: usize) -> Result<()> {
     Ok(())
 }
 
+/// A lock without bounded records reads any size, as [`read_lock`] does.
+/// [`LockRecord::parse`] ignores the map of a record over the bound.
+const fn tracked_read_limit(bounded: bool) -> usize {
+    if bounded {
+        BOUNDED_LOCK_RECORD_BYTES
+    } else {
+        u32::MAX as usize
+    }
+}
+
 /// Reads the record and the metadata of those exact bytes from one response.
 async fn read_bound<S: StorageBackend + ?Sized>(
     storage: &S,
     path: &str,
+    limit: usize,
 ) -> Result<(Bytes, ObjectMeta)> {
-    let (bytes, meta) = storage
-        .get_bounded_with_meta(path, BOUNDED_LOCK_RECORD_BYTES)
-        .await?;
+    let (bytes, meta) = storage.get_bounded_with_meta(path, limit).await?;
     if matches!(meta.version.trim(), "" | "*") || meta.size != bytes.len() as u64 {
         return Err(Error::storage("lock read returned unusable metadata"));
     }

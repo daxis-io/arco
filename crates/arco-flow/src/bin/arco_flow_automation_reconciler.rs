@@ -580,7 +580,7 @@ async fn publish_at_fresh_cut(
         if count == 0 {
             return Ok(0);
         }
-        if append_events_at_epoch(&state.ledger, url, events, cut.epoch).await? {
+        if append_events_at_epoch(&state.ledger, url, events, &cut).await? {
             metrics::counter!(arco_flow::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "won")
                 .increment(1);
             return Ok(count);
@@ -2757,7 +2757,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            !append_events_at_epoch(&state.ledger, None, vec![chunk(1)], snapshot.epoch)
+            !append_events_at_epoch(&state.ledger, None, vec![chunk(1)], &snapshot)
                 .await
                 .unwrap()
         );

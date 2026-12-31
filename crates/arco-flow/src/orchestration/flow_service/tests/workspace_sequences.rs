@@ -241,13 +241,13 @@ async fn planning_admits_work_after_another_workspace_published() {
         vec![event]
     };
     assert!(
-        append_events_at_epoch(&ledger, None, event("a2"), cut.epoch)
+        append_events_at_epoch(&ledger, None, event("a2"), &cut)
             .await
             .expect("admit")
     );
     publish(&b, "b2").await;
     assert!(
-        !append_events_at_epoch(&ledger, None, event("a3"), cut.epoch)
+        !append_events_at_epoch(&ledger, None, event("a3"), &cut)
             .await
             .expect("refuse an outdated cut")
     );
@@ -347,4 +347,138 @@ async fn cancels_keep_a_workspace_current_whether_or_not_they_append() {
         publish(&b, run_id).await;
         assert_eq!(freshness(&a).await, BY_ENTRY, "{run_id}");
     }
+}
+
+async fn event_count(storage: &ScopedStorage) -> usize {
+    let events = storage.list("ledger/orchestration/").await.expect("list");
+    events.len()
+}
+
+/// After the lock record is lost, its sequence climbs through old epochs again, so an
+/// entry can name an epoch that an older manifest also has.
+#[tokio::test]
+async fn an_obsolete_cut_is_never_admitted_after_the_lock_record_is_lost() {
+    for publishes_between in [2, 0] {
+        let (a, b) = two_workspaces().await;
+        let cut = publish(&a, "cut").await;
+        assert_eq!(cut.epoch, 1);
+        for index in 0..publishes_between {
+            publish(&a, &format!("change_{index}")).await;
+        }
+        let lock_path = orchestration_compaction_lock_path();
+        a.backend().delete(lock_path).await.expect("lose it");
+        let newer = publish(&a, "winner").await;
+        assert_eq!(newer.epoch, 1 + publishes_between);
+        assert_ne!(newer.revision_ulid, cut.revision_ulid);
+
+        let lock = orchestration_compaction_lock(&a);
+        let record = lock.read_workspace_lock_info().await.unwrap().unwrap();
+        assert_eq!(record.info.sequence_number, 1);
+        // Only a publication at its own fence is evidence.
+        let append = record.append.expect("entry");
+        assert_eq!(append.published, publishes_between == 0);
+        publish(&b, "sibling").await;
+
+        let before = event_count(&a).await;
+        let mut stale = sample_event("stale_plan");
+        stale.workspace_id = "a".into();
+        let ledger = LedgerWriter::new(a.clone());
+        let admitted = append_events_at_epoch(&ledger, None, vec![stale.clone()], &cut).await;
+        assert!(!admitted.expect("refuse"), "{publishes_between}");
+        let admitted = append_events_on_entry(&ledger, None, vec![stale], &cut).await;
+        assert!(!admitted.expect("refuse"), "{publishes_between}");
+        assert_eq!(event_count(&a).await, before);
+        let expected = if publishes_between == 0 {
+            BY_ENTRY
+        } else {
+            LedgerFreshness::Stale
+        };
+        assert_eq!(freshness(&a).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_compaction_reports_published_only_at_its_own_fence() {
+    let (a, _) = two_workspaces().await;
+    let compactor = MicroCompactor::new(a.clone());
+    let lock_path = orchestration_compaction_lock_path();
+    publish(&a, "a1").await;
+    publish(&a, "a2").await;
+    let compact = async |paths: Vec<String>| {
+        let guard = acquire(&a).await;
+        let fence = guard.fencing_token().sequence();
+        let result = compactor
+            .compact_events_fenced(paths, fence, lock_path)
+            .await;
+        guard.release().await.expect("release");
+        result.expect("compact").published
+    };
+    let mut event = sample_event("a3");
+    event.workspace_id = "a".into();
+    let path = LedgerWriter::event_path(&event);
+    let ledger = LedgerWriter::new(a.clone());
+    ledger.append(event).await.expect("append");
+    assert!(compact(vec![path.clone()]).await);
+    assert!(!compact(vec![path]).await, "already folded");
+    assert!(compact(Vec::new()).await, "an empty one always publishes");
+
+    a.backend().delete(lock_path).await.expect("lose it");
+    assert!(!compact(Vec::new()).await, "the epoch stays higher");
+    let guard = acquire(&a).await;
+    let fence = guard.fencing_token().sequence();
+    assert!(!fence_earlier_publishers(&a, None, fence).await.unwrap());
+}
+
+/// What a sweep saw before it waited for the lock may have changed when it gets it.
+#[tokio::test]
+async fn a_repair_that_relies_on_an_entry_checks_it_again_under_the_lock() {
+    for change in ["nothing", "a publish", "an unpublished append"] {
+        let (a, b) = two_workspaces().await;
+        let planned = publish(&a, "a1").await;
+        publish(&b, "b1").await;
+        assert_eq!(freshness(&a).await, BY_ENTRY);
+        match change {
+            "a publish" => drop(publish(&a, "a2").await),
+            "an unpublished append" => acquire_and_die(&a).await,
+            _ => {}
+        }
+        publish(&b, "b2").await;
+        let (before, fresh) = (event_count(&a).await, freshness(&a).await);
+        let mut repair = sample_event("repair");
+        repair.workspace_id = "a".into();
+        let ledger = LedgerWriter::new(a.clone());
+        let admitted = append_events_on_entry(&ledger, None, vec![repair], &planned).await;
+        let expected = change == "nothing";
+        assert_eq!(admitted.expect("decide"), expected, "{change}");
+        assert_eq!(event_count(&a).await, before + usize::from(expected));
+        if !expected {
+            assert_eq!(freshness(&a).await, fresh, "{change}");
+        }
+    }
+}
+
+/// An empty repair makes the lock sequence exact, but folds nothing. A lagging sweep
+/// afterwards still finds the watermark old, which withholds a legacy expiry.
+#[tokio::test]
+async fn an_empty_repair_never_refreshes_the_watermark() {
+    let (a, b) = two_workspaces().await;
+    let before = publish(&a, "a1").await;
+    acquire_and_die(&a).await;
+    publish(&b, "b1").await;
+    let (_, _, freshness, repaired) = load_repaired_cut(
+        &LedgerWriter::new(a.clone()),
+        &MicroCompactor::new(a.clone()),
+        None,
+        |_| true,
+    )
+    .await
+    .expect("repair");
+    assert!(repaired);
+    assert_eq!(freshness, LedgerFreshness::Current);
+    let after = load_manifest(&a).await;
+    assert!(after.epoch > before.epoch);
+    assert_eq!(
+        after.watermarks.last_processed_at,
+        before.watermarks.last_processed_at
+    );
 }

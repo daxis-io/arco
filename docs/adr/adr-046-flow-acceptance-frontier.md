@@ -81,45 +81,73 @@ both leave only the comparison of the lock sequence with the epoch. A start sequ
 would let a missing entry mean "no append", which is false after the record is
 deleted and its sequence restarts below older epochs.
 
-Takeover, renewal, release and force-break keep the entries of other workspaces. A
-force-broken holder's entry stays open. A holder confirms its entry only after the
-compactor reported that this request published a manifest. An explicit empty fence
-counts. A lease that did nothing restores the preceding entry, and one whose request
-found nothing to change stays open. Compactors that predate the `published` response
-field confirm only such fences, which every compactor publishes.
+Takeover, renewal, release and a force-break by a workspace-tracking lock keep the
+entries of other workspaces, if the storage supports body-bound reads. A force-broken
+holder's entry stays open. A lock without tracking drops every entry, also when it
+force-breaks.
+
+A holder confirms its entry only if the visible manifest carries its fence as the epoch.
+The compaction response says so in `published`: this batch is visible through a manifest
+that this request, or a twin with the same batch and fence, published at exactly that
+epoch. It is false if nothing changed, if a persisted snapshot lost the pointer write, if
+the answer comes from the recovery of an earlier attempt, and if the manifest kept a
+higher epoch because the lock record was reset. There is one exception to "only
+`published` confirms": after an explicit empty fence, which every compactor publishes,
+the holder reads the manifest epoch itself. A lease that did nothing restores the
+preceding entry, and any other unconfirmed lease leaves its entry open.
 
 The map, the sequence and the version for the conditional write come from one
 body-bound response. On a store that repeats version tokens, such as one with content
 ETags, separate requests could combine the token of one record with the map of
-another. Storage without such a read keeps the lock but no map. A deleted record that
-is restored with identical bytes still cannot be told from one that never changed, so
-recovery must write a record without a map.
+another. Only an adapter that does not support such a read falls back to separate
+requests; it keeps the lock but no map. On such an adapter, repeated ETags can still
+make the sequence go down, as they could before. Any other read error fails the
+operation. A deleted record that is restored with identical bytes cannot be told from
+one that never changed, so recovery must write a record without a map.
+
+After the record is lost, its sequence climbs through old epochs again, so an epoch does
+not name a cut. Conditional planning admission therefore also reads the selected manifest
+under the lock and refuses a changed revision.
 
 ### Two answers from one read
 
 The witness cannot see an append that landed after its lease ended, and a later
 ordinary publish hides an earlier lost append of the same workspace. Before the map,
-such a workspace turned stale once another one took the lock. To keep that, a
-confirmed entry behind a later acquisition is a separate result, "current for this
-workspace", and work that settles or fails something without a check at fold time does
-not accept it.
+such a workspace turned stale once another one took the lock. A confirmed entry behind a
+later acquisition is therefore a separate result, "current for this workspace". It never
+allows a legacy lease expiry, which fails a task without a check at fold time.
+
+It must not lead to one either. A publication makes the sequence exact again, and one
+that folds an event also refreshes the watermark behind the compaction-lag guard. The
+next sweep could then expire a RUNNING task whose completion was lost. So while legacy
+expiry is active and any task of the workspace is RUNNING, a lagging sweep gives the
+entry no weight and publishes exactly what it did without the map: nothing, or only
+checked work. Otherwise it publishes only if, under the lock, the entry is still
+confirmed and the manifest revision is still the one it judged. Nothing was RUNNING then,
+and a row that becomes RUNNING later does so through another publication, which has the
+same two effects by itself.
 
 | Consumer | Rule |
 | --- | --- |
-| Sweeper: dispatch creation, redispatch, due retries | workspace entry |
+| Sweeper: dispatch creation, redispatch, due retries, while the watermark lags | exact sequence; or workspace entry if nothing is RUNNING or checked expiry is enabled, checked again under the lock |
 | Sweeper: unconditional (legacy) lease expiry | free lock at the exact sequence, plus the compaction-lag guard |
 | Sweeper: checked lease expiry | none; the fold checks the row version |
-| Sweeper: compaction-lag guard for a cancellation settlement | workspace entry |
-| Sweeper: cancellation settlement, and its admission under the lock | exact sequence, or nothing RUNNING, or checked expiry enabled |
-| Backfill planning, `load_backfill_cut`, `append_events_at_epoch` | workspace entry |
-| Closing an unpublished epoch (`load_repaired_cut`) | runs only if the workspace entry is not current; admission as for a settlement |
+| Sweeper: cancellation settlement | exact sequence; or nothing RUNNING, or checked expiry enabled |
+| Backfill planning, `load_backfill_cut`, `append_events_at_epoch` | workspace entry, and the planned manifest revision under the lock |
+| Closing an unpublished epoch (`load_repaired_cut`) | runs only if the workspace entry is not current; folds no event, so it does not refresh the watermark |
 | Automation reconciler timers | none; the compaction-lag guard alone, as before |
 
-A settlement publishes, and any publish makes the sequence exact again. That is why it
-does not accept a workspace entry beside a RUNNING task under legacy expiry. Idle
-dispatch recovery publishes too. After it, a later sweep can expire a RUNNING task
-whose completion was lost in one of the two ways above, as after any other publish of
-that workspace. Checked lease expiry removes this risk.
+Backfill planning can precede a legacy expiry, with or without the map: for the same
+RUNNING backfill, a stale cut was first closed by an empty compaction, and then the same
+batch was published.
+
+Checked expiry compares the row version when it folds. That protects a task whose
+completion or heartbeat was folded in the meantime. It does not protect a completion that
+no compaction has folded yet: the row has not changed, so the expiry applies.
+
+Upgrade compactors first to get confirmed entries early. Either order is safe: without
+`published` in the response, only explicit empty fences confirm, and the sequence
+comparison applies to everything else.
 
 ## Staged plan
 

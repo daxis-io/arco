@@ -197,10 +197,12 @@ pub struct CompactionLease<'a> {
 enum Appends {
     /// It appended and published nothing.
     Untouched,
-    /// It published, and everything it appended is published.
+    /// It published a manifest that carries its fence, and everything it appended is
+    /// published.
     Published,
-    /// It appended something that it does not know to be published. A later batch or
-    /// fence does not publish that, so this state is final.
+    /// It appended something that it does not know to be published, or its fence is not
+    /// the epoch of the manifest. A later batch or fence does not change that, so this
+    /// state is final.
     Unpublished,
 }
 
@@ -250,7 +252,7 @@ impl CompactionLease<'_> {
     ///
     /// Returns an error if this lease has ended or the publication fails.
     pub async fn fence_earlier_publishers(&mut self) -> Result<(), ApiError> {
-        arco_flow::orchestration::flow_service::fence_earlier_publishers(
+        let confirmed = arco_flow::orchestration::flow_service::fence_earlier_publishers(
             &self.storage,
             self.config
                 .orchestration_compactor_url
@@ -261,7 +263,11 @@ impl CompactionLease<'_> {
         .await
         .map_err(map_flow_compaction_error)?;
         if self.appends == Appends::Untouched {
-            self.appends = Appends::Published;
+            self.appends = if confirmed {
+                Appends::Published
+            } else {
+                Appends::Unpublished
+            };
         }
         Ok(())
     }
@@ -1058,6 +1064,38 @@ mod tests {
                 LedgerFreshness::Stale,
                 "{case}"
             );
+        }
+    }
+
+    /// A new lock record restarts below the manifest epoch, so the fence does not become
+    /// the epoch and proves nothing. A later batch under the lease does not change that.
+    #[tokio::test]
+    async fn a_fence_below_the_epoch_confirms_nothing() {
+        let config = Config::default();
+        let storage = sample_storage();
+        for run in ["one", "two", "three"] {
+            append_events_and_compact(&config, storage.clone(), vec![run_triggered(run)], None)
+                .await
+                .expect("publish");
+        }
+        let path = orchestration_compaction_lock_path();
+        storage.backend().delete(path).await.expect("lose it");
+        for appends in [false, true] {
+            let mut lease = acquire_compaction_lease(&config, storage.clone())
+                .await
+                .expect("lease");
+            lease.fence_earlier_publishers().await.expect("fence");
+            if appends {
+                let batch = vec![run_triggered("later")];
+                lease.append_and_compact(batch, None).await.expect("batch");
+            }
+            let fence = lease.guard.fencing_token().sequence();
+            lease.release().await;
+            let lock = DistributedLock::new(storage.backend().clone(), path)
+                .with_workspace_appends("tenant", "workspace");
+            let record = lock.read_workspace_lock_info().await.expect("read");
+            let append = record.expect("record").append.expect("entry");
+            assert_eq!((append.sequence, append.published), (fence, false));
         }
     }
 

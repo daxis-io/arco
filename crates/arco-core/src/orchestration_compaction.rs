@@ -104,9 +104,13 @@ pub struct OrchestrationCompactionResponse {
     #[serde(default)]
     pub repair_pending: bool,
 
-    /// Whether this request published a manifest. A visible request can also find
-    /// nothing to change. Compactors that predate this field leave it out, which
-    /// reads as "not confirmed".
+    /// Whether this request's event batch is visible through a manifest that the request
+    /// published, or a twin with the same batch and fence did, and the epoch of that
+    /// manifest equals the request's fencing token.
+    ///
+    /// False if nothing changed, if the manifest did not become visible, if it kept a
+    /// higher epoch, or if the answer describes an earlier publication. Compactors that
+    /// predate this field leave it out, which reads as false.
     #[serde(default)]
     pub published: bool,
 }

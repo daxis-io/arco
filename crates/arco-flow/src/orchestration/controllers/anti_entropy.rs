@@ -114,9 +114,8 @@ impl Repair {
 ///
 /// The states are deliberately distinct: "checked and looks current", "current as far
 /// as this workspace's own entry shows", "checked and found behind", and "not
-/// checked". Collapsing the last two lets
-/// an unchecked caller inherit the permissions of a checked one, or the
-/// reverse.
+/// checked". Collapsing the last two lets an unchecked caller inherit the permissions
+/// of a checked one, or the reverse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerFreshness {
     /// No append epoch is open: the orchestration compaction lock is free and
@@ -133,9 +132,9 @@ pub enum LedgerFreshness {
     /// The lock record keeps a confirmed publish of this workspace at the epoch of the
     /// visible manifest, but another acquisition, held or not, followed it.
     ///
-    /// Nothing says that this workspace is behind, so dispatch recovery, retries and
-    /// planning may run. It does not allow a repair that settles or fails work without a
-    /// check at fold time. The entry cannot see an append that landed after its lease
+    /// Nothing says that this workspace is behind, so planning may run, and so may
+    /// dispatch recovery and retries while no RUNNING task can expire unconditionally.
+    /// It does not allow a repair that fails work without a check at fold time. The entry cannot see an append that landed after its lease
     /// ended, or an earlier lost append that a later publish hid. Before the record kept
     /// entries, the other acquisition alone withheld such repairs, and it still does.
     CurrentForWorkspace,
@@ -321,6 +320,18 @@ impl AntiEntropySweeper {
             )
             .record(duration.as_secs_f64());
         });
+
+        // These repairs publish, and that makes the lock sequence exact and the watermark
+        // recent. The next scan could then fail a RUNNING task whose completion the
+        // workspace entry could not see. The entry counts for nothing beside such a task.
+        let ledger_freshness = if ledger_freshness == LedgerFreshness::CurrentForWorkspace
+            && !lease_expiry_supported
+            && tasks.iter().any(|task| task.state == TaskState::Running)
+        {
+            LedgerFreshness::Stale
+        } else {
+            ledger_freshness
+        };
 
         // The lag and witness guards remain in force for legacy failures.
         let compaction_lag = now - watermarks.last_processed_at;

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arco_core::ScopedStorage;
-use arco_core::lock::{AppendFreeGuard, DEFAULT_LOCK_TTL, DistributedLock, is_settled};
+use arco_core::lock::{AppendFreeGuard, DEFAULT_LOCK_TTL, DistributedLock, LockGuard, is_settled};
 use arco_core::storage::StorageBackend;
 
 use crate::compaction_client::{
@@ -227,6 +227,11 @@ pub async fn publish_lease_expiry_marker(
 /// is gone, and its fencing token is stale when it tries again. A caller can
 /// then read state and act on it for as long as it holds the lock.
 ///
+/// Returns whether the visible manifest carries `fencing_token` as its epoch. It does
+/// not after the lock record was reset below the published epoch. An empty compaction
+/// always publishes, so this reads the manifest and also works with a compactor that
+/// does not report `published`.
+///
 /// # Errors
 ///
 /// Returns an error if the fencing token is stale, or if the compaction fails
@@ -235,7 +240,7 @@ pub async fn fence_earlier_publishers(
     storage: &ScopedStorage,
     orch_compactor_url: Option<&str>,
     fencing_token: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let lock_path = orchestration_compaction_lock_path();
     let visible = if let Some(url) = orch_compactor_url {
         publish_fenced_compaction(url, &[], fencing_token, lock_path, None, &BTreeSet::new())
@@ -250,7 +255,8 @@ pub async fn fence_earlier_publishers(
             == CompactionVisibility::Visible
     };
     if visible {
-        Ok(())
+        let compactor = MicroCompactor::new(storage.clone());
+        Ok(published_epoch(&compactor).await == Some(fencing_token))
     } else {
         Err(crate::error::Error::dispatch(
             "orchestration fence did not become visible",
@@ -329,9 +335,14 @@ pub(super) async fn append_checked_events_and_compact(
     Ok(count)
 }
 
-/// Publishes proposals only if no acquisition that may have appended to this workspace
-/// followed the projection used to plan them.
+/// Publishes proposals only if their planned cut is still the latest one.
+///
+/// No acquisition that may have appended to this workspace may have followed
+/// `planned_from`, and that manifest must still be the selected one.
 /// Returns false on contention, leaving the winning writer's epoch intact.
+///
+/// The epoch alone cannot name a cut: after the lock record is lost, its sequence climbs
+/// through old epochs again.
 ///
 /// # Errors
 /// Returns storage or compaction failures.
@@ -339,17 +350,67 @@ pub async fn append_events_at_epoch(
     ledger: &LedgerWriter,
     orch_compactor_url: Option<&str>,
     events: Vec<OrchestrationEvent>,
-    epoch: u64,
+    planned_from: &OrchestrationManifest,
 ) -> Result<bool> {
     let Some(guard) = orchestration_compaction_lock(&ledger.storage())
-        .try_acquire_after(DEFAULT_LOCK_TTL, epoch)
+        .try_acquire_after(DEFAULT_LOCK_TTL, planned_from.epoch)
         .await?
     else {
         return Ok(false);
     };
+    append_to_unchanged(ledger, orch_compactor_url, events, guard, planned_from).await
+}
+
+/// Publishes repairs that a lagging sweep planned only because of its workspace entry.
+///
+/// Waits for the lock, unlike [`append_events_at_epoch`], but has the same condition
+/// under it. The projection is then the one the sweep judged, so what it established
+/// about RUNNING tasks and checked expiry still holds. Returns false if it does not.
+pub(super) async fn append_events_on_entry(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    events: Vec<OrchestrationEvent>,
+    planned_from: &OrchestrationManifest,
+) -> Result<bool> {
+    if events.is_empty() {
+        return Ok(true);
+    }
+    let guard = orchestration_compaction_lock(&ledger.storage())
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await?;
+    let preceding = guard.fencing_token().sequence().saturating_sub(1);
+    if !is_settled(guard.preceding_append(), preceding, planned_from.epoch) {
+        release_after_declining(guard).await;
+        return Ok(false);
+    }
+    append_to_unchanged(ledger, orch_compactor_url, events, guard, planned_from).await
+}
+
+/// Appends and publishes under `guard` if `planned_from` is still the selected manifest.
+async fn append_to_unchanged(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    events: Vec<OrchestrationEvent>,
+    guard: LockGuard<dyn StorageBackend>,
+    planned_from: &OrchestrationManifest,
+) -> Result<bool> {
     let compactor = MicroCompactor::new(ledger.storage());
+    let unchanged = compactor
+        .load_current_manifest_only()
+        .await
+        .map(|current| current.revision_ulid == planned_from.revision_ulid);
+    if !matches!(unchanged, Ok(true)) {
+        release_after_declining(guard).await;
+        return unchanged;
+    }
     append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
     Ok(true)
+}
+
+async fn release_after_declining(guard: LockGuard<dyn StorageBackend>) {
+    if let Err(error) = guard.release_unappended().await {
+        tracing::warn!(%error, "failed to release compaction lock after declining to publish");
+    }
 }
 
 /// Loads a coherent backfill planning cut and repairs a released acquisition
@@ -506,9 +567,7 @@ pub(super) async fn publish_unless_hiding(
         events.extend(guarded);
     }
     if admitted.is_err() || (matches!(admitted, Ok(false)) && events.is_empty()) {
-        if let Err(error) = guard.release_unappended().await {
-            tracing::warn!(%error, "failed to release compaction lock after declining to publish");
-        }
+        release_after_declining(guard).await;
     } else {
         append_with_guard(ledger, orch_compactor_url, events, guard, compactor).await?;
     }
@@ -530,7 +589,7 @@ async fn append_with_guard(
     ledger: &LedgerWriter,
     orch_compactor_url: Option<&str>,
     events: Vec<OrchestrationEvent>,
-    guard: arco_core::lock::LockGuard<dyn StorageBackend>,
+    guard: LockGuard<dyn StorageBackend>,
     local_compactor: &MicroCompactor,
 ) -> Result<()> {
     let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
@@ -653,11 +712,12 @@ async fn check_backfill_admissions(
 /// - [`LedgerFreshness::Current`]: the lock is free, its sequence equals the epoch of
 ///   the visible manifest, and no open entry contradicts it. This is the only rule
 ///   when the entry is missing: an older binary dropped the map, it was malformed, or
-///   the entry was evicted. Repairs that settle or fail work without a check at fold
-///   time need this.
+///   the entry was evicted. An unconditional lease expiry needs this.
 /// - [`LedgerFreshness::CurrentForWorkspace`]: this workspace's entry is a confirmed
-///   publish at that epoch, but another acquisition, held or not, followed it. Dispatch
-///   recovery, retries and planning may run.
+///   publish at that epoch, but another acquisition, held or not, followed it. Planning
+///   may run. A lagging sweep may recover dispatches and retries, or settle a
+///   cancellation, only while nothing is RUNNING or expiry is checked at fold time:
+///   those publish, and the publish makes the next sweep report Current.
 ///
 /// Pass the manifest returned by the same
 /// [`MicroCompactor::load_state`] call that produced the projection being
@@ -1090,7 +1150,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
 
-    use arco_core::lock::{LockGuard, LockInfo};
+    use arco_core::lock::LockInfo;
     use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
     use arco_core::{FlowPaths, MemoryBackend, ScopedStorage};
     use chrono::Utc;
@@ -1354,8 +1414,8 @@ mod tests {
         let manifest = publish(&storage, "seed").await;
         let ledger = LedgerWriter::new(storage.clone());
         let (left, right) = tokio::join!(
-            append_events_at_epoch(&ledger, None, vec![sample_event("left")], manifest.epoch),
-            append_events_at_epoch(&ledger, None, vec![sample_event("right")], manifest.epoch),
+            append_events_at_epoch(&ledger, None, vec![sample_event("left")], &manifest),
+            append_events_at_epoch(&ledger, None, vec![sample_event("right")], &manifest),
         );
         assert_ne!(left.unwrap(), right.unwrap());
         let (current, state) = MicroCompactor::new(storage.clone())

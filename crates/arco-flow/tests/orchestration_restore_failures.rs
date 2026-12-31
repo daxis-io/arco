@@ -876,11 +876,19 @@ async fn persisted_cas_loser_has_no_selected_cut_to_restore() -> Result<()> {
     let event = source_event();
     let path = LedgerWriter::event_path(&event);
     LedgerWriter::new(storage.clone()).append(event).await?;
-    let result = source.compact_events(vec![path]).await?;
+    let lock_path = orchestration_compaction_lock_path();
+    let lock = DistributedLock::new(storage.backend().clone(), lock_path);
+    let guard = lock.acquire(Duration::from_secs(30), 1).await?;
+    let fence = guard.fencing_token().sequence();
+    let result = source
+        .compact_events_fenced(vec![path], fence, lock_path)
+        .await?;
+    guard.release().await?;
     assert_eq!(
         result.visibility_status,
         CompactionVisibility::PersistedNotVisible
     );
+    assert!(!result.published);
     assert!(source.visible_manifest().await?.is_none());
     source
         .export_selected_cut()

@@ -142,10 +142,12 @@ Storage access:
   the lock record by exact key. The projection is current when the record's
   entry for this workspace is a confirmed publish at the `epoch` of its visible
   manifest pointer, or when the lock is free, its `sequenceNumber` equals that
-  epoch and no open entry contradicts it. The first case allows dispatch
-  recovery, retries and planning only. An unconditional lease expiry needs the
-  second. The sweeper needs read access to the lock object and no list
-  permission.
+  epoch and no open entry contradicts it. An unconditional lease expiry needs
+  the second case. The first allows planning, and it allows dispatch recovery
+  and retries in an idle workspace only while none of its tasks is RUNNING or
+  checked lease expiry is enabled. Otherwise those repairs count in
+  `skipped_due_to_lag` until the workspace publishes again. The sweeper needs
+  read access to the lock object and no list permission.
 - The optional `workspaces` field holds these entries: a SHA-256 of the tenant
   and workspace, the last `sequence` under which that workspace may have
   appended, and `published`. Taking the lock writes the entry as open, so a
@@ -166,8 +168,11 @@ Storage access:
   again. So does a holder, including a capability refresh, that publishes and
   then dies before it closes its entry, once another workspace takes the lock.
 - Entries are confirmed only when the compactor reports `published` in its
-  response. Until a remote compactor is upgraded, workspaces use the sequence
-  comparison alone.
+  response, or after an explicit empty fence that became the manifest epoch.
+  Upgrade compactors first to get confirmed entries early. Either order is
+  safe: until then, workspaces mostly use the sequence comparison alone.
+- Checked lease expiry does not protect a completion that no compaction has
+  folded. Its row is unchanged, so the expiry applies.
 - Once the sweeper can read the lock object, it re-drives due retries and stuck
   READY or DISPATCHED tasks in idle workspaces. It still force-fails a stale
   RUNNING task only while compaction is current by wall clock, so expect
@@ -183,7 +188,9 @@ Storage access:
   epoch a workspace can be reported current before its next publish, and
   workspaces with lower epochs reach that point first. To clear a stuck
   holder, wait for its 30-second lease to expire, or expire the record in
-  place with `DistributedLock::force_break`, which keeps the sequence.
+  place with `DistributedLock::force_break`, which keeps the sequence. A lock
+  built with `with_workspace_appends` also keeps the entries, if the storage
+  supports body-bound reads. Any other lock removes them, which is safe.
 
 Lock record recovery, after `locks/orchestration.compaction.lock.json` was
 deleted or corrupted:
@@ -216,8 +223,8 @@ deleted or corrupted:
    conditional write fails, read the record again and repeat steps 2 and 3.
 4. Leave `workspaces` out, also when you restore a saved record. On a store with
    content ETags, identical restored bytes look like a record that never changed,
-   so an old confirmed entry would count again. Each workspace then reports stale until it next
-   publishes under the new record.
+   so an old confirmed entry would count again. Each workspace then reports
+   stale until it next publishes under the new record.
 
 ## Cross-Service Contracts
 

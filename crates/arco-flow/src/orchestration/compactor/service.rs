@@ -404,7 +404,7 @@ pub struct CompactionResult {
     pub visibility_status: CompactionVisibility,
     /// Whether post-commit side effects failed and require repair.
     pub repair_pending: bool,
-    /// Whether this request published a manifest, rather than finding nothing to change.
+    /// See [`arco_core::orchestration_compaction::OrchestrationCompactionResponse::published`].
     pub published: bool,
 }
 
@@ -1166,6 +1166,8 @@ impl MicroCompactor {
                     visibility_status,
                     "success",
                 );
+                let published = previous_pointer.is_none()
+                    && carries_fence(visibility_status, &manifest, fencing_token);
                 return Ok(CompactionResult {
                     events_processed: 0,
                     delta_id: None,
@@ -1174,7 +1176,7 @@ impl MicroCompactor {
                     pointer_version: visible_pointer_version,
                     visibility_status,
                     repair_pending,
-                    published: previous_pointer.is_none(),
+                    published,
                 });
             }
 
@@ -1615,7 +1617,7 @@ impl MicroCompactor {
                             visibility_status: CompactionVisibility::Visible,
                             repair_pending: false,
                             // A twin with the same fence and events did.
-                            published: true,
+                            published: Some(selected.epoch) == fencing_token,
                         });
                     }
                     if let Some(&delay_ms) = COMPACTION_PUBLISH_RETRY_DELAYS_MS.get(retry_attempt) {
@@ -1683,6 +1685,8 @@ impl MicroCompactor {
                 "success",
             );
 
+            let published =
+                manifest_changed && carries_fence(visibility_status, &manifest, fencing_token);
             let manifest_id = if let Some(projection) = projection {
                 state.rebuild_dependency_graph();
                 let manifest_id = manifest.manifest_id.clone();
@@ -1699,7 +1703,7 @@ impl MicroCompactor {
                 pointer_version: visible_pointer_version,
                 visibility_status,
                 repair_pending,
-                published: manifest_changed,
+                published,
             });
         }
 
@@ -3814,9 +3818,34 @@ fn update_watermarks(
         last_visible_event_id: next_visible.clone(),
         events_processed_through: next_visible,
         last_processed_file: last_path,
-        last_processed_at: Utc::now(),
+        last_processed_at: fold_time(),
     };
     true
+}
+
+/// Whether a published manifest is visible at exactly this request's fence. After the
+/// lock record was reset, a publication keeps the higher epoch that came before.
+fn carries_fence(
+    visibility: CompactionVisibility,
+    manifest: &OrchestrationManifest,
+    fencing_token: Option<u64>,
+) -> bool {
+    visibility == CompactionVisibility::Visible && Some(manifest.epoch) == fencing_token
+}
+
+/// The time a fold stamps on its watermark. Tests move it with the sweeper's clock.
+fn fold_time() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Some(now) = TEST_FOLD_TIME.get() {
+        return now;
+    }
+    Utc::now()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::orchestration) static TEST_FOLD_TIME: std::cell::Cell<Option<DateTime<Utc>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn durability_mode_label(mode: DurabilityMode) -> &'static str {

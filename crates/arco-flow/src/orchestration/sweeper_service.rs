@@ -29,8 +29,9 @@ use crate::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, TaskOutcome,
 };
 use crate::orchestration::flow_service::{
-    append_checked_events_and_compact, append_events_and_compact, load_repaired_cut,
-    orchestration_ledger_freshness, publish_unless_hiding, refresh_lease_expiry_support,
+    append_checked_events_and_compact, append_events_and_compact, append_events_on_entry,
+    load_repaired_cut, orchestration_ledger_freshness, publish_unless_hiding,
+    refresh_lease_expiry_support,
 };
 use crate::orchestration::ids::{cloud_task_id, deterministic_attempt_id};
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
@@ -589,12 +590,24 @@ async fn run_handler(
         }
     }
 
+    let requested_events = requests.len();
+
     let compactor_url = state.orch_compactor_url.as_ref().map(Redacted::expose_str);
-    if requests.is_empty() {
+    // Without the entry, the lag guard would have withheld this pass.
+    let relies_on_entry = ledger_freshness == LedgerFreshness::CurrentForWorkspace
+        && sweeper.withholds_for_lag(&manifest.watermarks, LedgerFreshness::Stale, now);
+    if relies_on_entry {
+        events.extend(requests);
+        if append_events_on_entry(&state.ledger, compactor_url, events, &manifest).await? {
+            repairs_created += requested_events;
+        } else {
+            skipped_due_to_lag += repairs_created + requested_tasks;
+            repairs_created = 0;
+        }
+    } else if requests.is_empty() {
         append_events_and_compact(&state.ledger, compactor_url, events).await?;
     } else {
         // The other repairs are recorded even if the cancellations must wait.
-        let requested = requests.len();
         let admitted = publish_unless_hiding(
             &state.ledger,
             &state.compactor,
@@ -605,7 +618,7 @@ async fn run_handler(
         )
         .await?;
         if admitted {
-            repairs_created += requested;
+            repairs_created += requested_events;
         } else {
             skipped_due_to_lag += requested_tasks;
         }
@@ -880,6 +893,7 @@ mod tests {
     use super::*;
     use crate::dispatch::EnqueueOptions;
     use crate::error::Result as FlowResult;
+    use crate::orchestration::compactor::service::TEST_FOLD_TIME;
 
     use crate::orchestration::OrchestrationLedgerWriter;
     use crate::orchestration::accepted_plan::{AcceptedRunPlan, plan_path};
@@ -3212,6 +3226,10 @@ mod tests {
         if lands_late {
             state.ledger.append(completion).await.expect("late append");
         }
+        publish_elsewhere(state).await;
+    }
+
+    async fn publish_elsewhere(state: &SweeperServiceState) {
         let backend = state.storage.backend().clone();
         let other = ScopedStorage::new(backend, TENANT, "other-workspace").expect("storage");
         MicroCompactor::provision_workspace(&other).await.unwrap();
@@ -3221,33 +3239,82 @@ mod tests {
             .expect("publish in the other workspace");
     }
 
-    /// Once another workspace takes the lock, its sequence no longer equals this
-    /// workspace's epoch. The entry still allows idle recovery, but a lost completion
-    /// may be hidden behind it, so an unconditional expiry must keep waiting.
+    /// Sweeps with the compactor's clock at the same time as the sweeper's.
+    async fn sweep_at(
+        state: &SweeperServiceState,
+        now: chrono::DateTime<Utc>,
+    ) -> serde_json::Value {
+        TEST_FOLD_TIME.set(Some(now));
+        let (status, summary) = post_run_summary(at(state, now)).await;
+        TEST_FOLD_TIME.set(None);
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        summary
+    }
+
+    async fn epoch_of(state: &SweeperServiceState) -> u64 {
+        state.compactor.load_state().await.expect("state").0.epoch
+    }
+
+    /// A lost completion may be hidden behind a workspace entry. A recovery publishes, so
+    /// the next sweep would see an exact sequence and a recent watermark, and fail the
+    /// task for good. Beside a RUNNING task, the entry must not start that.
     #[tokio::test]
-    async fn a_workspace_entry_allows_idle_recovery_but_never_a_legacy_expiry() {
+    async fn an_idle_recovery_never_leads_to_a_legacy_expiry_in_a_later_sweep() {
         for lands_late in [true, false] {
             let state = test_state(memory_storage(), SweeperClock::system());
             let idle = seed_idle_retry_wait(&state, false).await;
             let completion = start_other_run(&state, 300).await;
             lose_behind_a_confirmed_publish(&state, completion, lands_late).await;
+            let epoch = epoch_of(&state).await;
 
-            // The watermark is recent at first, so only the witness can hold expiry back.
-            for (now, recovered) in [(Utc::now(), 0), (idle, 1)] {
-                let (status, summary) = post_run_summary(at(&state, now)).await;
-                assert_eq!(status, StatusCode::OK, "{summary}");
-                let (_, fold_state) = state.compactor.load_state().await.expect("load state");
-                let running = other_task(&fold_state).state;
-                assert_eq!(running, TaskState::Running, "late: {lands_late}");
+            // The watermark is recent at first, and then no other writer refreshes it.
+            let lagging = idle + chrono::Duration::seconds(10);
+            for (now, withheld) in [
+                (Utc::now(), 1),
+                (lagging, 2),
+                (lagging + chrono::Duration::seconds(1), 2),
+            ] {
+                let summary = sweep_at(&state, now).await;
+                assert_eq!(summary["repairs_created"], 0, "{summary}");
+                assert_eq!(summary["skipped_due_to_lag"], withheld, "{summary}");
+                assert_eq!(epoch_of(&state).await, epoch, "late: {lands_late}");
+            }
+            compact_all_ledger_events(&state).await;
+            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+            assert_eq!(other_task(&fold_state).state, TaskState::Succeeded);
+        }
+    }
+
+    /// The entry still recovers an idle workspace in which nothing is RUNNING, or in
+    /// which expiry is checked at fold time.
+    #[tokio::test]
+    async fn a_workspace_entry_recovers_an_idle_retry_without_a_task_to_expire() {
+        for checked_expiry in [false, true] {
+            let state = test_state(memory_storage(), SweeperClock::system());
+            let idle = seed_idle_retry_wait(&state, false).await;
+            if checked_expiry {
+                start_other_run(&state, 3_600).await;
+                enable_lease_expiry(&state).await;
+            }
+            publish_elsewhere(&state).await;
+            let lagging = idle + chrono::Duration::seconds(10);
+            for (now, recovered) in [(lagging, 1), (lagging + chrono::Duration::seconds(1), 0)] {
+                let (manifest, _) = state.compactor.load_state().await.expect("load state");
+                if recovered == 1 {
+                    assert_eq!(
+                        orchestration_ledger_freshness(&state.storage, &manifest).await,
+                        LedgerFreshness::CurrentForWorkspace
+                    );
+                }
+                let summary = sweep_at(&state, now).await;
                 assert_eq!(summary["repairs_created"], recovered, "{summary}");
-                assert_eq!(summary["skipped_due_to_lag"], 1, "{summary}");
             }
             let (_, fold_state) = state.compactor.load_state().await.expect("load state");
             let retried = task_row(&fold_state, TASK_KEY);
             assert_eq!((retried.state, retried.attempt), (TaskState::Dispatched, 2));
-            compact_all_ledger_events(&state).await;
-            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
-            assert_eq!(other_task(&fold_state).state, TaskState::Succeeded);
+            if checked_expiry {
+                assert_eq!(other_task(&fold_state).state, TaskState::Running);
+            }
         }
     }
 

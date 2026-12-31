@@ -539,6 +539,7 @@ async fn push_publish_recovery_acknowledges_applied_original_under_fresh_claim()
         );
         assert_ne!(original_selected.physical_version, now.physical_version);
         assert_eq!(result.publish_epoch, lease_epoch);
+        assert!(!result.compaction.published);
         assert_eq!(result.compaction.events_processed, 2);
         let (manifest, state) = compactor.load_state().await?;
         assert_eq!(
@@ -1080,6 +1081,7 @@ async fn durable_push_recovers_exact_original_receipt_and_rejects_replay() -> Re
         serde_json::from_slice(&storage.get_raw(&selected.manifest_path).await?).unwrap();
     let rebuilt = MicroCompactor::new(storage.clone());
     let result = rebuilt.recover_durable_claimed_push(operation).await?;
+    assert!(!result.published, "an earlier attempt published it");
     assert_eq!(result.manifest_id, snapshot.manifest_id);
     assert_eq!(result.manifest_revision, snapshot.revision_ulid);
     assert_eq!(

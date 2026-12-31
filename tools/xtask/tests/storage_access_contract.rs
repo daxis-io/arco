@@ -1886,7 +1886,12 @@ fn lock_families() -> Vec<Family> {
                 caller(
                     FLOW_SERVICE,
                     Item::Fn("append_events_at_epoch"),
-                    ".try_acquire_after(DEFAULT_LOCK_TTL, epoch)",
+                    ".try_acquire_after(DEFAULT_LOCK_TTL, planned_from.epoch)",
+                ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("append_events_on_entry"),
+                    "let guard = orchestration_compaction_lock(&ledger.storage())",
                 ),
                 caller(
                     FLOW_SWEEPER_SERVICE,

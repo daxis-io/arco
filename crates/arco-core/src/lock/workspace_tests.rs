@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -281,6 +282,7 @@ struct RepeatingEtags {
     body: Mutex<Option<Bytes>>,
     script: Mutex<VecDeque<Bytes>>,
     without_bound_reads: bool,
+    failing_bound_reads: AtomicBool,
 }
 
 impl RepeatingEtags {
@@ -311,6 +313,9 @@ impl StorageBackend for RepeatingEtags {
             return Err(Error::UnsupportedOperation {
                 operation: "get_bounded_with_meta",
             });
+        }
+        if self.failing_bound_reads.load(Relaxed) {
+            return Err(Error::storage("throttled"));
         }
         let body = self.get(path).await?;
         let meta = Self::meta(path, &body);
@@ -389,6 +394,7 @@ async fn a_record_swapped_between_two_requests_never_revives_an_older_entry() {
                 body: Mutex::new(Some(current.clone())),
                 script: Mutex::new([&current, &older, &current].map(Clone::clone).into()),
                 without_bound_reads,
+                ..RepeatingEtags::default()
             });
             let lock = DistributedLock::new(backend.clone(), PATH).with_workspace_appends("t", "b");
             match operation {
@@ -450,6 +456,25 @@ async fn a_store_without_body_bound_reads_keeps_the_lock_but_no_evidence() {
         assert!(info.info.is_expired());
         assert_eq!(info.append, None);
     }
+}
+
+/// Only a declared lack of support allows separate requests. After any other error they
+/// could combine two records, so the operation fails and writes nothing.
+#[tokio::test]
+async fn a_failed_body_bound_read_is_not_a_reason_to_split_it() {
+    let backend = Arc::new(RepeatingEtags::default());
+    let lock = DistributedLock::new(backend.clone(), PATH).with_workspace_appends("t", "a");
+    let guard = lock.acquire(TTL, 1).await.unwrap();
+    guard.release_published().await.unwrap();
+    let mut guard = lock.acquire(TTL, 1).await.unwrap();
+    let held = backend.body.lock().unwrap().clone();
+    backend.failing_bound_reads.store(true, Relaxed);
+    assert!(guard.extend(TTL).await.is_err());
+    assert!(lock.force_break().await.is_err());
+    assert!(guard.release().await.is_err());
+    assert!(lock.acquire(TTL, 1).await.is_err());
+    assert!(lock.try_acquire_after(TTL, 2).await.is_err());
+    assert_eq!(*backend.body.lock().unwrap(), held);
 }
 
 #[test]

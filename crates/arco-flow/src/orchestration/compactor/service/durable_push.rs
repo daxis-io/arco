@@ -849,7 +849,8 @@ fn receipt(
         pointer_version,
         visibility_status: CompactionVisibility::Visible,
         repair_pending: false,
-        published: true,
+        // The candidate may have been selected by an earlier attempt.
+        published: false,
     })
 }
 

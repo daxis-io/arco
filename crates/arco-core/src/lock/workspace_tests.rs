@@ -177,36 +177,6 @@ async fn an_unconfirmed_renewal_that_landed_is_adopted_with_the_map() {
 }
 
 #[tokio::test]
-async fn an_append_free_holder_never_marks_its_workspace_open() {
-    let backend = Arc::new(MemoryBackend::new());
-    let free = async || {
-        lock(&backend, "a")
-            .acquire_append_free(TTL, 1)
-            .await
-            .unwrap()
-    };
-    free().await.release().await.unwrap();
-    assert_eq!(append_of(&backend, "a").await, None);
-    acquire(&backend, "a")
-        .await
-        .release_published()
-        .await
-        .unwrap();
-    std::mem::forget(free().await);
-    expire(&backend).await;
-    assert_eq!(append_of(&backend, "a").await, published(2));
-
-    // It moved the epoch from 2 to 4, but only an entry at the previous epoch moves.
-    free().await.release_republished(1).await.unwrap();
-    assert_eq!(append_of(&backend, "a").await, published(2));
-    free().await.release_republished(2).await.unwrap();
-    assert_eq!(append_of(&backend, "a").await, published(5));
-    acquire(&backend, "a").await.release().await.unwrap();
-    free().await.release_republished(6).await.unwrap();
-    assert_eq!(append_of(&backend, "a").await, open(6));
-}
-
-#[tokio::test]
 async fn the_map_is_bounded_and_evicts_the_oldest_acquisition() {
     let backend = Arc::new(MemoryBackend::new());
     for index in 0..=MAX_WORKSPACES {
@@ -262,6 +232,289 @@ async fn unusable_maps_are_dropped_and_the_lock_still_works() {
         acquire(&backend, "b").await.release().await.unwrap();
         assert_eq!(append_of(&backend, "a").await, None, "{map}");
         assert_eq!(append_of(&backend, "b").await, open(2), "{map}");
+    }
+}
+
+const AUTHORITATIVE: &str = r#""holderId":"h","expiresAt":"2020-01-01T00:00:00Z","acquiredAt":"2020-01-01T00:00:00Z","sequenceNumber":4"#;
+
+/// The same bytes read by this parser and by the record type of released binaries.
+fn parse_both(body: &str) -> (Option<LockRecord>, Option<OldRecord>) {
+    let new = LockRecord::parse(body.as_bytes()).ok();
+    (new, serde_json::from_str(body).ok())
+}
+
+#[tokio::test]
+async fn malformed_evidence_counts_as_absent_and_never_breaks_the_lock() {
+    let hash = key("t", "a");
+    let good = r#"{"sequence":4,"published":true}"#;
+    let one = |entry: &str| format!(r#""workspaces":{{"{hash}":{entry}}}"#);
+    let (record, _) = parse_both(&format!("{{{AUTHORITATIVE},{}}}", one(good)));
+    assert_eq!(record.unwrap().append_of(Some(&hash)), published(4));
+    for evidence in [
+        r#""workspaces":null,"workspaces":{}"#.to_owned(),
+        format!("{0},{0}", one(good)),
+        format!(r#""workspaces":7,{}"#, one(good)),
+        // The same name in another spelling.
+        format!(r#""workspace\u0073":null,{}"#, one(good)),
+        format!(r#""workspaces":{{"{hash}":{good},"{hash}":{good}}}"#),
+        format!(r#""workspaces":[["{hash}",{good}]]"#),
+        one("[4,true]"),
+        one(r#"{"sequence":4,"published":false,"published":true}"#),
+        one(r#"{"sequence":3,"sequence":4,"published":true}"#),
+        one(r#"{"sequence":4.0,"published":true}"#),
+        one(r#"{"sequence":true,"published":4}"#),
+        one(r#"{"sequence":-1,"published":true}"#),
+        one(r#"{"sequence":4,"published":null}"#),
+        one(r#"{"sequence":4}"#),
+        one("null"),
+    ] {
+        let body = format!("{{{AUTHORITATIVE},{evidence}}}");
+        let (new, old) = parse_both(&body);
+        let (new, old) = (new.expect(&body), old.expect(&body));
+        assert_eq!(new.append_of(Some(&hash)), None, "{body}");
+        assert_eq!(new.info.sequence_number, old.info.sequence_number);
+        for breaks in [false, true] {
+            let backend = Arc::new(MemoryBackend::new());
+            let written = backend.put(PATH, body.clone().into(), WritePrecondition::None);
+            written.await.unwrap();
+            if breaks {
+                lock(&backend, "b").force_break().await.unwrap();
+            }
+            let guard = acquire(&backend, "b").await;
+            assert_eq!(guard.fencing_token().sequence(), 5, "{body}");
+        }
+    }
+}
+
+/// Evidence aside, exactly the records that released binaries read are readable.
+#[test]
+fn the_authoritative_fields_are_read_as_before() {
+    let id = r#""acquisitionId":"6f6b1c1e-7f3f-4a57-9d3c-0d6c4a1f0a11""#;
+    let mut accepted = 0;
+    for evidence in [
+        "",
+        r#","workspaces":null"#,
+        r#","workspaces":{},"workspaces":1"#,
+    ] {
+        for body in [
+            format!("{{{AUTHORITATIVE}{evidence}}}"),
+            format!("{{{AUTHORITATIVE},{id}{evidence}}}"),
+            format!("{{{AUTHORITATIVE},{id},{id}{evidence}}}"),
+            format!(r#"{{{AUTHORITATIVE},"acquisitionId":null{evidence}}}"#),
+            format!(r#"{{{AUTHORITATIVE},"acquisitionId":"x"{evidence}}}"#),
+            format!(r#"{{{AUTHORITATIVE},"holderId":"h"{evidence}}}"#),
+            format!(r#"{{{AUTHORITATIVE},"expiresAt":"2020-01-01T00:00:00Z"{evidence}}}"#),
+            format!(r#"{{{AUTHORITATIVE},"acquiredAt":"2020-01-01T00:00:00Z"{evidence}}}"#),
+            format!(r#"{{{AUTHORITATIVE},"sequenceNumber":4{evidence}}}"#),
+            format!(r#"{{{AUTHORITATIVE},"operation":"x"{evidence}}}"#),
+            format!(r#"{{{AUTHORITATIVE},"operation":"x","operation":"y"{evidence}}}"#),
+            format!(r#"{{{AUTHORITATIVE},"later":1,"later":[]{evidence}}}"#),
+            format!("{{{}{evidence}}}", AUTHORITATIVE.replace(":4", ":4.0")),
+            format!("{{{}{evidence}}}", AUTHORITATIVE.replace(":4", ":null")),
+            format!(
+                "{{{}{evidence}}}",
+                AUTHORITATIVE.replace(r#","sequenceNumber":4"#, "")
+            ),
+            format!(
+                "{{{}{evidence}}}",
+                AUTHORITATIVE.replace(r#""holderId":"h","#, "")
+            ),
+            format!("[{{{AUTHORITATIVE}{evidence}}}]"),
+            format!("{{{AUTHORITATIVE}{evidence}}} x"),
+            format!("{{{AUTHORITATIVE}{evidence}"),
+        ] {
+            let (new, old) = parse_both(&body);
+            assert_eq!(new.is_some(), old.is_some(), "{body}");
+            if let (Some(mut new), Some(old)) = (new, old) {
+                new.workspaces = None;
+                let new = serde_json::to_value(&new).unwrap();
+                assert_eq!(new, serde_json::to_value(&old).unwrap(), "{body}");
+                accepted += 1;
+            }
+        }
+    }
+    assert_eq!(accepted, 3 * 6);
+}
+
+/// A record whose encoding is `size` bytes, held by a padded holder until 2099, with a
+/// full map: `w1` was last at sequence 1, and the holder's own `a` at 256.
+fn full_record(size: usize) -> LockRecord {
+    let time = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+    let mut entries = WorkspaceAppends::default();
+    for sequence in 1..MAX_WORKSPACES as u64 {
+        entries.set(&key("t", &format!("w{sequence}")), open(sequence));
+    }
+    entries.set(&key("t", "a"), open(MAX_WORKSPACES as u64));
+    let mut record = LockRecord {
+        info: LockInfo {
+            holder_id: String::new(),
+            expires_at: time("2099-01-01T00:00:00Z"),
+            acquired_at: time("2026-01-01T00:00:00Z"),
+            sequence_number: MAX_WORKSPACES as u64,
+            operation: None,
+        },
+        acquisition_id: Some(Uuid::nil()),
+        workspaces: Some(Box::new(entries)),
+    };
+    let short = serde_json::to_vec(&record).unwrap().len();
+    record.info.holder_id = "h".repeat(size - short);
+    record
+}
+
+/// Checks a stored record that had to lose some entries of [`full_record`].
+async fn assert_fits(backend: &Arc<MemoryBackend>, own: Option<WorkspaceAppend>, case: &str) {
+    let body = backend.get(PATH).await.unwrap();
+    assert!(
+        body.len() <= BOUNDED_LOCK_RECORD_BYTES,
+        "{case}: {}",
+        body.len()
+    );
+    assert!(
+        body.len() > BOUNDED_LOCK_RECORD_BYTES - 200,
+        "{case}: {}",
+        body.len()
+    );
+    assert_eq!(append_of(backend, "w1").await, None, "{case}");
+    assert_eq!(append_of(backend, "w9").await, open(9), "{case}");
+    assert_eq!(append_of(backend, "a").await, own, "{case}");
+}
+
+/// The largest map that fits is kept, and the authoritative fields are never touched.
+#[test]
+fn encoding_gives_up_only_as_much_evidence_as_it_must() {
+    let own = key("t", "a");
+    let encoded = |mut record: LockRecord| {
+        let info = serde_json::to_value(&record.info).unwrap();
+        let bytes = record.encode(Some(&own)).unwrap();
+        assert_eq!(serde_json::to_value(&record.info).unwrap(), info);
+        let stored = LockRecord::parse(&bytes).unwrap();
+        (
+            bytes.len(),
+            stored.workspaces.map_or(0, |map| {
+                assert_eq!(map.get(&own), open(256), "the own entry goes last");
+                serde_json::to_value(&map)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .len()
+            }),
+        )
+    };
+    let limit = BOUNDED_LOCK_RECORD_BYTES;
+    assert_eq!(encoded(full_record(limit)), (limit, 256));
+    let (size, kept) = encoded(full_record(limit + 1));
+    assert_eq!(kept, 255);
+    assert!(size < limit);
+
+    // `,"workspaces":{...}` around the own entry, and then without it.
+    let entries = |record: &LockRecord| serde_json::to_vec(&record.workspaces).unwrap().len();
+    let all = entries(&full_record(limit));
+    let mut only_own = WorkspaceAppends::default();
+    only_own.set(&own, open(256));
+    let one = serde_json::to_vec(&only_own).unwrap().len();
+    assert_eq!(encoded(full_record(limit + all - one)), (limit, 1));
+    let field = r#","workspaces":"#.len();
+    let bare = limit + 1 - one - field;
+    assert_eq!(encoded(full_record(limit + 1 + all - one)), (bare, 0));
+    assert_eq!(encoded(full_record(limit + all + field)), (limit, 0));
+    // The authoritative fields alone are too long, so the caller decides as before.
+    assert_eq!(
+        encoded(full_record(limit + 1 + all + field)),
+        (limit + 1, 0)
+    );
+    assert!(check_lock_record_size(true, limit + 1).is_err());
+    assert!(check_lock_record_size(false, limit + 1).is_ok());
+
+    let mut longest = WorkspaceAppends::default();
+    longest.set(&own, open(u64::MAX));
+    let entry = serde_json::to_vec(&longest).unwrap().len() - "{}".len() + ",".len();
+    assert_eq!(entry, workspaces::MAX_ENTRY_BYTES);
+}
+
+/// The retained map never pushes a record over the limit, whichever call writes it.
+#[tokio::test]
+async fn every_write_gives_up_the_oldest_entries_to_fit_the_limit() {
+    let own = MAX_WORKSPACES as u64;
+    for bounded in [false, true] {
+        let make = |backend: &Arc<MemoryBackend>, name: &str| {
+            let lock = lock(backend, name);
+            if bounded {
+                lock.with_bounded_records()
+            } else {
+                lock
+            }
+        };
+        for call in [
+            "acquire",
+            "extend",
+            "renew",
+            "release",
+            "drop",
+            "force break",
+        ] {
+            if bounded && matches!(call, "renew" | "drop") {
+                continue; // Bounded guards do neither.
+            }
+            let case = format!("{call}, bounded: {bounded}");
+            let backend = Arc::new(MemoryBackend::new());
+            // Any write makes the timestamp longer.
+            let record = full_record(BOUNDED_LOCK_RECORD_BYTES);
+            store(&backend, &record).await;
+            let mut guard = LockGuard {
+                storage: backend.clone(),
+                lock_path: PATH.into(),
+                holder_id: record.info.holder_id.clone(),
+                version: backend.head(PATH).await.unwrap().unwrap().version,
+                fencing_token: FencingToken::new(own),
+                acquisition_id: record.acquisition_id,
+                unconfirmed_renewals: Vec::new(),
+                confirms_renewals: false,
+                released: false,
+                bounded_records: bounded,
+                tracking: make(&backend, "a").guard_tracking(None),
+            };
+            match call {
+                "acquire" => {
+                    guard.released = true;
+                    expire(&backend).await;
+                    let operation = "x".repeat(40_000);
+                    let lock = make(&backend, "b");
+                    let taken = lock.acquire_with_operation(TTL, 1, Some(operation));
+                    std::mem::forget(taken.await.expect(&case));
+                    assert_eq!(append_of(&backend, "b").await, open(own + 1), "{case}");
+                    assert_eq!(append_of(&backend, "w1").await, None, "{case}");
+                    let len = backend.get(PATH).await.unwrap().len();
+                    assert!(len <= BOUNDED_LOCK_RECORD_BYTES, "{case}: {len}");
+                    assert!(len > BOUNDED_LOCK_RECORD_BYTES - 200, "{case}: {len}");
+                    continue;
+                }
+                "extend" => {
+                    guard.extend(TTL).await.expect(&case);
+                    guard.released = true;
+                }
+                "renew" => {
+                    guard.renew_confirmed(TTL).await.expect(&case);
+                    guard.released = true;
+                }
+                "release" => guard.release_published().await.expect(&case),
+                "drop" => {
+                    drop(guard);
+                    while lock(&backend, "a").is_locked().await.unwrap() {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                _ => {
+                    guard.released = true;
+                    make(&backend, "b").force_break().await.expect(&case);
+                }
+            }
+            let closed = if call == "release" {
+                published(own)
+            } else {
+                open(own)
+            };
+            assert_fits(&backend, closed, &case).await;
+        }
     }
 }
 
@@ -559,21 +812,20 @@ enum Step {
     AppendThenLose,
     DieAfterAcquire,
     Nothing,
-    AppendFreeDie,
-    AppendFreePublish,
+    /// Publishes an empty compaction for a capability, not as an explicit fence.
+    EmptyPublish,
     OldPublish,
     OldLose,
     ForceBreakHolder,
 }
 
-const STEPS: [Step; 10] = [
+const STEPS: [Step; 9] = [
     Step::Publish,
     Step::PublishThenDie,
     Step::AppendThenLose,
     Step::DieAfterAcquire,
     Step::Nothing,
-    Step::AppendFreeDie,
-    Step::AppendFreePublish,
+    Step::EmptyPublish,
     Step::OldPublish,
     Step::OldLose,
     Step::ForceBreakHolder,
@@ -605,17 +857,9 @@ async fn step(mut model: Model, who: usize, step: Step) -> (Model, Arc<MemoryBac
             let guard = lock.acquire(TTL, 1).await.unwrap();
             guard.release_published().await.unwrap();
         }
-        Step::Nothing => {
+        Step::Nothing | Step::EmptyPublish => {
             let guard = lock.acquire(TTL, 1).await.unwrap();
             guard.release_unappended().await.unwrap();
-        }
-        Step::AppendFreePublish => {
-            let guard = lock.acquire_append_free(TTL, 1).await.unwrap();
-            guard.release_republished(model.epochs[who]).await.unwrap();
-        }
-        Step::AppendFreeDie => {
-            std::mem::forget(lock.acquire_append_free(TTL, 1).await.unwrap());
-            expire(&backend).await;
         }
         Step::OldPublish | Step::OldLose => {
             let mut info = LockInfo::new("old", Duration::ZERO, model.last);
@@ -647,8 +891,8 @@ async fn step(mut model: Model, who: usize, step: Step) -> (Model, Arc<MemoryBac
         Step::Publish | Step::PublishThenDie | Step::OldPublish => {
             (model.epochs[who], model.lost[who]) = (model.last, false);
         }
-        Step::AppendFreePublish => model.epochs[who] = model.last,
-        Step::Nothing | Step::AppendFreeDie => {}
+        Step::EmptyPublish => model.epochs[who] = model.last,
+        Step::Nothing => {}
         _ => model.lost[who] = true,
     }
     let bytes = backend.get(PATH).await.unwrap();
@@ -666,6 +910,7 @@ async fn step(mut model: Model, who: usize, step: Step) -> (Model, Arc<MemoryBac
 /// newest appending acquisition did not publish. An ordinary publish clears `lost` here,
 /// although an earlier batch may still be missing. Late appends, a deleted or restored
 /// record and repeated version tokens are not modelled; other tests cover the last two.
+/// Neither are explicit empty fences, which confirm and can hide an earlier loss.
 #[tokio::test]
 async fn an_entry_never_confirms_an_unpublished_newest_acquisition() {
     let mut outlived = 0;

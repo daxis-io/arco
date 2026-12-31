@@ -158,8 +158,8 @@ Storage access:
   retries and stuck tasks wait for its next publish. This lasts until the lock
   is scoped to each workspace.
 - The record can carry an optional `workspaces` field: per workspace, a SHA-256
-  of the tenant and workspace, the last `sequence` under which it may have
-  appended, and `published`. It is recorded for diagnosis and later use. No
+  of the tenant and workspace, the `sequence` of an acquisition, and
+  `published`. It is recorded for diagnosis and later use. No
   service decides anything from it, so it does not keep an idle workspace
   current. Do not edit it. Removing it is safe. Binaries from before the field
   remove it each time they take the lock. See

@@ -515,6 +515,11 @@ async fn no_entry_changes_anything_beside_checked_expiry_and_a_cancelled_run() {
 /// would refresh the watermark. A start with an older event ID leaves the watermark there,
 /// its completion is lost, and an empty fence makes the sequence exact. Legacy expiry would
 /// then fail the task. Without the entry, the retry waits and so does the expiry.
+///
+/// This does not replay the whole schedule. The compactor stamps the watermark with the
+/// real clock, so a retry that did publish would not make it recent for a sweep that runs
+/// minutes ahead. What this pins is that the retry waits, and that a start older than the
+/// last publication leaves the watermark alone.
 #[tokio::test]
 async fn a_due_retry_waits_after_another_workspace_took_the_lock() {
     for entries in std::iter::once(Entries::Stripped).chain(OTHERS) {
@@ -527,13 +532,7 @@ async fn a_due_retry_waits_after_another_workspace_took_the_lock() {
         plan_other_run(&state, 300).await;
         let attempts = dispatch_ready_attempts(&state).await;
         let (_, attempt, attempt_id) = attempts.into_iter().next().expect("attempt");
-        run_fence(bucket.clone(), Fence::Sibling).await;
-
-        let lagging = lagging_clock(&state).await;
-        let summary = sweep_at(&state, lagging).await;
-        assert_eq!(summary["repairs_created"], 0, "{entries:?}: {summary}");
-
-        let started = OrchestrationEvent::new_with_timestamp(
+        let started = OrchestrationEvent::new(
             TENANT,
             WORKSPACE,
             OrchestrationEventData::TaskStarted {
@@ -543,9 +542,28 @@ async fn a_due_retry_waits_after_another_workspace_took_the_lock() {
                 attempt_id: attempt_id.clone(),
                 worker_id: "worker-1".into(),
             },
-            Utc::now() - chrono::Duration::seconds(400),
         );
+        // Event IDs order by their millisecond.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        append_and_compact(&state, vec![in_run("later", run_triggered())]).await;
+        run_fence(bucket.clone(), Fence::Sibling).await;
+
+        let lagging = lagging_clock(&state).await;
+        let summary = sweep_at(&state, lagging).await;
+        assert_eq!(summary["repairs_created"], 0, "{entries:?}: {summary}");
+
+        let watermarks = async || {
+            let (manifest, _) = state.compactor.load_state().await.expect("state");
+            let watermarks = manifest.watermarks;
+            (
+                watermarks.last_committed_event_id,
+                watermarks.last_processed_at,
+            )
+        };
+        let before = watermarks().await;
+        assert!(Some(&started.event_id) < before.0.as_ref(), "{entries:?}");
         append_and_compact(&state, vec![started]).await;
+        assert_eq!(watermarks().await, before, "{entries:?}");
         let completion = in_other_run(completed(TASK_KEY, attempt, attempt_id));
         state.ledger.append(completion).await.expect("append");
         run_fence(bucket.clone(), Fence::Unpublished).await;

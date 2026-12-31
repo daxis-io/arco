@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arco_core::ScopedStorage;
-use arco_core::lock::{AppendFreeGuard, DEFAULT_LOCK_TTL, DistributedLock};
+use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::storage::StorageBackend;
 
 use crate::compaction_client::{
@@ -51,30 +51,6 @@ fn orchestration_compaction_lock(storage: &ScopedStorage) -> DistributedLock<dyn
     let lock_path = orchestration_compaction_lock_path();
     DistributedLock::new(storage.backend().clone(), lock_path)
         .with_workspace_appends(storage.tenant_id(), storage.workspace_id())
-}
-
-/// Releases an append-free lease that may have published an empty compaction.
-///
-/// `previous_epoch` is the epoch read under this lease before publishing. The entry moves
-/// with the epoch only if the manifest now carries this lease's fence.
-async fn release_append_free(
-    guard: AppendFreeGuard<dyn StorageBackend>,
-    compactor: &MicroCompactor,
-    previous_epoch: Option<u64>,
-) -> arco_core::Result<()> {
-    let fence = guard.fencing_token().sequence();
-    match previous_epoch {
-        Some(previous) if published_epoch(compactor).await == Some(fence) => {
-            guard.release_republished(previous).await
-        }
-        _ => guard.release().await,
-    }
-}
-
-/// The epoch of the visible manifest, for the lock record's evidence only.
-async fn published_epoch(compactor: &MicroCompactor) -> Option<u64> {
-    let manifest = compactor.load_current_manifest_only().await.ok()?;
-    Some(manifest.epoch)
 }
 
 /// Attempts the reader rollout refresh and returns the reloaded projection on success.
@@ -151,9 +127,8 @@ pub async fn establish_fold_capability_barrier(
 ) -> Result<()> {
     let lock_path = orchestration_compaction_lock_path();
     let guard = orchestration_compaction_lock(storage)
-        .acquire_append_free(DEFAULT_LOCK_TTL, 10)
+        .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
-    let previous_epoch = published_epoch(compactor).await;
     let fence = guard.fencing_token().sequence();
     let result = async {
         let visible = if let Some(url) = orch_compactor_url {
@@ -184,7 +159,7 @@ pub async fn establish_fold_capability_barrier(
         }
     }
     .await;
-    if let Err(error) = release_append_free(guard, compactor, previous_epoch).await {
+    if let Err(error) = guard.release_unappended().await {
         tracing::warn!(%error, "failed to release compaction lock after the fold-capability barrier");
     }
     result
@@ -203,13 +178,12 @@ pub async fn publish_lease_expiry_marker(
 ) -> Result<()> {
     let lock_path = orchestration_compaction_lock_path();
     let guard = orchestration_compaction_lock(storage)
-        .acquire_append_free(DEFAULT_LOCK_TTL, 10)
+        .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
-    let previous_epoch = published_epoch(compactor).await;
     let result = compactor
         .compact_events_fenced(vec![], guard.fencing_token().sequence(), lock_path)
         .await;
-    if let Err(error) = release_append_free(guard, compactor, previous_epoch).await {
+    if let Err(error) = guard.release_unappended().await {
         tracing::warn!(%error, "failed to release compaction lock after feature refresh");
     }
     if result?.visibility_status != CompactionVisibility::Visible {
@@ -228,9 +202,9 @@ pub async fn publish_lease_expiry_marker(
 /// is gone, and its fencing token is stale when it tries again. A caller can
 /// then read state and act on it for as long as it holds the lock.
 ///
-/// Returns whether the visible manifest carries `fencing_token` as its epoch, which only the
-/// lock record's evidence needs. It does not after the record was reset below the published
-/// epoch. A failed read of the manifest gives `false`, not an error.
+/// Returns whether the compaction reported that it published a manifest at exactly this
+/// fence. Only the lock record's evidence uses that. A compactor that does not report it
+/// gives `false`.
 ///
 /// # Errors
 ///
@@ -242,21 +216,25 @@ pub async fn fence_earlier_publishers(
     fencing_token: u64,
 ) -> Result<bool> {
     let lock_path = orchestration_compaction_lock_path();
-    let visible = if let Some(url) = orch_compactor_url {
-        publish_fenced_compaction(url, &[], fencing_token, lock_path, None, &BTreeSet::new())
-            .await?
-            .visibility_status
-            == arco_core::VisibilityStatus::Visible
+    let (visible, published) = if let Some(url) = orch_compactor_url {
+        let response =
+            publish_fenced_compaction(url, &[], fencing_token, lock_path, None, &BTreeSet::new())
+                .await?;
+        (
+            response.visibility_status == arco_core::VisibilityStatus::Visible,
+            response.published,
+        )
     } else {
-        MicroCompactor::new(storage.clone())
+        let result = MicroCompactor::new(storage.clone())
             .compact_events_fenced(Vec::new(), fencing_token, lock_path)
-            .await?
-            .visibility_status
-            == CompactionVisibility::Visible
+            .await?;
+        (
+            result.visibility_status == CompactionVisibility::Visible,
+            result.published,
+        )
     };
     if visible {
-        let compactor = MicroCompactor::new(storage.clone());
-        Ok(published_epoch(&compactor).await == Some(fencing_token))
+        Ok(published)
     } else {
         Err(crate::error::Error::dispatch(
             "orchestration fence did not become visible",

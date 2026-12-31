@@ -67,28 +67,39 @@ how long the actual work runs.
 ## Workspace evidence on the shared lock
 
 One compaction lock record serves the whole bucket. It carries a bounded map from a
-hashed workspace identity to the last acquisition under which that workspace may have
-appended, and whether its holder confirmed the publish. **The map is recorded and
+hashed workspace identity to an acquisition of that workspace, and whether its holder
+confirmed the publish. **The map is recorded and
 unused.** Freshness, planning, admission, repair, settlement and expiry compare the lock
 sequence with the manifest epoch, as they did before the map. An idle workspace still
 looks stale after another workspace takes the lock.
 
 ### What an entry says
 
+`sequence` is the fencing sequence of the workspace's latest acquisition that did not end
+by saying it appended nothing: it appended, may have appended, or published an explicit
+empty fence. `published` says only that everything this one acquisition appended is
+visible at an epoch equal to that sequence. It says nothing about earlier acquisitions,
+whose lost appends a later publish or fence hides.
+
 The write that takes the lock marks the workspace open, before any append is possible. A
-holder that promises not to append takes a separate guard type that appending code does
-not accept, and leaves the entry alone. A missing entry means "unknown", never "no
+missing entry means "unknown", never "no
 append": binaries that do not know the map drop all of it when they take the lock, and
-the map keeps only the 256 entries with the highest sequences.
+the map keeps only the 256 entries with the highest sequences. A write gives up more of
+them, oldest first, if the record would exceed 64 KiB. A malformed map, or one with a
+duplicate name, counts as absent and never makes the record unreadable.
 
 A holder confirms its entry only if the visible manifest carries its fence as the epoch.
 The compaction response says so in `published`: this batch is visible through a manifest
 that this request, or a twin with the same batch and fence, published at exactly that
 epoch. It is false if nothing changed, if a persisted snapshot lost the pointer write, if
 the answer comes from the recovery of an earlier attempt, and if the manifest kept a
-higher epoch because the lock record was reset. After an explicit empty fence, the holder
-reads the manifest epoch itself. A lease that did nothing restores the preceding entry,
-and any other unconfirmed lease leaves its entry open.
+higher epoch because the lock record was reset. An older compactor does not send it, which
+also reads as false. A lease that appended nothing restores the preceding entry. That
+includes the capability refresh and barrier, whose empty publish moves the epoch past a
+confirmed entry. Any other unconfirmed lease leaves its entry open.
+
+The evidence costs no storage request. A request made for it under the lease could stall
+and outlive the lease, so a holder uses only what the compactor already reports.
 
 Takeover, renewal, release and a force-break by a workspace-tracking lock keep the entries
 of other workspaces, if the storage supports body-bound reads. A force-broken holder's
@@ -98,7 +109,12 @@ The map, the sequence and the version for the conditional write come from one bo
 response. On a store that repeats version tokens, such as one with content ETags, separate
 requests could combine the token of one record with the map of another. Only an adapter
 that does not support such a read falls back to separate requests; it keeps the lock but
-no map. Any other read error fails the operation.
+no map.
+
+This read has a different error surface from the HEAD and GET it replaces. If a store
+serves those but fails the body-bound request, taking, renewing, breaking or releasing the
+lock fails where it succeeded before, and the cleanup of a dropped guard leaves the lease
+to its TTL. It fails closed on purpose: separate requests could mix two records.
 
 ### Why nothing uses it
 

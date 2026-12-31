@@ -141,11 +141,15 @@ struct LockRecord {
     info: LockInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acquisition_id: Option<Uuid>,
-    #[serde(
-        default,
-        deserialize_with = "workspaces::lenient",
-        skip_serializing_if = "Option::is_none"
-    )]
+    /// Read separately by [`Self::parse`], so that bad evidence cannot fail the record.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    workspaces: Option<Box<WorkspaceAppends>>,
+}
+
+/// Only the evidence of a [`LockRecord`].
+#[derive(Deserialize)]
+struct RecordedWorkspaces {
+    #[serde(default)]
     workspaces: Option<Box<WorkspaceAppends>>,
 }
 
@@ -154,11 +158,34 @@ impl LockRecord {
         let mut record: Self = serde_json::from_slice(bytes).map_err(|error| Error::Internal {
             message: format!("parse lock: {error}"),
         })?;
-        let sequence = record.info.sequence_number;
-        record.workspaces = record.workspaces.filter(|workspaces| {
-            bytes.len() <= BOUNDED_LOCK_RECORD_BYTES && workspaces.is_consistent(sequence)
-        });
+        if bytes.len() <= BOUNDED_LOCK_RECORD_BYTES {
+            record.workspaces = serde_json::from_slice::<RecordedWorkspaces>(bytes)
+                .ok()
+                .and_then(|recorded| recorded.workspaces)
+                .filter(|workspaces| workspaces.is_consistent(record.info.sequence_number));
+        }
         Ok(record)
+    }
+
+    /// Encodes the record, giving up evidence until it fits the record limit. The lowest
+    /// sequences go first and the entry of `own` last. Without evidence, the size is the
+    /// caller's to check.
+    fn encode(&mut self, own: Option<&str>) -> Result<Bytes> {
+        loop {
+            let bytes = serde_json::to_vec(self).map_err(|error| Error::Internal {
+                message: format!("serialize lock: {error}"),
+            })?;
+            let excess = bytes.len().saturating_sub(BOUNDED_LOCK_RECORD_BYTES);
+            match &mut self.workspaces {
+                Some(workspaces) if excess > 0 => {
+                    workspaces.evict(excess.div_ceil(workspaces::MAX_ENTRY_BYTES), own);
+                    if workspaces.is_empty() {
+                        self.workspaces = None;
+                    }
+                }
+                _ => return Ok(bytes.into()),
+            }
+        }
     }
 
     fn append_of(&self, workspace: Option<&str>) -> Option<WorkspaceAppend> {
@@ -186,8 +213,6 @@ enum Closing {
     Published,
     /// This acquisition appended nothing, so the preceding entry still holds.
     Unappended,
-    /// An append-free acquisition moved the published epoch from this one to its own.
-    Republished(u64),
 }
 
 /// A renewal that storage confirmed while its period was still running.
@@ -239,7 +264,6 @@ pub struct DistributedLock<S: StorageBackend + ?Sized> {
 struct LockTracking {
     /// Hashed workspace identity.
     key: String,
-    append_free: bool,
 }
 
 /// What a guard knows about its workspace's entry.
@@ -303,7 +327,6 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     pub fn with_workspace_appends(mut self, tenant: &str, workspace: &str) -> Self {
         self.tracking = Some(Box::new(LockTracking {
             key: workspaces::key(tenant, workspace),
-            append_free: false,
         }));
         self
     }
@@ -345,17 +368,14 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         LockRecord {
             info,
             acquisition_id: self.acquisition_identity.then(Uuid::new_v4),
-            workspaces: self.tracking.as_ref().and_then(|tracking| {
-                if tracking.append_free {
-                    return workspaces;
-                }
+            workspaces: self.tracking.as_ref().map(|tracking| {
                 let mut workspaces = workspaces.unwrap_or_default();
                 let open = WorkspaceAppend {
                     sequence,
                     published: false,
                 };
                 workspaces.set(&tracking.key, Some(open));
-                Some(workspaces)
+                workspaces
             }),
         }
     }
@@ -383,26 +403,6 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     /// Returns an error if the lock could not be acquired after all retries.
     pub async fn acquire(&self, ttl: Duration, max_retries: u32) -> Result<LockGuard<S>> {
         self.acquire_with_operation(ttl, max_retries, None).await
-    }
-
-    /// Acquires the lock for work that appends nothing, such as a capability refresh.
-    ///
-    /// The workspace is not marked open, even if the holder dies. The returned guard
-    /// cannot be used where appending code requires a [`LockGuard`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the lock could not be acquired after all retries.
-    pub async fn acquire_append_free(
-        &self,
-        ttl: Duration,
-        max_retries: u32,
-    ) -> Result<AppendFreeGuard<S>> {
-        let mut lock = self.clone();
-        if let Some(tracking) = &mut lock.tracking {
-            tracking.append_free = true;
-        }
-        lock.acquire(ttl, max_retries).await.map(AppendFreeGuard)
     }
 
     /// Attempts to acquire the lock with operation description.
@@ -495,13 +495,10 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     ) -> std::result::Result<LockGuard<S>, LockError> {
         // First, try to create lock with DoesNotExist precondition
         // New locks start with sequence_number = 1
-        let record = self.new_record(ttl, 1, operation.clone(), None);
-
-        let lock_bytes = Bytes::from(serde_json::to_vec(&record).map_err(|e| {
-            LockError::Storage(Error::Internal {
-                message: format!("serialize lock: {e}"),
-            })
-        })?);
+        let mut record = self.new_record(ttl, 1, operation.clone(), None);
+        let lock_bytes = record
+            .encode(self.workspace_key())
+            .map_err(LockError::Storage)?;
 
         check_lock_record_size(self.bounded_records, lock_bytes.len())
             .map_err(LockError::Storage)?;
@@ -643,13 +640,10 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                         message: "lock fencing sequence exhausted".into(),
                     })
                 })?;
-                let record = self.new_record(ttl, new_sequence, operation, workspaces);
-
-                let new_lock_bytes = Bytes::from(serde_json::to_vec(&record).map_err(|e| {
-                    LockError::Storage(Error::Internal {
-                        message: format!("serialize lock: {e}"),
-                    })
-                })?);
+                let mut record = self.new_record(ttl, new_sequence, operation, workspaces);
+                let new_lock_bytes = record
+                    .encode(self.workspace_key())
+                    .map_err(LockError::Storage)?;
 
                 check_lock_record_size(self.bounded_records, new_lock_bytes.len())
                     .map_err(LockError::Storage)?;
@@ -733,12 +727,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         };
 
         record.expire(Some(FORCE_BREAK_OPERATION.to_string()));
-        let broken_bytes =
-            Bytes::from(
-                serde_json::to_vec(&record).map_err(|error| Error::Internal {
-                    message: format!("serialize broken lock: {error}"),
-                })?,
-            );
+        let broken_bytes = record.encode(None)?;
 
         check_lock_record_size(self.bounded_records, broken_bytes.len())?;
         match self
@@ -876,52 +865,6 @@ pub struct LockGuard<S: StorageBackend + ?Sized> {
     tracking: Option<Box<GuardTracking>>,
 }
 
-/// A held lock whose holder promised to append nothing.
-///
-/// Code that appends takes a [`LockGuard`], and this type does not give one out:
-///
-/// ```compile_fail
-/// use arco_core::lock::{AppendFreeGuard, LockGuard};
-/// use arco_core::storage::MemoryBackend;
-///
-/// fn append_under(_: LockGuard<MemoryBackend>) {}
-/// fn misuse(guard: AppendFreeGuard<MemoryBackend>) {
-///     append_under(guard);
-/// }
-/// ```
-pub struct AppendFreeGuard<S: StorageBackend + ?Sized>(LockGuard<S>);
-
-impl<S: StorageBackend + ?Sized> AppendFreeGuard<S> {
-    /// Returns the fencing token for this lock acquisition.
-    #[must_use]
-    pub fn fencing_token(&self) -> FencingToken {
-        self.0.fencing_token()
-    }
-
-    /// Releases the lock.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the lock could not be released.
-    pub async fn release(self) -> Result<()> {
-        self.0.release().await
-    }
-
-    /// Releases the lock after this acquisition moved the workspace's published epoch
-    /// from `previous_epoch` to its own fencing sequence.
-    ///
-    /// An entry published at `previous_epoch` moves to the new epoch. Any other entry stays.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the lock could not be released.
-    pub async fn release_republished(self, previous_epoch: u64) -> Result<()> {
-        self.0
-            .release_as(Closing::Republished(previous_epoch))
-            .await
-    }
-}
-
 impl<S: StorageBackend + ?Sized> LockGuard<S> {
     /// Returns the holder ID for this lock.
     #[must_use]
@@ -980,6 +923,10 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
         self.release_as(Closing::Unappended).await
     }
 
+    fn workspace_key(&self) -> Option<&str> {
+        self.tracking.as_ref().map(|tracking| tracking.key.as_str())
+    }
+
     async fn release_as(mut self, closing: Closing) -> Result<()> {
         if let Some(tracking) = &mut self.tracking {
             tracking.closing = closing;
@@ -1006,9 +953,6 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
         match tracking.closing {
             Closing::Published if is_open => workspaces.set(key, published),
             Closing::Unappended if is_open => workspaces.set(key, tracking.preceding),
-            Closing::Republished(epoch) if own.published && own.sequence == epoch => {
-                workspaces.set(key, published);
-            }
             _ => {}
         }
     }
@@ -1076,10 +1020,7 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
         {
             record.expire(None);
             self.close(&mut record);
-            let expired_bytes =
-                Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
-                    message: format!("serialize expired lock: {e}"),
-                })?);
+            let expired_bytes = record.encode(self.workspace_key())?;
 
             check_lock_record_size(self.bounded_records, expired_bytes.len())?;
             // CAS write with our version - if another holder took over,
@@ -1197,9 +1138,7 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
 
         record.info.expires_at = crate::wall_clock()
             + chrono::Duration::from_std(additional_ttl).unwrap_or(chrono::Duration::seconds(30));
-        let lock_bytes = Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
-            message: format!("serialize lock: {e}"),
-        })?);
+        let lock_bytes = record.encode(self.workspace_key())?;
 
         check_lock_record_size(self.bounded_records, lock_bytes.len())?;
         let result = self
@@ -1258,9 +1197,7 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
         let deadline = Instant::now() + ttl;
         record.info.expires_at = crate::wall_clock()
             + chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::seconds(30));
-        let body = Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
-            message: format!("serialize lock: {e}"),
-        })?);
+        let body = record.encode(self.workspace_key())?;
         check_lock_record_size(true, body.len())?;
 
         // Record the attempt first, so a dropped call leaves it resolvable.
@@ -1435,9 +1372,7 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
             record.expire(None);
             record.info.expires_at = DateTime::UNIX_EPOCH;
             self.close(&mut record);
-            let body = Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
-                message: format!("serialize expired lock: {e}"),
-            })?);
+            let body = record.encode(self.workspace_key())?;
             match self
                 .storage
                 .put(
@@ -1525,12 +1460,12 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
             let sequence = self.fencing_token.sequence();
             let acquisition_id = self.acquisition_id;
 
-            let tracked = self.tracking.is_some();
+            let workspace = self.workspace_key().map(str::to_owned);
 
             handle.spawn(async move {
                 // Write expired record via CAS - same approach as do_release().
                 // Avoids race where delete could remove a new holder's lock.
-                let bound = if tracked {
+                let bound = if workspace.is_some() {
                     match read_bound(storage.as_ref(), &path, tracked_read_limit(false)).await {
                         Ok(read) => Some(read),
                         Err(Error::UnsupportedOperation { .. }) => None,
@@ -1563,13 +1498,9 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
                     if !has_map {
                         record.workspaces = None;
                     }
-                    if let Ok(bytes) = serde_json::to_vec(&record) {
+                    if let Ok(bytes) = record.encode(workspace.as_deref()) {
                         let _ = storage
-                            .put(
-                                &path,
-                                Bytes::from(bytes),
-                                WritePrecondition::MatchesVersion(version),
-                            )
+                            .put(&path, bytes, WritePrecondition::MatchesVersion(version))
                             .await;
                     }
                 }

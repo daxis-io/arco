@@ -134,39 +134,153 @@ async fn an_old_binary_drops_the_map_and_only_new_publishes_refill_it() {
     assert_eq!(entry(&a).await, Some((5, true)));
 }
 
+/// They append nothing, so they leave the entry as it was, although the epoch moves.
 #[tokio::test]
-async fn an_append_free_holder_that_dies_leaves_the_entry_alone() {
-    let (a, _) = two_workspaces().await;
-    publish(&a, "a1").await;
-    let lock = orchestration_compaction_lock(&a);
-    let guard = lock.acquire_append_free(DEFAULT_LOCK_TTL, 1).await;
-    std::mem::forget(guard.expect("acquire"));
-    expire(&a).await;
-    assert_eq!(entry(&a).await, Some((1, true)));
-}
-
-#[tokio::test]
-async fn capability_refreshes_move_a_confirmed_entry_and_never_close_an_open_one() {
+async fn capability_refreshes_leave_the_entry_as_it_was() {
     let (a, _) = two_workspaces().await;
     let compactor = MicroCompactor::new(a.clone()).with_lease_expiry_fold_support(true);
     let capabilities = BTreeSet::from([LEASE_EXPIRY_V1.to_owned()]);
-    let refresh = async |barrier: bool| {
-        if barrier {
-            establish_fold_capability_barrier(&a, &compactor, None, &capabilities).await
-        } else {
-            publish_lease_expiry_marker(&a, &compactor).await
-        }
-        .expect("refresh");
-        load_manifest(&a).await.epoch
-    };
     for barrier in [false, true] {
-        publish(&a, "a1").await;
-        let epoch = refresh(barrier).await;
-        assert_eq!(entry(&a).await, Some((epoch, true)), "{barrier}");
+        let published = publish(&a, "a1").await.epoch;
+        for dies in [false, true] {
+            if dies {
+                acquire_and_die(&a).await;
+            }
+            let before = entry(&a).await;
+            if barrier {
+                establish_fold_capability_barrier(&a, &compactor, None, &capabilities).await
+            } else {
+                publish_lease_expiry_marker(&a, &compactor).await
+            }
+            .expect("refresh");
+            assert!(load_manifest(&a).await.epoch > published);
+            assert_eq!(entry(&a).await, before, "{barrier}, {dies}");
+            let confirmed = before.expect("entry") == (published, true);
+            assert_eq!(confirmed, !dies, "{barrier}, {dies}");
+        }
+    }
+}
 
-        acquire_and_die(&a).await;
-        let epoch = refresh(barrier).await;
-        assert_eq!(entry(&a).await, Some((epoch - 1, false)), "{barrier}");
+/// Records every request, in order.
+#[derive(Debug, Default)]
+struct Recorder {
+    inner: MemoryBackend,
+    requests: std::sync::Mutex<Vec<String>>,
+}
+
+impl Recorder {
+    fn record(&self, operation: &str, path: &str) {
+        // Snapshots and deltas have generated names.
+        let place = if path == orchestration_compaction_lock_path() {
+            "lock"
+        } else if path.ends_with(crate::orchestration_manifest_pointer_path()) {
+            "pointer"
+        } else {
+            "state"
+        };
+        let mut requests = self.requests.lock().expect("requests");
+        requests.push(format!("{operation} {place}"));
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.requests.lock().expect("requests"))
+    }
+}
+
+#[async_trait]
+impl StorageBackend for Recorder {
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.record("get", path);
+        self.inner.get(path).await
+    }
+
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+        self.record("bound", path);
+        self.inner.get_bounded_with_meta(path, max_bytes).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.record("range", path);
+        self.inner.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        self.record("put", path);
+        self.inner.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.record("delete", path);
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.record("list", prefix);
+        self.inner.list(prefix).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.record("head", path);
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+/// What each operation below requested before the lock record kept any evidence, recorded
+/// by this test on that code.
+const REQUESTS_BEFORE: &str = "put lock, head lock, get lock, put lock, get lock, \
+    bound pointer, get state, get state, get state, head state, get lock, \
+    put state, put pointer, get lock, put lock";
+
+/// A stalled request can outlive the lease, so the evidence must not add one. Only the two
+/// lock reads that need the map differ: the acquisition makes one body-bound read instead
+/// of HEAD and GET, and the release makes one instead of its GET.
+#[tokio::test]
+async fn evidence_adds_no_storage_request() {
+    let capabilities = BTreeSet::from([LEASE_EXPIRY_V1.to_owned()]);
+    for operation in ["refresh", "barrier", "fence"] {
+        let backend = Arc::new(Recorder::default());
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "a").expect("storage");
+        MicroCompactor::provision_workspace(&storage)
+            .await
+            .expect("provision");
+        publish(&storage, "a1").await;
+        let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(true);
+        backend.take();
+        match operation {
+            "refresh" => publish_lease_expiry_marker(&storage, &compactor)
+                .await
+                .expect("refresh"),
+            "barrier" => {
+                establish_fold_capability_barrier(&storage, &compactor, None, &capabilities)
+                    .await
+                    .expect("barrier");
+            }
+            _ => {
+                let guard = acquire(&storage).await;
+                let fence = guard.fencing_token().sequence();
+                let fenced = fence_earlier_publishers(&storage, None, fence).await;
+                let _ = fenced.expect("fence");
+                guard.release().await.expect("release");
+            }
+        }
+        let requests = backend.take();
+        let expected = REQUESTS_BEFORE
+            .replacen("head lock, get lock", "bound lock", 1)
+            .replace("put pointer, get lock", "put pointer, bound lock");
+        assert_eq!(requests.join(", "), expected, "{operation}");
     }
 }
 

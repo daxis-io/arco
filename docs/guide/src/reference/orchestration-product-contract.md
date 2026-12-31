@@ -124,8 +124,8 @@ activation can perform up to `2 × (ARCO_FLOW_BACKFILL_CAS_RETRIES + 1)`
 such repairs (eight at the default). A conditional acquisition for the
 proposed batch can follow each repair. One workspace per bucket is the
 supported dogfood topology until the D1 per-workspace lock. The lock record also
-keeps, per workspace, the last acquisition that may have appended there. That is
-recorded and unused: it changes no admission, retry or repair.
+keeps, per workspace, the last acquisition that may have appended there or fenced it.
+That is recorded and unused: it changes no admission, retry or repair.
 
 Operators control a backfill with `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause`,
 `/resume`, and `/cancel`. Pause stops new chunks and child-run admissions. In-flight

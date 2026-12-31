@@ -122,6 +122,9 @@ const FLOW_COMPACTOR_REPLAY: &str =
     "crates/arco-flow/src/orchestration/compactor/service/replay.rs";
 const FLOW_BOOTSTRAP: &str = "crates/arco-flow/src/orchestration/compactor/bootstrap.rs";
 const FLOW_COMPACTOR_SERVICE: &str = "crates/arco-flow/src/orchestration/compactor/service.rs";
+const FLOW_DURABLE_PUSH: &str =
+    "crates/arco-flow/src/orchestration/compactor/service/durable_push.rs";
+const FLOW_WORKER_PULL: &str = "crates/arco-flow/src/orchestration/worker_pull.rs";
 const FLOW_DISPATCHER: &str = "crates/arco-flow/src/bin/arco_flow_dispatcher.rs";
 const FLOW_LEDGER: &str = "crates/arco-flow/src/orchestration/ledger.rs";
 const FLOW_OUTPUT_UPLOAD: &str = "crates/arco-flow/src/orchestration/callbacks/output_upload.rs";
@@ -1857,6 +1860,42 @@ fn lock_families() -> Vec<Family> {
                     Item::Fn("orchestration_compaction_lock"),
                     "DistributedLock::new(storage.backend().clone(), lock_path)",
                 ),
+                // An acquisition that keeps no entry drops every workspace's evidence.
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("orchestration_compaction_lock"),
+                    ".with_workspace_appends(storage.tenant_id(), storage.workspace_id())",
+                ),
+                caller(
+                    API_ORCHESTRATION_COMPACTION,
+                    Item::Fn("acquire_compaction_lease"),
+                    ".with_workspace_appends(storage.tenant_id(), storage.workspace_id())",
+                ),
+                caller(
+                    API_ORCHESTRATION_COMPACTION,
+                    Item::Fn("compact_event_paths_with_result"),
+                    ".with_workspace_appends(storage.tenant_id(), storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_STATE,
+                    Item::Fn("cancel_run"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_COMPACTOR_SERVICE,
+                    Item::Fn("acquire_push_compaction_lease"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_DURABLE_PUSH,
+                    Item::Fn("acquire_durable_push_lease"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_WORKER_PULL,
+                    Item::Fn("transact"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
+                ),
                 caller(
                     FLOW_SERVICE,
                     Item::Fn("establish_fold_capability_barrier"),
@@ -1886,7 +1925,12 @@ fn lock_families() -> Vec<Family> {
                 caller(
                     FLOW_SERVICE,
                     Item::Fn("append_events_at_epoch"),
-                    ".try_acquire_after(DEFAULT_LOCK_TTL, planned_from.epoch)",
+                    "lock.try_acquire_after(DEFAULT_LOCK_TTL, epoch).await?",
+                ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("append_events_at_epoch"),
+                    "lock.try_acquire_settled(DEFAULT_LOCK_TTL, epoch).await?",
                 ),
                 caller(
                     FLOW_SERVICE,
@@ -1896,7 +1940,7 @@ fn lock_families() -> Vec<Family> {
                 caller(
                     FLOW_SWEEPER_SERVICE,
                     Item::Fn("run_handler"),
-                    "orchestration_ledger_freshness(&state.storage, &manifest)",
+                    "orchestration_ledger_freshness(&state.storage, &manifest, &fold_state)",
                 ),
                 caller(
                     API_ORCHESTRATION_COMPACTION,

@@ -117,29 +117,46 @@ such a workspace turned stale once another one took the lock. A confirmed entry 
 later acquisition is therefore a separate result, "current for this workspace". It never
 allows a legacy lease expiry, which fails a task without a check at fold time.
 
-It must not lead to one either. A publication makes the sequence exact again, and one
-that folds an event also refreshes the watermark behind the compaction-lag guard. The
-next sweep could then expire a RUNNING task whose completion was lost. So while legacy
-expiry is active and any task of the workspace is RUNNING, a lagging sweep gives the
-entry no weight and publishes exactly what it did without the map: nothing, or only
-checked work. Otherwise it publishes only if, under the lock, the entry is still
-confirmed and the manifest revision is still the one it judged. Nothing was RUNNING then,
-and a row that becomes RUNNING later does so through another publication, which has the
-same two effects by itself.
+It must not lead to one either. Any publication makes the sequence exact again. It also
+refreshes the watermark behind the compaction-lag guard, but only if its last event ID is
+greater than the committed one: an empty fence and a batch of older IDs leave the
+watermark alone. The next sweep could then expire a RUNNING task whose completion was
+lost. So one rule decides whether an entry counts at all:
 
-| Consumer | Rule |
-| --- | --- |
-| Sweeper: dispatch creation, redispatch, due retries, while the watermark lags | exact sequence; or workspace entry if nothing is RUNNING or checked expiry is enabled, checked again under the lock |
-| Sweeper: unconditional (legacy) lease expiry | free lock at the exact sequence, plus the compaction-lag guard |
-| Sweeper: checked lease expiry | none; the fold checks the row version |
-| Sweeper: cancellation settlement | exact sequence; or nothing RUNNING, or checked expiry enabled |
-| Backfill planning, `load_backfill_cut`, `append_events_at_epoch` | workspace entry, and the planned manifest revision under the lock |
-| Closing an unpublished epoch (`load_repaired_cut`) | runs only if the workspace entry is not current; folds no event, so it does not refresh the watermark |
-| Automation reconciler timers | none; the compaction-lag guard alone, as before |
+> A workspace entry counts only if checked expiry is enabled in the manifest being acted
+> on, or nothing is RUNNING in it. Otherwise it is ignored, open or confirmed, and the
+> exact lock sequence decides, as if the record kept no entries.
 
-Backfill planning can precede a legacy expiry, with or without the map: for the same
-RUNNING backfill, a stale cut was first closed by an empty compaction, and then the same
-batch was published.
+`entry_counts` in `flow_service.rs` is the only place that decides this. The freshness
+witness, the conditional acquisition and the checks under the lock all use it, on a
+manifest and projection that were loaded together. Where they act on an entry, they also
+check under the lock that this manifest is still the selected one, so the decision still
+holds. Nothing was RUNNING then, and a row that becomes RUNNING later does so through
+another publication, which has the same two effects by itself.
+
+A lagging sweep separates its batch by what each event needs. A checked expiry needs
+nothing from the entry and is published either way. Dispatch creation, redispatch and
+retries are published only if the entry still holds under the lock.
+
+| Consumer | Where the entry counts | Beside a RUNNING task with legacy expiry |
+| --- | --- | --- |
+| Sweeper: dispatch creation, redispatch, due retries, while the watermark lags | exact sequence or entry; the entry is checked again under the lock | exact sequence |
+| Sweeper: unconditional (legacy) lease expiry | nothing is RUNNING, so there is none | exact sequence, plus the compaction-lag guard |
+| Sweeper: checked lease expiry | needs neither the sequence, the entry nor the watermark; the fold checks the row version | not used |
+| Sweeper: cancellation settlement | allowed; decided again under the lock | exact sequence |
+| Backfill planning, `load_backfill_cut`, `append_events_at_epoch` | exact sequence or entry, in the conditional acquisition too | exact sequence, in the conditional acquisition too |
+| Closing an unpublished epoch (`load_repaired_cut`) | only if the entry does not show the workspace current | whenever the sequence is ahead of the epoch and the lock is free |
+| Automation reconciler timers | the compaction-lag guard alone | the compaction-lag guard alone |
+
+The last column is the rule from before the map. Every other append takes the lock
+without a freshness condition, as before. There is one stricter case: conditional
+planning also refuses a changed manifest revision, which differs only after the lock
+record was lost.
+
+The older rule does not rule out a legacy expiry after a lost completion. For a RUNNING
+backfill with a retry left, a stale cut is first closed by an empty compaction, which
+leaves the watermark alone. The planned batch then has newer event IDs and refreshes it.
+The map neither adds to that nor prevents it.
 
 Checked expiry compares the row version when it folds. That protects a task whose
 completion or heartbeat was folded in the meantime. It does not protect a completion that

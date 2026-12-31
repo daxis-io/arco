@@ -143,10 +143,11 @@ Storage access:
   entry for this workspace is a confirmed publish at the `epoch` of its visible
   manifest pointer, or when the lock is free, its `sequenceNumber` equals that
   epoch and no open entry contradicts it. An unconditional lease expiry needs
-  the second case. The first allows planning, and it allows dispatch recovery
-  and retries in an idle workspace only while none of its tasks is RUNNING or
-  checked lease expiry is enabled. Otherwise those repairs count in
-  `skipped_due_to_lag` until the workspace publishes again. The sweeper needs
+  the second case. The entry counts only while none of the workspace's tasks is
+  RUNNING or checked lease expiry is enabled. It then allows planning, and
+  dispatch recovery and retries in an idle workspace. Otherwise only the
+  sequence decides, and those repairs count in `skipped_due_to_lag` until the
+  workspace publishes again. The sweeper needs
   read access to the lock object and no list permission.
 - The optional `workspaces` field holds these entries: a SHA-256 of the tenant
   and workspace, the last `sequence` under which that workspace may have

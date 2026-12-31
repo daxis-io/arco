@@ -545,8 +545,8 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
 
     /// Acquires a released lock only if its fencing sequence still matches the observed cut.
     ///
-    /// With [`Self::with_workspace_appends`], acquisitions that cannot have appended to
-    /// this workspace do not count, as decided by [`is_settled`].
+    /// Every acquisition counts, whichever workspace made it. See
+    /// [`Self::try_acquire_settled`] for the other rule.
     ///
     /// A missing, held, changed, or exhausted lock returns `None`.
     /// The sequence alone can recur after loss of the lock record.
@@ -559,7 +559,30 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         sequence: u64,
     ) -> Result<Option<LockGuard<S>>> {
         match self
-            .take_over_expired(ttl, None, &mut None, Some(sequence))
+            .take_over_expired(ttl, None, &mut None, Some(Preceding::Exactly(sequence)))
+            .await
+        {
+            Ok(guard) => Ok(Some(guard)),
+            Err(LockError::AlreadyHeld(_)) => Ok(None),
+            Err(LockError::Storage(error)) => Err(error),
+        }
+    }
+
+    /// Like [`Self::try_acquire_after`], but acquisitions that cannot have appended to this
+    /// workspace since its published `epoch` do not count, as decided by [`is_settled`].
+    ///
+    /// Without [`Self::with_workspace_appends`], both are the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock record cannot be read or written.
+    pub async fn try_acquire_settled(
+        &self,
+        ttl: Duration,
+        epoch: u64,
+    ) -> Result<Option<LockGuard<S>>> {
+        match self
+            .take_over_expired(ttl, None, &mut None, Some(Preceding::Settled(epoch)))
             .await
         {
             Ok(guard) => Ok(Some(guard)),
@@ -600,7 +623,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         ttl: Duration,
         operation: Option<String>,
         observer: &mut Option<&mut MetadataObserver<'_>>,
-        expected_sequence: Option<u64>,
+        expected: Option<Preceding>,
     ) -> std::result::Result<LockGuard<S>, LockError> {
         // Lock exists, check if we can take it over.
         let (meta, existing) = if self.tracking.is_some() {
@@ -643,9 +666,14 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         match existing.map(|record| (record.info, record.workspaces)) {
             Some((info, workspaces))
                 if info.is_expired()
-                    && expected_sequence.is_none_or(|seq| {
-                        is_settled(preceding, info.sequence_number, seq)
-                            && info.sequence_number < u64::MAX
+                    && expected.is_none_or(|expected| {
+                        info.sequence_number < u64::MAX
+                            && match expected {
+                                Preceding::Exactly(sequence) => info.sequence_number == sequence,
+                                Preceding::Settled(epoch) => {
+                                    is_settled(preceding, info.sequence_number, epoch)
+                                }
+                            }
                     }) =>
             {
                 // Expired lock - try to take it over using the version read above.
@@ -1551,9 +1579,12 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
                 // Write expired record via CAS - same approach as do_release().
                 // Avoids race where delete could remove a new holder's lock.
                 let bound = if tracked {
-                    read_bound(storage.as_ref(), &path, BOUNDED_LOCK_RECORD_BYTES)
-                        .await
-                        .ok()
+                    match read_bound(storage.as_ref(), &path, tracked_read_limit(false)).await {
+                        Ok(read) => Some(read),
+                        Err(Error::UnsupportedOperation { .. }) => None,
+                        // Separate reads could mix two records. The TTL ends the lease.
+                        Err(_) => return,
+                    }
                 } else {
                     None
                 };
@@ -1645,6 +1676,13 @@ async fn read_lock<S: StorageBackend + ?Sized>(
     };
     check_lock_record_size(bounded, bytes.len())?;
     LockRecord::parse(&bytes).map(Some)
+}
+
+/// What a conditional acquisition requires of the record it replaces.
+#[derive(Clone, Copy)]
+enum Preceding {
+    Exactly(u64),
+    Settled(u64),
 }
 
 /// Internal lock acquisition errors.

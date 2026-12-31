@@ -1054,13 +1054,13 @@ mod tests {
             let guard = lock_of("other").acquire(DEFAULT_LOCK_TTL, 1).await;
             guard.expect("acquire").release().await.expect("release");
 
-            let (manifest, _) = MicroCompactor::new(storage.clone())
+            let (manifest, fold) = MicroCompactor::new(storage.clone())
                 .load_state()
                 .await
                 .expect("state");
             assert_eq!(manifest.epoch, 5);
             assert_eq!(
-                orchestration_ledger_freshness(&storage, &manifest).await,
+                orchestration_ledger_freshness(&storage, &manifest, &fold).await,
                 LedgerFreshness::Stale,
                 "{case}"
             );

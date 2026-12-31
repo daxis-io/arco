@@ -359,7 +359,7 @@ async fn idle_backfill_plans_only_at_a_published_ledger_cut() {
         .await
         .unwrap();
     manifest.watermarks.last_processed_at = Utc::now() - Duration::hours(1);
-    let freshness = orchestration_ledger_freshness(&storage, &manifest).await;
+    let freshness = orchestration_ledger_freshness(&storage, &manifest, &fold).await;
     assert_eq!(freshness, LedgerFreshness::Current);
     let events = controller.reconcile(
         freshness,
@@ -383,7 +383,7 @@ async fn idle_backfill_plans_only_at_a_published_ledger_cut() {
     .await
     .unwrap();
     manifest.watermarks.last_processed_at = Utc::now();
-    let freshness = orchestration_ledger_freshness(&storage, &manifest).await;
+    let freshness = orchestration_ledger_freshness(&storage, &manifest, &fold).await;
     assert_eq!(freshness, LedgerFreshness::Stale);
     assert!(
         controller

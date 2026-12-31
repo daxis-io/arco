@@ -1164,6 +1164,48 @@
           ]
         },
         {
+          "file": "crates/arco-api/src/orchestration_compaction.rs",
+          "item": "fn acquire_compaction_lease",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/orchestration_compaction.rs",
+          "item": "fn compact_event_paths_with_result",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/state.rs",
+          "item": "fn cancel_run",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/service.rs",
+          "item": "fn acquire_push_compaction_lease",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/service/durable_push.rs",
+          "item": "fn acquire_durable_push_lease",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/worker_pull.rs",
+          "item": "fn transact",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
           "file": "crates/arco-flow/src/orchestration/flow_service.rs",
           "item": "fn establish_fold_capability_barrier",
           "shows": [
@@ -1215,20 +1257,6 @@
         {
           "file": "crates/arco-flow/src/orchestration/sweeper_service.rs",
           "item": "fn run_handler",
-          "shows": [
-            "caller"
-          ]
-        },
-        {
-          "file": "crates/arco-api/src/orchestration_compaction.rs",
-          "item": "fn acquire_compaction_lease",
-          "shows": [
-            "caller"
-          ]
-        },
-        {
-          "file": "crates/arco-flow/src/orchestration/state.rs",
-          "item": "fn cancel_run",
           "shows": [
             "caller"
           ]

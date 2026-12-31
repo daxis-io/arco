@@ -117,10 +117,9 @@ remaining `maxConcurrentRuns` slots visible at that cut. A later repair can
 fold a previously appended batch after a newer cut has admitted work.
 An empty fenced compaction repairs a released acquisition that may have appended
 to this workspace after the published epoch. Acquisitions by other workspaces do
-not count for planning while the lock record has an entry for this one. Without
-checked lease expiry, a running task keeps the previous rule for idle dispatch
-recovery and cancellation settlement: they wait while another acquisition followed
-the last publish. A batch is admitted only if the manifest it was planned from is
+not count while the lock record has an entry for this one. Without checked lease
+expiry, a running task keeps the previous rule for planning, idle dispatch recovery
+and cancellation settlement: every acquisition after the last publish counts. A batch is admitted only if the manifest it was planned from is
 still the selected one. Sustained writes from
 another workspace can still exhaust the retry budget because the compaction lock
 is bucket-wide. Each attempt

@@ -231,7 +231,7 @@ async fn planning_admits_work_after_another_workspace_published() {
     publish(&a, "a1").await;
     publish(&b, "b1").await;
     let ledger = LedgerWriter::new(a.clone());
-    let (cut, _, fresh) = load_backfill_cut(&ledger, &MicroCompactor::new(a.clone()), None)
+    let (cut, fold, fresh) = load_backfill_cut(&ledger, &MicroCompactor::new(a.clone()), None)
         .await
         .expect("cut");
     assert_eq!(fresh, BY_ENTRY);
@@ -241,13 +241,13 @@ async fn planning_admits_work_after_another_workspace_published() {
         vec![event]
     };
     assert!(
-        append_events_at_epoch(&ledger, None, event("a2"), &cut)
+        append_events_at_epoch(&ledger, None, event("a2"), &cut, &fold)
             .await
             .expect("admit")
     );
     publish(&b, "b2").await;
     assert!(
-        !append_events_at_epoch(&ledger, None, event("a3"), &cut)
+        !append_events_at_epoch(&ledger, None, event("a3"), &cut, &fold)
             .await
             .expect("refuse an outdated cut")
     );
@@ -380,12 +380,15 @@ async fn an_obsolete_cut_is_never_admitted_after_the_lock_record_is_lost() {
         publish(&b, "sibling").await;
 
         let before = event_count(&a).await;
+        let fold = FoldState::new();
         let mut stale = sample_event("stale_plan");
         stale.workspace_id = "a".into();
         let ledger = LedgerWriter::new(a.clone());
-        let admitted = append_events_at_epoch(&ledger, None, vec![stale.clone()], &cut).await;
+        let admitted =
+            append_events_at_epoch(&ledger, None, vec![stale.clone()], &cut, &fold).await;
         assert!(!admitted.expect("refuse"), "{publishes_between}");
-        let admitted = append_events_on_entry(&ledger, None, vec![stale], &cut).await;
+        let admitted =
+            append_events_on_entry(&ledger, None, vec![], vec![stale], &cut, &fold).await;
         assert!(!admitted.expect("refuse"), "{publishes_between}");
         assert_eq!(event_count(&a).await, before);
         let expected = if publishes_between == 0 {
@@ -447,7 +450,15 @@ async fn a_repair_that_relies_on_an_entry_checks_it_again_under_the_lock() {
         let mut repair = sample_event("repair");
         repair.workspace_id = "a".into();
         let ledger = LedgerWriter::new(a.clone());
-        let admitted = append_events_on_entry(&ledger, None, vec![repair], &planned).await;
+        let admitted = append_events_on_entry(
+            &ledger,
+            None,
+            vec![],
+            vec![repair],
+            &planned,
+            &FoldState::new(),
+        )
+        .await;
         let expected = change == "nothing";
         assert_eq!(admitted.expect("decide"), expected, "{change}");
         assert_eq!(event_count(&a).await, before + usize::from(expected));

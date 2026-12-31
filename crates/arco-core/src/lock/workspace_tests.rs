@@ -403,7 +403,9 @@ async fn a_record_swapped_between_two_requests_never_revives_an_older_entry() {
                     assert_eq!(guard.preceding_append(), None);
                     guard.release_published().await.unwrap();
                 }
-                "acquire after" => while lock.try_acquire_after(TTL, 7).await.unwrap().is_none() {},
+                "acquire after" => {
+                    while lock.try_acquire_settled(TTL, 7).await.unwrap().is_none() {}
+                }
                 _ => while lock.force_break().await.is_err() {},
             }
             let label = format!("{operation}, without bound reads: {without_bound_reads}");
@@ -471,10 +473,68 @@ async fn a_failed_body_bound_read_is_not_a_reason_to_split_it() {
     backend.failing_bound_reads.store(true, Relaxed);
     assert!(guard.extend(TTL).await.is_err());
     assert!(lock.force_break().await.is_err());
+    // A failed release drops the guard, which starts a last attempt.
     assert!(guard.release().await.is_err());
+    dropped_guards_are_done(&backend).await;
     assert!(lock.acquire(TTL, 1).await.is_err());
     assert!(lock.try_acquire_after(TTL, 2).await.is_err());
+    assert!(lock.try_acquire_settled(TTL, 2).await.is_err());
     assert_eq!(*backend.body.lock().unwrap(), held);
+}
+
+/// Waits for the cleanup that dropped guards spawned. Each one holds the backend, and
+/// so do the test and its lock.
+async fn dropped_guards_are_done(backend: &Arc<RepeatingEtags>) {
+    let done = async {
+        while Arc::strong_count(backend) > 2 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), done)
+        .await
+        .expect("the cleanup ends");
+}
+
+/// The cleanup of a dropped guard ends the lease, unless its read fails for a reason
+/// other than a declared lack of support.
+#[tokio::test]
+async fn a_dropped_guard_never_splits_a_failed_body_bound_read() {
+    for fails in [true, false] {
+        let backend = Arc::new(RepeatingEtags::default());
+        let lock = DistributedLock::new(backend.clone(), PATH).with_workspace_appends("t", "a");
+        let guard = lock.acquire(TTL, 1).await.unwrap();
+        let held = backend.body.lock().unwrap().clone();
+        backend.failing_bound_reads.store(fails, Relaxed);
+        drop(guard);
+        dropped_guards_are_done(&backend).await;
+        assert_eq!(*backend.body.lock().unwrap() == held, fails);
+    }
+}
+
+#[tokio::test]
+async fn only_a_settled_acquisition_looks_past_another_workspace() {
+    let backend = Arc::new(MemoryBackend::new());
+    let lock = |name| DistributedLock::new(backend.clone(), PATH).with_workspace_appends("t", name);
+    let guard = lock("a").acquire(TTL, 1).await.unwrap();
+    guard.release_published().await.unwrap();
+    lock("b")
+        .acquire(TTL, 1)
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+    assert!(lock("a").try_acquire_after(TTL, 1).await.unwrap().is_none());
+    let guard = lock("a").try_acquire_settled(TTL, 1).await.unwrap();
+    guard.expect("settled").release().await.unwrap();
+    assert!(
+        lock("a")
+            .try_acquire_settled(TTL, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(lock("a").try_acquire_after(TTL, 3).await.unwrap().is_some());
 }
 
 #[test]

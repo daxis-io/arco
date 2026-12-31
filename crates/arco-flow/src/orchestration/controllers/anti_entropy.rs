@@ -132,11 +132,11 @@ pub enum LedgerFreshness {
     /// The lock record keeps a confirmed publish of this workspace at the epoch of the
     /// visible manifest, but another acquisition, held or not, followed it.
     ///
-    /// Nothing says that this workspace is behind, so planning may run, and so may
-    /// dispatch recovery and retries while no RUNNING task can expire unconditionally.
-    /// It does not allow a repair that fails work without a check at fold time. The entry cannot see an append that landed after its lease
-    /// ended, or an earlier lost append that a later publish hid. Before the record kept
-    /// entries, the other acquisition alone withheld such repairs, and it still does.
+    /// Nothing says that this workspace is behind, so planning, dispatch recovery and
+    /// retries may run. A repair that fails work without a check at fold time may not.
+    /// The freshness check never reports this beside a RUNNING task that could expire
+    /// unconditionally: the exact lock sequence decides there, and the answer is
+    /// [`Self::Current`] or [`Self::Stale`].
     CurrentForWorkspace,
     /// The check ran and did **not** find the ledger current: an append epoch
     /// is open or never published, or the witness could not be read.
@@ -320,18 +320,6 @@ impl AntiEntropySweeper {
             )
             .record(duration.as_secs_f64());
         });
-
-        // These repairs publish, and that makes the lock sequence exact and the watermark
-        // recent. The next scan could then fail a RUNNING task whose completion the
-        // workspace entry could not see. The entry counts for nothing beside such a task.
-        let ledger_freshness = if ledger_freshness == LedgerFreshness::CurrentForWorkspace
-            && !lease_expiry_supported
-            && tasks.iter().any(|task| task.state == TaskState::Running)
-        {
-            LedgerFreshness::Stale
-        } else {
-            ledger_freshness
-        };
 
         // The lag and witness guards remain in force for legacy failures.
         let compaction_lag = now - watermarks.last_processed_at;

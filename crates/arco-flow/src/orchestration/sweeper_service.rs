@@ -265,9 +265,12 @@ async fn run_handler(
     // Freshness lets an idle workspace, with no event flow to keep the
     // wall-clock watermark fresh, still run non-destructive repairs such as a
     // due retry (issues #337 and #338). The witness reads the orchestration
-    // compaction lock after `load_state`, so an acquisition that starts
-    // between the two reads shows as a newer sequence and reports Stale.
-    let ledger_freshness = orchestration_ledger_freshness(&state.storage, &manifest).await;
+    // compaction lock after `load_state`. An acquisition of this workspace that
+    // starts between the two reads reports Stale. One of another workspace does
+    // so only where this workspace's lock entry does not count, that is beside a
+    // RUNNING task without checked expiry.
+    let ledger_freshness =
+        orchestration_ledger_freshness(&state.storage, &manifest, &fold_state).await;
     let lease_expiry_supported = crate::orchestration::compactor::manifest_supports(
         &manifest,
         crate::orchestration::compactor::LEASE_EXPIRY_V1,
@@ -320,10 +323,8 @@ async fn run_handler(
     let mut redispatch_failed = 0;
     let mut skipped_due_to_lag = 0;
     let mut settlements: BTreeMap<String, CancelSettlement> = BTreeMap::new();
-    // The settlement publishes too, so it needs the same condition as the repair. It also
-    // makes the lock sequence exact again, which can allow a legacy expiry in the next
-    // sweep, so an entry for this workspace is not enough beside a running task. Its
-    // append checks again under the lock.
+    // The settlement publishes too, so it needs the same condition as the repair.
+    // Its append checks again under the lock.
     if sweeper.withholds_for_lag(&manifest.watermarks, settlement_freshness, now)
         || (settlement_freshness != LedgerFreshness::Current
             && !can_settle_on_stale_ledger(&fold_state, lease_expiry_supported))
@@ -596,15 +597,28 @@ async fn run_handler(
     // Without the entry, the lag guard would have withheld this pass.
     let relies_on_entry = ledger_freshness == LedgerFreshness::CurrentForWorkspace
         && sweeper.withholds_for_lag(&manifest.watermarks, LedgerFreshness::Stale, now);
-    if relies_on_entry {
-        events.extend(requests);
-        if append_events_on_entry(&state.ledger, compactor_url, events, &manifest).await? {
-            repairs_created += requested_events;
-        } else {
-            skipped_due_to_lag += repairs_created + requested_tasks;
-            repairs_created = 0;
+    if relies_on_entry && !events.is_empty() {
+        // The lag guard never withholds a checked expiry, so that needs no entry.
+        let (expiries, on_entry): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut events).into_iter().partition(|event| {
+                matches!(event.data, OrchestrationEventData::TaskLeaseExpired { .. })
+            });
+        let expired = expiries.len();
+        let admitted = append_events_on_entry(
+            &state.ledger,
+            compactor_url,
+            expiries,
+            on_entry,
+            &manifest,
+            &fold_state,
+        )
+        .await?;
+        if !admitted {
+            skipped_due_to_lag += repairs_created - expired;
+            repairs_created = expired;
         }
-    } else if requests.is_empty() {
+    }
+    if requests.is_empty() {
         append_events_and_compact(&state.ledger, compactor_url, events).await?;
     } else {
         // The other repairs are recorded even if the cancellations must wait.
@@ -894,6 +908,8 @@ mod tests {
     use crate::dispatch::EnqueueOptions;
     use crate::error::Result as FlowResult;
     use crate::orchestration::compactor::service::TEST_FOLD_TIME;
+
+    mod workspace_entry;
 
     use crate::orchestration::OrchestrationLedgerWriter;
     use crate::orchestration::accepted_plan::{AcceptedRunPlan, plan_path};
@@ -1441,7 +1457,7 @@ mod tests {
             .await
             .expect("append straggler");
 
-        let freshness = orchestration_ledger_freshness(&storage, &manifest).await;
+        let freshness = orchestration_ledger_freshness(&storage, &manifest, &fold_state).await;
         assert_eq!(
             freshness,
             LedgerFreshness::Current,
@@ -1961,7 +1977,7 @@ mod tests {
                 .is_err()
             );
             assert!(matches!(
-                orchestration_ledger_freshness(&state.storage, &manifest).await,
+                orchestration_ledger_freshness(&state.storage, &manifest, &fold_state).await,
                 LedgerFreshness::Current
             ));
             server.abort();
@@ -3206,6 +3222,15 @@ mod tests {
         completion: OrchestrationEvent,
         lands_late: bool,
     ) {
+        lose_behind_an_ordinary_publish(state, completion, lands_late).await;
+        publish_elsewhere(state).await;
+    }
+
+    async fn lose_behind_an_ordinary_publish(
+        state: &SweeperServiceState,
+        completion: OrchestrationEvent,
+        lands_late: bool,
+    ) {
         let lock = DistributedLock::new(
             state.storage.backend().clone(),
             orchestration_compaction_lock_path(),
@@ -3226,7 +3251,6 @@ mod tests {
         if lands_late {
             state.ledger.append(completion).await.expect("late append");
         }
-        publish_elsewhere(state).await;
     }
 
     async fn publish_elsewhere(state: &SweeperServiceState) {
@@ -3299,10 +3323,12 @@ mod tests {
             publish_elsewhere(&state).await;
             let lagging = idle + chrono::Duration::seconds(10);
             for (now, recovered) in [(lagging, 1), (lagging + chrono::Duration::seconds(1), 0)] {
-                let (manifest, _) = state.compactor.load_state().await.expect("load state");
+                let (manifest, fold_state) =
+                    state.compactor.load_state().await.expect("load state");
                 if recovered == 1 {
                     assert_eq!(
-                        orchestration_ledger_freshness(&state.storage, &manifest).await,
+                        orchestration_ledger_freshness(&state.storage, &manifest, &fold_state)
+                            .await,
                         LedgerFreshness::CurrentForWorkspace
                     );
                 }
@@ -3613,7 +3639,7 @@ mod tests {
 
         let (manifest, fold_state) = worker.compactor.load_state().await.expect("load state");
         assert_eq!(
-            orchestration_ledger_freshness(&worker.storage, &manifest).await,
+            orchestration_ledger_freshness(&worker.storage, &manifest, &fold_state).await,
             LedgerFreshness::Current
         );
         assert_eq!(run_row(&fold_state).state, RunState::Cancelled);

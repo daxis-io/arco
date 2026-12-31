@@ -626,7 +626,7 @@ impl Harness {
         let definitions: Vec<_> = fold.schedule_definitions.values().cloned().collect();
         let schedule_state: Vec<_> = fold.schedule_state.values().cloned().collect();
         events.extend(ScheduleController::new().reconcile(&definitions, &schedule_state, now));
-        let freshness = orchestration_ledger_freshness(&self.storage, &manifest).await;
+        let freshness = orchestration_ledger_freshness(&self.storage, &manifest, &fold).await;
         for (id, row) in &fold.backfills {
             let backfills = HashMap::from([(id.clone(), row.clone())]);
             let resolver = arco_flow::orchestration::interim_manifest_planning::partition_resolver(

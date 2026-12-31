@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arco_core::ScopedStorage;
-use arco_core::lock::{AppendFreeGuard, DEFAULT_LOCK_TTL, DistributedLock, LockGuard, is_settled};
+use arco_core::lock::{
+    AppendFreeGuard, DEFAULT_LOCK_TTL, DistributedLock, LockGuard, WorkspaceAppend, is_settled,
+};
 use arco_core::storage::StorageBackend;
 
 use crate::compaction_client::{
@@ -29,6 +31,7 @@ use crate::compaction_client::{
 };
 use crate::error::Result;
 use crate::orchestration::LedgerWriter;
+use crate::orchestration::compactor::fold::TaskState;
 use crate::orchestration::compactor::manifest::OrchestrationManifest;
 use crate::orchestration::compactor::{
     CompactionVisibility, FoldState, LEASE_EXPIRY_V1, MicroCompactor, manifest_supports,
@@ -51,6 +54,35 @@ fn orchestration_compaction_lock(storage: &ScopedStorage) -> DistributedLock<dyn
     let lock_path = orchestration_compaction_lock_path();
     DistributedLock::new(storage.backend().clone(), lock_path)
         .with_workspace_appends(storage.tenant_id(), storage.workspace_id())
+}
+
+/// Whether this workspace's entry in the lock record counts for a decision about `manifest`.
+///
+/// This is the only place that decides it. Everything that reads the entry to plan, to
+/// acquire the lock or to check again under it goes through [`is_current`] or asks this
+/// directly. Where the entry does not count, the exact lock sequence decides alone, as
+/// if the record kept no entries.
+///
+/// The entry cannot see an append that landed after its lease ended, or one that a later
+/// publish hid. Any publish makes the sequence exact again and can refresh the watermark,
+/// and a legacy expiry needs no more than that to fail a RUNNING task for good. So the
+/// entry counts only if expiry is checked at fold time or nothing is RUNNING.
+fn entry_counts(manifest: &OrchestrationManifest, fold: &FoldState) -> bool {
+    manifest_supports(manifest, LEASE_EXPIRY_V1)
+        || (fold.tasks.values()).all(|task| task.state != TaskState::Running)
+}
+
+/// Whether no append of this workspace can be open past `manifest`.
+///
+/// `append` and `last_sequence` come from one lock record.
+fn is_current(
+    append: Option<WorkspaceAppend>,
+    last_sequence: u64,
+    manifest: &OrchestrationManifest,
+    fold: &FoldState,
+) -> bool {
+    let append = append.filter(|_| entry_counts(manifest, fold));
+    is_settled(append, last_sequence, manifest.epoch)
 }
 
 /// Releases an append-free lease that may have published an empty compaction.
@@ -337,8 +369,9 @@ pub(super) async fn append_checked_events_and_compact(
 
 /// Publishes proposals only if their planned cut is still the latest one.
 ///
-/// No acquisition that may have appended to this workspace may have followed
-/// `planned_from`, and that manifest must still be the selected one.
+/// `planned_from` and `fold` are that cut, loaded together. No acquisition may have
+/// followed it, or, where [`entry_counts`], none that may have appended to this
+/// workspace. The manifest must still be the selected one, so that answer still holds.
 /// Returns false on contention, leaving the winning writer's epoch intact.
 ///
 /// The epoch alone cannot name a cut: after the lock record is lost, its sequence climbs
@@ -351,60 +384,71 @@ pub async fn append_events_at_epoch(
     orch_compactor_url: Option<&str>,
     events: Vec<OrchestrationEvent>,
     planned_from: &OrchestrationManifest,
+    fold: &FoldState,
 ) -> Result<bool> {
-    let Some(guard) = orchestration_compaction_lock(&ledger.storage())
-        .try_acquire_after(DEFAULT_LOCK_TTL, planned_from.epoch)
-        .await?
-    else {
+    let lock = orchestration_compaction_lock(&ledger.storage());
+    let epoch = planned_from.epoch;
+    let acquired = if entry_counts(planned_from, fold) {
+        lock.try_acquire_settled(DEFAULT_LOCK_TTL, epoch).await?
+    } else {
+        lock.try_acquire_after(DEFAULT_LOCK_TTL, epoch).await?
+    };
+    let Some(guard) = acquired else {
         return Ok(false);
     };
-    append_to_unchanged(ledger, orch_compactor_url, events, guard, planned_from).await
-}
-
-/// Publishes repairs that a lagging sweep planned only because of its workspace entry.
-///
-/// Waits for the lock, unlike [`append_events_at_epoch`], but has the same condition
-/// under it. The projection is then the one the sweep judged, so what it established
-/// about RUNNING tasks and checked expiry still holds. Returns false if it does not.
-pub(super) async fn append_events_on_entry(
-    ledger: &LedgerWriter,
-    orch_compactor_url: Option<&str>,
-    events: Vec<OrchestrationEvent>,
-    planned_from: &OrchestrationManifest,
-) -> Result<bool> {
-    if events.is_empty() {
-        return Ok(true);
-    }
-    let guard = orchestration_compaction_lock(&ledger.storage())
-        .acquire(DEFAULT_LOCK_TTL, 10)
-        .await?;
-    let preceding = guard.fencing_token().sequence().saturating_sub(1);
-    if !is_settled(guard.preceding_append(), preceding, planned_from.epoch) {
-        release_after_declining(guard).await;
-        return Ok(false);
-    }
-    append_to_unchanged(ledger, orch_compactor_url, events, guard, planned_from).await
-}
-
-/// Appends and publishes under `guard` if `planned_from` is still the selected manifest.
-async fn append_to_unchanged(
-    ledger: &LedgerWriter,
-    orch_compactor_url: Option<&str>,
-    events: Vec<OrchestrationEvent>,
-    guard: LockGuard<dyn StorageBackend>,
-    planned_from: &OrchestrationManifest,
-) -> Result<bool> {
     let compactor = MicroCompactor::new(ledger.storage());
-    let unchanged = compactor
-        .load_current_manifest_only()
-        .await
-        .map(|current| current.revision_ulid == planned_from.revision_ulid);
+    let unchanged = is_selected(&compactor, planned_from).await;
     if !matches!(unchanged, Ok(true)) {
         release_after_declining(guard).await;
         return unchanged;
     }
     append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
     Ok(true)
+}
+
+/// Publishes the repairs of a lagging sweep that relies on its workspace entry.
+///
+/// `on_entry` were planned only because of the entry. They are published only if, under
+/// the lock, the entry still says the same about the same cut, `planned_from` and `fold`.
+/// `always` need no such evidence and are published either way. Returns whether
+/// `on_entry` were.
+pub(super) async fn append_events_on_entry(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    always: Vec<OrchestrationEvent>,
+    on_entry: Vec<OrchestrationEvent>,
+    planned_from: &OrchestrationManifest,
+    fold: &FoldState,
+) -> Result<bool> {
+    let guard = orchestration_compaction_lock(&ledger.storage())
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await?;
+    let compactor = MicroCompactor::new(ledger.storage());
+    let preceding = guard.fencing_token().sequence().saturating_sub(1);
+    let admitted = if is_current(guard.preceding_append(), preceding, planned_from, fold) {
+        is_selected(&compactor, planned_from).await
+    } else {
+        Ok(false)
+    };
+    let mut events = always;
+    if matches!(admitted, Ok(true)) {
+        events.extend(on_entry);
+    }
+    if admitted.is_err() || events.is_empty() {
+        release_after_declining(guard).await;
+    } else {
+        append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
+    }
+    admitted
+}
+
+/// Whether `planned_from` is still the selected manifest.
+async fn is_selected(
+    compactor: &MicroCompactor,
+    planned_from: &OrchestrationManifest,
+) -> Result<bool> {
+    let current = compactor.load_current_manifest_only().await?;
+    Ok(current.revision_ulid == planned_from.revision_ulid)
 }
 
 async fn release_after_declining(guard: LockGuard<dyn StorageBackend>) {
@@ -462,7 +506,7 @@ pub(super) async fn load_repaired_cut(
 ) -> Result<(OrchestrationManifest, FoldState, LedgerFreshness, bool)> {
     let storage = ledger.storage();
     let (mut manifest, mut state) = compactor.load_state_for_legacy_effects().await?;
-    let mut witness = ledger_freshness_witness(&storage, &manifest).await;
+    let mut witness = ledger_freshness_witness(&storage, &manifest, &state).await;
     if !repairable_unpublished_cut(&manifest, &state, &witness, &needs_cut) {
         return Ok((manifest, state, freshness_from_witness(witness), false));
     }
@@ -471,7 +515,7 @@ pub(super) async fn load_repaired_cut(
     // Another writer may have closed the epoch after the first witness. Reload
     // before taking the bucket-wide lease so a repair does not add needless churn.
     (manifest, state) = compactor.load_state_for_legacy_effects().await?;
-    witness = ledger_freshness_witness(&storage, &manifest).await;
+    witness = ledger_freshness_witness(&storage, &manifest, &state).await;
     if manifest.epoch != observed_epoch
         || !repairable_unpublished_cut(&manifest, &state, &witness, &needs_cut)
     {
@@ -488,7 +532,7 @@ pub(super) async fn load_repaired_cut(
     )
     .await?;
     (manifest, state) = compactor.load_state_for_legacy_effects().await?;
-    witness = ledger_freshness_witness(&storage, &manifest).await;
+    witness = ledger_freshness_witness(&storage, &manifest, &state).await;
     let repaired = published && witness.is_ok();
     Ok((manifest, state, freshness_from_witness(witness), repaired))
 }
@@ -550,16 +594,14 @@ pub(super) async fn publish_unless_hiding(
         }
         let watermarks = &manifest.watermarks;
         let preceding = fence.saturating_sub(1);
-        if manifest.epoch == preceding
+        let exact = manifest.epoch == preceding
             && manifest.epoch != 0
-            && is_settled(guard.preceding_append(), preceding, manifest.epoch)
-            && watermarks.last_committed_event_id == watermarks.last_visible_event_id
-        {
+            && watermarks.last_committed_event_id == watermarks.last_visible_event_id;
+        if exact && is_settled(guard.preceding_append(), preceding, manifest.epoch) {
             return Ok(true);
         }
-        Ok(may_hide(
-            &compactor.load_manifest_projection(&manifest).await?,
-        ))
+        let fold = compactor.load_manifest_projection(&manifest).await?;
+        Ok((exact && !entry_counts(&manifest, &fold)) || may_hide(&fold))
     }
     .await;
     let mut events = repairs;
@@ -715,15 +757,16 @@ async fn check_backfill_admissions(
 ///   the entry was evicted. An unconditional lease expiry needs this.
 /// - [`LedgerFreshness::CurrentForWorkspace`]: this workspace's entry is a confirmed
 ///   publish at that epoch, but another acquisition, held or not, followed it. Planning
-///   may run. A lagging sweep may recover dispatches and retries, or settle a
-///   cancellation, only while nothing is RUNNING or expiry is checked at fold time:
-///   those publish, and the publish makes the next sweep report Current.
+///   may run, and a lagging sweep may recover dispatches and retries. Those publish, and
+///   the publish makes the next sweep report Current, so this is never the answer beside
+///   a RUNNING task without checked expiry. The entry is ignored there, and an
+///   acquisition by any workspace gives Stale.
 ///
-/// Pass the manifest returned by the same
+/// Pass the manifest and the projection returned by the same
 /// [`MicroCompactor::load_state`] call that produced the projection being
 /// judged. The lock is read after it: an acquisition that starts between the
-/// two reads shows as a newer sequence and gives Stale, never a false
-/// Current. Reading the lock first would let such an acquisition hide.
+/// two reads shows as a newer sequence, never as a false Current. Reading the lock
+/// first would let such an acquisition hide.
 ///
 /// The read is a single get of the lock record. The function never lists,
 /// writes, acquires or breaks the lock, so it needs read access to that one
@@ -794,8 +837,9 @@ async fn check_backfill_admissions(
 pub async fn orchestration_ledger_freshness(
     storage: &ScopedStorage,
     manifest: &OrchestrationManifest,
+    fold: &FoldState,
 ) -> LedgerFreshness {
-    freshness_from_witness(ledger_freshness_witness(storage, manifest).await)
+    freshness_from_witness(ledger_freshness_witness(storage, manifest, fold).await)
 }
 
 fn freshness_from_witness(
@@ -928,6 +972,7 @@ impl WitnessGap {
 async fn ledger_freshness_witness(
     storage: &ScopedStorage,
     manifest: &OrchestrationManifest,
+    fold: &FoldState,
 ) -> std::result::Result<LedgerFreshness, WitnessGap> {
     let watermarks = &manifest.watermarks;
     if watermarks.last_committed_event_id != watermarks.last_visible_event_id {
@@ -950,7 +995,7 @@ async fn ledger_freshness_witness(
         }
     };
     let lock_sequence = record.info.sequence_number;
-    let settled = is_settled(record.append, lock_sequence, published_epoch);
+    let settled = is_current(record.append, lock_sequence, manifest, fold);
     // Sequences never go down, so a regressed record proves nothing.
     if settled && lock_sequence > published_epoch {
         return Ok(LedgerFreshness::CurrentForWorkspace);
@@ -1380,6 +1425,21 @@ mod tests {
         storage
     }
 
+    // No projection in these tests has a task, so the workspace entry always counts.
+    async fn orchestration_ledger_freshness(
+        storage: &ScopedStorage,
+        manifest: &OrchestrationManifest,
+    ) -> LedgerFreshness {
+        super::orchestration_ledger_freshness(storage, manifest, &FoldState::new()).await
+    }
+
+    async fn ledger_freshness_witness(
+        storage: &ScopedStorage,
+        manifest: &OrchestrationManifest,
+    ) -> std::result::Result<LedgerFreshness, WitnessGap> {
+        super::ledger_freshness_witness(storage, manifest, &FoldState::new()).await
+    }
+
     async fn load_manifest(storage: &ScopedStorage) -> OrchestrationManifest {
         MicroCompactor::new(storage.clone())
             .load_state()
@@ -1413,9 +1473,10 @@ mod tests {
         let storage = memory_storage();
         let manifest = publish(&storage, "seed").await;
         let ledger = LedgerWriter::new(storage.clone());
+        let fold = FoldState::new();
         let (left, right) = tokio::join!(
-            append_events_at_epoch(&ledger, None, vec![sample_event("left")], &manifest),
-            append_events_at_epoch(&ledger, None, vec![sample_event("right")], &manifest),
+            append_events_at_epoch(&ledger, None, vec![sample_event("left")], &manifest, &fold),
+            append_events_at_epoch(&ledger, None, vec![sample_event("right")], &manifest, &fold),
         );
         assert_ne!(left.unwrap(), right.unwrap());
         let (current, state) = MicroCompactor::new(storage.clone())

@@ -3389,6 +3389,79 @@ mod tests {
         assert_mixed_batch_defers_the_settlement(false).await;
     }
 
+    /// The sweep's copy of a dispatch can also be minted after the one that won,
+    /// so its event ID is above the watermark. It still changes nothing, and it
+    /// must not close the epoch that holds the unrelated task's success.
+    #[tokio::test]
+    async fn a_newer_duplicate_beside_a_declined_settlement_hides_no_completion() {
+        let state = test_state(memory_storage(), SweeperClock::system());
+        seed_failure_after_cancel(&state, &[TASK_KEY]).await;
+        seed_due_retry(&state).await;
+        plan_other_run(&state, 300).await;
+        dispatch_retry(&state, RETRYING_RUN_ID).await;
+        let completion = run_other_task(&state).await;
+        append_unpublished(&state, vec![completion.clone()]).await;
+        let (before, fold_state) = state.compactor.load_state().await.expect("load state");
+
+        let dispatch_id = DispatchOutboxRow::dispatch_id(RETRYING_RUN_ID, TASK_KEY, 2);
+        let mut duplicate = OrchestrationEvent::new(
+            TENANT,
+            WORKSPACE,
+            OrchestrationEventData::DispatchRequested {
+                run_id: RETRYING_RUN_ID.to_string(),
+                task_key: TASK_KEY.to_string(),
+                attempt: 2,
+                attempt_id: deterministic_attempt_id(&dispatch_id),
+                worker_queue: "default-queue".to_string(),
+                dispatch_id,
+            },
+        );
+        let committed = before
+            .watermarks
+            .last_committed_event_id
+            .clone()
+            .expect("committed watermark");
+        mint_after(&mut duplicate, std::slice::from_ref(&committed));
+        assert!(duplicate.event_id > committed);
+        let mut settlement = CancelSettlement::default();
+        settlement.observe(TASK_KEY, task_row(&fold_state, TASK_KEY).row_version);
+        let settlement = settlement
+            .into_event(&state, &fold_state, RUN_ID)
+            .expect("settlement");
+
+        let admitted = publish_unless_hiding(
+            &state.ledger,
+            &state.compactor,
+            None,
+            vec![duplicate],
+            vec![settlement],
+            |fold| can_settle_on_stale_ledger(fold, false),
+        )
+        .await
+        .expect("decline the settlement");
+        assert!(!admitted);
+        assert_eq!(settlement_count(&state).await, 0);
+
+        let recent = Utc::now() + chrono::Duration::seconds(30);
+        let (status, summary) = post_run_summary(at(&state, recent)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        let (after, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(
+            other_task(&fold_state).state,
+            TaskState::Running,
+            "the unrelated task has already finished: {summary}"
+        );
+        assert_eq!(after.revision_ulid, before.revision_ulid);
+
+        let retry = OrchestrationEvent::new(TENANT, WORKSPACE, completion.data);
+        append_and_compact(&state, vec![retry]).await;
+        let (status, summary) = post_run_summary(at(&state, recent)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(other_task(&fold_state).state, TaskState::Succeeded);
+        assert_eq!(run_row(&fold_state).state, RunState::Cancelled);
+    }
+
     /// An expiry and the cancellation that follows it share a batch. If an append
     /// goes missing before that batch takes the lock, only the expiry is
     /// recorded, and the next sweep finishes the cancellation.

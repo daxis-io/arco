@@ -836,6 +836,7 @@ pub(crate) mod test_support {
     pub struct ListDeniedBackend {
         inner: Arc<MemoryBackend>,
         denied_reads: Mutex<BTreeSet<String>>,
+        failing_reads: Mutex<BTreeSet<String>>,
         operations: Mutex<Vec<String>>,
         paused_lock_read: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     }
@@ -862,6 +863,14 @@ pub(crate) mod test_support {
                 .insert(path.to_string());
         }
 
+        /// Fails only the next read of `path`.
+        pub fn fail_next_read_of(&self, path: &str) {
+            self.failing_reads
+                .lock()
+                .expect("failing reads")
+                .insert(path.to_string());
+        }
+
         /// Returns the operations received so far, as `"{operation} {path}"`,
         /// and forgets them.
         pub fn take_operations(&self) -> Vec<String> {
@@ -884,6 +893,16 @@ pub(crate) mod test_support {
             {
                 return Err(arco_core::Error::storage(format!(
                     "injected: read of {path} denied"
+                )));
+            }
+            if self
+                .failing_reads
+                .lock()
+                .expect("failing reads")
+                .remove(path)
+            {
+                return Err(arco_core::Error::storage(format!(
+                    "injected: read of {path} failed once"
                 )));
             }
             Ok(())
@@ -1307,6 +1326,188 @@ mod tests {
             orchestration_ledger_freshness(&storage, &repaired).await,
             LedgerFreshness::Current
         );
+    }
+
+    /// Publishes a repair and a guarded event, and returns the outcome and
+    /// whether either event reached the ledger.
+    async fn publish_guarded(storage: &ScopedStorage, may_hide: bool) -> (Result<bool>, bool) {
+        let events = [sample_event("repair"), sample_event("guarded")];
+        let paths = events.each_ref().map(LedgerWriter::event_path);
+        let [repair, guarded] = events;
+        let outcome = publish_unless_hiding(
+            &LedgerWriter::new(storage.clone()),
+            &MicroCompactor::new(storage.clone()),
+            None,
+            vec![repair],
+            vec![guarded],
+            |_| may_hide,
+        )
+        .await;
+        let mut appended = false;
+        for path in paths {
+            appended |= storage.head_raw(&path).await.expect("head event").is_some();
+        }
+        (outcome, appended)
+    }
+
+    /// The caller is told the publish failed, so nothing may have been appended
+    /// or published, and the open epoch must stay open.
+    #[tokio::test]
+    async fn a_failed_check_under_the_lock_appends_and_publishes_nothing() {
+        let backend = Arc::new(ListDeniedBackend::default());
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
+        let seeding =
+            ScopedStorage::new(backend.full_access(), "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(&seeding)
+            .await
+            .expect("provision");
+        let before = publish(&storage, "seed").await;
+        acquire(&storage).await.release().await.expect("open epoch");
+
+        backend.fail_next_read_of(
+            "tenant=tenant/workspace=workspace/state/orchestration/manifest.pointer.json",
+        );
+        let (outcome, appended) = publish_guarded(&storage, true).await;
+
+        let error = outcome.expect_err("the check failed").to_string();
+        assert!(error.contains("failed once"), "{error}");
+        assert!(!appended, "a failed check left ledger events behind");
+        let after = load_manifest(&storage).await;
+        assert_eq!(after.revision_ulid, before.revision_ulid);
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &after).await,
+            LedgerFreshness::Stale
+        );
+        acquire(&storage).await.release().await.expect("lock free");
+    }
+
+    #[tokio::test]
+    async fn a_pointer_missing_under_the_lock_leaves_no_ledger_events() {
+        let storage = memory_storage();
+        publish(&storage, "seed").await;
+        storage
+            .delete(crate::paths::orchestration_manifest_pointer_path())
+            .await
+            .expect("lose the pointer");
+
+        let (outcome, appended) = publish_guarded(&storage, true).await;
+
+        assert!(
+            matches!(
+                outcome,
+                Err(crate::error::Error::MissingManifestPointer { .. })
+            ),
+            "{outcome:?}"
+        );
+        assert!(!appended, "a failed check left ledger events behind");
+        acquire(&storage).await.release().await.expect("lock free");
+    }
+
+    /// Epoch 0 records no fenced publish, so the first fence does not show that
+    /// earlier appends were published.
+    #[tokio::test]
+    async fn the_first_fence_over_an_unfenced_manifest_still_needs_the_check() {
+        let storage = memory_storage();
+        let seed = sample_event("seed");
+        LedgerWriter::new(storage.clone())
+            .append(seed.clone())
+            .await
+            .expect("append");
+        let compactor = MicroCompactor::new(storage.clone());
+        compactor
+            .compact_events(vec![LedgerWriter::event_path(&seed)])
+            .await
+            .expect("unfenced publish");
+        assert_eq!(load_manifest(&storage).await.epoch, 0);
+
+        let admitted = publish_unless_hiding(
+            &LedgerWriter::new(storage.clone()),
+            &compactor,
+            None,
+            Vec::new(),
+            vec![sample_event("guarded")],
+            |_| false,
+        )
+        .await
+        .expect("decline");
+
+        assert!(!admitted);
+        let (after, state) = compactor.load_state().await.expect("load state");
+        assert_eq!(after.epoch, 0);
+        assert!(!state.runs.contains_key("guarded"));
+    }
+
+    /// The workspace can change hands while the sweeper waits for the lock.
+    /// Compaction would refuse the batch, but only after it was appended.
+    #[tokio::test]
+    async fn a_pointer_claimed_before_the_lock_leaves_no_ledger_events() {
+        use base64::Engine as _;
+
+        let storage = memory_storage();
+        publish(&storage, "seed").await;
+        let path = crate::paths::orchestration_manifest_pointer_path();
+        let pointer = storage.get_raw(path).await.expect("pointer");
+        let claimed = serde_json::json!({
+            "envelope_version": 1,
+            "logical_pointer_base64": base64::engine::general_purpose::STANDARD.encode(&pointer),
+            "claim": { "lease_sequence": 1, "acquisition_id": "durable-push" },
+        });
+        storage
+            .put_raw(
+                path,
+                serde_json::to_vec(&claimed).expect("encode").into(),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("claim the pointer");
+
+        let (outcome, appended) = publish_guarded(&storage, true).await;
+
+        let error = outcome.expect_err("claimed pointer").to_string();
+        assert!(
+            error.contains(crate::error::CLAIMED_MANIFEST_POINTER),
+            "{error}"
+        );
+        assert!(!appended, "a refused workspace received ledger events");
+    }
+
+    #[tokio::test]
+    async fn worker_pull_selected_before_the_lock_leaves_no_ledger_events() {
+        use crate::orchestration::compactor::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL;
+
+        let storage = memory_storage();
+        let mut manifest = publish(&storage, "seed").await;
+        manifest.schema_version = MANIFEST_SCHEMA_VERSION_WORKER_PULL;
+        manifest.fold_capabilities.clear();
+        manifest.fold_capability_base_schema_version = None;
+        // A delta from push mode has none of the deletions this schema needs.
+        manifest.l0_deltas.clear();
+        manifest.l0_count = 0;
+        let path = crate::paths::orchestration_manifest_snapshot_path(&manifest.manifest_id);
+        let mut selected = serde_json::to_value(&manifest).expect("encode");
+        selected["worker_pull"] = serde_json::json!({
+            "config_id": "test",
+            "permits": [],
+            "last_generation": 0,
+            "accepted_runs": {},
+            "receipts": {},
+            "events": [],
+        });
+        storage
+            .put_raw(
+                &path,
+                serde_json::to_vec(&selected).expect("encode").into(),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("select worker pull");
+        assert!(load_manifest(&storage).await.uses_worker_pull());
+
+        let (outcome, appended) = publish_guarded(&storage, true).await;
+
+        assert!(!appended, "a refused workspace received ledger events");
+        let error = outcome.expect_err("worker pull").to_string();
+        assert!(error.contains("worker-pull host"), "{error}");
     }
 
     #[tokio::test]

@@ -20,8 +20,7 @@
 //! 3. **Enabled before dependent work.** The barrier is published before any
 //!    fact that depends on it is written. For [`LEASE_EXPIRY_V1`], compactors
 //!    configured as ready publish it and writers refresh it through the
-//!    compactor (`flow_service::refresh_lease_expiry_support`), under their
-//!    own lock when the compactor may only read it. For
+//!    compactor (`flow_service::refresh_lease_expiry_support`). For
 //!    [`DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1`], the writer that binds a run
 //!    first requests a capability-only fenced compaction (remote requests
 //!    carry `required_fold_capabilities`) and checks the result is visible;

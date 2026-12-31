@@ -1829,7 +1829,6 @@ impl DependencyRelease<'static> {
             if let Some(url) = orch_compactor_url {
                 crate::compaction_client::refresh_remote_capability(url, "refresh-verified-output")
                     .await
-                    .map_err(|failure| failure.error)
             } else {
                 establish_verified_output(storage, compactor, None).await
             }

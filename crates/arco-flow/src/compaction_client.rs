@@ -15,6 +15,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+use crate::orchestration::flow_service::{LEASE_EXPIRY_REFRESH_HEADER, LeaseExpiryRefresh};
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -22,30 +24,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Why a remote compactor did not refresh a fold capability.
-#[derive(Debug)]
-pub(crate) struct RefreshFailure {
-    pub(crate) error: Error,
-    /// The compactor itself answered 500: it supports the refresh, tried it, and
-    /// failed. A compactor denied the compaction lock answers this way.
-    pub(crate) attempted: bool,
-}
-
-impl From<Error> for RefreshFailure {
-    fn from(error: Error) -> Self {
-        Self {
-            error,
-            attempted: false,
-        }
-    }
-}
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+const UNCLASSIFIED_REFRESH: &str = "unclassified";
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-pub(crate) async fn refresh_remote_capability(
-    url: &str,
-    route: &str,
-) -> std::result::Result<(), RefreshFailure> {
+async fn capability_refresh_request(url: &str, route: &str) -> Result<reqwest::RequestBuilder> {
     let client = shared_http_client()?;
     let (compact_endpoint, bearer_token) = build_compactor_endpoint(url)?;
     let auth = build_auth_header(client, &compact_endpoint, bearer_token, METADATA_TIMEOUT).await?;
@@ -59,33 +42,113 @@ pub(crate) async fn refresh_remote_capability(
     if let Some(auth) = auth {
         request = request.header(reqwest::header::AUTHORIZATION, auth);
     }
-    let response = request
+    Ok(request)
+}
+
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+pub(crate) async fn refresh_remote_capability(url: &str, route: &str) -> Result<()> {
+    let response = capability_refresh_request(url, route)
+        .await?
         .send()
         .await
         .map_err(|error| Error::dispatch(format!("capability refresh request failed: {error}")))?;
-    let status = response.status();
-    if status.is_success() {
-        return Ok(());
+    if !response.status().is_success() {
+        return Err(Error::dispatch(format!(
+            "capability refresh returned {}",
+            response.status()
+        )));
     }
-    let body = response.text().await.unwrap_or_default();
-    Err(RefreshFailure {
-        // A proxy's 500 does not carry the compactor's error body.
-        attempted: status == reqwest::StatusCode::INTERNAL_SERVER_ERROR
-            && serde_json::from_str::<serde_json::Value>(&body)
-                .is_ok_and(|body| body.get("error").is_some_and(serde_json::Value::is_string)),
-        error: Error::dispatch(format!(
-            "capability refresh returned {status}: {}",
-            extract_error_message(status, &body)
-        )),
-    })
+    Ok(())
+}
+
+/// What a remote compactor answered to a lease expiry refresh, for the log only.
+/// `Display` holds a known code or `unclassified`, and the numeric status.
+#[cfg_attr(
+    not(any(feature = "gcp", feature = "test-utils", feature = "http-client")),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LeaseExpiryRefreshAnswer {
+    code: &'static str,
+    status: u16,
+}
+
+impl std::fmt::Display for LeaseExpiryRefreshAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (status {})", self.code, self.status)
+    }
+}
+
+/// Asks the remote compactor to publish the lease expiry marker.
+///
+/// Neither the answer nor an error carries text the remote side chose, because
+/// callers log both. No decision may depend on the code.
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+pub(crate) async fn refresh_remote_lease_expiry(url: &str) -> Result<LeaseExpiryRefreshAnswer> {
+    let response = capability_refresh_request(url, "refresh-fold-capability")
+        .await
+        // A metadata server's error can quote its response.
+        .map_err(|_| {
+            Error::dispatch(
+                "lease expiry refresh was not sent: check the compactor URL and the identity token",
+            )
+        })?
+        .send()
+        .await
+        // A transport error can quote a redirect target.
+        .map_err(|error| {
+            Error::dispatch(if error.is_timeout() {
+                "lease expiry refresh timed out"
+            } else {
+                "lease expiry refresh got no response"
+            })
+        })?;
+    let status = response.status();
+    let answer = LeaseExpiryRefreshAnswer {
+        code: lease_expiry_refresh_code(status, response.headers()),
+        status: status.as_u16(),
+    };
+    if status.is_success() {
+        Ok(answer)
+    } else {
+        Err(Error::dispatch(format!(
+            "the compactor answered the lease expiry refresh with {answer}"
+        )))
+    }
+}
+
+/// The known code in the answer. Anything else is `unclassified`: no header, as
+/// from an older compactor or a proxy, more than one, an unknown value, or a
+/// value that contradicts the status.
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+fn lease_expiry_refresh_code(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> &'static str {
+    let mut values = headers.get_all(LEASE_EXPIRY_REFRESH_HEADER).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return UNCLASSIFIED_REFRESH;
+    };
+    LeaseExpiryRefresh::ALL
+        .into_iter()
+        .find(|code| {
+            code.as_str().as_bytes() == value.as_bytes() && code.succeeded() == status.is_success()
+        })
+        .map_or(UNCLASSIFIED_REFRESH, LeaseExpiryRefresh::as_str)
 }
 
 #[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
-pub(crate) async fn refresh_remote_capability(
-    _url: &str,
-    _route: &str,
-) -> std::result::Result<(), RefreshFailure> {
-    Err(Error::configuration("orchestration compaction requires an HTTP client feature").into())
+pub(crate) async fn refresh_remote_lease_expiry(_url: &str) -> Result<LeaseExpiryRefreshAnswer> {
+    Err(Error::configuration(
+        "orchestration compaction requires an HTTP client feature",
+    ))
+}
+
+#[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
+pub(crate) async fn refresh_remote_capability(_url: &str, _route: &str) -> Result<()> {
+    Err(Error::configuration(
+        "orchestration compaction requires an HTTP client feature",
+    ))
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]

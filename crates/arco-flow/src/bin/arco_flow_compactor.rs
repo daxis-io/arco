@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -42,6 +42,7 @@ use arco_flow::orchestration::compactor::{
     CompactionResult, MicroCompactor, OrchestrationReconciler, OrchestrationReconciliationReport,
     OrchestrationRepairResult, OrchestrationRepairScope,
 };
+use arco_flow::orchestration::flow_service::{LEASE_EXPIRY_REFRESH_HEADER, LeaseExpiryRefresh};
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
@@ -385,50 +386,63 @@ async fn health_handler() -> StatusCode {
     StatusCode::OK
 }
 
-async fn refresh_fold_capability_handler(
-    State(state): State<AppState>,
-) -> std::result::Result<StatusCode, ApiError> {
+/// Answers with one bounded code in [`LEASE_EXPIRY_REFRESH_HEADER`]. Statuses and
+/// bodies are the ones callers had before the header.
+async fn refresh_fold_capability_handler(State(state): State<AppState>) -> Response {
+    let (code, mut response) = match refresh_lease_expiry(&state).await {
+        Ok(code) => {
+            tracing::info!(code = code.as_str(), "lease expiry refresh finished");
+            (code, StatusCode::NO_CONTENT.into_response())
+        }
+        Err((code, error)) => {
+            tracing::warn!(
+                code = code.as_str(),
+                error = %error.message,
+                "lease expiry refresh failed"
+            );
+            (code, error.into_response())
+        }
+    };
+    response.headers_mut().insert(
+        LEASE_EXPIRY_REFRESH_HEADER,
+        HeaderValue::from_static(code.as_str()),
+    );
+    response
+}
+
+async fn refresh_lease_expiry(
+    state: &AppState,
+) -> std::result::Result<LeaseExpiryRefresh, (LeaseExpiryRefresh, ApiError)> {
     use arco_flow::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
     use arco_flow::orchestration::flow_service::publish_lease_expiry_marker;
 
     if !state.compactor.lease_expiry_fold_enabled() {
-        return Ok(StatusCode::NO_CONTENT);
+        return Ok(LeaseExpiryRefresh::Disabled);
     }
 
     let manifest = state
         .compactor
         .load_current_manifest_for_legacy_effects()
-        .await?;
+        .await
+        .map_err(|error| (LeaseExpiryRefresh::LoadFailed, ApiError::from(error)))?;
     if manifest.uses_worker_pull() {
-        return Err(ApiError {
-            status: StatusCode::CONFLICT,
-            message: "fold capability refresh is not supported for worker-pull workspaces".into(),
-            conflict_code: "CONFLICT",
-        });
+        return Err((
+            LeaseExpiryRefresh::WorkerPull,
+            ApiError {
+                status: StatusCode::CONFLICT,
+                message: "fold capability refresh is not supported for worker-pull workspaces"
+                    .into(),
+                conflict_code: "CONFLICT",
+            },
+        ));
     }
-    if !manifest_supports(&manifest, LEASE_EXPIRY_V1) {
-        publish_lease_expiry_marker(&state.storage, &state.compactor)
-            .await
-            .map_err(report_refresh_failure)?;
+    if manifest_supports(&manifest, LEASE_EXPIRY_V1) {
+        return Ok(LeaseExpiryRefresh::AlreadySelected);
     }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Logs why the marker was not published. The storage access contract lets this
-/// service only read the compaction lock, so a storage failure here is expected
-/// under exact grants, and the answer names the service that publishes instead.
-fn report_refresh_failure(error: Error) -> ApiError {
-    let storage_failed = matches!(error, Error::Core(arco_core::Error::Storage { .. }));
-    let mut answer = ApiError::from(error);
-    if storage_failed {
-        answer.message.push_str(
-            ". If this service may only read the compaction lock, run a sweeper or automation \
-             reconciler with ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true: it takes the lock and \
-             publishes the marker through /compact",
-        );
-    }
-    tracing::warn!(error = %answer.message, "lease expiry marker was not published");
-    answer
+    publish_lease_expiry_marker(&state.storage, &state.compactor)
+        .await
+        .map_err(|(code, error)| (code, ApiError::from(error)))?;
+    Ok(LeaseExpiryRefresh::Published)
 }
 
 async fn refresh_verified_output_handler(
@@ -1914,6 +1928,11 @@ mod tests {
         let router = build_router(state.clone(), test_internal_auth_state());
         let response = router.oneshot(refresh_request(true)).await.unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        // The retired root manifest cannot select worker pull, so the load fails.
+        assert_eq!(
+            response.headers()[LEASE_EXPIRY_REFRESH_HEADER],
+            LeaseExpiryRefresh::LoadFailed.as_str()
+        );
         assert_refresh_lock_absent(&state).await;
     }
 

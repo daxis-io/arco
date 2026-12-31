@@ -17,9 +17,11 @@ use arco_core::{ScopedStorage, TaskTokenConfig, WritePrecondition, WriteResult};
 use arco_flow::dispatch::{EnqueueOptions, EnqueueResult, HttpTaskEnqueuer};
 use arco_flow::orchestration::LedgerWriter;
 use arco_flow::orchestration::compactor::fold::{RunState, TaskState};
-use arco_flow::orchestration::compactor::manifest::OrchestrationManifest;
+use arco_flow::orchestration::compactor::manifest::{
+    MANIFEST_SCHEMA_VERSION_WORKER_PULL, OrchestrationManifest,
+};
 use arco_flow::orchestration::compactor::{
-    FoldState, LEASE_EXPIRY_V1, MicroCompactor, manifest_supports,
+    DurabilityMode, FoldState, LEASE_EXPIRY_V1, MicroCompactor, manifest_supports,
 };
 use arco_flow::orchestration::controllers::{
     LedgerFreshness, ReadyDispatchAction, ReadyDispatchController,
@@ -28,10 +30,14 @@ use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskDef, TaskOutcome, TriggerInfo,
 };
 use arco_flow::orchestration::flow_service::{
-    append_events_and_compact, orchestration_ledger_freshness,
+    LEASE_EXPIRY_REFRESH_HEADER, append_events_and_compact, fence_earlier_publishers,
+    orchestration_ledger_freshness,
+};
+use arco_flow::orchestration::state::{
+    CancelRunDisposition, CancelRunRequest, OrchestrationStateService,
 };
 use arco_flow::orchestration::sweeper_service::{self, SweeperServiceConfig, SweeperServiceState};
-use arco_flow::orchestration_compaction_lock_path;
+use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
@@ -61,6 +67,15 @@ struct Grant {
     operations: BTreeSet<String>,
 }
 
+/// How the next writes of the manifest pointer end, whatever is granted.
+#[derive(Clone, Copy)]
+enum PointerFault {
+    /// Storage does not say whether the write was applied.
+    Unconfirmed,
+    /// Another writer replaced the pointer first.
+    LostRace,
+}
+
 /// Storage as one component sees it: writes, deletes and listings that the
 /// contract does not grant are refused. Reads are allowed, because the contract
 /// tells operators to grant them on every root a component uses.
@@ -68,6 +83,7 @@ struct ContractBackend {
     inner: Arc<MemoryBackend>,
     grants: Vec<Grant>,
     denied: Mutex<Vec<String>>,
+    pointer_fault: Option<PointerFault>,
 }
 
 impl ContractBackend {
@@ -106,6 +122,21 @@ impl ContractBackend {
             inner,
             grants,
             denied: Mutex::new(Vec::new()),
+            pointer_fault: None,
+        })
+    }
+
+    /// Everything is granted, and writes of the manifest pointer end in `fault`.
+    fn failing_pointer(inner: Arc<MemoryBackend>, fault: PointerFault) -> Arc<Self> {
+        let operations = ["create", "overwrite", "delete", "list"];
+        Arc::new(Self {
+            inner,
+            grants: vec![Grant {
+                prefix: String::new(),
+                operations: operations.into_iter().map(str::to_owned).collect(),
+            }],
+            denied: Mutex::new(Vec::new()),
+            pointer_fault: Some(fault),
         })
     }
 
@@ -153,6 +184,19 @@ impl StorageBackend for ContractBackend {
             WritePrecondition::None => {
                 self.check("create", path)?;
                 self.check("overwrite", path)?;
+            }
+        }
+        if path.ends_with(orchestration_manifest_pointer_path()) {
+            match self.pointer_fault {
+                Some(PointerFault::Unconfirmed) => {
+                    return Err(arco_core::Error::storage("connection reset"));
+                }
+                Some(PointerFault::LostRace) => {
+                    return Ok(WriteResult::PreconditionFailed {
+                        current_version: "newer".into(),
+                    });
+                }
+                None => {}
             }
         }
         self.inner.put(path, data, precondition).await
@@ -220,6 +264,7 @@ fn ran_in_child(test: &str, ready: Option<&str>) -> bool {
 struct Deployment {
     objects: Arc<MemoryBackend>,
     operator: ScopedStorage,
+    api: Arc<ContractBackend>,
     compactor: Arc<ContractBackend>,
     sweeper: Arc<ContractBackend>,
 }
@@ -232,6 +277,7 @@ impl Deployment {
             .await
             .unwrap();
         Self {
+            api: ContractBackend::new(objects.clone(), "api"),
             compactor: ContractBackend::new(objects.clone(), "flow-compactor"),
             sweeper: ContractBackend::new(objects.clone(), "flow-sweeper"),
             objects,
@@ -303,6 +349,39 @@ impl Deployment {
             .expect("lock record")
     }
 
+    /// Every stored object with its version.
+    async fn stored(&self) -> BTreeSet<(String, String)> {
+        self.objects
+            .list("")
+            .await
+            .expect("list objects")
+            .into_iter()
+            .map(|object| (object.path, object.version))
+            .collect()
+    }
+
+    fn api_storage(&self) -> ScopedStorage {
+        ScopedStorage::new(self.api.clone(), TENANT, WORKSPACE).expect("storage")
+    }
+
+    async fn has_marker(&self) -> bool {
+        manifest_supports(&self.load().await.0, LEASE_EXPIRY_V1)
+    }
+
+    /// Cancels the run as the API's cancel route does.
+    async fn cancel(&self, url: &str) -> CancelRunDisposition {
+        OrchestrationStateService::new(self.api_storage())
+            .with_orchestration_compactor_url(url.to_owned())
+            .cancel_run(CancelRunRequest {
+                run_id: RUN_ID.into(),
+                reason: None,
+                requested_by: "tester".into(),
+            })
+            .await
+            .expect("cancel")
+            .disposition
+    }
+
     async fn freshness(&self) -> LedgerFreshness {
         let (manifest, _) = self.load().await;
         orchestration_ledger_freshness(&self.operator, &manifest).await
@@ -310,33 +389,7 @@ impl Deployment {
 
     /// A run whose only task is RUNNING and has been silent past its deadline.
     async fn seed_silent_worker(&self) -> (u32, String) {
-        self.publish(vec![
-            event(OrchestrationEventData::RunTriggered {
-                run_id: RUN_ID.into(),
-                plan_id: "plan_rollout".into(),
-                trigger: TriggerInfo::Manual {
-                    user_id: "tester".into(),
-                },
-                root_assets: vec![TASK_KEY.into()],
-                run_key: None,
-                labels: HashMap::new(),
-                code_version: None,
-            }),
-            event(OrchestrationEventData::PlanCreated {
-                run_id: RUN_ID.into(),
-                plan_id: "plan_rollout".into(),
-                tasks: vec![TaskDef {
-                    key: TASK_KEY.into(),
-                    depends_on: Vec::new(),
-                    asset_key: None,
-                    partition_key: None,
-                    max_attempts: 3,
-                    heartbeat_timeout_sec: 300,
-                    requires_visible_output: false,
-                }],
-            }),
-        ])
-        .await;
+        self.publish(new_run()).await;
         let (manifest, state) = self.load().await;
         let (attempt, attempt_id, worker_queue, dispatch_id) =
             ReadyDispatchController::with_defaults()
@@ -432,6 +485,36 @@ fn event(data: OrchestrationEventData) -> OrchestrationEvent {
     OrchestrationEvent::new(TENANT, WORKSPACE, data)
 }
 
+/// The events of one accepted run with one task.
+fn new_run() -> Vec<OrchestrationEvent> {
+    vec![
+        event(OrchestrationEventData::RunTriggered {
+            run_id: RUN_ID.into(),
+            plan_id: "plan_rollout".into(),
+            trigger: TriggerInfo::Manual {
+                user_id: "tester".into(),
+            },
+            root_assets: vec![TASK_KEY.into()],
+            run_key: None,
+            labels: HashMap::new(),
+            code_version: None,
+        }),
+        event(OrchestrationEventData::PlanCreated {
+            run_id: RUN_ID.into(),
+            plan_id: "plan_rollout".into(),
+            tasks: vec![TaskDef {
+                key: TASK_KEY.into(),
+                depends_on: Vec::new(),
+                asset_key: None,
+                partition_key: None,
+                max_attempts: 3,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output: false,
+            }],
+        }),
+    ]
+}
+
 fn task_state(state: &FoldState) -> TaskState {
     state.tasks[&(RUN_ID.to_owned(), TASK_KEY.to_owned())].state
 }
@@ -465,51 +548,325 @@ fn refresh_failures(handle: &metrics_exporter_prometheus::PrometheusHandle) -> S
         .to_owned()
 }
 
+/// The answer to one authenticated refresh: status, codes and body.
+async fn refresh(state: AppState) -> (StatusCode, Vec<String>, String) {
+    let response = build_router(state, test_internal_auth_state())
+        .oneshot(refresh_request(true))
+        .await
+        .unwrap();
+    let status = response.status();
+    let codes = response
+        .headers()
+        .get_all(LEASE_EXPIRY_REFRESH_HEADER)
+        .iter()
+        .map(|code| code.to_str().unwrap().to_owned())
+        .collect();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, codes, String::from_utf8(body.to_vec()).unwrap())
+}
+
+/// Log lines written on this thread while the guard from `capture` lives.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let logs = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || logs.clone())
+                .finish(),
+        )
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
 #[tokio::test]
-async fn an_idle_workspace_gets_the_marker_under_the_documented_grants() {
+async fn a_refresh_says_whether_it_was_needed() {
+    let deployment = Deployment::new().await;
+    deployment.publish(Vec::new()).await;
+    let state = |ready| Deployment::compactor_state(deployment.objects.clone(), ready);
+
+    let before = deployment.stored().await;
+    let (status, codes, body) = refresh(state(false)).await;
+    assert_eq!((status, body.as_str()), (StatusCode::NO_CONTENT, ""));
+    assert_eq!(codes, ["disabled"]);
+    assert_eq!(deployment.stored().await, before);
+
+    let (status, codes, body) = refresh(state(true)).await;
+    assert_eq!((status, body.as_str()), (StatusCode::NO_CONTENT, ""));
+    assert_eq!(codes, ["published"]);
+    assert!(deployment.has_marker().await);
+
+    let before = deployment.stored().await;
+    let (status, codes, body) = refresh(state(true)).await;
+    assert_eq!((status, body.as_str()), (StatusCode::NO_CONTENT, ""));
+    assert_eq!(codes, ["already_selected"]);
+    assert_eq!(deployment.stored().await, before);
+}
+
+#[tokio::test]
+async fn a_refresh_that_cannot_load_the_manifest_takes_no_lock() {
+    let deployment = Deployment::new().await;
+    deployment
+        .operator
+        .put_raw(
+            orchestration_manifest_pointer_path(),
+            Bytes::from_static(b"not a pointer"),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("damage the pointer");
+    let before = deployment.stored().await;
+
+    let (status, codes, _) = refresh(Deployment::compactor_state(
+        deployment.objects.clone(),
+        true,
+    ))
+    .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(codes, ["load_failed"]);
+    assert_eq!(deployment.stored().await, before);
+}
+
+/// The selected manifest uses worker pull, so the refusal comes after the load.
+#[tokio::test]
+async fn a_refresh_refuses_a_selected_worker_pull_workspace() {
+    let deployment = Deployment::new().await;
+    deployment.publish(Vec::new()).await;
+    let pointer = deployment
+        .operator
+        .get_raw(orchestration_manifest_pointer_path())
+        .await
+        .expect("pointer");
+    let pointer: serde_json::Value = serde_json::from_slice(&pointer).expect("parse pointer");
+    let path = pointer["manifest_path"].as_str().expect("manifest path");
+    let manifest = deployment.operator.get_raw(path).await.expect("manifest");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&manifest).expect("parse");
+    manifest["schema_version"] = MANIFEST_SCHEMA_VERSION_WORKER_PULL.into();
+    manifest["worker_pull"] = serde_json::json!({
+        "config_id": "test",
+        "permits": [],
+        "last_generation": 0,
+        "accepted_runs": {},
+        "receipts": {},
+        "events": [],
+    });
+    deployment
+        .operator
+        .put_raw(
+            path,
+            serde_json::to_vec(&manifest).expect("encode").into(),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("select worker pull");
+    let before = deployment.stored().await;
+
+    let (status, codes, body) = refresh(Deployment::compactor_state(
+        deployment.objects.clone(),
+        true,
+    ))
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(codes, ["worker_pull"]);
+    assert!(
+        body.contains("not supported for worker-pull workspaces"),
+        "{body}"
+    );
+    assert_eq!(deployment.stored().await, before);
+}
+
+/// Time is paused, so the ten attempts take no real time.
+#[tokio::test(start_paused = true)]
+async fn a_refresh_reports_a_lock_that_stays_held() {
+    let deployment = Deployment::new().await;
+    deployment.publish(Vec::new()).await;
+    let guard = deployment.acquire().await;
+    let before = deployment.stored().await;
+
+    let (status, codes, _) = refresh(Deployment::compactor_state(
+        deployment.objects.clone(),
+        true,
+    ))
+    .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(codes, ["lock_contended"]);
+    assert_eq!(deployment.stored().await, before);
+    guard.release().await.expect("release");
+}
+
+#[tokio::test]
+async fn a_refresh_reports_a_publication_it_cannot_confirm() {
+    let deployment = Deployment::new().await;
+    deployment.publish(Vec::new()).await;
+    let backend =
+        ContractBackend::failing_pointer(deployment.objects.clone(), PointerFault::Unconfirmed);
+
+    let (status, codes, _) = refresh(Deployment::compactor_state(backend, true)).await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(codes, ["publish_unconfirmed"]);
+    assert!(!deployment.has_marker().await);
+}
+
+#[tokio::test]
+async fn a_refresh_reports_a_publication_that_is_not_visible() {
+    let deployment = Deployment::new().await;
+    deployment.publish(Vec::new()).await;
+    let backend =
+        ContractBackend::failing_pointer(deployment.objects.clone(), PointerFault::LostRace);
+    let mut state = Deployment::compactor_state(backend, true);
+    state.compactor = state
+        .compactor
+        .with_durability_mode(DurabilityMode::Persisted);
+
+    let (status, codes, _) = refresh(state).await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(codes, ["not_visible"]);
+    assert!(!deployment.has_marker().await);
+}
+
+/// The compactor may only read the lock. Its answer names the step that failed
+/// and keeps the old body. The cause is in its own log.
+#[tokio::test]
+async fn under_the_documented_grants_a_refresh_fails_at_the_lock_and_writes_nothing() {
+    let deployment = Deployment::new().await;
+    deployment.publish(Vec::new()).await;
+    let before = deployment.stored().await;
+    let state = Deployment::compactor_state(deployment.compactor.clone(), true);
+    let logs = Logs::default();
+    let guard = logs.capture();
+
+    let (status, codes, body) = refresh(state.clone()).await;
+
+    drop(guard);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(codes, ["lock_failed"]);
+    assert_eq!(deployment.stored().await, before);
+    let denied = format!("create {}", orchestration_compaction_lock_path());
+    assert_eq!(deployment.compactor.denied(), [denied.as_str()]);
+    let error = format!("core error: storage error: 403 permission denied: {denied}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({ "error": error })
+    );
+    let logs = logs.text();
+    assert!(
+        logs.contains("lock_failed") && logs.contains(&error),
+        "{logs}"
+    );
+
+    // The other refresh fails the same way and gets no code.
+    let mut request = refresh_request(true);
+    *request.uri_mut() = "/internal/refresh-verified-output".parse().unwrap();
+    let response = build_router(state, test_internal_auth_state())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!response.headers().contains_key(LEASE_EXPIRY_REFRESH_HEADER));
+}
+
+/// With the setting on the sweeper too, a sweep of an idle workspace asks once,
+/// is refused, and takes no lock of its own.
+#[tokio::test]
+async fn a_refused_refresh_leaves_an_idle_workspace_untouched() {
     if ran_in_child(
-        "an_idle_workspace_gets_the_marker_under_the_documented_grants",
+        "a_refused_refresh_leaves_an_idle_workspace_untouched",
         Some("true"),
     ) {
         return;
     }
     let deployment = Deployment::new().await;
     deployment.publish(Vec::new()).await;
-    let (url, _) = serve(deployment.compactor_router(true)).await;
-
-    let (status, summary) = deployment.sweep(&url).await;
-
-    assert_eq!(status, StatusCode::OK, "{summary}");
-    let (manifest, _) = deployment.load().await;
-    assert!(
-        manifest_supports(&manifest, LEASE_EXPIRY_V1),
-        "no marker; denied to the compactor: {:?}, to the sweeper: {:?}",
-        deployment.compactor.denied(),
-        deployment.sweeper.denied()
-    );
-    assert_eq!(deployment.freshness().await, LedgerFreshness::Current);
-    assert_eq!(deployment.sweeper.denied(), Vec::<String>::new());
-
-    // The marker is sticky, so an idle sweep writes nothing more.
+    let before = deployment.stored().await;
     let lock = deployment.lock_record().await;
+    let (url, requests) = serve(deployment.compactor_router(true)).await;
+
     let (status, summary) = deployment.sweep(&url).await;
+
     assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(*requests.lock().unwrap(), [REFRESH_ROUTE]);
     assert_eq!(deployment.lock_record().await, lock);
+    assert_eq!(deployment.stored().await, before);
+    assert_eq!(deployment.freshness().await, LedgerFreshness::Current);
 }
 
-/// The shape that never settles without checked expiry: the run is cancelled,
-/// its worker is silent, and an earlier lock acquisition was never published.
-/// One sweep publishes the marker, expires the attempt and settles the run.
 #[tokio::test]
-async fn one_sweep_settles_a_cancelled_run_whose_worker_went_silent() {
-    if ran_in_child(
-        "one_sweep_settles_a_cancelled_run_whose_worker_went_silent",
-        Some("true"),
-    ) {
-        return;
-    }
+async fn one_new_run_selects_the_marker_under_the_documented_grants() {
     let deployment = Deployment::new().await;
-    let (attempt, attempt_id) = deployment.seed_silent_worker().await;
+    deployment.publish(Vec::new()).await;
+    let (url, requests) = serve(deployment.compactor_router(true)).await;
+
+    append_events_and_compact(
+        &LedgerWriter::new(deployment.api_storage()),
+        Some(&url),
+        new_run(),
+    )
+    .await
+    .expect("submit a run");
+
+    assert!(deployment.has_marker().await);
+    assert_eq!(*requests.lock().unwrap(), ["/compact"]);
+    assert_eq!(deployment.api.denied(), Vec::<String>::new());
+    assert_eq!(deployment.compactor.denied(), Vec::<String>::new());
+    assert_eq!(deployment.freshness().await, LedgerFreshness::Current);
+}
+
+/// Every new deploy sends this fence under its lease, also when no schedule
+/// changes. The API's own tests show that it does.
+#[tokio::test]
+async fn the_fence_of_a_new_deploy_selects_the_marker_under_the_documented_grants() {
+    let deployment = Deployment::new().await;
+    deployment.publish(Vec::new()).await;
+    let (url, requests) = serve(deployment.compactor_router(true)).await;
+    let api: Arc<dyn StorageBackend> = deployment.api.clone();
+    let lease = DistributedLock::new(api, orchestration_compaction_lock_path())
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await
+        .expect("acquire lock");
+
+    fence_earlier_publishers(
+        &deployment.api_storage(),
+        Some(&url),
+        lease.fencing_token().sequence(),
+    )
+    .await
+    .expect("fence");
+    lease.release().await.expect("release");
+
+    assert!(deployment.has_marker().await);
+    assert_eq!(*requests.lock().unwrap(), ["/compact"]);
+    assert_eq!(deployment.api.denied(), Vec::<String>::new());
+    assert_eq!(deployment.compactor.denied(), Vec::<String>::new());
+    assert_eq!(deployment.freshness().await, LedgerFreshness::Current);
+}
+
+/// A repeated cancel takes the lock and publishes nothing.
+#[tokio::test]
+async fn a_repeated_cancel_does_not_select_the_marker_and_leaves_the_workspace_stale() {
+    let deployment = Deployment::new().await;
+    deployment.seed_silent_worker().await;
     deployment
         .publish(vec![event(OrchestrationEventData::RunCancelRequested {
             run_id: RUN_ID.into(),
@@ -517,13 +874,50 @@ async fn one_sweep_settles_a_cancelled_run_whose_worker_went_silent() {
             reason: None,
         })])
         .await;
-    deployment.pass_the_lock_elsewhere().await;
+    assert_eq!(deployment.freshness().await, LedgerFreshness::Current);
+    let (url, requests) = serve(deployment.compactor_router(true)).await;
+
+    assert_eq!(
+        deployment.cancel(&url).await,
+        CancelRunDisposition::AlreadyRequested
+    );
+
+    assert!(!deployment.has_marker().await);
+    assert_eq!(*requests.lock().unwrap(), Vec::<String>::new());
     assert_eq!(deployment.freshness().await, LedgerFreshness::Stale);
-    let (url, _) = serve(deployment.compactor_router(true)).await;
+}
+
+/// A run is cancelled while its worker is silent. The cancel is the publication
+/// that selects the marker, so one sweep expires the attempt and settles the
+/// run. The sweeper does not have the setting and asks for no refresh.
+#[tokio::test]
+async fn one_sweep_settles_a_cancelled_run_whose_worker_went_silent() {
+    if ran_in_child(
+        "one_sweep_settles_a_cancelled_run_whose_worker_went_silent",
+        None,
+    ) {
+        return;
+    }
+    let deployment = Deployment::new().await;
+    let (attempt, attempt_id) = deployment.seed_silent_worker().await;
+    let (url, requests) = serve(deployment.compactor_router(true)).await;
+    assert_eq!(
+        deployment.cancel(&url).await,
+        CancelRunDisposition::Requested
+    );
+    assert!(deployment.has_marker().await);
+    assert_eq!(deployment.freshness().await, LedgerFreshness::Current);
 
     let (status, summary) = deployment.sweep(&url).await;
 
     assert_eq!(status, StatusCode::OK, "{summary}");
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == REFRESH_ROUTE)
+    );
     let (_, settled) = deployment.load().await;
     assert_eq!(task_state(&settled), TaskState::Cancelled, "{summary}");
     assert_eq!(settled.runs[RUN_ID].state, RunState::Cancelled);
@@ -557,6 +951,33 @@ async fn one_sweep_settles_a_cancelled_run_whose_worker_went_silent() {
     let (_, after) = deployment.load().await;
     assert_eq!(task_state(&after), TaskState::Cancelled);
     assert_eq!(after.runs[RUN_ID].state, RunState::Cancelled);
+}
+
+/// Another workspace took the shared lock, so an append may be unpublished.
+/// Checked expiry still acts, which legacy expiry never would. The settlement
+/// waits for the next sweep.
+#[tokio::test]
+async fn a_stale_workspace_with_the_marker_settles_on_the_second_sweep() {
+    if ran_in_child(
+        "a_stale_workspace_with_the_marker_settles_on_the_second_sweep",
+        None,
+    ) {
+        return;
+    }
+    let deployment = Deployment::new().await;
+    deployment.seed_silent_worker().await;
+    let (url, _) = serve(deployment.compactor_router(true)).await;
+    deployment.cancel(&url).await;
+    deployment.pass_the_lock_elsewhere().await;
+    assert_eq!(deployment.freshness().await, LedgerFreshness::Stale);
+
+    for expected in [TaskState::RetryWait, TaskState::Cancelled] {
+        let (status, summary) = deployment.sweep(&url).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(task_state(&deployment.load().await.1), expected);
+    }
+    let (_, settled) = deployment.load().await;
+    assert_eq!(settled.runs[RUN_ID].state, RunState::Cancelled);
 }
 
 /// Half-rolled-out compactor: the replica that answers the refresh has the
@@ -594,7 +1015,7 @@ async fn a_failed_refresh_is_counted_once_and_the_sweep_still_repairs() {
     );
     let (manifest, state) = deployment.load().await;
     assert!(!manifest_supports(&manifest, LEASE_EXPIRY_V1));
-    // Legacy expiry needs a closed epoch. The refresh must not have left one open.
+    // Legacy expiry needs a closed epoch, and the refresh did not open one.
     assert_eq!(task_state(&state), TaskState::RetryWait, "{summary}");
     assert_eq!(deployment.freshness().await, LedgerFreshness::Current);
 
@@ -612,9 +1033,8 @@ async fn a_failed_refresh_is_counted_once_and_the_sweep_still_repairs() {
     assert_eq!(refreshes(&requests), 1);
 }
 
-/// An append may be unpublished, and the compactor that answers cannot publish
-/// the marker. Closing the epoch anyway would let legacy expiry beat a lost
-/// completion, so nothing is published.
+/// An append may be unpublished. Closing the epoch after a failed refresh would
+/// let legacy expiry beat a lost completion, so nothing is published.
 #[tokio::test]
 async fn a_failed_refresh_does_not_hide_an_unpublished_append() {
     if ran_in_child(
@@ -639,7 +1059,7 @@ async fn a_failed_refresh_does_not_hide_an_unpublished_append() {
 }
 
 /// A deployment that already lets the compactor write the lock keeps working as
-/// before: the compactor publishes, and the sweeper takes no lock of its own.
+/// before: the compactor publishes the marker when the sweeper asks.
 #[tokio::test]
 async fn a_compactor_that_may_write_the_lock_still_publishes_by_itself() {
     if ran_in_child(
@@ -709,26 +1129,4 @@ async fn nothing_changes_while_the_setting_is_off() {
     assert_eq!(after.revision_ulid, before.revision_ulid);
     assert_eq!(deployment.lock_record().await, lock);
     assert_eq!(*requests.lock().unwrap(), Vec::<String>::new());
-}
-
-/// An operator who calls the endpoint by hand learns why it failed and what
-/// publishes the marker instead.
-#[tokio::test]
-async fn a_denied_refresh_tells_the_caller_what_to_do() {
-    let deployment = Deployment::new().await;
-
-    let response = deployment
-        .compactor_router(true)
-        .oneshot(refresh_request(true))
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("permission denied"), "{body}");
-    assert!(
-        body.contains("sweeper") && body.contains("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY"),
-        "{body}"
-    );
 }

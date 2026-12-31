@@ -230,7 +230,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `catalog-domain-locks` | `workspace` | `locks/{domain}.lock.json` | if-absent | if-match | the legacy writer holds the domain lock; the compactor acquires it for notifications and reads it to validate a sync compaction's fencing token |
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | if-absent | if-match | control-store GC and maintenance hold the workspace retention lease; catalog repair takes it before it deletes |
 | `control-store-worker-job-records` | `workspace` | `locks/control-store-worker/{domain}/selected-job.json` | unconditional | unconditional | the worker persists the selected maintenance job without a precondition and deletes it when the job finishes |
-| `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | if-absent | if-match | every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits |
+| `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | if-absent | if-match | every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits. The flow compactor only validates a caller's fence against it. Its capability refresh endpoints try to acquire it, and are refused under these grants; the sweeper or automation reconciler then acquires it to publish the lease expiry marker |
 | `control-plane-root-lock` | `workspace` | `locks/root.lock.json` | if-absent | if-match | root control-plane transactions hold this lock; it is built over the request's scoped storage, so each workspace has its own |
 | `orchestration-batch-repair-locks` | `workspace` | `locks/transactions/orchestration/{tx_id}.repair.lock.json` | if-absent | if-match | orchestration batch repair and clean resume hold one lock per prepared transaction; built over the request's scoped storage |
 | `control-plane-commit-receipts` | `workspace` | `commits/{root\|orchestration}/{commit_id}.json` | if-absent | - | commit receipts are created once; a create conflict marks the transaction for repair |
@@ -764,6 +764,14 @@ Provider notes:
   limitation until a call-site tripwire exists.
 - **Anchors prove code, not reachability.** They show that the named code
   exists; the component that reaches it was assigned by reading the call paths.
+- **Refused by design.** The flow compactor's two capability refresh endpoints,
+  `/internal/refresh-fold-capability` and `/internal/refresh-verified-output`,
+  try to acquire `orchestration-compaction-lock`, which `flow-compactor` only
+  reads. Do not widen the grant for lease expiry: the sweeper and the automation
+  reconciler publish that marker under their own lock access when the endpoint
+  fails. The verified-output refresh has no such fallback. Until an API run
+  submission publishes that capability, automation runs in the workspace keep
+  the legacy dependency-release rule.
 - **Reads are non-normative**, as described in [Operations](#operations).
 - **Verify conditional permissions on the target provider.** Prefix, path and
   list-prefix conditions behave differently across providers. A condition

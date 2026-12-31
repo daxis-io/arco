@@ -1864,6 +1864,11 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     FLOW_SERVICE,
+                    Item::Fn("publish_remote_lease_expiry_marker"),
+                    "let guard = orchestration_compaction_lock(storage)",
+                ),
+                caller(
+                    FLOW_SERVICE,
                     Item::Fn("append_checked_events_and_compact"),
                     "let guard = orchestration_compaction_lock(&storage)",
                 ),
@@ -1910,7 +1915,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits",
+            note: "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits. The flow compactor only validates a caller's fence against it. Its capability refresh endpoints try to acquire it, and are refused under these grants; the sweeper or automation reconciler then acquires it to publish the lease expiry marker",
         },
         Family {
             id: "control-plane-root-lock",

@@ -18,6 +18,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
 use std::sync::{
@@ -64,6 +65,36 @@ pub enum WriteResult {
         /// It therefore does not prove that another writer advanced the object.
         current_version: String,
     },
+}
+
+/// The outcome of checking a PUT before sending it to storage.
+///
+/// The request owns its exact path, bytes and condition and borrows the
+/// backend that checked them. Dropping it before submission sends nothing.
+#[must_use = "a prepared write has not been sent"]
+pub enum PutPreparation<'a> {
+    /// A one-use request. An error while awaiting it can mean a lost reply.
+    Ready(BoxFuture<'a, Result<WriteResult>>),
+    /// The condition was already false during preflight. No PUT was sent.
+    PreconditionFailed {
+        /// Version observed during the check.
+        current_version: String,
+    },
+}
+
+impl PutPreparation<'_> {
+    /// Submits the checked operation once, preserving a local refusal.
+    ///
+    /// # Errors
+    /// A backend error after submission leaves the outcome uncertain.
+    pub async fn submit(self) -> Result<WriteResult> {
+        match self {
+            Self::Ready(request) => request.await,
+            Self::PreconditionFailed { current_version } => {
+                Ok(WriteResult::PreconditionFailed { current_version })
+            }
+        }
+    }
 }
 
 /// Metadata about a stored object.
@@ -263,6 +294,26 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> Result<WriteResult>;
+
+    /// Checks a write without submitting it. A wrapper may validate its
+    /// binding first, then prepare the same operation on its inner backend.
+    /// The provider still enforces the condition at the point of the write.
+    /// The default defers the entire PUT, so unmodified providers remain
+    /// conservative about errors once submission begins.
+    ///
+    /// # Errors
+    /// Return an error only if the PUT has definitely not been submitted.
+    async fn prepare_put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> Result<PutPreparation<'_>> {
+        let path = path.to_owned();
+        Ok(PutPreparation::Ready(Box::pin(async move {
+            self.put(&path, data, precondition).await
+        })))
+    }
 
     /// Deletes an object.
     ///

@@ -12,8 +12,8 @@ use super::{
     segment_serialization_error, valid_raw_digest, validate_segment_index_identity,
     validation_failed,
 };
-use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, WeakShared};
+use futures::{FutureExt, StreamExt};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -30,37 +30,58 @@ const MAX_ENTRY: usize = 8 * MIB;
 const MAX_RESERVATIONS: usize = 64 * MIB;
 const MAX_LOADS: usize = 8;
 
-/// Optional version observations belong to one transaction's preparation only.
+/// Optional version observations are private to one transaction preparation
+/// or one compound lookup. They never belong to the shared read cache.
 #[derive(Default)]
 pub(super) struct TransactionVersions {
     disabled: bool,
     bytes: usize,
-    versions: BTreeMap<String, (u64, String)>,
+    // A failed fill check must invalidate a provisional lookup even when
+    // the corresponding observation is forgotten before final validation.
+    invalidated: bool,
+    versions: BTreeMap<String, VersionObservation>,
+}
+
+struct VersionObservation {
+    size: u64,
+    version: String,
+    reused: bool,
 }
 
 impl TransactionVersions {
-    fn get(&self, path: &str, size: u64) -> Option<String> {
-        self.versions
-            .get(path)
-            .and_then(|(observed_size, version)| (*observed_size == size).then(|| version.clone()))
+    fn get(&mut self, path: &str, size: u64) -> Option<String> {
+        let observed = self.versions.get_mut(path)?;
+        if observed.size != size {
+            return None;
+        }
+        observed.reused = true;
+        Some(observed.version.clone())
     }
 
     fn retain(&mut self, path: &str, size: u64, version: &str) {
         let charge = path.len().saturating_add(version.len()).saturating_add(128);
-        if self.disabled
-            || self.versions.contains_key(path)
-            || charge > (MIB / 8).saturating_sub(self.bytes)
-        {
+        if let Some(existing) = self.versions.get(path) {
+            self.invalidated |= existing.size != size || existing.version != version;
+            return;
+        }
+        if self.disabled || charge > (MIB / 8).saturating_sub(self.bytes) {
             return;
         }
         self.bytes += charge;
-        self.versions
-            .insert(path.to_owned(), (size, version.to_owned()));
+        self.versions.insert(
+            path.to_owned(),
+            VersionObservation {
+                size,
+                version: version.to_owned(),
+                reused: false,
+            },
+        );
     }
 
     fn forget(&mut self, path: &str) {
-        if let Some((_, version)) = self.versions.remove(path) {
-            self.bytes -= path.len() + version.len() + 128;
+        if let Some(observation) = self.versions.remove(path) {
+            self.invalidated = true;
+            self.bytes -= path.len() + observation.version.len() + 128;
         }
     }
 
@@ -960,6 +981,51 @@ impl ControlMvpStateStore {
         if !current {
             lock(observed).disable();
         }
+    }
+
+    /// Detach the provisional memo before checking anything. A changed or
+    /// unavailable dependency requires a repeat on the same pinned manifest
+    /// through the ordinary per-object path, including for a negative result.
+    pub(super) async fn finish_compound_versions(
+        &mut self,
+        current: Option<(String, u64)>,
+    ) -> bool {
+        let Some(memo) = self.transaction_versions.take() else {
+            return true;
+        };
+        let observed = std::mem::take(&mut *lock(&memo));
+        if observed.disabled || observed.invalidated {
+            return false;
+        }
+        // Recheck exactly those objects for which a probe was elided. An
+        // unchanged authority alone cannot prove their continued integrity.
+        let store: &Self = self;
+        let checks = observed
+            .versions
+            .into_iter()
+            .filter(|(_, entry)| entry.reused)
+            .map(move |(path, entry)| async move {
+                store
+                    .cache_version_matches(&path, entry.size, &entry.version)
+                    .await
+            });
+        let mut checks = futures::stream::iter(checks).buffer_unordered(MAX_LOADS);
+        let mut reused = false;
+        while let Some(valid) = checks.next().await {
+            if !valid {
+                return false;
+            }
+            reused = true;
+        }
+        // A continuation binds an authenticated historical manifest instead
+        // of the current pointer. Its witness is rechecked before returning.
+        let Some((version, size)) = current.filter(|_| reused) else {
+            return true;
+        };
+        // The pinned pointer version binds the manifest and reclamation
+        // generation. A mismatch never redirects this read to a newer cut.
+        self.cache_version_matches(&self.paths.current_pointer(), size, &version)
+            .await
     }
 
     async fn cache_version(

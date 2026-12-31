@@ -118,7 +118,7 @@ these routes:
 | Pilot surface | Methods and paths |
 | --- | --- |
 | Control and claims | `POST /worker-pull/run`, `POST /worker-pull/api/v1/tasks/claim` |
-| Accepted wakes, only with `durableWakeDraft` | `GET /worker-pull/wakes`, `POST /worker-pull/wakes/activate`, `POST /worker-pull/wakes/deliver` |
+| Accepted wakes, only with `durableWakeDraft` | `GET /worker-pull/wakes`, `GET /worker-pull/wakes/repair-plan`, `POST /worker-pull/wakes/activate`, `POST /worker-pull/wakes/deliver` |
 | Claimed-task callbacks | `POST /worker-pull/api/v1/tasks/{task_id}/started`, `POST /worker-pull/api/v1/tasks/{task_id}/heartbeat`, `POST /worker-pull/api/v1/tasks/{task_id}/completed` |
 | Native Delta publication | `POST /worker-pull/api/v1/tasks/{task_id}/delta/stage`, `POST /worker-pull/api/v1/tasks/{task_id}/delta/commit` |
 | Managed-root revocation when it drains a pilot table | `DELETE /api/v1/workspaces/{workspace_id}/storage-governance/managed-roots/{root_id}` |
@@ -310,6 +310,40 @@ curl --fail-with-body --silent --show-error \
 
 `repairScope=current_head_only` remains accepted for compatibility, but it should no longer find
 new work after legacy mirror and catalog commit-record removal.
+
+## Manual Anti-Entropy
+
+`arco-compactor serve` runs an anti-entropy pass over the `lineage` and `executions` ledgers when it
+is idle. It does not cover `catalog`. `arco-compactor anti-entropy --domain <domain>` runs one pass
+by hand and accepts `catalog`, as does `POST /internal/anti-entropy`.
+
+> **Warning: a manual `catalog` pass can revert an acknowledged update.** A writer that stalls past
+> its lock can leave an event in the ledger that compaction refused for a stale fencing token. The
+> event records no token, so the pass treats it as missed and applies it under a new lock. A refused
+> table update replaces the whole table record, including changes acknowledged after the stalled
+> writer read it (#890). Sending such an event to `POST /internal/notify` has the same effect.
+
+A `catalog` pass is not needed to recover acknowledged API writes: a catalog request succeeds only
+after its own event is compacted. The exception is Rust code that appends catalog events directly
+with `EventWriter` or `Tier1Writer`: there, success means the event is stored, and the caller must
+compact it.
+
+If a catalog request failed, read the current state and send the request again. Retry a catalog
+transaction with its original idempotency key. The retry does not always settle it: if the recorded
+event would overwrite newer acknowledged state, the retry is refused with `412` and the transaction
+stays `PREPARED`. Do not run a `catalog` pass to clear it. The pass has no such check and can apply
+the event if its ledger object exists, is still above the watermark and is reached by the scan. The
+object can be missing, because the transaction records the event before writing it to the ledger.
+Read the current state and decide whether the change is still wanted.
+
+If you still need a `catalog` pass:
+
+1. Stop catalog writers for the workspace.
+2. List the events in `ledger/catalog/` with IDs above `watermarkEventId` in the current catalog
+   manifest. These are the events the pass can apply.
+3. Compare each one with the current catalog state. Do not run the pass if any of them would undo a
+   newer change or came from a request that failed and should stay failed. The pass cannot skip
+   individual events.
 
 ## Orchestration Manifest Chain
 

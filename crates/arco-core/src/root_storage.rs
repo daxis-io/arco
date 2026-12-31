@@ -12,7 +12,8 @@ use crate::error::Result;
 use crate::identity_storage::IdentityStorage;
 use crate::scoped_storage::{ScopedListPage, ScopedObjectMeta, ScopedPath, ScopedStorage};
 use crate::storage::{
-    ClassifiedBytes, ListPage, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+    ClassifiedBytes, ListPage, ObjectMeta, PutPreparation, StorageBackend, WritePrecondition,
+    WriteResult,
 };
 
 /// Typed storage roots shared kernel can operate over.
@@ -245,6 +246,15 @@ impl StorageBackend for RootStorage {
         precondition: WritePrecondition,
     ) -> Result<WriteResult> {
         <ScopedStorage as StorageBackend>::put(self.storage(), path, data, precondition).await
+    }
+
+    async fn prepare_put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> Result<PutPreparation<'_>> {
+        self.storage().prepare_put(path, data, precondition).await
     }
 
     async fn delete(&self, path: &str) -> Result<()> {

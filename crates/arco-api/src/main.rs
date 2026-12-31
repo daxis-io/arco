@@ -20,6 +20,8 @@ mod authz_migrate;
 mod bootstrap;
 mod catalog_storage;
 mod ledger_repair;
+#[cfg(feature = "experimental-indexed-catalog")]
+mod tenant_identity;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -76,7 +78,13 @@ async fn main() -> Result<ExitCode> {
         Some("authz-cutover") => anyhow::bail!(
             "authz-cutover is unavailable in P3a; activation and retirement belong to P3d cutover"
         ),
-        Some("bootstrap-metastore") => return bootstrap::run(args).await,
+        Some("bootstrap-metastore") => return Box::pin(bootstrap::run(args)).await,
+        #[cfg(feature = "experimental-indexed-catalog")]
+        Some("tenant-identity") => return tenant_identity::run(args).await,
+        #[cfg(not(feature = "experimental-indexed-catalog"))]
+        Some("tenant-identity") => {
+            anyhow::bail!("tenant-identity requires the experimental-indexed-catalog feature")
+        }
         Some("advance-catalog-authorization") => {
             return catalog_storage::advance_authorization(args).await;
         }

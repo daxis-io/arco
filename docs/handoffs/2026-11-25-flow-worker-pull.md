@@ -45,6 +45,114 @@ Run `deliver_accepted_wakes.py` from the example directory on the operator's own
 
 Activation is a one-way step for the whole workspace. From that revision on, a build from #548 or later without the capability refuses to load Flow state there, for every run, and retrying does not help. It changes no selected state, and a build with the capability reads the workspace again. Activating while older processes still serve the workspace stops them at once; the gate moves that failure ahead of the first acknowledgement but does not make a mixed rollout safe. Clearing `durableWakeDeliveryReady` stops further deliveries and does not restore compatibility.
 
+### Recover a missed activation or a lost delivery reply
+
+A wake acknowledgement records a dispatch decision. The process that requested it
+can die before starting any worker. In that case `GET /wakes` can return an empty
+list even when work needs a worker. To recover from the selected state, run this
+command from the repository root with the control credential in `ARCO_PULL_BEARER`.
+
+```sh
+python3 -B crates/arco-flow/examples/operator_owned_worker_pull/deliver_accepted_wakes.py \
+  --endpoint "$ARCO_FLOW_API_URL" --repair-once
+```
+
+The command requires the draft, readiness and activation above. It calls
+`GET /worker-pull/wakes/repair-plan`, delivers at most one listed wake with its
+original identity, and invokes the pilot's owner-aware `POST /worker-pull/run` at
+most once if due. It reads the selected state again after each effect. An idle
+pass does one read-only inspection without a pointer claim. Inspection loads the
+bounded projection and validates the retained plans, so a pass may involve many
+storage reads. Keep the repair cadence independent of worker lifetime.
+
+The HTTP response contains one selected `observedRevision` and a nullable
+`nextWake` to return unchanged. The command's final JSON line, with
+`event=repair`, omits the wake identity and reports the following hints from its
+last successful inspection.
+
+| Field | Action for the operator's scheduler |
+| --- | --- |
+| `pendingWakes`, `advanceDue` | Schedule another bounded pass when either is nonzero or true. |
+| `waitingDispatches`, `pullSlots` | Unassigned eligible work and how many fresh pulls currently fit permits and receipt history. Offer up to `pullSlots` worker starts, coalescing duplicate hints. Each worker still needs a session, a fresh pull intent and its own selected grant. |
+| `nextDeadline` | Reinspect by this UTC lease, retry or blocking receipt deadline. Null leaves the independent sweep and new-work trigger responsible for progress. |
+
+A hint can go stale immediately. Only the existing claim and callback fences
+authorize work. After an ambiguous delivery the command retries the identical
+wake. After an ambiguous advance it exits nonzero. Start a fresh pass to
+reconcile. Never use a failed inspection as an idle signal. An independent
+scheduler and worker launcher are still required. The command neither schedules
+itself nor starts a compute provider.
+
+To exercise the driver over loopback against the real pull router, run
+`cargo test --locked -p arco-flow --lib operator_repair_driver -- --ignored`.
+
+### Start a pull worker from an independent sweep
+
+Use `repair_and_launch.py` on an operator-owned timer independent of the process
+that first delivered the wake. Give the parent the control bearer above and the
+four worker variables under Packaged worker below. Use an absolute, trusted
+worker binary and an origin for the same scope as the credentials. The launcher
+sets the worker API URL from that validated origin.
+
+```sh
+python3 -B crates/arco-flow/examples/operator_owned_worker_pull/repair_and_launch.py \
+  --endpoint "$ARCO_FLOW_API_URL" --worker "$PWD/target/debug/arco_flow_worker"
+```
+
+Each invocation inspects selected demand and starts at most one local
+`pull-once` worker per pass. A multi-pass invocation can continue control
+sweeps while its child runs. Use `--passes 30 --interval-seconds 8` for a
+finite session. With no work, the sweep makes no claim and starts no child.
+Every child gets a fresh request ID and only the worker configuration plus a
+minimal PATH. A process exit does not prove a commit. The next sweep always
+reads selected evidence. The default local child deadline is 120 seconds.
+Use a service manager that cleans up children on parent termination. Coalesce
+overlapping sweeps for one session and alert on missed sweeps or nonzero exit.
+Retry a failed sweep by starting a fresh invocation with backoff. The timer
+must outlive a failed invocation. No scheduler or provider is installed by
+the script.
+
+The packaged worker handles the managed Delta profile only. To verify the
+scheduler separately, run
+`cargo test --locked -p arco-flow --lib operator_repair_launches -- --ignored`.
+The Unix drill starts a real pull router in a child process. It withholds
+the successful HTTP delivery reply and kills both the operator and the
+controller with SIGKILL. After confirming that no worker claimed the selected
+dispatch, a new process opens the retained state and binds the same endpoint.
+The operator's next sweep starts one computation-only fixture worker. It claims,
+starts, heartbeats and completes over HTTP. The drill kills the replacement
+controller and starts a third process to verify that no new worker starts. A
+final disk read checks selected success, the original attempt and dispatch IDs,
+a single completed receipt and a released permit. The `flow-restart` output
+line gives the process IDs, observed revisions and dispatch identifiers.
+
+Only the first controller provisions the workspace or submits the plan.
+Recovery uses the existing single-owner `PersistentFlowBackend`, which syncs
+a temporary file, renames it and syncs its directory. The drill holds an
+exclusive file lock across each process's use of this backend. Side files
+coordinate fault injection and record observations. Recovery never uses
+them to reconstruct work. This is a local process-loss test. It does not
+qualify shared-disk concurrency, power loss, provider CAS or hosted scheduling.
+
+### Capacity refusals during submission
+
+For the pilot, a `409` with `details.conflictType=WORKSPACE_TASK_BUDGET_EXHAUSTED`
+describes the retained task budget. Free worker permits do not replenish it.
+
+- `admissionStage=PREFLIGHT` means this invocation detected the limit before
+  creating a reader hold, a frozen candidate plan or a run-key reservation.
+  Another submission may be in flight. Reconcile uncertain work by the same key.
+- `admissionStage=RESERVED_UNSELECTED` includes the frozen `runId` and `planId`.
+  Concurrent submissions can pass preflight together. The final fenced selection
+  still decides the winner. Repeating the losing key resolves the original
+  reservation, including after a restart. Keep that binding until explicit
+  retirement is supported. Do not launch work or delete the candidate on a 409.
+
+A reservation lookup that races a winner at capacity can return a keyed-retry
+503. Retry the same intent and key. The pilot still retains up to 128 selected
+tasks across its history. This change prevents repeated new staging against a
+visibly full workspace. It does not compact history or bound all racing candidates.
+
 ### Packaged worker
 
 Run `arco_flow_worker pull-once <request-id>` for one managed Delta pilot task. Set `ARCO_FLOW_API_URL` to the Arco HTTP origin, `ARCO_FLOW_TENANT_ID` and `ARCO_FLOW_WORKSPACE_ID` to the pilot scope, and `ARCO_FLOW_WORKER_ID` and `ARCO_FLOW_WORKER_PULL_SESSION_TOKEN` to the configured worker session ID and credential. The pilot's callback base URL is that origin followed by `/worker-pull`.

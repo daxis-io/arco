@@ -335,12 +335,20 @@ mod tests {
     }
 
     #[test]
-    fn test_openapi_documents_delta_commit_idempotency_header() {
+    fn test_openapi_documents_that_delta_commit_registration_is_unsupported() {
         let spec = serde_json::to_value(openapi()).expect("serialize openapi");
+        let refusal = spec
+            .pointer("/paths/~1delta~1preview~1commits/post/responses/501/description")
+            .and_then(Value::as_str)
+            .expect("501 description");
+        assert!(
+            refusal.contains("commit_info") && refusal.contains("nothing was written"),
+            "501 must name the refused field and the absence of writes: {refusal}"
+        );
         let parameter_names = operation_parameter_names(&spec, "/delta/preview/commits", "post");
         assert!(
-            parameter_names.contains("Idempotency-Key"),
-            "delta commit endpoint must document Idempotency-Key header"
+            !parameter_names.contains("Idempotency-Key"),
+            "no supported request on this route uses an idempotency key"
         );
     }
 

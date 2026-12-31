@@ -210,7 +210,7 @@
       "root": "workspace",
       "prefix": "ledger/",
       "key_template": "ledger/{domain}/{event_id}.json",
-      "description": "legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy and repair checks and the anti-entropy job list each domain's events",
+      "description": "legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy lists lineage and executions events, and its repair checks and the anti-entropy job list the events of the domain they check",
       "conditions": {
         "create": [
           "if-absent"
@@ -667,6 +667,14 @@
           "file": "crates/arco-catalog/src/metastore/ledger/slots.rs",
           "item": "fn read_intent",
           "shows": [
+            "key",
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/permission_checkpoint.rs",
+          "item": "fn evidence_bytes",
+          "shows": [
             "read"
           ]
         },
@@ -1075,7 +1083,7 @@
       "root": "bucket",
       "prefix": "locks/orchestration.compaction.lock.json",
       "key_template": "locks/orchestration.compaction.lock.json",
-      "description": "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits",
+      "description": "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits",
       "conditions": {
         "create": [
           "if-absent"
@@ -1206,7 +1214,7 @@
         },
         {
           "file": "crates/arco-api/src/orchestration_compaction.rs",
-          "item": "fn append_events_and_compact_with_result",
+          "item": "fn acquire_compaction_lease",
           "shows": [
             "caller"
           ]
@@ -1898,7 +1906,7 @@
         },
         {
           "file": "crates/arco-catalog/src/storage_allocation.rs",
-          "item": "fn provision",
+          "item": "fn provision_inner",
           "shows": [
             "create",
             "overwrite"
@@ -1956,7 +1964,7 @@
         },
         {
           "file": "crates/arco-catalog/src/storage_allocation.rs",
-          "item": "fn provision",
+          "item": "fn provision_inner",
           "shows": [
             "create"
           ]
@@ -2536,13 +2544,13 @@
       "root": "workspace",
       "prefix": "manifests/_index.json",
       "key_template": "manifests/_index.json",
-      "description": "deploy_manifest overwrites the latest-manifest index without a precondition",
+      "description": "a deploy creates the latest-manifest index if absent or replaces it by version match; a deploy with an Idempotency-Key replaces only the version it started from and creates the index only if there was none then, and a deploy without one matches what it read under the orchestration compaction lock",
       "conditions": {
         "create": [
-          "unconditional"
+          "if-absent"
         ],
         "overwrite": [
-          "unconditional"
+          "if-match"
         ]
       },
       "access": [
@@ -2575,8 +2583,9 @@
         },
         {
           "file": "crates/arco-api/src/routes/manifests.rs",
-          "item": "fn deploy_manifest",
+          "item": "fn decide_manifest_index",
           "shows": [
+            "read",
             "create",
             "overwrite"
           ]
@@ -2654,7 +2663,7 @@
       "root": "workspace",
       "prefix": "delta/staging/",
       "key_template": "delta/staging/{table_id}/{stage_id}.json",
-      "description": "native Delta and Unity Catalog preview commits stage payloads create-only; the preview deletes its staged payload after the commit",
+      "description": "native Delta commits stage payloads create-only",
       "conditions": {
         "create": [
           "if-absent"
@@ -2669,15 +2678,6 @@
             "create"
           ],
           "when": []
-        },
-        {
-          "component": "api",
-          "operations": [
-            "delete"
-          ],
-          "when": [
-            "unity-catalog"
-          ]
         }
       ],
       "unreached_writer": null,
@@ -2695,20 +2695,6 @@
           "item": "fn stage_commit_payload",
           "shows": [
             "create"
-          ]
-        },
-        {
-          "file": "crates/arco-uc/src/routes/delta_commits.rs",
-          "item": "fn stage_payload_for_idempotency",
-          "shows": [
-            "create"
-          ]
-        },
-        {
-          "file": "crates/arco-uc/src/routes/delta_commits.rs",
-          "item": "fn handle_commit_registration",
-          "shows": [
-            "delete"
           ]
         }
       ]
@@ -4367,7 +4353,7 @@
       "root": "workspace",
       "prefix": "uc/delta_preview/",
       "key_template": "uc/delta_preview/{table_id}.json",
-      "description": "Unity Catalog Delta preview commits advance a per-table record by version match",
+      "description": "Unity Catalog Delta preview backfill reports advance a per-table record by version match",
       "conditions": {
         "create": [
           "if-absent"
@@ -4454,7 +4440,7 @@
       "code": [
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "key",
             "caller"
@@ -4528,7 +4514,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "caller"
           ]
@@ -4584,7 +4570,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "create",
             "overwrite"
@@ -4975,7 +4961,7 @@
       "root": "table",
       "prefix": "metadata/",
       "key_template": "metadata/{version}-{uuid}.metadata.json",
-      "description": "Iceberg table creation writes the first metadata file without a precondition and removes it on rollback; commits create later metadata files create-only",
+      "description": "Iceberg table creation writes the first metadata file create-only and registration writes its copy without a precondition, and each removes its own file on rollback; commits create later metadata files create-only",
       "conditions": {
         "create": [
           "if-absent",
@@ -5003,7 +4989,20 @@
           "file": "crates/arco-iceberg/src/routes/tables.rs",
           "item": "fn create_table",
           "shows": [
-            "key",
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/routes/publish_table.rs",
+          "item": "fn write_metadata",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/routes/tables.rs",
+          "item": "fn register_table",
+          "shows": [
             "create",
             "delete"
           ]
@@ -5013,6 +5012,13 @@
           "item": "fn commit_table",
           "shows": [
             "create"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/routes/publish_table.rs",
+          "item": "fn roll_back",
+          "shows": [
+            "delete"
           ]
         }
       ]
@@ -5569,6 +5575,14 @@
           "file": "crates/arco-catalog/src/metastore/ledger/slots.rs",
           "item": "fn read_intent",
           "shows": [
+            "key",
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/permission_checkpoint.rs",
+          "item": "fn evidence_bytes",
+          "shows": [
             "read"
           ]
         },
@@ -5729,7 +5743,7 @@
       "code": [
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "key",
             "caller"
@@ -5792,7 +5806,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "caller"
           ]
@@ -5836,7 +5850,7 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/publish.rs",
-          "item": "fn publish_metastore_projection_set",
+          "item": "fn write_projection_set",
           "shows": [
             "create",
             "overwrite"
@@ -6041,7 +6055,21 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
-          "item": "fn bootstrap_unfinished",
+          "item": "fn enforcing_bootstrap",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn check_bootstrap_progress",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn require_legacy_bootstrap",
           "shows": [
             "caller"
           ]
@@ -6444,7 +6472,21 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
-          "item": "fn bootstrap_unfinished",
+          "item": "fn enforcing_bootstrap",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn check_bootstrap_progress",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
+          "item": "fn require_legacy_bootstrap",
           "shows": [
             "caller"
           ]
@@ -6760,6 +6802,51 @@
           "item": "fn new_identity_principals",
           "shows": [
             "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "indexed-head",
+      "root": "metastore",
+      "prefix": "indexed/head",
+      "key_template": "indexed/head",
+      "description": "before the metastore ledger or its projection is changed, and before a reader settles an unfinished append, the ledger checks whether the metastore has an indexed root and then refuses, because the change would have no effect there; the check must be able to tell a missing key from a denied one, which on S3 also needs s3:ListBucket for this prefix; the off-by-default indexed server, which writes this key, is not part of this contract",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "metastore-bootstrap",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "const INDEXED_HEAD",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn require_publication",
+          "shows": [
+            "read"
           ]
         }
       ]

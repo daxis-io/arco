@@ -228,10 +228,15 @@ impl Authority {
             self.upload(path, object, &mut session.work).await?;
         }
         match self
-            .write_head(bytes, &session.version, &mut session.work)
-            .await
+            .write_head(
+                bytes,
+                arco_core::AuthorityWritePrecondition::MatchesVersion(session.version.clone()),
+                &mut session.work,
+            )
+            .await?
         {
             HeadWrite::Selected(version) => {
+                self.wrote(&head, &mut session.work).await?;
                 let successor = (!version.is_empty()).then(|| Successor {
                     owner: self.context.clone(),
                     head,

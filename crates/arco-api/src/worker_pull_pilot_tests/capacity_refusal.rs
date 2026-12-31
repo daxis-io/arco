@@ -312,10 +312,14 @@ fn assert_refused((status, body): &(StatusCode, Value)) {
     assert_eq!(*status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "CONFLICT");
     assert_eq!(body["message"], "local workspace task budget exhausted");
+    assert_eq!(
+        body["details"]["conflictType"],
+        "WORKSPACE_TASK_BUDGET_EXHAUSTED"
+    );
 }
 
 #[tokio::test]
-async fn keyed_capacity_refusal_keeps_one_staged_binding_at_full_cap() {
+async fn known_full_workspace_rejects_fresh_keys_before_any_staging() {
     let fixture = Fixture::new();
     let router = fixture.router(true);
     let user = jwt(WORKSPACE);
@@ -324,17 +328,30 @@ async fn keyed_capacity_refusal_keeps_one_staged_binding_at_full_cap() {
     let inventory = Inventory::read(&fixture).await;
     assert_seed(&fixture, &before, &inventory, &seed_id, CAP).await;
 
-    assert_refused(&keyed_post(&router, &user, LOSER).await);
-    let refused = frozen_binding(&fixture, LOSER, 1).await;
-    before.assert_unselected(&refused);
-    assert_eq!(Selection::read(&fixture).await, before);
-    let after = Inventory::read(&fixture).await;
-    assert_eq!(after.flow, inventory.flow);
-    after.assert_staged_since(&inventory, &[&refused]);
+    for key in [LOSER, LOSER, "a-different-key"] {
+        let refusal = keyed_post(&router, &user, key).await;
+        assert_refused(&refusal);
+        assert_eq!(refusal.1["details"]["admissionStage"], "PREFLIGHT");
+        assert!(refusal.1["details"].get("runId").is_none());
+        assert_eq!(Selection::read(&fixture).await, before);
+        assert_eq!(Inventory::read(&fixture).await, inventory);
+    }
 
-    assert_refused(&keyed_post(&router, &user, LOSER).await);
-    assert_eq!(Selection::read(&fixture).await, before);
-    assert_eq!(Inventory::read(&fixture).await, after);
+    // A fresh snapshot would fail later on this deliberately unmapped pilot.
+    // Capacity must refuse before that owner is asked to retain any input.
+    let mut pinned = manifest();
+    pinned["codeVersionId"] = json!("pilot-fixture-v2");
+    pinned["assets"][0]["io"] = json!({"managedDeltaSnapshot": {
+        "tableId": "00000000-0000-4000-8000-000000000010",
+        "deltaVersion": 0, "expectedSnapshotId": "b".repeat(64)
+    }});
+    let (status, body) = call(&router, Method::POST, MANIFESTS, &user, None, pinned).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let before_pin = Inventory::read(&fixture).await;
+    let refusal = keyed_post(&router, &user, "new-pin").await;
+    assert_refused(&refusal);
+    assert_eq!(refusal.1["details"]["admissionStage"], "PREFLIGHT");
+    assert_eq!(Inventory::read(&fixture).await, before_pin);
 }
 
 async fn assert_race_replay(router: &Router, user: &str, winner: &RunKeyReservation) {
@@ -436,9 +453,30 @@ async fn keyed_capacity_refusal_race_selects_one_binding_for_last_slot() {
     assert_eq!(published.keys, staged.keys);
     assert_eq!(published.plans, staged.plans);
 
-    assert_refused(&first.finish().await);
+    let refusal = first.finish().await;
+    assert_refused(&refusal);
+    let details = &refusal.1["details"];
+    assert_eq!(details["admissionStage"], "RESERVED_UNSELECTED");
+    assert_eq!(details["runId"], loser.run_id);
+    assert_eq!(details["planId"], loser.plan_id);
     assert_eq!(Selection::read(&fixture).await, selected);
     assert_eq!(Inventory::read(&fixture).await, published);
+    // A preflight is not a reservation. Both raced through it, so the losing
+    // candidate must retain its original binding, even across a restart.
+    drop(router);
+    let router = fixture.router(true);
+    let retry = keyed_post(&router, &user, LOSER).await;
+    assert_refused(&retry);
+    assert_eq!(retry.1["details"], *details);
+    assert_race_replay(&router, &user, &winner).await;
+    // If the winner races the API's reservation lookup, it needs a keyed retry,
+    // never a false terminal refusal or a second candidate.
+    fixture
+        .backend
+        .miss_next_reservation_read
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, _) = keyed_post(&router, &user, WINNER).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_race_replay(&router, &user, &winner).await;
     assert_eq!(Selection::read(&fixture).await, selected);
     assert_eq!(Inventory::read(&fixture).await, published);

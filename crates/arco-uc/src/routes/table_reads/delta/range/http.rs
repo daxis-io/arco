@@ -15,8 +15,8 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
-    DeltaObjectRangeRequest, VerifiedDeltaRangeSnapshot, binding_denied, json_response,
-    object_not_in_snapshot, prepare_delta_range_snapshot,
+    DeltaObjectRangeRequest, RequestCatalog, VerifiedDeltaRangeSnapshot, binding_denied,
+    json_response, object_not_in_snapshot, prepare_delta_range_snapshot,
 };
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogResult};
@@ -187,7 +187,9 @@ async fn metadata<'a>(
     selected: impl Iterator<Item = &'a ManagedDeltaSnapshotObject>,
     require_match: bool,
 ) -> UnityCatalogResult<Response> {
-    let authority = snapshot.authorize_source(state, ctx).await?;
+    let authority = snapshot
+        .authorize_source(&mut RequestCatalog::new(state, ctx))
+        .await?;
     let selected: Vec<_> = selected.collect();
     if require_match && selected.is_empty() {
         return Err(object_not_in_snapshot());

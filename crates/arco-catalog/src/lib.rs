@@ -76,6 +76,7 @@
 #![warn(clippy::pedantic)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::panic, clippy::unwrap_used))]
 
+pub mod analytical_publication;
 pub mod asset;
 pub mod audit;
 pub mod authz;
@@ -130,8 +131,9 @@ pub use catalog_authority::{
     CATALOG_PARQUET_PROJECTION_CONSUMER_ID, CATALOG_RECEIPT_RETENTION_MS, CatalogAuthority,
     CatalogAuthorityBinding, CatalogAuthorityBindings, CatalogAuthorityKind, CatalogListPage,
     CatalogListRequest, CatalogProjectionMaterializer, CatalogProjectionNotifier,
-    ControlCatalogAuthority, KeyedTableReplay, TableExpectation, catalog_audit_artifact_path,
-    catalog_audit_partition, catalog_restore_key_policy, catalog_restore_participant,
+    ControlCatalogAuthority, KeyedTableReplay, TableExpectation, TableRegistration,
+    catalog_audit_artifact_path, catalog_audit_partition, catalog_restore_key_policy,
+    catalog_restore_participant,
 };
 pub use compactor::{CompactionResult, Compactor, MaterializationRecord};
 pub use error::{CatalogError, Result};

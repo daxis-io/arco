@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arco_catalog::authz::compiler::CompiledPermissionSet;
-use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest, DecisionOutcome};
+use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest};
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::publish::publish_storage_governance_projection as publish_governance;
@@ -367,12 +367,8 @@ pub(crate) fn authz_denial_reason_for_watermark(
         privilege,
     )
     .with_request_id(&ctx.request_id);
-    let decision = AuthzDecision::evaluate(&request, compiled_permissions);
-    if decision.outcome == DecisionOutcome::Allow {
-        None
-    } else {
-        Some(format!("authz_{}", decision.reason_code))
-    }
+    AuthzDecision::denial_reason(&request, compiled_permissions)
+        .map(|reason| format!("authz_{reason}"))
 }
 
 /// Authorizes a privilege on a securable, resolving the request scope's
@@ -475,38 +471,31 @@ pub(crate) async fn require_format_access(
     Ok(())
 }
 
+/// Mutable format and bootstrap state must be observed even when a read
+/// reuses an authority bound to this request's immutable scope.
+pub(super) async fn catalog_reader_available(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+) -> Result<bool, UnityCatalogError> {
+    require_format_access(state, ctx, arco_catalog::authz::formats::FormatAccess::Read).await?;
+    if uses_control_v1_catalog_authority(state, ctx) {
+        return Ok(true);
+    }
+    Ok(scoped_storage(state, ctx)?
+        .head_raw(CatalogPaths::ROOT_MANIFEST)
+        .await
+        .map_err(|err| map_catalog_error(CatalogError::from(err)))?
+        .is_some())
+}
+
 pub(crate) async fn authoritative_catalog_reader(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
 ) -> Result<Option<CatalogAuthority>, UnityCatalogError> {
-    require_format_access(state, ctx, arco_catalog::authz::formats::FormatAccess::Read).await?;
-    let storage = scoped_storage(state, ctx)?;
-    if state
-        .catalog_authority_bindings
-        .resolve(&ctx.tenant, &ctx.workspace)
-        == CatalogAuthorityKind::ControlV1
-    {
-        return CatalogAuthority::control_v1_bound(
-            storage,
-            StateScope::new(&ctx.tenant, &ctx.workspace, "catalog"),
-            state.catalog_authority_bindings.as_ref(),
-        )
-        .map(Some)
-        .map_err(map_catalog_error);
-    }
-    let initialized = storage
-        .head_raw(CatalogPaths::ROOT_MANIFEST)
-        .await
-        .map_err(|err| map_catalog_error(CatalogError::from(err)))?
-        .is_some();
-
-    if !initialized {
+    if !catalog_reader_available(state, ctx).await? {
         return Ok(None);
     }
-    Ok(Some(CatalogAuthority::legacy_existing(
-        storage.clone(),
-        Arc::new(Tier1Compactor::new(storage)),
-    )))
+    bind_read_authority(state, ctx).map(Some)
 }
 
 /// Resolves the request's catalog authority for a write, after the
@@ -531,6 +520,13 @@ pub(crate) async fn catalog_authority_for_read(
     ctx: &UnityCatalogRequestContext,
 ) -> Result<CatalogAuthority, UnityCatalogError> {
     require_format_access(state, ctx, arco_catalog::authz::formats::FormatAccess::Read).await?;
+    bind_read_authority(state, ctx)
+}
+
+fn bind_read_authority(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+) -> Result<CatalogAuthority, UnityCatalogError> {
     let storage = scoped_storage(state, ctx)?;
     match state
         .catalog_authority_bindings

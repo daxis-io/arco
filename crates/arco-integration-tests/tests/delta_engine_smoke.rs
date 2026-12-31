@@ -262,7 +262,7 @@ async fn commit_through_native_api(
     serde_json::from_value(committed.body).expect("native commit response")
 }
 
-async fn assert_mixed_delta_history(
+async fn assert_native_history_through_uc(
     router: &axum::Router,
     storage: &ScopedStorage,
     table_id: &str,
@@ -271,6 +271,8 @@ async fn assert_mixed_delta_history(
 ) {
     let tenant = storage.tenant_id();
     let workspace = storage.workspace_id();
+    let first = commit_through_native_api(router, tenant, workspace, table_id, -1).await;
+    assert_eq!(first.version, 0);
     let native_append = commit_through_native_api(router, tenant, workspace, table_id, 0).await;
     assert_eq!(native_append.version, 1);
     assert_eq!(
@@ -285,7 +287,7 @@ async fn assert_mixed_delta_history(
                 .await
                 .expect("log metadata")
                 .is_some(),
-            "both APIs must publish to the registered root, missing {key}"
+            "native commits must publish to the registered root, missing {key}"
         );
     }
     assert!(
@@ -466,9 +468,19 @@ async fn run_engine_flow(engine: &str) {
         Some(uc_headers),
     )
     .await;
-    assert_eq!(uc_commit.status, StatusCode::OK);
+    assert_eq!(uc_commit.status, StatusCode::NOT_IMPLEMENTED);
+    assert!(
+        catalog_storage
+            .head_raw(&format!(
+                "{table_root}/_delta_log/00000000000000000000.json"
+            ))
+            .await
+            .expect("log metadata")
+            .is_none(),
+        "a refused preview commit must not publish a log version"
+    );
 
-    assert_mixed_delta_history(
+    assert_native_history_through_uc(
         &router,
         &catalog_storage,
         &uc_table_id,

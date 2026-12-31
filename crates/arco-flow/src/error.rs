@@ -9,6 +9,9 @@ pub(crate) const CLAIMED_MANIFEST_POINTER: &str =
     "legacy Flow operation cannot use a claimed orchestration pointer";
 pub(crate) const INVALID_POINTER_ENVELOPE_PREFIX: &str = "invalid orchestration pointer envelope: ";
 
+/// Response code of a compactor conflict caused by [`Error::ConcurrentPublish`].
+pub const CONCURRENT_PUBLISH_CODE: &str = "CONCURRENT_PUBLISH";
+
 /// Evidence available when a missing Flow pointer prevents bootstrap.
 #[derive(Debug, thiserror::Error)]
 pub enum MissingPointerReason {
@@ -93,6 +96,11 @@ pub enum Error {
         /// Evidence for the refusal.
         reason: MissingPointerReason,
     },
+
+    /// Another writer replaced the manifest pointer first, so this publication
+    /// did not become visible.
+    #[error("manifest publish failed - concurrent write")]
+    ConcurrentPublish,
 
     /// An attempted logical publication could not be acknowledged by the claimed push caller.
     #[error("claimed push publication {manifest_id} at revision {manifest_revision}: {status}")]

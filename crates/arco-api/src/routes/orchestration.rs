@@ -3027,6 +3027,7 @@ fn api_error_from_flow_error(error: FlowError) -> ApiError {
         FlowError::MissingManifestPointer { .. }
         | FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
+        | FlowError::ConcurrentPublish
         | FlowError::Core(CoreError::PreconditionFailed { .. }) => {
             ApiError::conflict(error.to_string())
         }
@@ -4245,7 +4246,7 @@ async fn publish_accepted_plan(
         return Box::pin(pilot.host.accept_plan(plan))
             .await
             .map(|_| ())
-            .map_err(|error| pilot_acceptance_error(&error));
+            .map_err(|error| pilot_admission_error(&error, Some(plan)));
     }
     append_events_and_compact(
         &state.config,
@@ -4255,6 +4256,38 @@ async fn publish_accepted_plan(
     )
     .await
     .map(|_| ())
+}
+
+// Distinguish this request's preflight from a known reservation that lost
+// selection. Neither outcome says that another caller can safely reuse the key.
+fn pilot_admission_error(
+    error: &arco_flow::orchestration::worker_pull::PullError,
+    reserved: Option<&arco_flow::orchestration::accepted_plan::AcceptedRunPlan>,
+) -> ApiError {
+    let response = pilot_acceptance_error(error);
+    if !error.task_budget_exhausted() {
+        return response;
+    }
+    let conflict_type = "WORKSPACE_TASK_BUDGET_EXHAUSTED";
+    let details = if let Some(OrchestrationEventData::RunTriggered {
+        run_id, plan_id, ..
+    }) = reserved
+        .and_then(|plan| plan.events.first())
+        .map(|event| &event.data)
+    {
+        serde_json::json!({
+            "conflictType": conflict_type,
+            "admissionStage": "RESERVED_UNSELECTED",
+            "runId": run_id,
+            "planId": plan_id,
+        })
+    } else {
+        serde_json::json!({
+            "conflictType": conflict_type,
+            "admissionStage": "PREFLIGHT",
+        })
+    };
+    response.with_details(details)
 }
 
 pub(crate) fn pilot_acceptance_error(
@@ -4641,6 +4674,19 @@ pub(crate) async fn trigger_run(
             Ok((task.key.clone(), payload))
         })
         .collect::<Result<BTreeMap<_, _>, ApiError>>()?;
+    // Replays have already resolved their reservation above. Refuse a visibly full
+    // pilot before taking a reader hold, persisting a plan or reserving a new key.
+    if let Some(pull) = state.worker_pull_pilot() {
+        let key = request.run_key.as_deref().ok_or_else(|| {
+            ApiError::bad_request(
+                "worker-pull submission requires a valid runKey or Idempotency-Key",
+            )
+        })?;
+        pull.host
+            .preflight_new_run(key, tasks.len())
+            .await
+            .map_err(|error| pilot_admission_error(&error, None))?;
+    }
     let snapshot_binding = if let Some((task_key, input)) = snapshot_input {
         if !matches!(tasks.as_slice(), [task] if task.depends_on.is_empty())
             || request.run_key.is_none()
@@ -4650,8 +4696,7 @@ pub(crate) async fn trigger_run(
             ));
         }
         let binding =
-            crate::worker_pull_pilot::snapshot::bind(&state, &ctx, &storage, &plan_id, input)
-                .await?;
+            crate::worker_pull_pilot::snapshot::bind(&state, &ctx, &plan_id, input).await?;
         let payload = task_payloads
             .get_mut(&task_key)
             .ok_or_else(|| ApiError::internal("missing Delta task payload"))?;
@@ -4750,13 +4795,6 @@ pub(crate) async fn trigger_run(
         ));
     }
     let release = if pilot {
-        if snapshot_binding.is_none() {
-            crate::worker_pull_pilot::require_submission_pointer(
-                &storage,
-                pilot_pointer_claims(&state),
-            )
-            .await?;
-        }
         DependencyRelease::Atomic
     } else {
         require_legacy_flow_writes(&state.config)?;

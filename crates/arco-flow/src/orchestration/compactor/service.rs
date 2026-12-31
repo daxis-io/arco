@@ -358,9 +358,7 @@ impl From<PublishManifestError> for Error {
             PublishManifestError::SnapshotConflict { snapshot_path } => Self::storage(format!(
                 "immutable manifest snapshot already exists: {snapshot_path}"
             )),
-            PublishManifestError::ConcurrentWrite => {
-                Self::storage("manifest publish failed - concurrent write")
-            }
+            PublishManifestError::ConcurrentWrite => Self::ConcurrentPublish,
             PublishManifestError::Other(error) => error,
         }
     }
@@ -620,14 +618,14 @@ impl MicroCompactor {
     ///
     /// Returns an error if storage reads/writes or Parquet encoding fail.
     pub async fn compact_events(&self, event_paths: Vec<String>) -> Result<CompactionResult> {
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             event_paths,
             None,
             None,
             None,
             None,
             PublicationMode::Live(&BTreeSet::new()),
-        )
+        ))
         .await
     }
 
@@ -648,14 +646,14 @@ impl MicroCompactor {
         &self,
         capabilities: &BTreeSet<String>,
     ) -> Result<CompactionResult> {
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             Vec::new(),
             None,
             None,
             None,
             None,
             PublicationMode::Live(capabilities),
-        )
+        ))
         .await
     }
 
@@ -671,14 +669,14 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             Vec::new(),
             Some(fencing_token),
             Some(lock_path),
             None,
             None,
             PublicationMode::Live(capabilities),
-        )
+        ))
         .await
     }
 
@@ -700,14 +698,14 @@ impl MicroCompactor {
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             event_paths,
             None,
             None,
             None,
             None,
             PublicationMode::Salvage,
-        )
+        ))
         .await
     }
 
@@ -771,14 +769,14 @@ impl MicroCompactor {
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             event_paths,
             Some(fencing_token),
             Some(lock_path),
             None,
             None,
             PublicationMode::Salvage,
-        )
+        ))
         .await
     }
 
@@ -1141,7 +1139,7 @@ impl MicroCompactor {
                                 wait_for_publish_retry(delay_ms).await;
                                 continue 'retry;
                             }
-                            let error: Error = publish_error.into();
+                            let error = Box::pin(self.publish_failure(publish_error)).await;
                             record_compaction_metrics(
                                 self.durability_mode,
                                 ack_started.elapsed(),
@@ -1650,7 +1648,7 @@ impl MicroCompactor {
                             wait_for_publish_retry(delay_ms).await;
                             continue 'retry;
                         }
-                        let error: Error = publish_error.into();
+                        let error = Box::pin(self.publish_failure(publish_error)).await;
                         record_compaction_metrics(
                             self.durability_mode,
                             ack_started.elapsed(),
@@ -1864,6 +1862,22 @@ impl MicroCompactor {
             }));
         }
         Ok(required_capabilities)
+    }
+
+    /// A pointer write is also lost when the pointer is gone. That needs an
+    /// operator, unlike losing to another writer.
+    async fn publish_failure(&self, error: PublishManifestError) -> Error {
+        if matches!(error, PublishManifestError::ConcurrentWrite)
+            && matches!(
+                self.storage
+                    .head_raw(orchestration_manifest_pointer_path())
+                    .await,
+                Ok(None)
+            )
+        {
+            return super::bootstrap::missing_pointer(&self.storage).await;
+        }
+        error.into()
     }
 
     // Replicas with different rollout settings can select different manifest features.

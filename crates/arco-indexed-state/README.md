@@ -11,6 +11,7 @@ maintenance step and report.
 | `format`, `tree` | Encodings, checks and page size rules. No I/O |
 | `points` | Transactions with one or more commands |
 | `publish` | Uploads, the HEAD write, and settling a lost reply |
+| `witness` | What this process saw of HEAD, so that it never goes back |
 | `maintain` | Packing, checkpoints and consolidation |
 | `read_token` | Signed tokens for clients |
 | `capture` | Frozen revisions and the objects that they need |

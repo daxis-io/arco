@@ -46,25 +46,31 @@
 //! to requests waiting on the same refresh: the marker may have been published
 //! before they arrived.
 //!
-//! A view is shared only when no later marker or receipt can make it unsafe.
-//! The receipt is read after the watermark, so there are two such cases:
-//!
-//! - There is no receipt. The events up to the watermark are then older than
-//!   any bootstrap, and the first event of a bootstrap changes the watermark.
-//! - The receipt is committed and no orphan recovery is pending. A commit is
-//!   final, and orphan recovery cannot start once this receipt exists.
+//! A tenant-bound receipt requires pinned authorization from preparation
+//! onward, even if the ledger watermark is unchanged. Late waiters and
+//! legacy cache hits check the authority again before returning a view.
+//! Indexed requests use their checked pins directly.
 //!
 //! # Enforcing authorization
 //!
 //! [`CompiledPermissionSource::enforcing_authorizer`] never uses the replay or
 //! cache above. It decides only on state that [`MetastoreLedger::enforcing_state`]
-//! proved, and it reads the ledger watermark and the format marker again on
-//! every call, so a committed revocation applies to the next decision.
+//! proved for the ledger position that the caller names, and it reads the format
+//! marker again on every call. It does not look for later ledger entries: the
+//! caller's own state says which position counts.
 //!
-//! A proven view is reused while the watermark (sequence and event ID) is
-//! unchanged. That is sound because ledger events are immutable: the same
-//! watermark names the same prefix. A hit therefore does not read the event
-//! bytes again. A failed proof is never cached.
+//! The last proven view is reused for the same position (sequence and event
+//! ID). That is sound because ledger events are immutable: the same position
+//! names the same prefix. For a later position only the entries after it are
+//! read, once the ledger shows that the proven position is still in it. A
+//! failed proof is never cached.
+//!
+//! Mounted indexed requests carry a [`PermissionPin`] from the checked HEAD.
+//! A miss or an older pin proves its checkpoint and bounded suffix. A warm
+//! advance can prove the checkpoint locally or skip a long gap. Eviction
+//! never removes a scope's position witness.
+
+mod cache;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -74,10 +80,13 @@ use arco_catalog::authz::compiler::{
     compile_permissions, compile_typed_index,
 };
 use arco_catalog::authz::enforce::{CatalogAuthorizer, DecisionMode, PermissionView};
-use arco_catalog::authz::formats::{FormatAccess, load_format_gate, load_format_marker};
+use arco_catalog::authz::formats::{
+    FormatAccess, load_format_marker, load_legacy_format_gate, load_required_format_gate,
+};
 use arco_catalog::error::{CatalogError, Result};
 use arco_catalog::identity::memberships::IdentitySnapshot;
-use arco_catalog::metastore::events::{LifecycleState, PrincipalRecord};
+use arco_catalog::metastore::events::{LifecycleState, MetastoreEvent, PrincipalRecord};
+use arco_catalog::metastore::ledger::permission_checkpoint::PermissionPin;
 use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
 use arco_catalog::metastore::replay::MetastoreState;
 use arco_core::storage::StorageBackend;
@@ -86,6 +95,19 @@ use tokio::sync::watch;
 
 /// Securable object type of the metastore root.
 const METASTORE_OBJECT_TYPE: &str = "METASTORE";
+
+/// An immutable workspace marker check for one indexed request.
+///
+/// Never share this across requests. The permission source and
+/// authorization decisions are still evaluated at every pin.
+#[derive(Default)]
+pub struct RequestMarker(std::sync::OnceLock<MarkerCheck>);
+
+struct MarkerCheck {
+    storage: Arc<dyn StorageBackend>,
+    scope: ControlPlaneScope,
+    position: MetastoreLedgerWatermark,
+}
 
 /// Resolves the authoritative compiled permission view for one request scope.
 ///
@@ -115,11 +137,12 @@ pub trait CompiledPermissionSource: Send + Sync + 'static {
         workspace: &str,
     ) -> Result<Arc<CompiledPermissionSet>>;
 
-    /// Loads an enforcing authorizer for one metastore scope.
+    /// Loads the enforcing authorizer for one metastore scope and exactly one
+    /// ledger position, never for an earlier or a later one.
     ///
-    /// Call it again for every decision, including retries and replays: the
-    /// result is one permission cut and is never refreshed. It decides only
-    /// for callers and objects of `scope`.
+    /// The position must come from the state that the request is pinned to.
+    /// Call it again when that is pinned again, also for a retry or a replay.
+    /// The result decides only for callers and objects of `scope`.
     ///
     /// The default refuses, so a source that cannot supply proven evidence
     /// never enforces on weaker evidence.
@@ -130,10 +153,27 @@ pub trait CompiledPermissionSource: Send + Sync + 'static {
     /// unsupported for the scope. Callers must refuse the request. The error
     /// is for the operator: it can say whether the root exists, so it must not
     /// reach a caller who is not authorized.
-    async fn enforcing_authorizer(&self, _scope: &ControlPlaneScope) -> Result<CatalogAuthorizer> {
+    async fn enforcing_authorizer(
+        &self,
+        _scope: &ControlPlaneScope,
+        _position: &MetastoreLedgerWatermark,
+    ) -> Result<CatalogAuthorizer> {
         Err(enforcement_unavailable(
             "this permission source has no enforcing view",
         ))
+    }
+
+    /// Loads enforcing evidence at each pin of one indexed request.
+    ///
+    /// # Errors
+    /// Fails closed under the same conditions as [`Self::enforcing_authorizer`].
+    async fn enforcing_for_request(
+        &self,
+        scope: &ControlPlaneScope,
+        pin: &PermissionPin,
+        _marker: &RequestMarker,
+    ) -> Result<CatalogAuthorizer> {
+        self.enforcing_authorizer(scope, pin.position()).await
     }
 }
 
@@ -207,23 +247,153 @@ pub(crate) fn permission_view_failure_reason(error: &CatalogError) -> &'static s
 /// state of the request scope, keyed and invalidated by that scope's ledger
 /// watermark. See the module docs for the refresh lifecycle.
 pub struct MetastorePermissionSource {
+    tenant_setup: Option<uuid::Uuid>,
     storage: Arc<dyn StorageBackend>,
     cached: RwLock<BTreeMap<ScopeKey, CachedPermissionView>>,
-    refreshing: Mutex<BTreeMap<RefreshKey, Weak<watch::Sender<RefreshView>>>>,
+    refreshing: Mutex<BTreeMap<RefreshKey, PendingRefresh>>,
     enforcing: Mutex<BTreeMap<ScopeKey, EnforcingSlot>>,
 }
 
-/// The last proven view of one scope. The lock is held while a new view is
-/// proven, so concurrent requests share one replay.
-type EnforcingSlot = Arc<tokio::sync::Mutex<Option<(MetastoreLedgerWatermark, PermissionView)>>>;
+type EnforcingSlot = Arc<EnforcingScope>;
+
+/// Positions that were asked for and are in no proven prefix yet. Healthy
+/// traffic needs one or two.
+const MAX_UNPROVEN_POSITIONS: usize = 8;
+
+#[derive(Default)]
+struct PendingPositions {
+    entries: Vec<MetastoreLedgerWatermark>,
+    // Once an observation no longer fits, no later replay can prove all of them.
+    lost: bool,
+}
+
+fn position_limit() -> CatalogError {
+    enforcement_unavailable("too many ledger positions could not be proven")
+}
+
+#[derive(Default)]
+struct EnforcingScope {
+    /// Every later prefix must contain these entries, also if their own load
+    /// failed or was cancelled. Otherwise another ledger could take their place.
+    asked: Mutex<PendingPositions>,
+    /// The last proven view. The lock is held while a new view is proven, so
+    /// concurrent requests share one replay.
+    proven: tokio::sync::Mutex<Option<ProvenView>>,
+}
+
+impl EnforcingScope {
+    fn asked(&self) -> Result<std::sync::MutexGuard<'_, PendingPositions>> {
+        let asked = self
+            .asked
+            .lock()
+            .map_err(|_| enforcement_unavailable("the position record is poisoned"))?;
+        if asked.lost {
+            return Err(position_limit());
+        }
+        Ok(asked)
+    }
+
+    /// Records a position before anything is read for it.
+    fn ask(&self, position: &MetastoreLedgerWatermark) -> Result<()> {
+        let mut asked = self.asked()?;
+        if asked.entries.contains(position) {
+            return Ok(());
+        }
+        if asked
+            .entries
+            .iter()
+            .any(|known| known.sequence == position.sequence)
+        {
+            return Err(another_entry());
+        }
+        if asked.entries.len() >= MAX_UNPROVEN_POSITIONS {
+            asked.lost = true;
+            return Err(position_limit());
+        }
+        asked.entries.push(position.clone());
+        drop(asked);
+        Ok(())
+    }
+
+    /// Proves that the prefix up to `position`, whose last entries are `later`,
+    /// contains every position before it that was asked for.
+    async fn settle(
+        &self,
+        ledger: &MetastoreLedger,
+        position: &MetastoreLedgerWatermark,
+        later: &[MetastoreEvent],
+    ) -> Result<()> {
+        let mut before = self.asked()?.entries.clone();
+        before.retain(|known| known.sequence <= position.sequence);
+        for known in &before {
+            let entry = later.iter().find(|event| event.sequence == known.sequence);
+            match entry {
+                Some(event) if event.event_id != known.event_id => return Err(another_entry()),
+                None if known != position => {
+                    // Verify the reservation, scoped event and intent together,
+                    // including positions outside the incremental replay.
+                    Box::pin(ledger.enforcing_successor(known, known)).await?;
+                }
+                _ => {}
+            }
+        }
+        self.asked()?
+            .entries
+            .retain(|known| !before.contains(known));
+        Ok(())
+    }
+}
+
+fn another_entry() -> CatalogError {
+    enforcement_unavailable("the ledger position names another entry than before")
+}
+
+/// A proven prefix. The state is kept so that a later prefix needs only the
+/// entries after this one.
+struct ProvenView {
+    pin: Option<PermissionPin>,
+    position: MetastoreLedgerWatermark,
+    projection: ProjectionCache,
+}
+
+struct Projection {
+    state: MetastoreState,
+    view: PermissionView,
+}
+
+enum ProjectionCache {
+    Indexed(cache::Cached<Projection>),
+    Legacy(Arc<Projection>),
+}
+
+impl ProjectionCache {
+    fn get(&self) -> Option<Arc<Projection>> {
+        match self {
+            Self::Indexed(entry) => entry.get(),
+            Self::Legacy(entry) => Some(Arc::clone(entry)),
+        }
+    }
+}
+
+// Each indexed projection contains at most 1 MiB of encoded state and
+// 4,096 input rows. Keep the position witness even after evicting its data.
+static INDEXED_PROJECTIONS: cache::Budget<Projection> = cache::Budget::new(16, 64);
 
 type ScopeKey = (String, String);
 type RefreshKey = (ScopeKey, Option<(u64, String)>);
 type RefreshView = Option<Arc<CompiledPermissionSet>>;
 
+struct PendingRefresh {
+    leader: Weak<watch::Sender<RefreshView>>,
+    checking_receipt: bool,
+}
+
 enum PermissionRefresh {
     Leader(Arc<watch::Sender<RefreshView>>),
-    Waiter(watch::Receiver<RefreshView>),
+    Waiter {
+        completion: watch::Receiver<RefreshView>,
+        recheck: bool,
+    },
 }
 
 struct CachedPermissionView {
@@ -238,10 +408,20 @@ impl std::fmt::Debug for MetastorePermissionSource {
 }
 
 impl MetastorePermissionSource {
+    /// A new isolated cache for a server bound to a checked tenant allocation.
+    #[must_use]
+    pub fn for_tenant_identity(storage: Arc<dyn StorageBackend>, setup: uuid::Uuid) -> Self {
+        Self {
+            tenant_setup: Some(setup),
+            ..Self::new(storage)
+        }
+    }
+
     /// Creates a permission source over a storage backend.
     #[must_use]
     pub fn new(storage: Arc<dyn StorageBackend>) -> Self {
         Self {
+            tenant_setup: None,
             storage,
             cached: RwLock::new(BTreeMap::new()),
             refreshing: Mutex::new(BTreeMap::new()),
@@ -263,6 +443,24 @@ impl MetastorePermissionSource {
         hit
     }
 
+    /// Returns a synchronous recorder bound to the same ledger witness that
+    /// enforces requests. The allocation verifier calls it before page reads.
+    ///
+    /// # Errors
+    /// Refuses an unavailable witness or a metastore outside this workspace.
+    pub fn position_recorder(
+        &self,
+        scope: &ControlPlaneScope,
+    ) -> Result<impl Fn(&MetastoreLedgerWatermark) -> bool + Send + Sync + 'static + use<>> {
+        if scope.metastore_id() != scope.workspace_id() {
+            return Err(enforcement_unavailable(
+                "the metastore ID must equal the workspace ID",
+            ));
+        }
+        let slot = self.enforcing_slot(scope)?;
+        Ok(move |position: &MetastoreLedgerWatermark| slot.ask(position).is_ok())
+    }
+
     fn enforcing_slot(&self, scope: &ControlPlaneScope) -> Result<EnforcingSlot> {
         let key = (scope.tenant_id().into(), scope.workspace_id().into());
         let mut slots = self
@@ -274,23 +472,88 @@ impl MetastorePermissionSource {
         Ok(slot)
     }
 
-    fn join_refresh(&self, key: RefreshKey) -> Result<PermissionRefresh> {
-        let mut refreshing =
-            self.refreshing
-                .lock()
-                .map_err(|_| CatalogError::InvariantViolation {
-                    message: "permission refresh registry is poisoned".into(),
-                })?;
-        if let Some(leader) = refreshing.get(&key).and_then(Weak::upgrade) {
+    fn join_refresh(&self, key: &RefreshKey) -> Result<PermissionRefresh> {
+        let mut refreshing = self.refreshing.lock().map_err(|_| refresh_poisoned())?;
+        if let Some(pending) = refreshing.get(key)
+            && let Some(leader) = pending.leader.upgrade()
+        {
+            let recheck = pending.checking_receipt;
             drop(refreshing);
-            return Ok(PermissionRefresh::Waiter(leader.subscribe()));
+            return Ok(PermissionRefresh::Waiter {
+                completion: leader.subscribe(),
+                recheck,
+            });
         }
         // Discard completed or cancelled refreshes when registering a new one.
-        refreshing.retain(|_, leader| leader.strong_count() != 0);
+        refreshing.retain(|_, pending| pending.leader.strong_count() != 0);
         let leader = Arc::new(watch::Sender::new(None));
-        refreshing.insert(key, Arc::downgrade(&leader));
+        refreshing.insert(
+            key.clone(),
+            PendingRefresh {
+                leader: Arc::downgrade(&leader),
+                checking_receipt: false,
+            },
+        );
         drop(refreshing);
         Ok(PermissionRefresh::Leader(leader))
+    }
+
+    // Waiters arriving after the leader starts its receipt check may have
+    // arrived after a tenant binding. They may share replay, but need their
+    // own check before using a published result.
+    fn mark_receipt_check(&self, key: &RefreshKey) -> Result<()> {
+        let mut refreshing = self.refreshing.lock().map_err(|_| refresh_poisoned())?;
+        let pending = refreshing
+            .get_mut(key)
+            .ok_or_else(|| CatalogError::InvariantViolation {
+                message: "permission refresh leader is missing".into(),
+            })?;
+        pending.checking_receipt = true;
+        drop(refreshing);
+        Ok(())
+    }
+
+    fn require_unpinned_source(&self) -> Result<()> {
+        if self.tenant_setup.is_some() {
+            return Err(enforcement_unavailable(
+                "tenant identity requires a pinned request",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn refresh_poisoned() -> CatalogError {
+    CatalogError::InvariantViolation {
+        message: "permission refresh registry is poisoned".into(),
+    }
+}
+
+async fn legacy_refresh_shareable(
+    ledger: &MetastoreLedger,
+    storage: &ScopedStorage,
+) -> Result<bool> {
+    match ledger.legacy_bootstrap_unfinished().await {
+        Ok(false) => Ok(true),
+        Ok(true) if load_format_marker(storage).await?.is_none() => Ok(false),
+        Ok(true) => Err(CatalogError::PreconditionFailed {
+            message: "the permission ledger bootstrap has not finished".into(),
+        }),
+        Err(error @ CatalogError::Storage { .. })
+            if load_format_marker(storage).await?.is_none() =>
+        {
+            // A legacy backend may deny HEAD even though GET can prove
+            // absence. Never fall back if GET cannot exclude tenant binding.
+            ledger.require_legacy_bootstrap().await?;
+            tracing::warn!(
+                internal_error = %error,
+                tenant = storage.tenant_id(),
+                workspace = storage.workspace_id(),
+                "bootstrap receipt probe failed, permissions are replayed for every request"
+            );
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -301,6 +564,7 @@ impl CompiledPermissionSource for MetastorePermissionSource {
         tenant: &str,
         workspace: &str,
     ) -> Result<Arc<CompiledPermissionSet>> {
+        self.require_unpinned_source()?;
         let scope = ControlPlaneScope::workspace_alias(tenant, workspace).map_err(|err| {
             CatalogError::Validation {
                 message: err.to_string(),
@@ -313,10 +577,19 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                 }
             })?;
         let ledger = MetastoreLedger::new(storage.clone())?;
-        let latest = ledger.latest_watermark().await?;
-
         let key = (tenant.to_string(), workspace.to_string());
+        let latest = if self
+            .cached
+            .read()
+            .is_ok_and(|cache| cache.contains_key(&key))
+        {
+            ledger.cached_permission_watermark().await?
+        } else {
+            ledger.latest_watermark().await?
+        };
+
         if let Some(cached) = self.cached_at_watermark(&key, latest.as_ref()) {
+            ledger.require_legacy_bootstrap().await?;
             return Ok(cached);
         }
 
@@ -326,9 +599,12 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                 .as_ref()
                 .map(|watermark| (watermark.sequence, watermark.event_id.clone())),
         );
-        let leader = match self.join_refresh(refresh_key)? {
+        let leader = match self.join_refresh(&refresh_key)? {
             PermissionRefresh::Leader(leader) => Some(leader),
-            PermissionRefresh::Waiter(mut completion) => {
+            PermissionRefresh::Waiter {
+                mut completion,
+                recheck,
+            } => {
                 // The channel retains a published view after the leader exits.
                 let published = completion
                     .wait_for(Option::is_some)
@@ -336,6 +612,9 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                     .ok()
                     .and_then(|view| view.clone());
                 if let Some(view) = published {
+                    if recheck {
+                        ledger.require_legacy_bootstrap().await?;
+                    }
                     return Ok(view);
                 }
                 None
@@ -343,6 +622,10 @@ impl CompiledPermissionSource for MetastorePermissionSource {
         };
         let mut shareable = true;
         let compiled = if let Some(cached) = self.cached_at_watermark(&key, latest.as_ref()) {
+            if leader.is_some() {
+                self.mark_receipt_check(&refresh_key)?;
+            }
+            ledger.require_legacy_bootstrap().await?;
             cached
         } else {
             let state = ledger.replay().await?;
@@ -352,22 +635,10 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                     message: "permission ledger changed during replay".into(),
                 });
             }
-            let unfinished = ledger.bootstrap_unfinished().await;
-            shareable = matches!(unfinished, Ok(false));
-            if !shareable && load_format_marker(&storage).await?.is_some() {
-                unfinished?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: "the permission ledger bootstrap has not finished".into(),
-                });
+            if leader.is_some() {
+                self.mark_receipt_check(&refresh_key)?;
             }
-            if let Err(error) = unfinished {
-                tracing::warn!(
-                    internal_error = %error,
-                    tenant,
-                    workspace,
-                    "bootstrap receipt unreadable; permissions are replayed for every request"
-                );
-            }
+            shareable = legacy_refresh_shareable(&ledger, &storage).await?;
             let compiled = Arc::new(compile_scope_permissions(
                 &scope,
                 &state,
@@ -391,7 +662,34 @@ impl CompiledPermissionSource for MetastorePermissionSource {
         Ok(compiled)
     }
 
-    async fn enforcing_authorizer(&self, scope: &ControlPlaneScope) -> Result<CatalogAuthorizer> {
+    async fn enforcing_authorizer(
+        &self,
+        scope: &ControlPlaneScope,
+        position: &MetastoreLedgerWatermark,
+    ) -> Result<CatalogAuthorizer> {
+        self.require_unpinned_source()?;
+        self.load_enforcing(scope, position, None).await
+    }
+
+    async fn enforcing_for_request(
+        &self,
+        scope: &ControlPlaneScope,
+        pin: &PermissionPin,
+        marker: &RequestMarker,
+    ) -> Result<CatalogAuthorizer> {
+        pin.validate_read()?;
+        self.load_enforcing(scope, pin.position(), Some((marker, pin)))
+            .await
+    }
+}
+
+impl MetastorePermissionSource {
+    async fn load_enforcing(
+        &self,
+        scope: &ControlPlaneScope,
+        position: &MetastoreLedgerWatermark,
+        indexed: Option<(&RequestMarker, &PermissionPin)>,
+    ) -> Result<CatalogAuthorizer> {
         // This source reads the workspace ledger root, so the workspace must
         // be the metastore. Any other metastore would be decided on grants
         // that were not made for it.
@@ -405,34 +703,149 @@ impl CompiledPermissionSource for MetastorePermissionSource {
             scope.tenant_id(),
             scope.workspace_id(),
         )?;
-        let ledger = MetastoreLedger::new(storage.clone())?;
-        let (gate, head) = futures::try_join!(
-            load_format_gate(&storage, FormatAccess::Read),
-            ledger.latest_watermark(),
-        )?;
+        let slot = self.enforcing_slot(scope)?;
+        slot.ask(position)?;
         // Identity bindings are only written behind the marker, so evidence
         // from a scope without one cannot be verified.
-        if !gate.is_active() {
+        if let Some((marker, _)) = indexed {
+            if !marker.0.get().is_some_and(|check| {
+                Arc::ptr_eq(&check.storage, &self.storage)
+                    && &check.scope == scope
+                    && &check.position == position
+            }) {
+                load_required_format_gate(&storage, FormatAccess::Read).await?;
+                let _ = marker.0.set(MarkerCheck {
+                    storage: Arc::clone(&self.storage),
+                    scope: scope.clone(),
+                    position: position.clone(),
+                });
+            }
+        } else if !load_legacy_format_gate(&storage, FormatAccess::Read)
+            .await?
+            .is_active()
+        {
             return Err(enforcement_unavailable("the scope has no format marker"));
         }
-        let head =
-            head.ok_or_else(|| enforcement_unavailable("the scope has no committed ledger"))?;
-
-        let slot = self.enforcing_slot(scope)?;
-        let mut proven = slot.lock().await;
-        let view = if let Some((watermark, view)) = proven.as_ref()
-            && *watermark == head
-        {
-            view.clone()
+        let mut ledger = MetastoreLedger::new(storage)?;
+        if let Some(setup) = self.tenant_setup {
+            ledger = ledger.expect_tenant_identity(setup);
+        }
+        let pin = indexed.map(|(_, pin)| pin);
+        let ledger = if pin.is_some() {
+            ledger.with_bounded_evidence()
         } else {
-            let state = Box::pin(ledger.enforcing_state(&head)).await?;
-            let view = compile_enforcing_view(scope, &state, &head.event_id)?;
-            *proven = Some((head, view.clone()));
-            view
+            ledger
         };
-        drop(proven);
-        Ok(CatalogAuthorizer::new(view, DecisionMode::Enforce, false))
+        slot.resolve(scope, &ledger, position, pin).await
     }
+}
+
+impl EnforcingScope {
+    async fn resolve(
+        &self,
+        scope: &ControlPlaneScope,
+        ledger: &MetastoreLedger,
+        position: &MetastoreLedgerWatermark,
+        pin: Option<&PermissionPin>,
+    ) -> Result<CatalogAuthorizer> {
+        let mut proven = self.proven.lock().await;
+        let cached = proven.as_ref().and_then(|known| known.projection.get());
+        let mut later = Vec::new();
+        let state = match (proven.as_ref(), cached) {
+            (Some(known), Some(data))
+                if known.position == *position && known.pin.as_ref() == pin =>
+            {
+                if pin.is_none() {
+                    ledger.require_legacy_bootstrap().await?;
+                }
+                self.asked()?.entries.retain(|asked| asked != position);
+                return Ok(enforce(data.view.clone()));
+            }
+            (Some(known), _)
+                if known.position.sequence == position.sequence && known.position != *position =>
+            {
+                return Err(another_entry());
+            }
+            (Some(known), _) if known.position.sequence > position.sequence => {
+                // An overtaken request proves its older pin independently.
+                // It must not replace the newer cached view.
+                drop(proven);
+                let state = Box::pin(load_prefix(ledger, position, pin)).await?;
+                let view = compile_enforcing_view(scope, &state, position)?;
+                self.settle(ledger, position, &[]).await?;
+                return Ok(enforce(view));
+            }
+            (Some(known), Some(data)) if known.pin.is_none() && pin.is_none() => {
+                ledger.require_legacy_bootstrap().await?;
+                later = Box::pin(ledger.enforcing_successor(&known.position, position)).await?;
+                let mut state = data.state.clone();
+                for event in &later {
+                    state.apply_event(event);
+                }
+                state
+            }
+            (Some(known), Some(data))
+                if known.position.sequence < position.sequence
+                    && known
+                        .pin
+                        .as_ref()
+                        .zip(pin)
+                        .is_some_and(|(old, new)| old.same_allocation(new)) =>
+            {
+                let (old, new) = known.pin.as_ref().zip(pin).ok_or_else(another_entry)?;
+                let pending = self.asked()?.entries.clone();
+                let (state, events) =
+                    Box::pin(ledger.refresh_indexed_permissions(old, &data.state, new, &pending))
+                        .await?;
+                later = events;
+                state
+            }
+            (known, _) => {
+                // A jump need not walk the gap, but a new proof must not
+                // silently forget a previously witnessed ledger position.
+                if let Some(known) = known.filter(|known| known.position != *position) {
+                    Box::pin(ledger.enforcing_successor(&known.position, &known.position)).await?;
+                }
+                Box::pin(load_prefix(ledger, position, pin)).await?
+            }
+        };
+        let view = compile_enforcing_view(scope, &state, position)?;
+        self.settle(ledger, position, &later).await?;
+        let data = Projection {
+            state,
+            view: view.clone(),
+        };
+        // No await between releasing the superseded projection and recording
+        // its successor. A full budget may evict data, never the witness.
+        drop(proven.take());
+        let projection = if pin.is_some() {
+            ProjectionCache::Indexed(INDEXED_PROJECTIONS.insert(scope.tenant_id(), data))
+        } else {
+            ProjectionCache::Legacy(Arc::new(data))
+        };
+        *proven = Some(ProvenView {
+            pin: pin.cloned(),
+            position: position.clone(),
+            projection,
+        });
+        drop(proven);
+        Ok(enforce(view))
+    }
+}
+
+async fn load_prefix(
+    ledger: &MetastoreLedger,
+    position: &MetastoreLedgerWatermark,
+    pin: Option<&PermissionPin>,
+) -> Result<MetastoreState> {
+    match pin {
+        Some(pin) => ledger.indexed_permissions(pin).await,
+        None => ledger.enforcing_state(position).await,
+    }
+}
+
+fn enforce(view: PermissionView) -> CatalogAuthorizer {
+    CatalogAuthorizer::new(view, DecisionMode::Enforce, false)
 }
 
 /// Compiles a proven state for the enforcing evaluator, with the identity
@@ -441,8 +854,9 @@ impl CompiledPermissionSource for MetastorePermissionSource {
 fn compile_enforcing_view(
     scope: &ControlPlaneScope,
     state: &MetastoreState,
-    ledger_watermark: &str,
+    position: &MetastoreLedgerWatermark,
 ) -> Result<PermissionView> {
+    let ledger_watermark = position.event_id.as_str();
     let binding =
         |record: &PrincipalRecord| state.principal_bindings.get(&record.principal_id).cloned();
     PermissionView::new(
@@ -452,6 +866,7 @@ fn compile_enforcing_view(
             TypedIndexInput::new(state, ledger_watermark).with_identity_binding(&binding),
         )),
     )
+    .map(|view| view.with_sequence(position.sequence))
     .map_err(|error| enforcement_unavailable(&error.to_string()))
 }
 
@@ -583,11 +998,34 @@ mod tests {
     use super::*;
     use arco_catalog::authz::privileges::Privilege;
     use arco_catalog::metastore::events::{
-        CatalogObjectRecord, GrantIdentityCut, GrantRecord, PrincipalKind, PrincipalRecord,
+        CatalogObjectRecord, GrantIdentityCut, GrantRecord, MetastoreMutation, PrincipalKind,
+        PrincipalRecord,
     };
+    use arco_catalog::metastore::ledger::bootstrap::BOOTSTRAP_RECEIPT_PATH;
+    use arco_core::storage::{MemoryBackend, WritePrecondition};
+    use bytes::Bytes;
 
     fn scope() -> ControlPlaneScope {
         ControlPlaneScope::workspace_alias("acme", "analytics").expect("scope")
+    }
+
+    #[test]
+    fn losing_a_pending_position_fences_only_that_scope() {
+        let pending = EnforcingScope::default();
+        let entry = |n: usize| MetastoreLedgerWatermark {
+            sequence: n as u64,
+            event_id: format!("entry-{n}"),
+        };
+        for n in 1..=MAX_UNPROVEN_POSITIONS {
+            pending.ask(&entry(n)).expect("room for entry");
+        }
+        pending.ask(&entry(1)).expect("same entry");
+        assert!(pending.ask(&entry(MAX_UNPROVEN_POSITIONS + 1)).is_err());
+        assert!(pending.ask(&entry(1)).is_err());
+        assert!(pending.asked().is_err());
+        EnforcingScope::default()
+            .ask(&entry(1))
+            .expect("independent scope");
     }
 
     fn principal(id: &str) -> PrincipalRecord {
@@ -599,6 +1037,177 @@ mod tests {
             lifecycle_state: LifecycleState::Active,
             updated_at_ms: 0,
             properties: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_bound_receipt_fences_legacy_grants_at_an_unchanged_watermark() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "acme", "analytics").expect("scope");
+        let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+        let scope = scope();
+        let admin = "user_admin";
+        let grant = GrantRecord {
+            grant_id: "grant_admin".into(),
+            object_id: scope.metastore_id().to_owned(),
+            object_type: METASTORE_OBJECT_TYPE.into(),
+            principal_id: admin.into(),
+            privilege: "MANAGE".into(),
+            owner: "owner".into(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 0,
+            properties: BTreeMap::new(),
+            identity_cut: None,
+        };
+        for (id, sequence, mutation) in [
+            (
+                "principal",
+                1,
+                MetastoreMutation::PrincipalUpserted(principal(admin)),
+            ),
+            ("grant", 2, MetastoreMutation::GrantUpserted(grant)),
+        ] {
+            ledger
+                .append_event(&MetastoreEvent::new_scoped(&scope, id, sequence, mutation))
+                .await
+                .expect("event");
+        }
+        let warm = MetastorePermissionSource::new(backend.clone());
+        let legacy = warm
+            .compiled_permissions("acme", "analytics")
+            .await
+            .expect("view");
+        assert_eq!(
+            legacy
+                .rows_for_principal_object_privilege(
+                    admin,
+                    scope.metastore_id(),
+                    METASTORE_OBJECT_TYPE,
+                    Privilege::Manage,
+                )
+                .count(),
+            1
+        );
+        for phase in ["prepared", "events_committed", "committed"] {
+            let receipt = serde_json::json!({"version": 2, "phase": phase, "indexed_identity": {}});
+            storage
+                .put_raw(
+                    BOOTSTRAP_RECEIPT_PATH,
+                    Bytes::from(receipt.to_string()),
+                    WritePrecondition::None,
+                )
+                .await
+                .expect("receipt");
+            let cold = MetastorePermissionSource::new(backend.clone());
+            for source in [&warm, &cold] {
+                assert!(matches!(
+                    source.compiled_permissions("acme", "analytics").await,
+                    Err(CatalogError::PreconditionFailed { message })
+                        if message == "bootstrap_tenant_identity_mismatch"
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn late_waiter_cannot_inherit_a_receipt_check_from_before_tenant_binding() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "acme", "analytics").expect("scope");
+        let source = MetastorePermissionSource::new(backend);
+        let key = (("acme".into(), "analytics".into()), None);
+        let leader = match source.join_refresh(&key).expect("refresh") {
+            PermissionRefresh::Leader(leader) => Some(leader),
+            PermissionRefresh::Waiter { .. } => None,
+        }
+        .expect("first request leads");
+        source.mark_receipt_check(&key).expect("checking receipt");
+        // The leader saw no receipt. It has not yet published its result.
+        storage
+            .put_raw(
+                BOOTSTRAP_RECEIPT_PATH,
+                Bytes::from_static(br#"{"version":2,"phase":"prepared","indexed_identity":{}}"#),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("receipt");
+        let mut waiter = source.compiled_permissions("acme", "analytics");
+        assert!(futures::poll!(&mut waiter).is_pending());
+        assert_eq!(leader.receiver_count(), 1);
+        leader.send_replace(Some(Arc::new(CompiledPermissionSet::new(
+            "",
+            "",
+            true,
+            Vec::new(),
+        ))));
+        assert!(matches!(
+            waiter.await,
+            Err(CatalogError::PreconditionFailed { message })
+                if message == "bootstrap_tenant_identity_mismatch"
+        ));
+    }
+
+    #[tokio::test]
+    async fn tenant_configured_source_requires_a_request_pin_even_without_a_receipt() {
+        let source = MetastorePermissionSource::for_tenant_identity(
+            Arc::new(MemoryBackend::new()),
+            uuid::Uuid::from_u128(7),
+        );
+        let position = MetastoreLedgerWatermark {
+            sequence: 1,
+            event_id: "first".into(),
+        };
+        assert!(
+            source
+                .compiled_permissions("acme", "analytics")
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            source.enforcing_authorizer(&scope(), &position).await,
+            Err(CatalogError::PreconditionFailed { message }) if message.contains("pinned request")
+        ));
+    }
+
+    #[tokio::test]
+    async fn tenant_binding_fences_an_unpinned_proven_view_and_its_successor() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "analytics").expect("scope");
+        let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+        let position = MetastoreLedgerWatermark {
+            sequence: 1,
+            event_id: "first".into(),
+        };
+        let slot = EnforcingScope::default();
+        let state = MetastoreState::empty();
+        let view = compile_enforcing_view(&scope(), &state, &position).expect("view");
+        *slot.proven.lock().await = Some(ProvenView {
+            pin: None,
+            position: position.clone(),
+            projection: ProjectionCache::Legacy(Arc::new(Projection { state, view })),
+        });
+        slot.resolve(&scope(), &ledger, &position, None)
+            .await
+            .expect("legacy hit");
+        storage
+            .put_raw(
+                BOOTSTRAP_RECEIPT_PATH,
+                Bytes::from_static(br#"{"version":2,"phase":"committed","indexed_identity":{}}"#),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("receipt");
+        for requested in [
+            position,
+            MetastoreLedgerWatermark {
+                sequence: 2,
+                event_id: "second".into(),
+            },
+        ] {
+            assert!(matches!(
+                slot.resolve(&scope(), &ledger, &requested, None).await,
+                Err(CatalogError::PreconditionFailed { message })
+                    if message == "bootstrap_tenant_identity_mismatch"
+            ));
         }
     }
 

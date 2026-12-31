@@ -1346,6 +1346,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_callback_writes_stay_retryable() {
+        let failed = callback_write_failure::<()>(CallbackStorageError::Other("lost race".into()));
+        assert_eq!(failed.status_code(), 500);
+    }
+
     #[tokio::test]
     async fn dropped_completion_needs_a_fold_receipt_even_after_a_successful_append() {
         for after_append in ["RETRY_WAIT", "FAILED", "RUNNING"] {

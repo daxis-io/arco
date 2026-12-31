@@ -1,15 +1,20 @@
 //! Offline ADR-045 ledger repair. The storage credentials authorize the operator.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use arco_catalog::catalog_authority::CatalogAuthorityBindings;
-use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerSlotRepairOutcome};
+use arco_catalog::metastore::ledger::{
+    MetastoreLedger, MetastoreLedgerSlotRepair, MetastoreLedgerSlotRepairOutcome,
+    MetastoreLedgerWatermark,
+};
 use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
 use arco_core::{ControlPlaneScope, ScopedStorage};
 
 use arco_api::config::Config;
+use arco_api::indexed_permissions::PermissionPublisher;
 
 const USAGE: &str = "arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR [--metastore ID]
 arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR --reconcile-table-securables MAX_EVENTS";
@@ -68,6 +73,12 @@ The reconciliation mode processes 1 to 32 selected legacy workspace-alias events
     let bucket =
         std::env::var("ARCO_STORAGE_BUCKET").context("repair requires ARCO_STORAGE_BUCKET")?;
     let backend = arco_storage::from_bucket(&bucket)?;
+    let publisher = match mode {
+        Mode::Repair { metastore: None } => {
+            PermissionPublisher::from_env(tenant, workspace, &bucket, &backend).await?
+        }
+        _ => None,
+    };
     let storage = if let Mode::Repair {
         metastore: Some(id),
     } = mode
@@ -83,10 +94,58 @@ The reconciliation mode processes 1 to 32 selected legacy workspace-alias events
         }
         Mode::Repair { .. } => CatalogAuthorityBindings::default(),
     };
-    let (exit, report) = run_scoped(&storage, &bindings, operator, mode).await?;
+    let (exit, report) =
+        run_scoped(&storage, &bindings, operator, mode, publisher.as_ref()).await?;
     serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
     writeln!(io::stdout().lock())?;
     Ok(exit)
+}
+
+/// Every entry that the repair decided or settled, and the last ones it saw before
+/// and after. HEAD must cover all of them before the command succeeds.
+///
+/// # Errors
+/// Refuses two entries for one slot: the ledger was replaced during the repair.
+fn repaired_entries(report: &MetastoreLedgerSlotRepair) -> Result<Vec<MetastoreLedgerWatermark>> {
+    let decided = report
+        .actions
+        .iter()
+        .map(|action| (action.sequence, &action.event_id));
+    let seen = [&report.before, &report.after]
+        .into_iter()
+        .filter_map(|head| head.watermark.as_ref())
+        .map(|entry| (entry.sequence, &entry.event_id));
+    let mut entries = BTreeMap::new();
+    for (sequence, event_id) in decided.chain(seen) {
+        let first = *entries.entry(sequence).or_insert(event_id);
+        if first != event_id {
+            bail!(
+                "the ledger was replaced during the repair: slot {sequence} had event {first} and \
+                 then {event_id}. Stop every writer and check the ledger before another repair"
+            );
+        }
+    }
+    Ok(entries
+        .into_iter()
+        .map(|(sequence, event_id)| MetastoreLedgerWatermark {
+            event_id: event_id.clone(),
+            sequence,
+        })
+        .collect())
+}
+
+/// Names the entries, because another run does not know them.
+fn unconfirmed(required: &[MetastoreLedgerWatermark]) -> String {
+    let entries: Vec<_> = required
+        .iter()
+        .map(|entry| format!("{} ({})", entry.sequence, entry.event_id))
+        .collect();
+    format!(
+        "the ledger was repaired, but the publication of its entries could not be confirmed, so \
+         they may or may not be in effect. Before you run the repair again, check that the \
+         ledger still has these slots and events: {}",
+        entries.join(", ")
+    )
 }
 
 async fn run_scoped(
@@ -94,12 +153,17 @@ async fn run_scoped(
     bindings: &CatalogAuthorityBindings,
     operator: &str,
     mode: Mode<'_>,
+    publisher: Option<&PermissionPublisher>,
 ) -> Result<(ExitCode, serde_json::Value)> {
     if let Mode::ReconcileTableSecurables { max_events } = mode {
         let report = deliver_selected_table_securables(storage, bindings, max_events).await?;
         return Ok((ExitCode::SUCCESS, serde_json::to_value(report)?));
     }
-    let report = MetastoreLedger::new(storage.clone())?
+    let mut ledger = MetastoreLedger::new(storage.clone())?;
+    if publisher.is_some() {
+        ledger = ledger.published_by_caller();
+    }
+    let report = ledger
         .repair_slots(operator)
         .await
         .map_err(|error| match error {
@@ -109,6 +173,13 @@ async fn run_scoped(
             other => other.into(),
         })?;
     let exit = if report.outcome == MetastoreLedgerSlotRepairOutcome::Resolved {
+        if let Some(publisher) = publisher {
+            let required = repaired_entries(&report)?;
+            publisher
+                .publish_with(&required)
+                .await
+                .with_context(|| unconfirmed(&required))?;
+        }
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -226,3 +297,6 @@ mod tests {
 
 #[cfg(test)]
 mod table_securable_tests;
+
+#[cfg(all(test, feature = "experimental-indexed-catalog"))]
+mod indexed_tests;

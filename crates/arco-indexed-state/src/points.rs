@@ -96,6 +96,9 @@ impl Authority {
     /// adds the records of the restore itself. It must have fenced the owners of
     /// affected tables before, which this engine cannot check.
     pub async fn begin_restore(&self, source: &Token) -> Result<PointTxn> {
+        if self.is_identity() {
+            return Err(Error::Unsupported("tenant identity restore"));
+        }
         let mut session = self.pin().await?;
         self.check_token(source, &mut session).await?;
         let mut txn = self.points_session(session)?;
@@ -273,6 +276,63 @@ impl PointTxn {
         &self.base
     }
 
+    /// Compares the physical binding, storage version and complete pinned HEAD.
+    /// A permission advance or maintenance write changes the base even when the
+    /// revision and both tree roots stay the same. Staged changes do not count.
+    pub fn same_base(&self, other: &Self) -> bool {
+        self.authority
+            .matches_root(&other.authority.context.storage)
+            && self.same_selection(&other.session)
+    }
+
+    fn same_selection(&self, other: &Session) -> bool {
+        self.session.version == other.version && self.session.head == other.head
+    }
+
+    /// Authenticates both pinned roots without consulting cached pages or
+    /// indexes. Uses the bound immutable reader and keeps the checked pages
+    /// for this command. No additional HEAD read is needed.
+    pub async fn verify_pinned_roots(&mut self) -> Result<()> {
+        self.session.forget_reads();
+        let result = self
+            .authority
+            .fresh_reader()
+            .verify_roots(&mut self.session, RootCheck::All)
+            .await;
+        self.failed |= result.is_err();
+        result.map(|_| ())
+    }
+
+    /// Pins HEAD again after reading and authenticates the roots if it still
+    /// selects the exact base. On movement the caller must reconsider the
+    /// decision from a new pin. An error leaves the check unresolved.
+    pub async fn base_is_current(&self) -> Result<(bool, Work)> {
+        let reader = self.authority.fresh_reader();
+        let mut current = reader.pin().await?;
+        let same = self.same_selection(&current);
+        if same {
+            current.immutable_reads = self.session.immutable_reads.clone();
+            reader.verify_roots(&mut current, RootCheck::All).await?;
+        }
+        Ok((same, current.work))
+    }
+
+    /// The permission position of the pinned HEAD. Without one nobody may be
+    /// admitted.
+    pub fn permissions(&self) -> Option<&Permissions> {
+        self.session.head.metadata.permissions.as_ref()
+    }
+
+    /// The immutable permission checkpoint selected by this pin, if any.
+    pub fn permission_checkpoint(&self) -> Option<&PermissionCheckpoint> {
+        self.session.head.metadata.permission_checkpoint.as_ref()
+    }
+
+    /// The allocation that the pinned HEAD belongs to.
+    pub fn allocation(&self) -> Allocation {
+        self.session.head.metadata.allocation
+    }
+
     /// Stable identity that receipts and audit rows store before the state is hashed.
     pub fn logical_id(&self) -> &str {
         &self.logical_id
@@ -301,6 +361,7 @@ impl PointTxn {
             revision: self.revision,
             commit_id: self.logical_id.clone(),
             base: self.session.version.clone(),
+            base_sequence: self.session.head.metadata.write.sequence,
         }
     }
 
@@ -328,6 +389,9 @@ impl PointTxn {
         }
         if !format::is_key(key) {
             return Err(Error::Limit("key"));
+        }
+        if self.authority.is_identity() && tree_of(key) == CATALOG {
+            return Err(Error::Unsupported("catalog key in tenant identity"));
         }
         if units > 0 && self.written.contains(key) {
             return Err(Error::NextRevision);
@@ -452,6 +516,7 @@ impl PointTxn {
     /// Closes the open command and opens another one in the same revision.
     ///
     /// `NextRevision` means that the revision has no room for a largest command.
+    /// Tenant identity always takes one command per revision.
     /// The closed commands can still be published.
     pub fn next_command(&mut self) -> Result<u8> {
         if self.failed {
@@ -459,6 +524,9 @@ impl PointTxn {
         }
         if self.trees == self.start && !(self.restored && self.commands == 0) {
             return Err(invalid("empty command"));
+        }
+        if self.authority.is_identity() {
+            return Err(Error::NextRevision);
         }
         let staged = self.authority.staged_pages(&self.trees, &self.session)?;
         let recent = self.session.head.pages();
@@ -495,20 +563,30 @@ impl PointTxn {
         self.failed = false;
     }
 
+    /// Did the pinned operation depend on a packed page or revision?
+    /// This includes cache hits and earlier commands on the same selection.
+    pub fn used_pack(&self) -> bool {
+        self.session.used_pack
+    }
+
     /// Work so far, without fixture setup.
     pub fn work(&self) -> &Work {
         &self.session.work
     }
 
+    /// Whether a publication would select the pinned trees again.
+    pub(super) fn unchanged(&self) -> bool {
+        let current = &self.session.head.metadata.current;
+        self.trees[CATALOG] == current.catalog
+            && self.trees[RECORDS] == current.records
+            && !self.restored
+    }
+
     /// Whether the open command may be published.
     pub(super) fn ready(&self) -> Result<()> {
-        let current = &self.session.head.metadata.current;
-        let unchanged = self.trees[CATALOG] == current.catalog
-            && self.trees[RECORDS] == current.records
-            && !self.restored;
         if self.failed {
             Err(invalid("poisoned transaction"))
-        } else if unchanged {
+        } else if self.unchanged() {
             Err(invalid("empty point transaction"))
         } else {
             Ok(())

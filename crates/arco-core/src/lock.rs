@@ -43,8 +43,8 @@ use crate::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult}
 
 mod workspaces;
 
+pub use workspaces::WorkspaceAppend;
 use workspaces::WorkspaceAppends;
-pub use workspaces::{WorkspaceAppend, is_settled};
 
 /// Borrowed metadata returned by bounded lock I/O.
 #[derive(Debug, Clone, Copy)]
@@ -177,15 +177,6 @@ impl LockRecord {
     }
 }
 
-/// A lock record as one workspace sees it.
-#[derive(Debug, Clone)]
-pub struct WorkspaceLockInfo {
-    /// The shared record.
-    pub info: LockInfo,
-    /// What the record knows about this workspace, or `None` if it knows nothing.
-    pub append: Option<WorkspaceAppend>,
-}
-
 /// What a releasing holder can say about its own workspace.
 #[derive(Debug, Clone, Copy)]
 enum Closing {
@@ -297,6 +288,9 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     /// so a holder that dies leaves it open. [`LockGuard::release_published`] and
     /// [`LockGuard::release_unappended`] close it. Entries of other workspaces are kept.
     /// The record holds a hash, not the names.
+    ///
+    /// This only records evidence. It changes neither who gets the lock nor when, and
+    /// nothing may decide on the entries yet. ADR-046 says why.
     ///
     /// A lock built without this drops all entries when it acquires, as older binaries do.
     /// So does storage that does not support reading a body and its version from one
@@ -544,10 +538,6 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     }
 
     /// Acquires a released lock only if its fencing sequence still matches the observed cut.
-    ///
-    /// Every acquisition counts, whichever workspace made it. See
-    /// [`Self::try_acquire_settled`] for the other rule.
-    ///
     /// A missing, held, changed, or exhausted lock returns `None`.
     /// The sequence alone can recur after loss of the lock record.
     ///
@@ -559,30 +549,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         sequence: u64,
     ) -> Result<Option<LockGuard<S>>> {
         match self
-            .take_over_expired(ttl, None, &mut None, Some(Preceding::Exactly(sequence)))
-            .await
-        {
-            Ok(guard) => Ok(Some(guard)),
-            Err(LockError::AlreadyHeld(_)) => Ok(None),
-            Err(LockError::Storage(error)) => Err(error),
-        }
-    }
-
-    /// Like [`Self::try_acquire_after`], but acquisitions that cannot have appended to this
-    /// workspace since its published `epoch` do not count, as decided by [`is_settled`].
-    ///
-    /// Without [`Self::with_workspace_appends`], both are the same.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the lock record cannot be read or written.
-    pub async fn try_acquire_settled(
-        &self,
-        ttl: Duration,
-        epoch: u64,
-    ) -> Result<Option<LockGuard<S>>> {
-        match self
-            .take_over_expired(ttl, None, &mut None, Some(Preceding::Settled(epoch)))
+            .take_over_expired(ttl, None, &mut None, Some(sequence))
             .await
         {
             Ok(guard) => Ok(Some(guard)),
@@ -623,7 +590,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         ttl: Duration,
         operation: Option<String>,
         observer: &mut Option<&mut MetadataObserver<'_>>,
-        expected: Option<Preceding>,
+        expected_sequence: Option<u64>,
     ) -> std::result::Result<LockGuard<S>, LockError> {
         // Lock exists, check if we can take it over.
         let (meta, existing) = if self.tracking.is_some() {
@@ -666,15 +633,8 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         match existing.map(|record| (record.info, record.workspaces)) {
             Some((info, workspaces))
                 if info.is_expired()
-                    && expected.is_none_or(|expected| {
-                        info.sequence_number < u64::MAX
-                            && match expected {
-                                Preceding::Exactly(sequence) => info.sequence_number == sequence,
-                                Preceding::Settled(epoch) => {
-                                    is_settled(preceding, info.sequence_number, epoch)
-                                }
-                            }
-                    }) =>
+                    && expected_sequence
+                        .is_none_or(|seq| seq == info.sequence_number && seq < u64::MAX) =>
             {
                 // Expired lock - try to take it over using the version read above.
                 // Increment the sequence number for distributed fencing.
@@ -825,20 +785,18 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         )
     }
 
-    /// Reads the current lock info with what it records about this lock's workspace.
+    /// Reads what the record says about this lock's workspace. Only tests read it: nothing
+    /// may decide on this evidence yet, as ADR-046 explains.
     ///
     /// # Errors
     ///
     /// Returns an error if the lock state could not be read.
-    pub async fn read_workspace_lock_info(&self) -> Result<Option<WorkspaceLockInfo>> {
-        Ok(
-            read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records)
-                .await?
-                .map(|record| WorkspaceLockInfo {
-                    append: record.append_of(self.workspace_key()),
-                    info: record.info,
-                }),
-        )
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn read_workspace_append(&self) -> Result<Option<WorkspaceAppend>> {
+        let record = read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records);
+        Ok(record
+            .await?
+            .and_then(|record| record.append_of(self.workspace_key())))
     }
 
     /// Checks that the observed record is live and matches the expected acquisition.
@@ -952,7 +910,7 @@ impl<S: StorageBackend + ?Sized> AppendFreeGuard<S> {
     /// Releases the lock after this acquisition moved the workspace's published epoch
     /// from `previous_epoch` to its own fencing sequence.
     ///
-    /// A workspace that was settled at `previous_epoch` stays settled at the new epoch.
+    /// An entry published at `previous_epoch` moves to the new epoch. Any other entry stays.
     ///
     /// # Errors
     ///
@@ -998,12 +956,6 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
     #[must_use]
     pub fn permit_issuer(&self) -> PermitIssuer {
         PermitIssuer::from_validated_token(self.fencing_token, &self.lock_path)
-    }
-
-    /// Returns what the replaced record knew about this workspace, for [`is_settled`].
-    #[must_use]
-    pub fn preceding_append(&self) -> Option<WorkspaceAppend> {
-        self.tracking.as_ref()?.preceding
     }
 
     /// Releases the lock and records that everything appended under it is published.
@@ -1676,13 +1628,6 @@ async fn read_lock<S: StorageBackend + ?Sized>(
     };
     check_lock_record_size(bounded, bytes.len())?;
     LockRecord::parse(&bytes).map(Some)
-}
-
-/// What a conditional acquisition requires of the record it replaces.
-#[derive(Clone, Copy)]
-enum Preceding {
-    Exactly(u64),
-    Settled(u64),
 }
 
 /// Internal lock acquisition errors.

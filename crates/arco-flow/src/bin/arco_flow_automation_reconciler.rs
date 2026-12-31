@@ -570,7 +570,7 @@ async fn publish_at_fresh_cut(
         }
         let (cut, fold, freshness) =
             load_backfill_cut(&state.ledger, &state.compactor, url).await?;
-        if !freshness.allows_planning() {
+        if freshness != LedgerFreshness::Current {
             metrics::counter!(arco_flow::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "stale_unrepaired")
                 .increment(1);
             continue;
@@ -580,7 +580,7 @@ async fn publish_at_fresh_cut(
         if count == 0 {
             return Ok(0);
         }
-        if append_events_at_epoch(&state.ledger, url, events, &cut, &fold).await? {
+        if append_events_at_epoch(&state.ledger, url, events, cut.epoch).await? {
             metrics::counter!(arco_flow::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "won")
                 .increment(1);
             return Ok(count);
@@ -958,6 +958,7 @@ mod tests {
     use arco_flow::orchestration::compactor::fold::BackfillRow;
     use arco_flow::orchestration::controllers::PartitionResolver;
     use arco_flow::orchestration::events::{BackfillState, PartitionSelector};
+    use arco_flow::orchestration::flow_service::orchestration_ledger_freshness;
     use arco_flow::orchestration::interim_manifest_planning::{
         partition_resolver, pin_backfill_manifest,
     };
@@ -1151,19 +1152,6 @@ mod tests {
             events.push(serde_json::from_slice(&bytes).unwrap());
         }
         events
-    }
-
-    /// Judges `manifest` with the tasks of the latest projection.
-    async fn orchestration_ledger_freshness(
-        storage: &ScopedStorage,
-        manifest: &arco_flow::orchestration::compactor::manifest::OrchestrationManifest,
-    ) -> LedgerFreshness {
-        let compactor = MicroCompactor::new(storage.clone());
-        let (_, fold) = compactor.load_state().await.unwrap();
-        arco_flow::orchestration::flow_service::orchestration_ledger_freshness(
-            storage, manifest, &fold,
-        )
-        .await
     }
 
     fn backfill_test_state(storage: &ScopedStorage, backfill_cas_retries: u8) -> AppState {
@@ -1380,7 +1368,7 @@ mod tests {
                             pointer_version: result.pointer_version,
                             visibility_status: result.visibility_status.into(),
                             repair_pending: result.repair_pending,
-                            published: true,
+                            published: result.published,
                         })
                     }
                 }
@@ -2760,7 +2748,7 @@ mod tests {
         append_events_and_compact(&state.ledger, None, vec![created, chunk(0)])
             .await
             .unwrap();
-        let (snapshot, fold) = state.compactor.load_state().await.unwrap();
+        let (snapshot, _) = state.compactor.load_state().await.unwrap();
         append_events_and_compact(
             &state.ledger,
             None,
@@ -2769,7 +2757,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            !append_events_at_epoch(&state.ledger, None, vec![chunk(1)], &snapshot, &fold)
+            !append_events_at_epoch(&state.ledger, None, vec![chunk(1)], snapshot.epoch)
                 .await
                 .unwrap()
         );
@@ -2835,99 +2823,6 @@ mod tests {
         assert_eq!(cancelled.backfills["bf"].state, BackfillState::Cancelled);
         assert_eq!(cancelled.backfills["bf"].planned_chunks, 2);
         assert!(cancelled.runs.values().all(|run| run.cancel_requested));
-    }
-
-    /// Another workspace takes the lock after the planner read its cut. Its entry shows
-    /// that this workspace appended nothing since, but beside a RUNNING task without
-    /// checked expiry only the exact sequence counts. No retry is left.
-    #[tokio::test]
-    async fn a_planner_out_of_retries_publishes_nothing_beside_a_running_task() {
-        use arco_flow::orchestration::events::{TaskDef, TriggerInfo};
-        for running in [true, false] {
-            let storage =
-                ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
-            MicroCompactor::provision_workspace(&storage).await.unwrap();
-            let state = backfill_test_state(&storage, 0);
-            let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
-            let mut seed = vec![
-                event(OrchestrationEventData::RunTriggered {
-                    run_id: "run".into(),
-                    plan_id: "plan".into(),
-                    trigger: TriggerInfo::Manual {
-                        user_id: "u".into(),
-                    },
-                    root_assets: vec![],
-                    run_key: None,
-                    labels: HashMap::new(),
-                    code_version: None,
-                }),
-                event(OrchestrationEventData::PlanCreated {
-                    run_id: "run".into(),
-                    plan_id: "plan".into(),
-                    tasks: vec![TaskDef {
-                        key: "task".into(),
-                        depends_on: vec![],
-                        asset_key: None,
-                        partition_key: None,
-                        max_attempts: 1,
-                        heartbeat_timeout_sec: 300,
-                        requires_visible_output: false,
-                    }],
-                }),
-                event(OrchestrationEventData::DispatchRequested {
-                    run_id: "run".into(),
-                    task_key: "task".into(),
-                    attempt: 1,
-                    attempt_id: "attempt".into(),
-                    worker_queue: "default".into(),
-                    dispatch_id: "dispatch".into(),
-                }),
-                backfill_created("bf"),
-            ];
-            if running {
-                seed.push(event(OrchestrationEventData::TaskStarted {
-                    run_id: "run".into(),
-                    task_key: "task".into(),
-                    attempt: 1,
-                    attempt_id: "attempt".into(),
-                    worker_id: "worker".into(),
-                }));
-            }
-            for event in seed {
-                append_events_and_compact(&state.ledger, None, vec![event])
-                    .await
-                    .unwrap();
-            }
-            let (before, fold) = state.compactor.load_state().await.unwrap();
-            let task = &fold.tasks[&("run".to_string(), "task".to_string())];
-            assert_eq!(
-                task.state == arco_flow::orchestration::compactor::fold::TaskState::Running,
-                running
-            );
-
-            let lock_path = arco_flow::orchestration_compaction_lock_path();
-            let sibling = DistributedLock::new(storage.backend().clone(), lock_path)
-                .with_workspace_appends("tenant", "sibling");
-            let finished = publish_at_fresh_cut(&state, |fold| {
-                assert_eq!(fold.backfills["bf"].state, BackfillState::Running);
-                futures::executor::block_on(async {
-                    let guard = sibling.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
-                    guard.release().await.unwrap();
-                });
-                vec![event(OrchestrationEventData::BackfillStateChanged {
-                    backfill_id: "bf".into(),
-                    from_state: BackfillState::Running,
-                    to_state: BackfillState::Succeeded,
-                    state_version: 2,
-                    changed_by: None,
-                })]
-            })
-            .await
-            .unwrap();
-            assert_eq!(finished, usize::from(!running));
-            let (after, _) = state.compactor.load_state().await.unwrap();
-            assert_eq!(after.revision_ulid == before.revision_ulid, running);
-        }
     }
 
     #[tokio::test]

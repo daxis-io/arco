@@ -3818,7 +3818,7 @@ fn update_watermarks(
         last_visible_event_id: next_visible.clone(),
         events_processed_through: next_visible,
         last_processed_file: last_path,
-        last_processed_at: fold_time(),
+        last_processed_at: Utc::now(),
     };
     true
 }
@@ -3831,21 +3831,6 @@ fn carries_fence(
     fencing_token: Option<u64>,
 ) -> bool {
     visibility == CompactionVisibility::Visible && Some(manifest.epoch) == fencing_token
-}
-
-/// The time a fold stamps on its watermark. Tests move it with the sweeper's clock.
-fn fold_time() -> DateTime<Utc> {
-    #[cfg(test)]
-    if let Some(now) = TEST_FOLD_TIME.get() {
-        return now;
-    }
-    Utc::now()
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(in crate::orchestration) static TEST_FOLD_TIME: std::cell::Cell<Option<DateTime<Utc>>> =
-        const { std::cell::Cell::new(None) };
 }
 
 fn durability_mode_label(mode: DurabilityMode) -> &'static str {

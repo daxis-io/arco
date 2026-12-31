@@ -49,8 +49,13 @@ async fn expire(backend: &MemoryBackend) {
 }
 
 async fn append_of(backend: &Arc<MemoryBackend>, workspace: &str) -> Option<WorkspaceAppend> {
-    let info = lock(backend, workspace).read_workspace_lock_info().await;
-    info.unwrap().unwrap().append
+    let append = lock(backend, workspace).read_workspace_append().await;
+    append.unwrap()
+}
+
+/// The entry that this guard would restore.
+fn preceding<S: StorageBackend + ?Sized>(guard: &LockGuard<S>) -> Option<WorkspaceAppend> {
+    guard.tracking.as_ref().unwrap().preceding
 }
 
 #[allow(clippy::unnecessary_wraps)]
@@ -78,7 +83,7 @@ async fn an_acquisition_marks_its_workspace_open_and_release_closes_it_only_when
     assert_eq!(append_of(&backend, "a").await, published(1));
 
     let guard = acquire(&backend, "a").await;
-    assert_eq!(guard.preceding_append(), published(1));
+    assert_eq!(preceding(&guard), published(1));
     assert_eq!(append_of(&backend, "a").await, open(2));
     guard.release_unappended().await.unwrap();
     assert_eq!(append_of(&backend, "a").await, published(1));
@@ -191,7 +196,7 @@ async fn an_append_free_holder_never_marks_its_workspace_open() {
     expire(&backend).await;
     assert_eq!(append_of(&backend, "a").await, published(2));
 
-    // It moved the epoch from 2 to 4, but only a settled workspace moves with it.
+    // It moved the epoch from 2 to 4, but only an entry at the previous epoch moves.
     free().await.release_republished(1).await.unwrap();
     assert_eq!(append_of(&backend, "a").await, published(2));
     free().await.release_republished(2).await.unwrap();
@@ -400,12 +405,10 @@ async fn a_record_swapped_between_two_requests_never_revives_an_older_entry() {
             match operation {
                 "take over" => {
                     let guard = lock.acquire(TTL, 5).await.expect("never blocked by this");
-                    assert_eq!(guard.preceding_append(), None);
+                    assert_eq!(preceding(&guard), None);
                     guard.release_published().await.unwrap();
                 }
-                "acquire after" => {
-                    while lock.try_acquire_settled(TTL, 7).await.unwrap().is_none() {}
-                }
+                "acquire after" => while lock.try_acquire_after(TTL, 7).await.unwrap().is_none() {},
                 _ => while lock.force_break().await.is_err() {},
             }
             let label = format!("{operation}, without bound reads: {without_bound_reads}");
@@ -450,13 +453,12 @@ async fn a_store_without_body_bound_reads_keeps_the_lock_but_no_evidence() {
     for sequence in 1..4 {
         let mut guard = lock("a").acquire(TTL, 1).await.unwrap();
         assert_eq!(guard.fencing_token().sequence(), sequence);
-        assert_eq!(guard.preceding_append(), None);
+        assert_eq!(preceding(&guard), None);
         guard.extend(TTL).await.unwrap();
         guard.release_published().await.unwrap();
         lock("b").force_break().await.unwrap();
-        let info = lock("a").read_workspace_lock_info().await.unwrap().unwrap();
-        assert!(info.info.is_expired());
-        assert_eq!(info.append, None);
+        assert!(!lock("a").is_locked().await.unwrap());
+        assert_eq!(lock("a").read_workspace_append().await.unwrap(), None);
     }
 }
 
@@ -478,7 +480,6 @@ async fn a_failed_body_bound_read_is_not_a_reason_to_split_it() {
     dropped_guards_are_done(&backend).await;
     assert!(lock.acquire(TTL, 1).await.is_err());
     assert!(lock.try_acquire_after(TTL, 2).await.is_err());
-    assert!(lock.try_acquire_settled(TTL, 2).await.is_err());
     assert_eq!(*backend.body.lock().unwrap(), held);
 }
 
@@ -511,30 +512,35 @@ async fn a_dropped_guard_never_splits_a_failed_body_bound_read() {
     }
 }
 
+/// The conditional acquisition compares the sequence alone, whatever the entries say.
 #[tokio::test]
-async fn only_a_settled_acquisition_looks_past_another_workspace() {
-    let backend = Arc::new(MemoryBackend::new());
-    let lock = |name| DistributedLock::new(backend.clone(), PATH).with_workspace_appends("t", name);
-    let guard = lock("a").acquire(TTL, 1).await.unwrap();
-    guard.release_published().await.unwrap();
-    lock("b")
-        .acquire(TTL, 1)
-        .await
-        .unwrap()
-        .release()
-        .await
-        .unwrap();
-    assert!(lock("a").try_acquire_after(TTL, 1).await.unwrap().is_none());
-    let guard = lock("a").try_acquire_settled(TTL, 1).await.unwrap();
-    guard.expect("settled").release().await.unwrap();
-    assert!(
-        lock("a")
-            .try_acquire_settled(TTL, 1)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(lock("a").try_acquire_after(TTL, 3).await.unwrap().is_some());
+async fn a_conditional_acquisition_ignores_the_entries() {
+    let hash = key("t", "a");
+    let entry = |sequence: u64, published: bool| json!({ &hash: { "sequence": sequence, "published": published } });
+    for map in [
+        Value::Null,
+        json!("x"),
+        json!({}),
+        entry(1, true),
+        entry(1, false),
+        entry(2, true),
+        entry(2, false),
+        entry(9, true),
+    ] {
+        let backend = Arc::new(MemoryBackend::new());
+        for name in ["a", "b"] {
+            acquire(&backend, name).await.release().await.unwrap();
+        }
+        let mut record = stored(&backend).await;
+        record["workspaces"] = map.clone();
+        store(&backend, &record).await;
+        for sequence in [0, 1, 3] {
+            let refused = lock(&backend, "a").try_acquire_after(TTL, sequence).await;
+            assert!(refused.unwrap().is_none(), "{map}, {sequence}");
+        }
+        let guard = lock(&backend, "a").try_acquire_after(TTL, 2).await.unwrap();
+        assert_eq!(guard.expect("exact").fencing_token().sequence(), 3, "{map}");
+    }
 }
 
 #[test]
@@ -543,19 +549,6 @@ fn workspace_keys_are_unambiguous_and_hide_the_names() {
     assert_ne!(key("a", "b"), key("b", "a"));
     assert_eq!(key("tenant", "workspace").len(), 64);
     assert!(!key("tenant", "workspace").contains("tenant"));
-}
-
-#[test]
-fn only_a_publication_at_the_epoch_outlives_a_later_acquisition() {
-    assert!(is_settled(published(5), 9, 5));
-    assert!(!is_settled(open(5), 9, 5));
-    assert!(!is_settled(None, 9, 5));
-    assert!(!is_settled(published(5), 9, 6));
-    // The plain sequence comparison, unless an open entry contradicts it.
-    assert!(is_settled(None, 5, 5));
-    assert!(is_settled(open(5), 5, 5));
-    assert!(is_settled(published(4), 5, 5));
-    assert!(!is_settled(open(4), 5, 5));
 }
 
 /// One step that a workspace's writer, or an operator, can take.
@@ -669,12 +662,12 @@ async fn step(mut model: Model, who: usize, step: Step) -> (Model, Arc<MemoryBac
 /// because the workspaces are interchangeable.
 ///
 /// It proves one thing: while every append happens inside its own lease and the record
-/// is never lost, a workspace whose newest appending acquisition did not publish is not
-/// settled. An ordinary publish clears `lost` here, although an earlier batch may still
-/// be missing. Late appends, a deleted or restored record and repeated version tokens
-/// are not modelled; other tests cover the last two.
+/// is never lost, an entry never claims a publication at the epoch of a workspace whose
+/// newest appending acquisition did not publish. An ordinary publish clears `lost` here,
+/// although an earlier batch may still be missing. Late appends, a deleted or restored
+/// record and repeated version tokens are not modelled; other tests cover the last two.
 #[tokio::test]
-async fn an_unpublished_newest_acquisition_is_never_settled_while_leases_and_record_hold() {
+async fn an_entry_never_confirms_an_unpublished_newest_acquisition() {
     let mut outlived = 0;
     let mut pending = vec![Model::default()];
     while let Some(model) = pending.pop() {
@@ -684,23 +677,17 @@ async fn an_unpublished_newest_acquisition_is_never_settled_while_leases_and_rec
             for (who, name) in ["a", "b"].into_iter().enumerate() {
                 let epoch = model.epochs[who];
                 let append = append_of(&backend, name).await;
-                if epoch == 0 || !is_settled(append, model.last, epoch) {
+                if epoch == 0 || append != published(epoch) {
                     continue;
                 }
                 outlived += u32::from(model.last != epoch);
-                // Without an entry, the old rule decides and has its old blind spot: an
-                // append-free publish hides a loss that only an old binary knew about.
-                let old_rule = append.is_none() && model.last == epoch;
                 let trace = &model.trace;
-                assert!(
-                    !model.lost[who] || old_rule,
-                    "{name} in {trace:?}: {append:?}"
-                );
+                assert!(!model.lost[who], "{name} in {trace:?}: {append:?}");
             }
             if model.last < 4 {
                 pending.push(model);
             }
         }
     }
-    assert!(outlived > 0, "the map never helped");
+    assert!(outlived > 0, "no entry outlived a later acquisition");
 }

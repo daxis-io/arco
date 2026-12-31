@@ -29,9 +29,8 @@ use crate::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, TaskOutcome,
 };
 use crate::orchestration::flow_service::{
-    append_checked_events_and_compact, append_events_and_compact, append_events_on_entry,
-    load_repaired_cut, orchestration_ledger_freshness, publish_unless_hiding,
-    refresh_lease_expiry_support,
+    append_checked_events_and_compact, append_events_and_compact, load_repaired_cut,
+    orchestration_ledger_freshness, publish_unless_hiding, refresh_lease_expiry_support,
 };
 use crate::orchestration::ids::{cloud_task_id, deterministic_attempt_id};
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
@@ -265,14 +264,9 @@ async fn run_handler(
     // Freshness lets an idle workspace, with no event flow to keep the
     // wall-clock watermark fresh, still run non-destructive repairs such as a
     // due retry (issues #337 and #338). The witness reads the orchestration
-    // compaction lock after `load_state`. An acquisition of this workspace that
-    // starts between the two reads reports Stale. So does one of another
-    // workspace, unless this workspace's lock entry is a confirmed publish at
-    // this manifest's epoch and counts. A missing, evicted, dropped or
-    // unconfirmed entry is no evidence, and none counts beside a RUNNING task
-    // without checked expiry.
-    let ledger_freshness =
-        orchestration_ledger_freshness(&state.storage, &manifest, &fold_state).await;
+    // compaction lock after `load_state`, so an acquisition that starts
+    // between the two reads shows as a newer sequence and reports Stale.
+    let ledger_freshness = orchestration_ledger_freshness(&state.storage, &manifest).await;
     let lease_expiry_supported = crate::orchestration::compactor::manifest_supports(
         &manifest,
         crate::orchestration::compactor::LEASE_EXPIRY_V1,
@@ -593,40 +587,12 @@ async fn run_handler(
         }
     }
 
-    let requested_events = requests.len();
-
     let compactor_url = state.orch_compactor_url.as_ref().map(Redacted::expose_str);
-    // Without the entry, the lag guard would have withheld this pass.
-    let relies_on_entry = ledger_freshness == LedgerFreshness::CurrentForWorkspace
-        && sweeper.withholds_for_lag(&manifest.watermarks, LedgerFreshness::Stale, now);
-    let mut on_entry = Vec::new();
-    if relies_on_entry {
-        // The lag guard never withholds a checked expiry, so that needs no entry.
-        (events, on_entry) = events.into_iter().partition(|event| {
-            matches!(event.data, OrchestrationEventData::TaskLeaseExpired { .. })
-        });
-    }
-    if !on_entry.is_empty() {
-        let expiries = std::mem::take(&mut events);
-        let expired = expiries.len();
-        let admitted = append_events_on_entry(
-            &state.ledger,
-            compactor_url,
-            expiries,
-            on_entry,
-            &manifest,
-            &fold_state,
-        )
-        .await?;
-        if !admitted {
-            skipped_due_to_lag += repairs_created - expired;
-            repairs_created = expired;
-        }
-    }
     if requests.is_empty() {
         append_events_and_compact(&state.ledger, compactor_url, events).await?;
     } else {
         // The other repairs are recorded even if the cancellations must wait.
+        let requested = requests.len();
         let admitted = publish_unless_hiding(
             &state.ledger,
             &state.compactor,
@@ -637,7 +603,7 @@ async fn run_handler(
         )
         .await?;
         if admitted {
-            repairs_created += requested_events;
+            repairs_created += requested;
         } else {
             skipped_due_to_lag += requested_tasks;
         }
@@ -912,9 +878,8 @@ mod tests {
     use super::*;
     use crate::dispatch::EnqueueOptions;
     use crate::error::Result as FlowResult;
-    use crate::orchestration::compactor::service::TEST_FOLD_TIME;
 
-    mod workspace_entry;
+    mod unused_evidence;
 
     use crate::orchestration::OrchestrationLedgerWriter;
     use crate::orchestration::accepted_plan::{AcceptedRunPlan, plan_path};
@@ -1462,7 +1427,7 @@ mod tests {
             .await
             .expect("append straggler");
 
-        let freshness = orchestration_ledger_freshness(&storage, &manifest, &fold_state).await;
+        let freshness = orchestration_ledger_freshness(&storage, &manifest).await;
         assert_eq!(
             freshness,
             LedgerFreshness::Current,
@@ -1982,7 +1947,7 @@ mod tests {
                 .is_err()
             );
             assert!(matches!(
-                orchestration_ledger_freshness(&state.storage, &manifest, &fold_state).await,
+                orchestration_ledger_freshness(&state.storage, &manifest).await,
                 LedgerFreshness::Current
             ));
             server.abort();
@@ -3220,159 +3185,6 @@ mod tests {
         }
     }
 
-    /// Loses `completion` in one of the ways the per-workspace entry cannot see, and
-    /// then lets another workspace take the lock.
-    async fn lose_behind_a_confirmed_publish(
-        state: &SweeperServiceState,
-        completion: OrchestrationEvent,
-        lands_late: bool,
-    ) {
-        lose_behind_an_ordinary_publish(state, completion, lands_late).await;
-        publish_elsewhere(state).await;
-    }
-
-    async fn lose_behind_an_ordinary_publish(
-        state: &SweeperServiceState,
-        completion: OrchestrationEvent,
-        lands_late: bool,
-    ) {
-        let lock = DistributedLock::new(
-            state.storage.backend().clone(),
-            orchestration_compaction_lock_path(),
-        )
-        .with_workspace_appends(TENANT, WORKSPACE);
-        let guard = lock.acquire(DEFAULT_LOCK_TTL, 1).await.expect("acquire");
-        if lands_late {
-            // This holder stalls before its append, and its lease ends.
-            std::mem::forget(guard);
-            lock.force_break().await.expect("end the lease");
-        } else {
-            let append = state.ledger.append(completion.clone()).await;
-            append.expect("append");
-            guard.release().await.expect("release");
-        }
-        let ordinary = in_run("run_ordinary", run_triggered());
-        append_and_compact(state, vec![ordinary]).await;
-        if lands_late {
-            state.ledger.append(completion).await.expect("late append");
-        }
-    }
-
-    async fn publish_elsewhere(state: &SweeperServiceState) {
-        let backend = state.storage.backend().clone();
-        let other = ScopedStorage::new(backend, TENANT, "other-workspace").expect("storage");
-        MicroCompactor::provision_workspace(&other).await.unwrap();
-        let event = OrchestrationEvent::new(TENANT, "other-workspace", run_triggered().data);
-        append_events_and_compact(&LedgerWriter::new(other), None, vec![event])
-            .await
-            .expect("publish in the other workspace");
-    }
-
-    /// Sweeps with the compactor's clock at the same time as the sweeper's.
-    async fn sweep_at(
-        state: &SweeperServiceState,
-        now: chrono::DateTime<Utc>,
-    ) -> serde_json::Value {
-        TEST_FOLD_TIME.set(Some(now));
-        let (status, summary) = post_run_summary(at(state, now)).await;
-        TEST_FOLD_TIME.set(None);
-        assert_eq!(status, StatusCode::OK, "{summary}");
-        summary
-    }
-
-    async fn epoch_of(state: &SweeperServiceState) -> u64 {
-        state.compactor.load_state().await.expect("state").0.epoch
-    }
-
-    /// A lost completion may be hidden behind a workspace entry. A recovery publishes, so
-    /// the next sweep would see an exact sequence and a recent watermark, and fail the
-    /// task for good. Beside a RUNNING task, the entry must not start that.
-    #[tokio::test]
-    async fn an_idle_recovery_never_leads_to_a_legacy_expiry_in_a_later_sweep() {
-        for lands_late in [true, false] {
-            let state = test_state(memory_storage(), SweeperClock::system());
-            let idle = seed_idle_retry_wait(&state, false).await;
-            let completion = start_other_run(&state, 300).await;
-            lose_behind_a_confirmed_publish(&state, completion, lands_late).await;
-            let epoch = epoch_of(&state).await;
-
-            // The watermark is recent at first, and then no other writer refreshes it.
-            let lagging = idle + chrono::Duration::seconds(10);
-            for (now, withheld) in [
-                (Utc::now(), 1),
-                (lagging, 2),
-                (lagging + chrono::Duration::seconds(1), 2),
-            ] {
-                let summary = sweep_at(&state, now).await;
-                assert_eq!(summary["repairs_created"], 0, "{summary}");
-                assert_eq!(summary["skipped_due_to_lag"], withheld, "{summary}");
-                assert_eq!(epoch_of(&state).await, epoch, "late: {lands_late}");
-            }
-            compact_all_ledger_events(&state).await;
-            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
-            assert_eq!(other_task(&fold_state).state, TaskState::Succeeded);
-        }
-    }
-
-    /// The entry still recovers an idle workspace in which nothing is RUNNING, or in
-    /// which expiry is checked at fold time.
-    #[tokio::test]
-    async fn a_workspace_entry_recovers_an_idle_retry_without_a_task_to_expire() {
-        for checked_expiry in [false, true] {
-            let state = test_state(memory_storage(), SweeperClock::system());
-            let idle = seed_idle_retry_wait(&state, false).await;
-            if checked_expiry {
-                start_other_run(&state, 3_600).await;
-                enable_lease_expiry(&state).await;
-            }
-            publish_elsewhere(&state).await;
-            let lagging = idle + chrono::Duration::seconds(10);
-            for (now, recovered) in [(lagging, 1), (lagging + chrono::Duration::seconds(1), 0)] {
-                let (manifest, fold_state) =
-                    state.compactor.load_state().await.expect("load state");
-                if recovered == 1 {
-                    assert_eq!(
-                        orchestration_ledger_freshness(&state.storage, &manifest, &fold_state)
-                            .await,
-                        LedgerFreshness::CurrentForWorkspace
-                    );
-                }
-                let summary = sweep_at(&state, now).await;
-                assert_eq!(summary["repairs_created"], recovered, "{summary}");
-            }
-            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
-            let retried = task_row(&fold_state, TASK_KEY);
-            assert_eq!((retried.state, retried.attempt), (TaskState::Dispatched, 2));
-            if checked_expiry {
-                assert_eq!(other_task(&fold_state).state, TaskState::Running);
-            }
-        }
-    }
-
-    /// A settlement publishes, which would make the lock sequence exact again and
-    /// let the next sweep expire the running task. It waits like the expiry does.
-    #[tokio::test]
-    async fn a_settlement_on_a_workspace_entry_never_opens_the_way_for_a_legacy_expiry() {
-        for lands_late in [true, false] {
-            let state = test_state(memory_storage(), SweeperClock::system());
-            seed_failure_after_cancel(&state, &[TASK_KEY]).await;
-            let completion = start_other_run(&state, 300).await;
-            lose_behind_a_confirmed_publish(&state, completion, lands_late).await;
-            let recent = Utc::now() + chrono::Duration::seconds(30);
-            let lagging = lagging_clock(&state).await;
-            for now in [recent, recent, lagging, lagging] {
-                let (status, summary) = post_run_summary(at(&state, now)).await;
-                assert_eq!(status, StatusCode::OK, "{summary}");
-                let (_, fold_state) = state.compactor.load_state().await.expect("load state");
-                assert_eq!(other_task(&fold_state).state, TaskState::Running);
-                assert_eq!(settlement_count(&state).await, 0, "late: {lands_late}");
-            }
-            compact_all_ledger_events(&state).await;
-            let (_, fold_state) = state.compactor.load_state().await.expect("load state");
-            assert_eq!(other_task(&fold_state).state, TaskState::Succeeded);
-        }
-    }
-
     /// Checked expiry already acts on a stale projection, so closing the epoch
     /// exposes nothing new and a running task does not hold up the settlement.
     #[tokio::test]
@@ -3644,7 +3456,7 @@ mod tests {
 
         let (manifest, fold_state) = worker.compactor.load_state().await.expect("load state");
         assert_eq!(
-            orchestration_ledger_freshness(&worker.storage, &manifest, &fold_state).await,
+            orchestration_ledger_freshness(&worker.storage, &manifest).await,
             LedgerFreshness::Current
         );
         assert_eq!(run_row(&fold_state).state, RunState::Cancelled);

@@ -11,8 +11,8 @@
 //!
 //! [`orchestration_ledger_freshness`](crate::orchestration::flow_service::orchestration_ledger_freshness)
 //! lets the sweeper show, with one exact-key read, that no acquisition of the
-//! orchestration compaction lock can have appended to its workspace since the
-//! last visible publish. That is not proof that every durable event is folded.
+//! orchestration compaction lock has started since the last visible publish.
+//! That is an epoch comparison, not proof that every durable event is folded.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -20,9 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arco_core::ScopedStorage;
-use arco_core::lock::{
-    AppendFreeGuard, DEFAULT_LOCK_TTL, DistributedLock, LockGuard, WorkspaceAppend, is_settled,
-};
+use arco_core::lock::{AppendFreeGuard, DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::storage::StorageBackend;
 
 use crate::compaction_client::{
@@ -31,7 +29,6 @@ use crate::compaction_client::{
 };
 use crate::error::Result;
 use crate::orchestration::LedgerWriter;
-use crate::orchestration::compactor::fold::TaskState;
 use crate::orchestration::compactor::manifest::OrchestrationManifest;
 use crate::orchestration::compactor::{
     CompactionVisibility, FoldState, LEASE_EXPIRY_V1, MicroCompactor, manifest_supports,
@@ -49,46 +46,17 @@ static NEXT_REFRESH: AtomicU64 = AtomicU64::new(0);
 /// tenant and workspace in the bucket. Appenders hold it around append and
 /// compaction, the compactor fences publication on its sequence, and the
 /// freshness witness reads it. The record also keeps, per workspace, the last
-/// acquisition that may have appended, so workspaces do not hide each other's state.
+/// acquisition that may have appended. No decision reads that.
 fn orchestration_compaction_lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
     let lock_path = orchestration_compaction_lock_path();
     DistributedLock::new(storage.backend().clone(), lock_path)
         .with_workspace_appends(storage.tenant_id(), storage.workspace_id())
 }
 
-/// Whether this workspace's entry in the lock record counts for a decision about `manifest`.
-///
-/// This is the only place that decides it. Everything that reads the entry to plan, to
-/// acquire the lock or to check again under it goes through [`is_current`] or asks this
-/// directly. Where the entry does not count, the exact lock sequence decides alone, as
-/// if the record kept no entries.
-///
-/// The entry cannot see an append that landed after its lease ended, or one that a later
-/// publish hid. Any publish makes the sequence exact again and can refresh the watermark,
-/// and a legacy expiry needs no more than that to fail a RUNNING task for good. So the
-/// entry counts only if expiry is checked at fold time or nothing is RUNNING.
-fn entry_counts(manifest: &OrchestrationManifest, fold: &FoldState) -> bool {
-    manifest_supports(manifest, LEASE_EXPIRY_V1)
-        || (fold.tasks.values()).all(|task| task.state != TaskState::Running)
-}
-
-/// Whether no append of this workspace can be open past `manifest`.
-///
-/// `append` and `last_sequence` come from one lock record.
-fn is_current(
-    append: Option<WorkspaceAppend>,
-    last_sequence: u64,
-    manifest: &OrchestrationManifest,
-    fold: &FoldState,
-) -> bool {
-    let append = append.filter(|_| entry_counts(manifest, fold));
-    is_settled(append, last_sequence, manifest.epoch)
-}
-
 /// Releases an append-free lease that may have published an empty compaction.
 ///
-/// `previous_epoch` is the epoch read under this lease before publishing. A settled
-/// workspace stays settled only if the manifest now carries this lease's fence.
+/// `previous_epoch` is the epoch read under this lease before publishing. The entry moves
+/// with the epoch only if the manifest now carries this lease's fence.
 async fn release_append_free(
     guard: AppendFreeGuard<dyn StorageBackend>,
     compactor: &MicroCompactor,
@@ -103,6 +71,7 @@ async fn release_append_free(
     }
 }
 
+/// The epoch of the visible manifest, for the lock record's evidence only.
 async fn published_epoch(compactor: &MicroCompactor) -> Option<u64> {
     let manifest = compactor.load_current_manifest_only().await.ok()?;
     Some(manifest.epoch)
@@ -259,10 +228,9 @@ pub async fn publish_lease_expiry_marker(
 /// is gone, and its fencing token is stale when it tries again. A caller can
 /// then read state and act on it for as long as it holds the lock.
 ///
-/// Returns whether the visible manifest carries `fencing_token` as its epoch. It does
-/// not after the lock record was reset below the published epoch. An empty compaction
-/// always publishes, so this reads the manifest and also works with a compactor that
-/// does not report `published`.
+/// Returns whether the visible manifest carries `fencing_token` as its epoch, which only the
+/// lock record's evidence needs. It does not after the record was reset below the published
+/// epoch. A failed read of the manifest gives `false`, not an error.
 ///
 /// # Errors
 ///
@@ -367,15 +335,8 @@ pub(super) async fn append_checked_events_and_compact(
     Ok(count)
 }
 
-/// Publishes proposals only if their planned cut is still the latest one.
-///
-/// `planned_from` and `fold` are that cut, loaded together. No acquisition may have
-/// followed it, or, where this workspace's lock entry counts, none that may have appended
-/// to this workspace. The manifest must still be the selected one, so that answer still holds.
+/// Publishes proposals only if no acquisition followed the projection used to plan them.
 /// Returns false on contention, leaving the winning writer's epoch intact.
-///
-/// The epoch alone cannot name a cut: after the lock record is lost, its sequence climbs
-/// through old epochs again.
 ///
 /// # Errors
 /// Returns storage or compaction failures.
@@ -383,87 +344,17 @@ pub async fn append_events_at_epoch(
     ledger: &LedgerWriter,
     orch_compactor_url: Option<&str>,
     events: Vec<OrchestrationEvent>,
-    planned_from: &OrchestrationManifest,
-    fold: &FoldState,
+    epoch: u64,
 ) -> Result<bool> {
-    let lock = orchestration_compaction_lock(&ledger.storage());
-    let epoch = planned_from.epoch;
-    let acquired = if entry_counts(planned_from, fold) {
-        lock.try_acquire_settled(DEFAULT_LOCK_TTL, epoch).await?
-    } else {
-        lock.try_acquire_after(DEFAULT_LOCK_TTL, epoch).await?
-    };
-    let Some(guard) = acquired else {
+    let Some(guard) = orchestration_compaction_lock(&ledger.storage())
+        .try_acquire_after(DEFAULT_LOCK_TTL, epoch)
+        .await?
+    else {
         return Ok(false);
     };
     let compactor = MicroCompactor::new(ledger.storage());
-    let unchanged = is_selected(&compactor, planned_from).await;
-    if !matches!(unchanged, Ok(true)) {
-        release_after_declining(guard).await;
-        return unchanged;
-    }
     append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
     Ok(true)
-}
-
-/// Publishes the repairs of a lagging sweep that relies on its workspace entry.
-///
-/// `on_entry` were planned only because of the entry. They are published only if, under
-/// the lock, the entry still says the same about the same cut, `planned_from` and `fold`.
-/// `always` need no such evidence and are published either way, also if that check fails.
-/// The failure is then logged, not returned: an error would say that nothing was
-/// published. Returns whether `on_entry` were.
-pub(super) async fn append_events_on_entry(
-    ledger: &LedgerWriter,
-    orch_compactor_url: Option<&str>,
-    always: Vec<OrchestrationEvent>,
-    on_entry: Vec<OrchestrationEvent>,
-    planned_from: &OrchestrationManifest,
-    fold: &FoldState,
-) -> Result<bool> {
-    let guard = orchestration_compaction_lock(&ledger.storage())
-        .acquire(DEFAULT_LOCK_TTL, 10)
-        .await?;
-    let compactor = MicroCompactor::new(ledger.storage());
-    let preceding = guard.fencing_token().sequence().saturating_sub(1);
-    let admitted = if is_current(guard.preceding_append(), preceding, planned_from, fold) {
-        is_selected(&compactor, planned_from).await
-    } else {
-        Ok(false)
-    };
-    let admitted = match admitted {
-        Err(error) if !always.is_empty() => {
-            let error: String = error.to_string().chars().take(256).collect();
-            tracing::warn!(%error, "could not check the workspace entry again; its repairs wait");
-            Ok(false)
-        }
-        admitted => admitted,
-    };
-    let mut events = always;
-    if matches!(admitted, Ok(true)) {
-        events.extend(on_entry);
-    }
-    if admitted.is_err() || events.is_empty() {
-        release_after_declining(guard).await;
-    } else {
-        append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
-    }
-    admitted
-}
-
-/// Whether `planned_from` is still the selected manifest.
-async fn is_selected(
-    compactor: &MicroCompactor,
-    planned_from: &OrchestrationManifest,
-) -> Result<bool> {
-    let current = compactor.load_current_manifest_only().await?;
-    Ok(current.revision_ulid == planned_from.revision_ulid)
-}
-
-async fn release_after_declining(guard: LockGuard<dyn StorageBackend>) {
-    if let Err(error) = guard.release_unappended().await {
-        tracing::warn!(%error, "failed to release compaction lock after declining to publish");
-    }
 }
 
 /// Loads a coherent backfill planning cut and repairs a released acquisition
@@ -515,7 +406,7 @@ pub(super) async fn load_repaired_cut(
 ) -> Result<(OrchestrationManifest, FoldState, LedgerFreshness, bool)> {
     let storage = ledger.storage();
     let (mut manifest, mut state) = compactor.load_state_for_legacy_effects().await?;
-    let mut witness = ledger_freshness_witness(&storage, &manifest, &state).await;
+    let mut witness = ledger_freshness_witness(&storage, &manifest).await;
     if !repairable_unpublished_cut(&manifest, &state, &witness, &needs_cut) {
         return Ok((manifest, state, freshness_from_witness(witness), false));
     }
@@ -524,7 +415,7 @@ pub(super) async fn load_repaired_cut(
     // Another writer may have closed the epoch after the first witness. Reload
     // before taking the bucket-wide lease so a repair does not add needless churn.
     (manifest, state) = compactor.load_state_for_legacy_effects().await?;
-    witness = ledger_freshness_witness(&storage, &manifest, &state).await;
+    witness = ledger_freshness_witness(&storage, &manifest).await;
     if manifest.epoch != observed_epoch
         || !repairable_unpublished_cut(&manifest, &state, &witness, &needs_cut)
     {
@@ -541,7 +432,7 @@ pub(super) async fn load_repaired_cut(
     )
     .await?;
     (manifest, state) = compactor.load_state_for_legacy_effects().await?;
-    witness = ledger_freshness_witness(&storage, &manifest, &state).await;
+    witness = ledger_freshness_witness(&storage, &manifest).await;
     let repaired = published && witness.is_ok();
     Ok((manifest, state, freshness_from_witness(witness), repaired))
 }
@@ -570,13 +461,9 @@ pub(super) async fn load_repaired_cut(
 /// still win the pointer write if the pointer has not changed. The same is true
 /// of every unclaimed publish.
 ///
-/// - No acquisition by any workspace followed the published, nonzero epoch, and no open
-///   entry contradicts that, so there is no unpublished epoch to hide. Beside a RUNNING
-///   task without checked expiry the entry does not count, so an open one contradicts
-///   nothing. An entry that
-///   only vouches for this workspace is not enough: this publish makes the sequence
-///   exact again, and an unconditional lease expiry relies on that.
-/// - Otherwise an earlier acquisition may not have published, or no fenced publish
+/// - The fence follows a published, nonzero epoch directly. Every earlier
+///   acquisition has published, so there is no unpublished epoch to hide.
+/// - Otherwise an earlier acquisition did not publish here, or no fenced publish
 ///   has happened yet (epoch 0), and `may_hide` decides on the state this
 ///   publish would build on.
 ///
@@ -604,15 +491,15 @@ pub(super) async fn publish_unless_hiding(
             ));
         }
         let watermarks = &manifest.watermarks;
-        let preceding = fence.saturating_sub(1);
-        let exact = manifest.epoch == preceding
-            && manifest.epoch != 0
-            && watermarks.last_committed_event_id == watermarks.last_visible_event_id;
-        if exact && is_settled(guard.preceding_append(), preceding, manifest.epoch) {
+        if manifest.epoch != 0
+            && manifest.epoch.checked_add(1) == Some(fence)
+            && watermarks.last_committed_event_id == watermarks.last_visible_event_id
+        {
             return Ok(true);
         }
-        let fold = compactor.load_manifest_projection(&manifest).await?;
-        Ok((exact && !entry_counts(&manifest, &fold)) || may_hide(&fold))
+        Ok(may_hide(
+            &compactor.load_manifest_projection(&manifest).await?,
+        ))
     }
     .await;
     let mut events = repairs;
@@ -620,7 +507,9 @@ pub(super) async fn publish_unless_hiding(
         events.extend(guarded);
     }
     if admitted.is_err() || (matches!(admitted, Ok(false)) && events.is_empty()) {
-        release_after_declining(guard).await;
+        if let Err(error) = guard.release_unappended().await {
+            tracing::warn!(%error, "failed to release compaction lock after declining to publish");
+        }
     } else {
         append_with_guard(ledger, orch_compactor_url, events, guard, compactor).await?;
     }
@@ -630,7 +519,7 @@ pub(super) async fn publish_unless_hiding(
 fn repairable_unpublished_cut(
     manifest: &OrchestrationManifest,
     state: &FoldState,
-    witness: &std::result::Result<LedgerFreshness, WitnessGap>,
+    witness: &std::result::Result<(), WitnessGap>,
     needs_cut: impl Fn(&FoldState) -> bool,
 ) -> bool {
     !manifest.uses_worker_pull()
@@ -642,7 +531,7 @@ async fn append_with_guard(
     ledger: &LedgerWriter,
     orch_compactor_url: Option<&str>,
     events: Vec<OrchestrationEvent>,
-    guard: LockGuard<dyn StorageBackend>,
+    guard: arco_core::lock::LockGuard<dyn StorageBackend>,
     local_compactor: &MicroCompactor,
 ) -> Result<()> {
     let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
@@ -755,29 +644,16 @@ async fn check_backfill_admissions(
 /// compaction lock (see [`append_events_and_compact`]). Each acquisition takes
 /// the next fencing sequence, the compactor publishes only under the lock's
 /// current sequence and stamps it into the manifest `epoch`, and releasing the
-/// lock leaves an expired record that keeps its sequence.
+/// lock leaves an expired record that keeps its sequence. So when the lock is
+/// free and its sequence equals the epoch of the visible manifest, no
+/// acquisition has started since the last publish and no append epoch is
+/// open: the function reports [`LedgerFreshness::Current`].
 ///
-/// The shared record also keeps an entry per workspace: the last acquisition
-/// under which it may have appended, and whether that holder confirmed its
-/// publish. The entry is written by the acquisition itself. One read of the record
-/// answers two questions:
-///
-/// - [`LedgerFreshness::Current`]: the lock is free, its sequence equals the epoch of
-///   the visible manifest, and no open entry contradicts it. This is the only rule
-///   when the entry is missing: an older binary dropped the map, it was malformed, or
-///   the entry was evicted. An unconditional lease expiry needs this.
-/// - [`LedgerFreshness::CurrentForWorkspace`]: this workspace's entry is a confirmed
-///   publish at that epoch, but another acquisition, held or not, followed it. Planning
-///   may run, and a lagging sweep may recover dispatches and retries. Those publish, and
-///   the publish makes the next sweep report Current, so this is never the answer beside
-///   a RUNNING task without checked expiry. The entry is ignored there, and an
-///   acquisition by any workspace gives Stale.
-///
-/// Pass the manifest and the projection returned by the same
+/// Pass the manifest returned by the same
 /// [`MicroCompactor::load_state`] call that produced the projection being
 /// judged. The lock is read after it: an acquisition that starts between the
-/// two reads shows as a newer sequence, never as a false Current. Reading the lock
-/// first would let such an acquisition hide.
+/// two reads shows as a newer sequence and gives Stale, never a false
+/// Current. Reading the lock first would let such an acquisition hide.
 ///
 /// The read is a single get of the lock record. The function never lists,
 /// writes, acquires or breaks the lock, so it needs read access to that one
@@ -793,11 +669,11 @@ async fn check_backfill_admissions(
 /// - the manifest epoch is zero (no fenced publish yet);
 /// - the lock record is missing, cannot be read (a denied read, a transport
 ///   error) or cannot be parsed;
-/// - the lock is held, by this workspace or without a confirmed entry for it;
-/// - an acquisition after the last publish may have appended and never
-///   published, because its writer crashed or its compaction failed or
-///   published nothing;
-/// - the lock sequence is ahead of the epoch and there is no entry to explain it;
+/// - the lock is held;
+/// - the lock sequence is ahead of the epoch: an acquisition after the last
+///   publish never published, because its writer crashed, its compaction
+///   failed or published nothing, or it appended nothing (a cancel that finds
+///   the run missing, terminal or already cancelled);
 /// - the lock sequence is behind the epoch: the record was reset.
 ///
 /// Missing, unreadable and regressed records are logged at warn level, the
@@ -818,9 +694,9 @@ async fn check_backfill_admissions(
 ///   [`OrchestrationStateService::cancel_run`](crate::orchestration::state::OrchestrationStateService::cancel_run)
 ///   reloads state under the lock and only then mints its cancel event, so a
 ///   cancel that stalls past the lock lease can append above the watermark of
-///   the next holder's publish. The witness reports the workspace as current there.
+///   the next holder's publish. The witness reports Current there.
 ///
-/// Both current results therefore mean "no append epoch is open",
+/// [`LedgerFreshness::Current`] therefore means "no append epoch is open",
 /// not "every durable event is included". Callers must not treat it as
 /// authorisation to destroy evidence; the anti-entropy sweeper accepts it
 /// only for non-destructive repairs and still applies the wall-clock guard
@@ -830,17 +706,22 @@ async fn check_backfill_admissions(
 /// # Shared lock and record resets
 ///
 /// The lock record sits at the bucket root and is shared by every tenant and
-/// workspace in the bucket. It keeps the 256 entries with the highest sequences; an
-/// acquisition that appended nothing does not move its entry. A workspace without an
-/// entry is Stale after any other acquisition until its own next publish. While older
-/// binaries still acquire the lock, each of their acquisitions drops every entry.
+/// workspace in the bucket. An acquisition for another workspace, a cancel
+/// that appends nothing, and an append whose compaction fails all leave this
+/// workspace Stale until its own next publish. That fails closed. Where the
+/// ledger listing that this witness replaced was denied, the listing always
+/// reported Stale, so this costs nothing there. Where that listing worked, it
+/// proved an idle workspace current from the workspace's own events, so a
+/// bucket with more than one orchestration workspace loses idle-workspace
+/// retry bootstrap and re-drive whenever another workspace took the lock after
+/// this workspace's last publish. That lasts until the lock is scoped to each
+/// workspace.
 ///
 /// A deleted record restarts at sequence 1 while published epochs keep their
 /// value, so the witness reports Stale until the shared sequence climbs back
 /// to this workspace's own epoch. At exactly that sequence it can report
 /// Current for an acquisition that never published, because an epoch that is
-/// not raised cannot tell the two apart. An entry never makes a regressed
-/// sequence Current. Once the sequence has passed this
+/// not raised cannot tell the two apart. Once the sequence has passed this
 /// workspace's epoch, its next publish brings the two back in step. The
 /// record must never be deleted: release and
 /// [`DistributedLock::force_break`](arco_core::lock::DistributedLock::force_break)
@@ -848,16 +729,13 @@ async fn check_backfill_admissions(
 pub async fn orchestration_ledger_freshness(
     storage: &ScopedStorage,
     manifest: &OrchestrationManifest,
-    fold: &FoldState,
 ) -> LedgerFreshness {
-    freshness_from_witness(ledger_freshness_witness(storage, manifest, fold).await)
+    freshness_from_witness(ledger_freshness_witness(storage, manifest).await)
 }
 
-fn freshness_from_witness(
-    witness: std::result::Result<LedgerFreshness, WitnessGap>,
-) -> LedgerFreshness {
+fn freshness_from_witness(witness: std::result::Result<(), WitnessGap>) -> LedgerFreshness {
     match witness {
-        Ok(freshness) => freshness,
+        Ok(()) => LedgerFreshness::Current,
         Err(gap) => {
             if gap.is_anomalous() {
                 tracing::warn!(
@@ -898,7 +776,7 @@ enum WitnessGap {
         lock_sequence: u64,
         published_epoch: u64,
     },
-    /// An acquisition that may have appended never published.
+    /// An acquisition after the last publish never published.
     UnpublishedAcquisition {
         lock_sequence: u64,
         published_epoch: u64,
@@ -983,8 +861,7 @@ impl WitnessGap {
 async fn ledger_freshness_witness(
     storage: &ScopedStorage,
     manifest: &OrchestrationManifest,
-    fold: &FoldState,
-) -> std::result::Result<LedgerFreshness, WitnessGap> {
+) -> std::result::Result<(), WitnessGap> {
     let watermarks = &manifest.watermarks;
     if watermarks.last_committed_event_id != watermarks.last_visible_event_id {
         return Err(WitnessGap::PersistedOnlyPublish);
@@ -995,7 +872,7 @@ async fn ledger_freshness_witness(
     }
 
     let lock = orchestration_compaction_lock(storage);
-    let record = match lock.read_workspace_lock_info().await {
+    let record = match lock.read_lock_info().await {
         Ok(Some(record)) => record,
         Ok(None) => return Err(WitnessGap::LockRecordMissing { published_epoch }),
         Err(error) => {
@@ -1005,21 +882,16 @@ async fn ledger_freshness_witness(
             });
         }
     };
-    let lock_sequence = record.info.sequence_number;
-    let settled = is_current(record.append, lock_sequence, manifest, fold);
-    // Sequences never go down, so a regressed record proves nothing.
-    if settled && lock_sequence > published_epoch {
-        return Ok(LedgerFreshness::CurrentForWorkspace);
-    }
-    if !record.info.is_expired() {
+    let lock_sequence = record.sequence_number;
+    if !record.is_expired() {
         return Err(WitnessGap::LockHeld {
             lock_sequence,
             published_epoch,
         });
     }
     match lock_sequence.cmp(&published_epoch) {
-        Ordering::Equal if settled => Ok(LedgerFreshness::Current),
-        Ordering::Equal | Ordering::Greater => Err(WitnessGap::UnpublishedAcquisition {
+        Ordering::Equal => Ok(()),
+        Ordering::Greater => Err(WitnessGap::UnpublishedAcquisition {
             lock_sequence,
             published_epoch,
         }),
@@ -1206,7 +1078,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
 
-    use arco_core::lock::LockInfo;
+    use arco_core::lock::{LockGuard, LockInfo};
     use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
     use arco_core::{FlowPaths, MemoryBackend, ScopedStorage};
     use chrono::Utc;
@@ -1217,7 +1089,7 @@ mod tests {
     use crate::orchestration::compactor::MicroCompactor;
     use crate::orchestration::events::{OrchestrationEventData, PartitionSelector, TriggerInfo};
 
-    mod workspace_sequences;
+    mod workspace_evidence;
 
     #[derive(Debug)]
     struct LockReleaseFailureBackend {
@@ -1436,21 +1308,6 @@ mod tests {
         storage
     }
 
-    // No projection in these tests has a task, so the workspace entry always counts.
-    async fn orchestration_ledger_freshness(
-        storage: &ScopedStorage,
-        manifest: &OrchestrationManifest,
-    ) -> LedgerFreshness {
-        super::orchestration_ledger_freshness(storage, manifest, &FoldState::new()).await
-    }
-
-    async fn ledger_freshness_witness(
-        storage: &ScopedStorage,
-        manifest: &OrchestrationManifest,
-    ) -> std::result::Result<LedgerFreshness, WitnessGap> {
-        super::ledger_freshness_witness(storage, manifest, &FoldState::new()).await
-    }
-
     async fn load_manifest(storage: &ScopedStorage) -> OrchestrationManifest {
         MicroCompactor::new(storage.clone())
             .load_state()
@@ -1484,10 +1341,9 @@ mod tests {
         let storage = memory_storage();
         let manifest = publish(&storage, "seed").await;
         let ledger = LedgerWriter::new(storage.clone());
-        let fold = FoldState::new();
         let (left, right) = tokio::join!(
-            append_events_at_epoch(&ledger, None, vec![sample_event("left")], &manifest, &fold),
-            append_events_at_epoch(&ledger, None, vec![sample_event("right")], &manifest, &fold),
+            append_events_at_epoch(&ledger, None, vec![sample_event("left")], manifest.epoch),
+            append_events_at_epoch(&ledger, None, vec![sample_event("right")], manifest.epoch),
         );
         assert_ne!(left.unwrap(), right.unwrap());
         let (current, state) = MicroCompactor::new(storage.clone())
@@ -2198,6 +2054,38 @@ mod tests {
             orchestration_ledger_freshness(&storage, &manifest).await,
             LedgerFreshness::Current,
             "a later publish hides an earlier unpublished batch from the witness"
+        );
+    }
+
+    /// The lock record sits at the bucket root and is shared by every
+    /// workspace there, so another workspace's published acquisition moves
+    /// the sequence past this workspace's epoch. This workspace is Stale until
+    /// it publishes again, which fails closed.
+    #[tokio::test]
+    async fn ledger_freshness_is_stale_after_another_workspace_publishes_on_the_shared_lock() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let this = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
+        let other = ScopedStorage::new(backend, "tenant", "other-workspace").expect("storage");
+        MicroCompactor::provision_workspace(&this).await.unwrap();
+        MicroCompactor::provision_workspace(&other).await.unwrap();
+        let manifest = publish(&this, "run_this").await;
+        let other_manifest = publish(&other, "run_other").await;
+
+        assert_eq!(
+            ledger_freshness_witness(&this, &manifest).await,
+            Err(WitnessGap::UnpublishedAcquisition {
+                lock_sequence: other_manifest.epoch,
+                published_epoch: manifest.epoch,
+            })
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&this, &manifest).await,
+            LedgerFreshness::Stale
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&other, &other_manifest).await,
+            LedgerFreshness::Current,
+            "only the workspace that published last can be current"
         );
     }
 

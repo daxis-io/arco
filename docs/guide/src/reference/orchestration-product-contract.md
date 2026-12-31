@@ -115,20 +115,17 @@ automation rejects each invalid key separately.
 Backfill automation admits at most one batch per published cut, limited to the
 remaining `maxConcurrentRuns` slots visible at that cut. A later repair can
 fold a previously appended batch after a newer cut has admitted work.
-An empty fenced compaction repairs a released acquisition that may have appended
-to this workspace after the published epoch. Acquisitions by other workspaces do
-not count while the lock record has an entry for this one. Without checked lease
-expiry, a running task keeps the previous rule for planning, idle dispatch recovery
-and cancellation settlement: every acquisition after the last publish counts. A batch is admitted only if the manifest it was planned from is
-still the selected one. Sustained writes from
-another workspace can still exhaust the retry budget because the compaction lock
-is bucket-wide. Each attempt
+An empty fenced compaction repairs a released acquisition that advanced past
+the published epoch. Sustained writes from another workspace can still exhaust
+the retry budget because the compaction lock is bucket-wide. Each attempt
 with plannable work can acquire that lock for repair and publish an empty
 manifest. Chunk planning and run admission each have a retry budget, so one
 activation can perform up to `2 × (ARCO_FLOW_BACKFILL_CAS_RETRIES + 1)`
 such repairs (eight at the default). A conditional acquisition for the
 proposed batch can follow each repair. One workspace per bucket is the
-supported dogfood topology until the D1 per-workspace lock.
+supported dogfood topology until the D1 per-workspace lock. The lock record also
+keeps, per workspace, the last acquisition that may have appended there. That is
+recorded and unused: it changes no admission, retry or repair.
 
 Operators control a backfill with `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause`,
 `/resume`, and `/cancel`. Pause stops new chunks and child-run admissions. In-flight

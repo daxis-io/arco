@@ -1860,6 +1860,52 @@ fn lock_families() -> Vec<Family> {
                     Item::Fn("orchestration_compaction_lock"),
                     "DistributedLock::new(storage.backend().clone(), lock_path)",
                 ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("establish_fold_capability_barrier"),
+                    "let guard = orchestration_compaction_lock(storage)",
+                ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("append_checked_events_and_compact"),
+                    "let guard = orchestration_compaction_lock(&storage)",
+                ),
+                does(
+                    Read,
+                    FLOW_SERVICE,
+                    Item::Fn("ledger_freshness_witness"),
+                    "let record = match lock.read_lock_info().await {",
+                ),
+                caller(
+                    FLOW_AUTOMATION_RECONCILER,
+                    Item::Fn("publish_at_fresh_cut"),
+                    "load_backfill_cut(&state.ledger, &state.compactor, url)",
+                ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("publish_unless_hiding"),
+                    "let guard = orchestration_compaction_lock(&storage)",
+                ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("append_events_at_epoch"),
+                    ".try_acquire_after(DEFAULT_LOCK_TTL, epoch)",
+                ),
+                caller(
+                    FLOW_SWEEPER_SERVICE,
+                    Item::Fn("run_handler"),
+                    "orchestration_ledger_freshness(&state.storage, &manifest)",
+                ),
+                caller(
+                    API_ORCHESTRATION_COMPACTION,
+                    Item::Fn("acquire_compaction_lease"),
+                    "let lock = DistributedLock::new(storage.backend().clone(), lock_path)",
+                ),
+                caller(
+                    FLOW_STATE,
+                    Item::Fn("cancel_run"),
+                    "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path)",
+                ),
                 // An acquisition that keeps no entry drops every workspace's evidence.
                 caller(
                     FLOW_SERVICE,
@@ -1895,62 +1941,6 @@ fn lock_families() -> Vec<Family> {
                     FLOW_WORKER_PULL,
                     Item::Fn("transact"),
                     ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
-                ),
-                caller(
-                    FLOW_SERVICE,
-                    Item::Fn("establish_fold_capability_barrier"),
-                    "let guard = orchestration_compaction_lock(storage)",
-                ),
-                caller(
-                    FLOW_SERVICE,
-                    Item::Fn("append_checked_events_and_compact"),
-                    "let guard = orchestration_compaction_lock(&storage)",
-                ),
-                does(
-                    Read,
-                    FLOW_SERVICE,
-                    Item::Fn("ledger_freshness_witness"),
-                    "let record = match lock.read_workspace_lock_info().await {",
-                ),
-                caller(
-                    FLOW_AUTOMATION_RECONCILER,
-                    Item::Fn("publish_at_fresh_cut"),
-                    "load_backfill_cut(&state.ledger, &state.compactor, url)",
-                ),
-                caller(
-                    FLOW_SERVICE,
-                    Item::Fn("publish_unless_hiding"),
-                    "let guard = orchestration_compaction_lock(&storage)",
-                ),
-                caller(
-                    FLOW_SERVICE,
-                    Item::Fn("append_events_at_epoch"),
-                    "lock.try_acquire_after(DEFAULT_LOCK_TTL, epoch).await?",
-                ),
-                caller(
-                    FLOW_SERVICE,
-                    Item::Fn("append_events_at_epoch"),
-                    "lock.try_acquire_settled(DEFAULT_LOCK_TTL, epoch).await?",
-                ),
-                caller(
-                    FLOW_SERVICE,
-                    Item::Fn("append_events_on_entry"),
-                    "let guard = orchestration_compaction_lock(&ledger.storage())",
-                ),
-                caller(
-                    FLOW_SWEEPER_SERVICE,
-                    Item::Fn("run_handler"),
-                    "orchestration_ledger_freshness(&state.storage, &manifest, &fold_state)",
-                ),
-                caller(
-                    API_ORCHESTRATION_COMPACTION,
-                    Item::Fn("acquire_compaction_lease"),
-                    "let lock = DistributedLock::new(storage.backend().clone(), lock_path)",
-                ),
-                caller(
-                    FLOW_STATE,
-                    Item::Fn("cancel_run"),
-                    "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path)",
                 ),
                 does(
                     Read,

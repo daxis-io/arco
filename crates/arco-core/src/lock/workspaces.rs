@@ -2,7 +2,9 @@
 //!
 //! An entry exists only if a holder that knows this format wrote it, and every writer
 //! that does not know it drops the whole map. So a missing entry means "unknown", never
-//! "nothing happened", and callers then compare the lock sequence alone.
+//! "nothing happened".
+//!
+//! The evidence is recorded and not used. ADR-046 says what must hold before it can be.
 
 use std::collections::BTreeMap;
 
@@ -20,22 +22,6 @@ pub struct WorkspaceAppend {
     pub sequence: u64,
     /// Whether its holder confirmed that everything it appended was published.
     pub published: bool,
-}
-
-/// Whether no append of a workspace is open past its published `epoch`.
-///
-/// `last_sequence` is the newest acquisition of the lock by any workspace.
-///
-/// - Published at `epoch`: settled, whoever acquired the lock since.
-/// - Open at any other sequence: not settled.
-/// - Anything else proves nothing, so the last acquisition must be the published one.
-#[must_use]
-pub fn is_settled(append: Option<WorkspaceAppend>, last_sequence: u64, epoch: u64) -> bool {
-    match append {
-        Some(append) if append.published && append.sequence == epoch => true,
-        Some(append) if !append.published && append.sequence != epoch => false,
-        _ => last_sequence == epoch,
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

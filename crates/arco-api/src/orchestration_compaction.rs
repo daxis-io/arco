@@ -995,8 +995,8 @@ mod tests {
                 .await
                 .expect("publish");
             lease.release().await;
-            let record = lock.read_workspace_lock_info().await.expect("read");
-            let append = record.expect("record").append.expect("entry");
+            let append = lock.read_workspace_append().await.expect("read");
+            let append = append.expect("entry");
             assert_eq!(append.published, published);
         }
     }
@@ -1005,9 +1005,6 @@ mod tests {
     /// this workspace's epoch again, a lease that publishes nothing must not confirm it.
     #[tokio::test]
     async fn a_lease_that_published_nothing_never_confirms_a_reached_epoch() {
-        use arco_flow::orchestration::controllers::LedgerFreshness;
-        use arco_flow::orchestration::flow_service::orchestration_ledger_freshness;
-
         let config = Config::default();
         for case in ["untouched", "empty batch", "already folded repair"] {
             let storage = sample_storage();
@@ -1054,15 +1051,14 @@ mod tests {
             let guard = lock_of("other").acquire(DEFAULT_LOCK_TTL, 1).await;
             guard.expect("acquire").release().await.expect("release");
 
-            let (manifest, fold) = MicroCompactor::new(storage.clone())
-                .load_state()
-                .await
-                .expect("state");
+            let compactor = MicroCompactor::new(storage.clone());
+            let (manifest, _) = compactor.load_state().await.expect("state");
             assert_eq!(manifest.epoch, 5);
-            assert_eq!(
-                orchestration_ledger_freshness(&storage, &manifest, &fold).await,
-                LedgerFreshness::Stale,
-                "{case}"
+            let append = lock_of("workspace").read_workspace_append().await;
+            let append = append.expect("read");
+            assert!(
+                append.is_none_or(|append| !append.published || append.sequence != 5),
+                "{case}: {append:?}"
             );
         }
     }
@@ -1093,8 +1089,8 @@ mod tests {
             lease.release().await;
             let lock = DistributedLock::new(storage.backend().clone(), path)
                 .with_workspace_appends("tenant", "workspace");
-            let record = lock.read_workspace_lock_info().await.expect("read");
-            let append = record.expect("record").append.expect("entry");
+            let append = lock.read_workspace_append().await.expect("read");
+            let append = append.expect("entry");
             assert_eq!((append.sequence, append.published), (fence, false));
         }
     }
@@ -1109,8 +1105,7 @@ mod tests {
         )
         .with_workspace_appends("tenant", "workspace");
         let append = async || {
-            let record = lock.read_workspace_lock_info().await.expect("read");
-            let append = record.expect("record").append;
+            let append = lock.read_workspace_append().await.expect("read");
             append.map(|append| (append.sequence, append.published))
         };
         append_events_and_compact(&config, storage.clone(), vec![run_triggered("first")], None)

@@ -64,113 +64,74 @@ at least once. External side effects need idempotency keys scoped to run, task,
 and operation, not attempt ID. A healthy heartbeat thread alone does not bound
 how long the actual work runs.
 
-## Freshness witness on the shared lock
+## Workspace evidence on the shared lock
 
-One compaction lock record serves the whole bucket. It carries a bounded map from
-a hashed workspace identity to the last acquisition under which that workspace may
-have appended, and whether its holder confirmed the publish. The acquiring write
-marks the workspace open, before any append is possible. A holder that promises
-not to append takes a separate guard type that appending code does not accept, and
-leaves the entry alone.
+One compaction lock record serves the whole bucket. It carries a bounded map from a
+hashed workspace identity to the last acquisition under which that workspace may have
+appended, and whether its holder confirmed the publish. **The map is recorded and
+unused.** Freshness, planning, admission, repair, settlement and expiry compare the lock
+sequence with the manifest epoch, as they did before the map. An idle workspace still
+looks stale after another workspace takes the lock.
 
-A workspace is current past later acquisitions only if its entry is a confirmed
-publish at its manifest epoch. The map does not record the sequence from which it is
-complete, because a missing entry never counts as evidence: binaries that do not
-know the map drop all of it when they acquire, eviction removes single entries, and
-both leave only the comparison of the lock sequence with the epoch. A start sequence
-would let a missing entry mean "no append", which is false after the record is
-deleted and its sequence restarts below older epochs.
+### What an entry says
 
-Takeover, renewal, release and a force-break by a workspace-tracking lock keep the
-entries of other workspaces, if the storage supports body-bound reads. A force-broken
-holder's entry stays open. A lock without tracking drops every entry, also when it
-force-breaks.
+The write that takes the lock marks the workspace open, before any append is possible. A
+holder that promises not to append takes a separate guard type that appending code does
+not accept, and leaves the entry alone. A missing entry means "unknown", never "no
+append": binaries that do not know the map drop all of it when they take the lock, and
+the map keeps only the 256 entries with the highest sequences.
 
 A holder confirms its entry only if the visible manifest carries its fence as the epoch.
 The compaction response says so in `published`: this batch is visible through a manifest
 that this request, or a twin with the same batch and fence, published at exactly that
 epoch. It is false if nothing changed, if a persisted snapshot lost the pointer write, if
 the answer comes from the recovery of an earlier attempt, and if the manifest kept a
-higher epoch because the lock record was reset. There is one exception to "only
-`published` confirms": after an explicit empty fence, which every compactor publishes,
-the holder reads the manifest epoch itself. A lease that did nothing restores the
-preceding entry, and any other unconfirmed lease leaves its entry open.
+higher epoch because the lock record was reset. After an explicit empty fence, the holder
+reads the manifest epoch itself. A lease that did nothing restores the preceding entry,
+and any other unconfirmed lease leaves its entry open.
 
-The map, the sequence and the version for the conditional write come from one
-body-bound response. On a store that repeats version tokens, such as one with content
-ETags, separate requests could combine the token of one record with the map of
-another. Only an adapter that does not support such a read falls back to separate
-requests; it keeps the lock but no map. On such an adapter, repeated ETags can still
-make the sequence go down, as they could before. Any other read error fails the
-operation. A deleted record that is restored with identical bytes cannot be told from
-one that never changed, so recovery must write a record without a map.
+Takeover, renewal, release and a force-break by a workspace-tracking lock keep the entries
+of other workspaces, if the storage supports body-bound reads. A force-broken holder's
+entry stays open. A lock without tracking drops every entry.
 
-After the record is lost, its sequence climbs through old epochs again, so an epoch does
-not name a cut. Conditional planning admission therefore also reads the selected manifest
-under the lock and refuses a changed revision.
+The map, the sequence and the version for the conditional write come from one body-bound
+response. On a store that repeats version tokens, such as one with content ETags, separate
+requests could combine the token of one record with the map of another. Only an adapter
+that does not support such a read falls back to separate requests; it keeps the lock but
+no map. Any other read error fails the operation.
 
-### Two answers from one read
+### Why nothing uses it
 
-The witness cannot see an append that landed after its lease ended, and a later
-ordinary publish hides an earlier lost append of the same workspace. Before the map,
-such a workspace turned stale once another one took the lock. A confirmed entry behind a
-later acquisition is therefore a separate result, "current for this workspace". It never
-allows a legacy lease expiry, which fails a task without a check at fold time.
+An earlier version let a workspace with a confirmed entry plan, retry and recover
+dispatches after another workspace took the lock, while none of its tasks was RUNNING.
+That can fail a task that succeeded. Times are in seconds, and lease expiry is not
+checked at fold time:
 
-It must not lead to one either. Any publication makes the sequence exact again. It also
-refreshes the watermark behind the compaction-lag guard, but only if its last event ID is
-greater than the committed one: an empty fence and a batch of older IDs leave the
-watermark alone. The next sweep could then expire a RUNNING task whose completion was
-lost. So one rule decides whether an entry counts at all:
+1. At 310 a due retry is published on the entry. This refreshes the watermark. Without
+   the entry, the retry waits and the watermark stays at 1.
+2. At 311 a `TaskStarted` that was minted at 0 is published. Its event ID is older than
+   the committed one, so the watermark stays at 310.
+3. At 312 the task's completion is appended, and its publication is lost.
+4. At 313 a deployment publishes an explicit empty fence. The sequence is exact again.
+5. At 340 a sweep sees an exact sequence and a recent watermark, and fails the task.
 
-> A workspace entry counts only if checked expiry is enabled in the manifest being acted
-> on, or nothing is RUNNING in it. Otherwise it is ignored, open or confirmed, and the
-> exact lock sequence decides, as if the record kept no entries.
+Without the entry, the watermark is old at 340 and the expiry waits. That nothing is
+RUNNING when the entry is used does not help, because the task starts later.
 
-`entry_counts` in `flow_service.rs` is the only place that decides this. The freshness
-witness, the conditional acquisition and the checks under the lock all use it, on a
-manifest and projection that were loaded together. Where they act on an entry, they also
-check under the lock that this manifest is still the selected one, so the decision still
-holds. Nothing was RUNNING then, and a row that becomes RUNNING later does so through
-another publication. That one makes the sequence exact by itself. It does not
-necessarily refresh the watermark: if its event IDs are older than the committed one, the
-watermark stays where the earlier publication put it.
+### Before anything may use it
 
-A lagging sweep separates its batch by what each event needs. A checked expiry needs
-nothing from the entry and is published either way, also if the check under the lock
-fails with an error. A batch of checked expiries alone makes no such check. Dispatch
-creation, redispatch and retries are published only if the entry still holds under the
-lock.
+All of these must hold:
 
-| Consumer | Where the entry counts | Beside a RUNNING task with legacy expiry |
-| --- | --- | --- |
-| Sweeper: dispatch creation, redispatch, due retries, while the watermark lags | exact sequence or entry; the entry is checked again under the lock | exact sequence |
-| Sweeper: unconditional (legacy) lease expiry | nothing is RUNNING, so there is none | exact sequence, plus the compaction-lag guard |
-| Sweeper: checked lease expiry | needs neither the sequence, the entry nor the watermark; the fold checks the row version | not used |
-| Sweeper: cancellation settlement | allowed; decided again under the lock | exact sequence |
-| Backfill planning, `load_backfill_cut`, `append_events_at_epoch` | exact sequence or entry, in the conditional acquisition too | exact sequence, in the conditional acquisition too |
-| Closing an unpublished epoch (`load_repaired_cut`) | only if the entry does not show the workspace current | whenever the sequence is ahead of the epoch and the lock is free |
-| Automation reconciler timers | the compaction-lag guard alone | the compaction-lag guard alone |
-
-The last column is the rule from before the map. Every other append takes the lock
-without a freshness condition, as before. There is one stricter case: conditional
-planning also refuses a changed manifest revision, which differs only after the lock
-record was lost.
-
-The older rule does not rule out a legacy expiry after a lost completion. When the
-planner of a RUNNING backfill reads a stale cut, on its first attempt or on a retry, it
-closes the cut with an empty compaction, which leaves the watermark alone. The planned
-batch then has newer event IDs and refreshes it, and the next sweep can fail the task.
-The map neither adds to that nor prevents it. Checked expiry does not end it either, as
-the next paragraph says.
-
-Checked expiry compares the row version when it folds. That protects a task whose
-completion or heartbeat was folded in the meantime. It does not protect a completion that
-no compaction has folded yet: the row has not changed, so the expiry applies.
-
-Upgrade compactors first to get confirmed entries early. Either order is safe: without
-`published` in the response, only explicit empty fences confirm, and the sequence
-comparison applies to everything else.
+- No publication made on an entry can permit an unconditional lease expiry, then or later.
+  Either the workspace can never run one again, or that expiry stops relying on the
+  watermark and the exact sequence.
+- The consumer tolerates what an entry cannot see: an append that landed after its lease
+  ended, and a lost append that a later publish of the same workspace hid. Checked expiry
+  alone does not protect such a completion, because its row has not changed.
+- The consumer decides again under the lock, against the manifest it planned from. After
+  the lock record is lost, its sequence climbs through old epochs again, so an epoch does
+  not name a cut.
+- A test runs the schedule above against the consumer.
 
 ## Staged plan
 

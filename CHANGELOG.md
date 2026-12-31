@@ -10,26 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The orchestration compaction lock record keeps a bounded map from hashed
-  workspace identity to the last acquisition that may have appended there. When
-  another workspace in the bucket takes the lock, an idle Flow workspace can now
-  still plan, recover dispatches and retry while none of its tasks is RUNNING or
-  checked lease expiry is enabled. Otherwise the previous rule applies unchanged.
-  A capability refresh that dies before it publishes no longer
-  makes its workspace stale; one that dies after publishing, but before it closes
-  its entry, still does until the next confirmed publish. The map keeps the 256
-  entries with the highest sequences. The `workspaces` field is optional. Older
-  binaries read the record and drop the field when they take the lock, and
-  workspaces then use the previous rule until they publish again. The compaction
-  response has a new `published` field: the batch is visible at an epoch equal to
-  the request's fence. Upgrade compactors first to benefit early; either order is
-  safe. In `arco-flow`, `append_events_at_epoch` now takes the manifest and
-  projection it was planned from and refuses a changed revision,
-  `orchestration_ledger_freshness` also takes the projection, and
-  `fence_earlier_publishers` returns whether the fence became the epoch. Catalog
-  and other lock records do not change. New in `arco-core`:
-  `DistributedLock::with_workspace_appends`, `acquire_append_free`,
-  `try_acquire_settled`, `LockGuard::release_published` and `release_unappended`. See
-  [ADR-046](docs/adr/adr-046-flow-acceptance-frontier.md#freshness-witness-on-the-shared-lock).
+  workspace identity to the last acquisition that may have appended there, and
+  whether its publish was confirmed. This is recorded and unused: freshness,
+  planning, repairs and lease expiry do not change, and an idle workspace still
+  waits after another workspace in the bucket takes the lock. The `workspaces`
+  field is optional, and older binaries read the record and drop the field when
+  they take the lock. The compaction response has a new `published` field: the
+  batch is visible at an epoch equal to the request's fence. In `arco-flow`,
+  `fence_earlier_publishers` returns whether the fence became the epoch. New in
+  `arco-core`: `DistributedLock::with_workspace_appends`, `acquire_append_free`,
+  `LockGuard::release_published` and `release_unappended`. Catalog and other lock
+  records do not change. See
+  [ADR-046](docs/adr/adr-046-flow-acceptance-frontier.md#workspace-evidence-on-the-shared-lock).
 
 - A build with the default-off `experimental-indexed-catalog` feature can serve
   catalog create and get from one indexed metastore. See

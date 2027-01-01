@@ -431,25 +431,38 @@ fn sha256_hex(data: &[u8]) -> String {
 
 #[tokio::test]
 async fn delta_commit_stage_rejects_missing_table() {
+    let (tenant, workspace) = ("acme", "analytics");
     let state = make_test_state();
+    seed_table_writer(&state, tenant, workspace, "analytics", "sales").await;
     let app = routes::api_v1_routes().with_state(Arc::clone(&state));
+    create_catalog_and_schema(&app, tenant, workspace, "analytics", "sales").await;
 
-    let stage_req = Request::builder()
-        .method("POST")
-        .uri(format!("/delta/tables/{}/commits/stage", Uuid::now_v7()))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("X-Tenant-Id", "acme")
-        .header("X-Workspace-Id", "analytics")
-        .body(Body::from(
-            serde_json::to_vec(&StageCommitRequest {
-                payload: "{\"commitInfo\":{\"timestamp\":1}}\n".to_string(),
-            })
-            .unwrap(),
-        ))
-        .unwrap();
+    // Without a principal the answer does not depend on the table.
+    for (user, expected) in [
+        (Some(CATALOG_ADMIN), StatusCode::NOT_FOUND),
+        (None, StatusCode::FORBIDDEN),
+    ] {
+        let mut stage_req = Request::builder()
+            .method("POST")
+            .uri(format!("/delta/tables/{}/commits/stage", Uuid::now_v7()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-Tenant-Id", tenant)
+            .header("X-Workspace-Id", workspace);
+        if let Some(user) = user {
+            stage_req = stage_req.header("X-User-Id", user);
+        }
+        let stage_req = stage_req
+            .body(Body::from(
+                serde_json::to_vec(&StageCommitRequest {
+                    payload: "{\"commitInfo\":{\"timestamp\":1}}\n".to_string(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
 
-    let response = app.oneshot(stage_req).await.unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app.clone().oneshot(stage_req).await.unwrap();
+        assert_eq!(response.status(), expected, "{user:?}");
+    }
 }
 
 #[tokio::test]

@@ -542,11 +542,14 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `finalState`, which repeats the outcome that the worker reported, so it said
   `SUCCEEDED` even when a required output failed verification and the task failed.
   The new optional `taskState` and `outputVisibilityState` are read after the
-  callback published everything, and are absent if the state cannot be read or
-  does not show how the attempt ended. `finalState` and the status codes do not
-  change. In `arco-flow`, `TaskStateLookup::selected_task` supplies the state; its
-  default omits both fields. `TaskCompletedResponse` has two new public fields, so
-  Rust code that constructs it must set them.
+  callback published everything, and are absent if the state cannot be read within
+  five seconds or does not show how the attempt ended. `finalState` and the status
+  codes do not change. Readers must ignore response fields they do not know; a
+  reader that rejects them fails on this answer. In `arco-flow`,
+  `TaskStateLookup::selected_task` supplies the state; its default omits both
+  fields. Rust code that constructs `TaskCompletedResponse` must set two new public
+  fields, and an exhaustive match on `CallbackReceipt` needs the new
+  `AppliedWithVerdict`.
 - The lease expiry rollout steps no longer prescribe a manual
   `POST /internal/refresh-fold-capability`. The remote Flow compactor takes the
   compaction lock there, which the storage access contract lets it only read, so

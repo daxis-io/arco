@@ -393,10 +393,18 @@ impl TaskStateLookup for ParquetTaskStateLookup {
             return Err("receipted event does not match the selected projection".into());
         }
 
-        Ok(
-            matching_report(&stored, event, current_attempt, claim, !reload)?
-                .unwrap_or_else(unapplied),
-        )
+        let receipt = matching_report(&stored, event, current_attempt, claim, !reload)?
+            .unwrap_or_else(unapplied);
+        let judged = current_attempt.is_some_and(|row| {
+            matches!(
+                row.output_visibility_state,
+                Some(OutputVisibilityState::Visible | OutputVisibilityState::Failed)
+            )
+        });
+        Ok(match receipt {
+            CallbackReceipt::Applied if judged => CallbackReceipt::AppliedWithVerdict,
+            receipt => receipt,
+        })
     }
 
     async fn get_task_publication(

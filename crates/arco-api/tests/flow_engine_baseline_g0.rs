@@ -80,6 +80,7 @@ use arco_flow::orchestration::compactor::{FoldState, MicroCompactor, TaskState};
 use arco_flow::orchestration::controllers::{
     BackfillController, RunRequestProcessor, ScheduleController,
 };
+use arco_flow::orchestration::dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
 use arco_flow::orchestration::dispatcher_service::{
     self, DispatcherServiceConfig, DispatcherServiceState,
 };
@@ -2213,53 +2214,97 @@ async fn rejected_required_output_is_answered_with_the_failed_task_state() {
     assert_eq!(repeat["state"], answer["taskState"], "{repeat}");
 }
 
+/// Dispatches the only task of a plan that is appended as events. Runs without
+/// the verified-output binding exist in older histories.
+async fn dispatched_plan(
+    h: &Harness,
+    requires_visible_output: bool,
+    verified_output_release: bool,
+) -> WorkerDispatchEnvelope {
+    let events = [
+        OrchestrationEventData::RunTriggered {
+            run_id: "planned".into(),
+            plan_id: "planned-plan".into(),
+            trigger: TriggerInfo::Manual {
+                user_id: "flow-g0-operator".into(),
+            },
+            root_assets: vec![],
+            run_key: None,
+            labels: HashMap::new(),
+            code_version: None,
+        },
+        OrchestrationEventData::PlanCreated {
+            run_id: "planned".into(),
+            plan_id: "planned-plan".into(),
+            tasks: vec![TaskDef {
+                key: "report".into(),
+                depends_on: vec![],
+                asset_key: None,
+                partition_key: None,
+                max_attempts: 1,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output,
+            }],
+        },
+    ]
+    .map(|data| {
+        let mut event = OrchestrationEvent::new(TENANT, WORKSPACE, data);
+        if verified_output_release {
+            event
+                .fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+        }
+        event
+    });
+    append_events_and_compact(&LedgerWriter::new(h.storage.clone()), None, events.to_vec())
+        .await
+        .expect("append the plan");
+    h.dispatch_pass().await.remove(0)
+}
+
+/// A rejected output fails the task only if it is required and the run is bound
+/// to verified-output release. Each case lacks one of the two.
 #[tokio::test]
-async fn rejected_optional_output_is_answered_as_succeeded_with_failed_visibility() {
-    let h = Harness::new();
-    let new_event = |data| OrchestrationEvent::new(TENANT, WORKSPACE, data);
-    append_events_and_compact(
-        &LedgerWriter::new(h.storage.clone()),
-        None,
-        vec![
-            new_event(OrchestrationEventData::RunTriggered {
-                run_id: "optional".into(),
-                plan_id: "optional-plan".into(),
-                trigger: TriggerInfo::Manual {
-                    user_id: "flow-g0-operator".into(),
-                },
-                root_assets: vec![],
-                run_key: None,
-                labels: HashMap::new(),
-                code_version: None,
-            }),
-            new_event(OrchestrationEventData::PlanCreated {
-                run_id: "optional".into(),
-                plan_id: "optional-plan".into(),
-                tasks: vec![TaskDef {
-                    key: "report".into(),
-                    depends_on: vec![],
-                    asset_key: None,
-                    partition_key: None,
-                    max_attempts: 1,
-                    heartbeat_timeout_sec: 300,
-                    requires_visible_output: false,
-                }],
-            }),
-        ],
-    )
-    .await
-    .expect("append a plan with an optional output");
-    let envelope = h.dispatch_pass().await.remove(0);
-    let (report, answer) = h
-        .execute(&envelope, Behavior::SucceedWithForgedPublication)
-        .await;
-    for answer in [answer, h.complete(&envelope, &report).await] {
-        assert_eq!(
-            h.recorded(&envelope).await,
-            (TaskState::Succeeded, Some(OutputVisibilityState::Failed))
-        );
-        assert_eq!(answer["taskState"], "SUCCEEDED", "{answer}");
-        assert_eq!(answer["outputVisibilityState"], "FAILED", "{answer}");
+async fn rejected_output_that_does_not_gate_is_answered_as_succeeded() {
+    for (required, bound) in [(false, true), (true, false)] {
+        let case = format!("required {required}, bound {bound}");
+        let h = Harness::new();
+        let envelope = dispatched_plan(&h, required, bound).await;
+        let (report, answer) = h
+            .execute(&envelope, Behavior::SucceedWithForgedPublication)
+            .await;
+        for answer in [answer, h.complete(&envelope, &report).await] {
+            assert_eq!(
+                h.recorded(&envelope).await,
+                (TaskState::Succeeded, Some(OutputVisibilityState::Failed)),
+                "{case}"
+            );
+            assert_eq!(answer["taskState"], "SUCCEEDED", "{case}: {answer}");
+            assert_eq!(
+                answer["outputVisibilityState"], "FAILED",
+                "{case}: {answer}"
+            );
+        }
+    }
+}
+
+/// No visibility is a complete answer when there is no output to verify.
+#[tokio::test]
+async fn attempts_without_an_output_to_verify_are_answered_without_visibility() {
+    for (behavior, state, label) in [
+        (
+            Behavior::SucceedWithoutPublication,
+            TaskState::Succeeded,
+            "SUCCEEDED",
+        ),
+        (Behavior::FailTerminal, TaskState::Failed, "FAILED"),
+    ] {
+        let h = Harness::new();
+        let envelope = dispatched_plan(&h, false, true).await;
+        let (_, answer) = h.execute(&envelope, behavior).await;
+        assert_eq!(h.recorded(&envelope).await, (state, None));
+        assert_eq!(answer["taskState"], label, "{answer}");
+        assert!(answer.get("outputVisibilityState").is_none(), "{answer}");
     }
 }
 

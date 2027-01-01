@@ -371,24 +371,35 @@ not mean that the task succeeded.
 the completed attempt. For retryable failures it remains `FAILED`; the durable
 projection in `system.orchestration.tasks` may subsequently move the task to
 retry-wait or redispatched state for the next attempt. It also remains
-`SUCCEEDED` when a required output then fails verification.
+`SUCCEEDED` when the output then fails verification.
 
 `TaskCompletedResponse.taskState` is the state of the task, read after everything
 the callback published: `SUCCEEDED`, `FAILED`, `CANCELLED`, `SKIPPED` or
-`RETRY_WAIT`. A rejected required output makes it `FAILED`. Workers that act on
-the result of the task must read this field, not `finalState`.
-`TaskCompletedResponse.outputVisibilityState` is the visibility of the attempt's
-output (`PENDING`, `VISIBLE` or `FAILED`), if the task records one. An optional
-output that fails verification leaves the task `SUCCEEDED` with visibility
-`FAILED`.
+`RETRY_WAIT`. `TaskCompletedResponse.outputVisibilityState` is the visibility of
+the attempt's output in the same read (`PENDING`, `VISIBLE` or `FAILED`), if the
+task records one. Both are an observation of the task at that time, not a record
+of what this report caused: another request can have changed the task since.
+Workers that act on the result of the task must read these fields, not
+`finalState`.
 
-Both fields are absent if the state could not be read, does not show how the
-attempt ended, or the task is already at a later attempt. Worker-pull hosts do
-not send them. Read the run in those cases.
+An output that fails verification has visibility `FAILED`. If the output is
+required and the run is bound to verified-output release, the task is `FAILED`
+too. An optional output, or a required output of a run without that binding,
+leaves the task `SUCCEEDED`.
 
-A repeat of an accepted report gets the same answer, except after a required
-output was rejected: the repeat is refused with 409 `task_already_terminal`, and
-its `state` is `FAILED`.
+Both fields are absent if the state could not be read in time, does not show how
+the attempt ended or a verdict that the callback already knows, or if the task is
+at another attempt. Worker-pull hosts do not send them. Read the run in those
+cases.
+
+A repeat of an accepted report is acknowledged again, but its `taskState` and
+`outputVisibilityState` are a new observation and can differ. If a rejected output
+failed the task, a repeat of that report is refused with 409
+`task_already_terminal`, and its `state` is `FAILED`.
+
+Responses can gain optional fields within a version. Readers must ignore response
+fields they do not know; a reader that rejects them can fail. See the
+[schema evolution policy](schema-evolution-policy.md).
 
 ## Local Development Parity
 

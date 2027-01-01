@@ -3,6 +3,9 @@
 //! This crate owns the JSON/OpenAPI worker wire surface. Runtime crates may
 //! re-export these types, but they should not redefine callback or dispatch
 //! payloads locally.
+//!
+//! Responses can gain optional fields within a version. Readers must ignore
+//! response fields they do not know; a reader that rejects them can fail.
 
 #![forbid(unsafe_code)]
 
@@ -510,6 +513,8 @@ pub struct TaskCompletedRequest {
 }
 
 /// Response body for task-completed callbacks.
+///
+/// Readers must ignore fields they do not know: later versions can add optional ones.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskCompletedResponse {
@@ -520,15 +525,17 @@ pub struct TaskCompletedResponse {
     /// the durable orchestration projection may move the task into retry state even
     /// though this field remains `FAILED`.
     pub final_state: String,
-    /// State of the task after everything this callback published: `SUCCEEDED`,
-    /// `FAILED`, `CANCELLED`, `SKIPPED` or `RETRY_WAIT`. It is `FAILED` when a
-    /// required output was rejected, whatever outcome the worker reported. Absent
-    /// when the state could not be read or does not show how this attempt ended, and
+    /// State of the task, observed after everything this callback published:
+    /// `SUCCEEDED`, `FAILED`, `CANCELLED`, `SKIPPED` or `RETRY_WAIT`. It is not a record
+    /// of what this report caused; another request can have changed the task since.
+    /// A rejected required output makes it `FAILED` if the run is bound to
+    /// verified-output release; on other runs the task stays `SUCCEEDED`. Absent when
+    /// the state could not be read in time or does not show how this attempt ended, and
     /// on worker-pull hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_state: Option<String>,
-    /// Visibility of this attempt's output. Present only with `taskState`, when the
-    /// task records one.
+    /// Visibility of this attempt's output in the same observation. Present only with
+    /// `taskState`, when the task records one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_visibility_state: Option<TaskOutputVisibilityState>,
     /// Server timestamp.

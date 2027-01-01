@@ -5,6 +5,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
@@ -311,6 +312,9 @@ pub enum CallbackReceipt {
     Untracked,
     /// The fold accepted this report.
     Applied,
+    /// The fold accepted this report, and the lookup saw that the attempt's output
+    /// already has a verdict: it is visible or failed.
+    AppliedWithVerdict,
     /// Computation succeeded and this claim still needs publication reconciliation.
     PublicationOnly,
     /// The successful attempt already bound a different immutable publication claim.
@@ -576,7 +580,11 @@ async fn write_callback<T, W: OrchestrationLedgerWriter, L: TaskStateLookup>(
         return Some(finish_callback(handler, callback_write_failure(error)));
     }
     let failure = match lookup.callback_receipt(task_id, event, true).await {
-        Ok(CallbackReceipt::Applied | CallbackReceipt::Untracked) => return None,
+        Ok(
+            CallbackReceipt::Applied
+            | CallbackReceipt::AppliedWithVerdict
+            | CallbackReceipt::Untracked,
+        ) => return None,
         Ok(CallbackReceipt::Unapplied { state, expired }) => {
             lease_rejection(handler, state.as_deref(), identity, expired).unwrap_or_else(|| {
                 CallbackResult::InternalError("callback acceptance is unconfirmed".into())
@@ -1043,15 +1051,22 @@ async fn reconcile_publication<
     completed_response(lookup, task_id, identity, WorkerOutcome::Succeeded, true).await
 }
 
+/// How long an accepted completion waits for its task to be read back.
+///
+/// The answer is complete without the task, so a slow store must not use up the
+/// time that the worker allows for the whole callback (30 seconds by default).
+const SELECTED_TASK_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Answers an accepted completion.
 ///
 /// `finalState` acknowledges the outcome that the worker reported, as the
-/// published contract says. `taskState` is what the attempt came to, read after
-/// everything this request published: a rejected required output fails the task.
+/// published contract says. `taskState` is an observation of the task, read after
+/// everything this request published. Another request can have changed it since.
 ///
-/// The completion is already accepted, so a failed read does not change the
-/// status; the answer then has no `taskState`. `judged` tells that this request
-/// published a verdict on the output, which the selected state must then show.
+/// The completion is already accepted, so a failed or slow read does not change
+/// the status; the answer then has no `taskState`. `judged` tells that this
+/// request published or saw a verdict on the output, so a selected state without
+/// one is behind.
 async fn completed_response<L: TaskStateLookup>(
     lookup: &L,
     task_id: &str,
@@ -1059,10 +1074,18 @@ async fn completed_response<L: TaskStateLookup>(
     outcome: WorkerOutcome,
     judged: bool,
 ) -> CallbackResult<TaskCompletedResponse> {
-    let selected = lookup.selected_task(task_id).await.unwrap_or_else(|error| {
-        tracing::warn!(%error, "completion accepted, but the task could not be read back");
-        None
-    });
+    let read = tokio::time::timeout(SELECTED_TASK_TIMEOUT, lookup.selected_task(task_id)).await;
+    let selected = match read {
+        Ok(Ok(selected)) => selected,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "completion accepted, but the task could not be read back");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("completion accepted, but reading the task back took too long");
+            None
+        }
+    };
     let recorded = selected.filter(|selected| selected.shows_end_of(identity, judged));
     let final_state = match outcome {
         WorkerOutcome::Succeeded => "SUCCEEDED",
@@ -1308,8 +1331,9 @@ where
             }
         };
         match receipt {
-            CallbackReceipt::Applied => {
-                return completed_response(lookup, task_id, identity, worker_outcome, false).await;
+            CallbackReceipt::Applied | CallbackReceipt::AppliedWithVerdict => {
+                let judged = matches!(receipt, CallbackReceipt::AppliedWithVerdict);
+                return completed_response(lookup, task_id, identity, worker_outcome, judged).await;
             }
             CallbackReceipt::ConflictingPublication => return bound_claim_conflict(),
             CallbackReceipt::Untracked | CallbackReceipt::PublicationOnly
@@ -1674,6 +1698,10 @@ mod tests {
         current: HashMap<String, BoundPublication>,
         /// What a read after the last write returns.
         selected: Result<Option<SelectedTask>, String>,
+        /// That read never returns.
+        selected_stalls: bool,
+        /// The report is a repeat, and its output already has a verdict.
+        repeat_with_verdict: bool,
         lease_expiry_supported: bool,
         causal_floor: Option<String>,
     }
@@ -1685,6 +1713,8 @@ mod tests {
                 publications: HashMap::new(),
                 current: HashMap::new(),
                 selected: Ok(None),
+                selected_stalls: false,
+                repeat_with_verdict: false,
                 lease_expiry_supported: false,
                 causal_floor: None,
             }
@@ -1735,7 +1765,23 @@ mod tests {
             &self,
             _task_id: &str,
         ) -> Result<Option<SelectedTask>, CallbackStorageError> {
+            if self.selected_stalls {
+                std::future::pending::<()>().await;
+            }
             self.selected.clone().map_err(Into::into)
+        }
+
+        async fn callback_receipt(
+            &self,
+            _task_id: &str,
+            _event: &OrchestrationEvent,
+            _reload: bool,
+        ) -> Result<CallbackReceipt, CallbackStorageError> {
+            Ok(if self.repeat_with_verdict {
+                CallbackReceipt::AppliedWithVerdict
+            } else {
+                CallbackReceipt::Untracked
+            })
         }
 
         async fn causal_floor(&self, _task_id: &str) -> Result<Option<String>, String> {
@@ -2926,14 +2972,86 @@ mod tests {
             assert!(response.acknowledged, "{name}");
             assert_eq!(response.final_state, "SUCCEEDED", "{name}");
             assert_eq!(
-                response
-                    .task_state
-                    .as_deref()
-                    .zip(response.output_visibility_state),
-                recorded,
+                (
+                    response.task_state.as_deref(),
+                    response.output_visibility_state
+                ),
+                recorded.map_or((None, None), |(state, visibility)| {
+                    (Some(state), Some(visibility))
+                }),
                 "{name}"
             );
         }
+    }
+
+    /// The repeat publishes nothing, but its receipt already showed a verdict. A
+    /// later read without one is behind.
+    #[tokio::test]
+    async fn repeat_of_a_judged_report_ignores_a_read_without_the_verdict() {
+        use OutputVisibilityState::{Pending, Visible};
+        for (read_back, recorded) in [
+            (None, (None, None)),
+            (Some(Pending), (None, None)),
+            (
+                Some(Visible),
+                (Some("SUCCEEDED"), Some(TaskOutputVisibilityState::Visible)),
+            ),
+        ] {
+            let ledger = Arc::new(MockLedger::default());
+            let ctx = CallbackContext::new(
+                ledger.clone(),
+                Arc::new(MockTokenValidator::allow_all()),
+                "tenant-1",
+                "workspace-1",
+            );
+            let mut lookup = MockTaskLookup::new();
+            lookup.add_task("task-1", upload_task_state("SUCCEEDED"));
+            lookup.repeat_with_verdict = true;
+            lookup.selected = Ok(Some(SelectedTask {
+                state: upload_task_state("SUCCEEDED"),
+                output_visibility: read_back,
+            }));
+            let request = publication_request(publication_descriptor());
+            let result = handle_task_completed(&ctx, "task-1", "token", request, &lookup).await;
+            let CallbackResult::Ok(response) = result else {
+                panic!("{read_back:?}: an accepted repeat stays a 200, got {result:?}");
+            };
+            assert_eq!(response.final_state, "SUCCEEDED", "{read_back:?}");
+            assert_eq!(
+                (
+                    response.task_state.as_deref(),
+                    response.output_visibility_state
+                ),
+                recorded,
+                "{read_back:?}"
+            );
+            assert!(ledger.events.lock().unwrap().is_empty(), "{read_back:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_read_back_does_not_hold_the_completion_answer() {
+        let ctx = CallbackContext::new(
+            Arc::new(MockLedger::default()),
+            Arc::new(MockTokenValidator::allow_all()),
+            "tenant-1",
+            "workspace-1",
+        )
+        .with_publication_verifier(Arc::new(MockPublicationVerifier::default()));
+        let mut lookup = MockTaskLookup::new();
+        lookup.add_task("task-1", upload_task_state("RUNNING"));
+        lookup.selected_stalls = true;
+        let started = tokio::time::Instant::now();
+        let request = publication_request(publication_descriptor());
+        let result = handle_task_completed(&ctx, "task-1", "token", request, &lookup).await;
+        assert_eq!(started.elapsed().as_secs(), SELECTED_TASK_TIMEOUT.as_secs());
+        let CallbackResult::Ok(response) = result else {
+            panic!("the accepted completion stays a 200, got {result:?}");
+        };
+        assert!(response.acknowledged);
+        assert_eq!(response.final_state, "SUCCEEDED");
+        assert_eq!(response.task_state, None);
+        assert_eq!(response.output_visibility_state, None);
     }
 
     /// A fresh output can bind only where the upload route permits it.

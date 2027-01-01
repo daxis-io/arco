@@ -202,19 +202,14 @@ fn completed_and_error_messages_roundtrip_wire_format() {
 
     let response = WorkerTaskCompletedResponse {
         acknowledged: true,
-        final_state: "FAILED".to_string(),
+        final_state: "SUCCEEDED".to_string(),
         server_time: timestamp(1_767_225_611),
         output_visibility_state: Some(WorkerOutputVisibilityState::Failed as i32),
-        task_state: Some("RETRY_WAIT".to_string()),
+        task_state: Some("FAILED".to_string()),
     };
     let decoded = WorkerTaskCompletedResponse::decode(response.encode_to_vec().as_slice())
         .expect("completed response");
-    assert_eq!(decoded.final_state, "FAILED");
-    assert_eq!(decoded.task_state(), "RETRY_WAIT");
-    assert_eq!(
-        decoded.output_visibility_state(),
-        WorkerOutputVisibilityState::Failed
-    );
+    assert_eq!(decoded, response);
 
     let error = WorkerCallbackError {
         error: "attempt_id_mismatch".to_string(),
@@ -231,4 +226,53 @@ fn completed_and_error_messages_roundtrip_wire_format() {
         WorkerCallbackError::decode(error.encode_to_vec().as_slice()).expect("callback error");
     assert_eq!(decoded.expected_attempt_id.as_deref(), Some("att-123"));
     assert_eq!(decoded.reason.as_deref(), Some("attempt_superseded"));
+}
+
+/// The completion answer before `output_visibility_state` and `task_state`.
+#[derive(Clone, PartialEq, Message)]
+struct OldTaskCompletedResponse {
+    #[prost(bool, tag = "1")]
+    acknowledged: bool,
+    #[prost(string, tag = "2")]
+    final_state: String,
+    #[prost(message, optional, tag = "3")]
+    server_time: Option<prost_types::Timestamp>,
+}
+
+/// The two added fields alone, at the tags that are now fixed.
+#[derive(Clone, PartialEq, Message)]
+struct AddedTaskCompletedFields {
+    #[prost(int32, optional, tag = "4")]
+    output_visibility_state: Option<i32>,
+    #[prost(string, optional, tag = "5")]
+    task_state: Option<String>,
+}
+
+#[test]
+fn completed_response_is_compatible_with_its_old_schema() {
+    let old = OldTaskCompletedResponse {
+        acknowledged: true,
+        final_state: "SUCCEEDED".to_string(),
+        server_time: timestamp(1_767_225_611),
+    };
+    let mut new = WorkerTaskCompletedResponse::decode(old.encode_to_vec().as_slice())
+        .expect("new reader, old answer");
+    assert_eq!(new.final_state, "SUCCEEDED");
+    assert_eq!(new.output_visibility_state, None);
+    assert_eq!(new.task_state, None);
+
+    new.output_visibility_state = Some(WorkerOutputVisibilityState::Failed as i32);
+    new.task_state = Some("FAILED".to_string());
+    let bytes = new.encode_to_vec();
+    assert_eq!(
+        OldTaskCompletedResponse::decode(bytes.as_slice()).expect("old reader, new answer"),
+        old
+    );
+    assert_eq!(
+        AddedTaskCompletedFields::decode(bytes.as_slice()).expect("added fields"),
+        AddedTaskCompletedFields {
+            output_visibility_state: Some(3),
+            task_state: Some("FAILED".to_string()),
+        }
+    );
 }

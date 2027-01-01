@@ -2325,6 +2325,7 @@ mod orchestration {
                         pointer_version: result.pointer_version,
                         visibility_status: result.visibility_status.into(),
                         repair_pending: result.repair_pending,
+                        published: true,
                     })
                 }
             }),

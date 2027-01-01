@@ -64,6 +64,91 @@ at least once. External side effects need idempotency keys scoped to run, task,
 and operation, not attempt ID. A healthy heartbeat thread alone does not bound
 how long the actual work runs.
 
+## Workspace evidence on the shared lock
+
+One compaction lock record serves the whole bucket. It carries a bounded map from a
+hashed workspace identity to an acquisition of that workspace, and whether its holder
+confirmed the publish. **The map is recorded and
+unused.** Freshness, planning, admission, repair, settlement and expiry compare the lock
+sequence with the manifest epoch, as they did before the map. An idle workspace still
+looks stale after another workspace takes the lock.
+
+### What an entry says
+
+`sequence` is the fencing sequence of the workspace's latest acquisition that did not end
+by saying it appended nothing: it appended, may have appended, or published an explicit
+empty fence. `published` says only that everything this one acquisition appended is
+visible at an epoch equal to that sequence. It says nothing about earlier acquisitions,
+whose lost appends a later publish or fence hides.
+
+The write that takes the lock marks the workspace open, before any append is possible. A
+missing entry means "unknown", never "no
+append": binaries that do not know the map drop all of it when they take the lock, and
+the map keeps only the 256 entries with the highest sequences. A write gives up more of
+them, oldest first, if the record would exceed 64 KiB. A malformed map, or one with a
+duplicate name, counts as absent and never makes the record unreadable.
+
+A holder confirms its entry only if the visible manifest carries its fence as the epoch.
+The compaction response says so in `published`: this batch is visible through a manifest
+that this request, or a twin with the same batch and fence, published at exactly that
+epoch. It is false if nothing changed, if a persisted snapshot lost the pointer write, if
+the answer comes from the recovery of an earlier attempt, and if the manifest kept a
+higher epoch because the lock record was reset. An older compactor does not send it, which
+also reads as false. A lease that appended nothing restores the preceding entry. That
+includes the capability refresh and barrier, whose empty publish moves the epoch past a
+confirmed entry. Any other unconfirmed lease leaves its entry open.
+
+The evidence costs no storage request. A request made for it under the lease could stall
+and outlive the lease, so a holder uses only what the compactor already reports.
+
+Takeover, renewal, release and a force-break by a workspace-tracking lock keep the entries
+of other workspaces, if the storage supports body-bound reads. A force-broken holder's
+entry stays open. A lock without tracking drops every entry.
+
+The map, the sequence and the version for the conditional write come from one body-bound
+response. On a store that repeats version tokens, such as one with content ETags, separate
+requests could combine the token of one record with the map of another. Only an adapter
+that does not support such a read falls back to separate requests; it keeps the lock but
+no map.
+
+This read has a different error surface from the HEAD and GET it replaces. If a store
+serves those but fails the body-bound request, taking, renewing, breaking or releasing the
+lock fails where it succeeded before, and the cleanup of a dropped guard leaves the lease
+to its TTL. It fails closed on purpose: separate requests could mix two records.
+
+### Why nothing uses it
+
+An earlier version let a workspace with a confirmed entry plan, retry and recover
+dispatches after another workspace took the lock, while none of its tasks was RUNNING.
+That can fail a task that succeeded. Times are in seconds, and lease expiry is not
+checked at fold time:
+
+1. At 310 a due retry is published on the entry. This refreshes the watermark. Without
+   the entry, the retry waits and the watermark stays at 1.
+2. At 311 a `TaskStarted` that was minted at 0 is published. Its event ID is older than
+   the committed one, so the watermark stays at 310.
+3. At 312 the task's completion is appended, and its publication is lost.
+4. At 313 a deployment publishes an explicit empty fence. The sequence is exact again.
+5. At 340 a sweep sees an exact sequence and a recent watermark, and fails the task.
+
+Without the entry, the watermark is old at 340 and the expiry waits. That nothing is
+RUNNING when the entry is used does not help, because the task starts later.
+
+### Before anything may use it
+
+All of these must hold:
+
+- No publication made on an entry can permit an unconditional lease expiry, then or later.
+  Either the workspace can never run one again, or that expiry stops relying on the
+  watermark and the exact sequence.
+- The consumer tolerates what an entry cannot see: an append that landed after its lease
+  ended, and a lost append that a later publish of the same workspace hid. Checked expiry
+  alone does not protect such a completion, because its row has not changed.
+- The consumer decides again under the lock, against the manifest it planned from. After
+  the lock record is lost, its sequence climbs through old epochs again, so an epoch does
+  not name a cut.
+- A test runs the schedule above against the consumer.
+
 ## Staged plan
 
 1. Add precondition-checked expiry and reader-first rollout, bounded reaping,

@@ -123,6 +123,9 @@ const FLOW_COMPACTOR_REPLAY: &str =
     "crates/arco-flow/src/orchestration/compactor/service/replay.rs";
 const FLOW_BOOTSTRAP: &str = "crates/arco-flow/src/orchestration/compactor/bootstrap.rs";
 const FLOW_COMPACTOR_SERVICE: &str = "crates/arco-flow/src/orchestration/compactor/service.rs";
+const FLOW_DURABLE_PUSH: &str =
+    "crates/arco-flow/src/orchestration/compactor/service/durable_push.rs";
+const FLOW_WORKER_PULL: &str = "crates/arco-flow/src/orchestration/worker_pull.rs";
 const FLOW_DISPATCHER: &str = "crates/arco-flow/src/bin/arco_flow_dispatcher.rs";
 const FLOW_LEDGER: &str = "crates/arco-flow/src/orchestration/ledger.rs";
 const FLOW_OUTPUT_UPLOAD: &str = "crates/arco-flow/src/orchestration/callbacks/output_upload.rs";
@@ -1897,12 +1900,48 @@ fn lock_families() -> Vec<Family> {
                 caller(
                     API_ORCHESTRATION_COMPACTION,
                     Item::Fn("acquire_compaction_lease"),
-                    "let lock = DistributedLock::new(storage.backend().clone(), lock_path);",
+                    "let lock = DistributedLock::new(storage.backend().clone(), lock_path)",
                 ),
                 caller(
                     FLOW_STATE,
                     Item::Fn("cancel_run"),
-                    "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
+                    "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path)",
+                ),
+                // An acquisition that keeps no entry drops every workspace's evidence.
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("orchestration_compaction_lock"),
+                    ".with_workspace_appends(storage.tenant_id(), storage.workspace_id())",
+                ),
+                caller(
+                    API_ORCHESTRATION_COMPACTION,
+                    Item::Fn("acquire_compaction_lease"),
+                    ".with_workspace_appends(storage.tenant_id(), storage.workspace_id())",
+                ),
+                caller(
+                    API_ORCHESTRATION_COMPACTION,
+                    Item::Fn("compact_event_paths_with_result"),
+                    ".with_workspace_appends(storage.tenant_id(), storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_STATE,
+                    Item::Fn("cancel_run"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_COMPACTOR_SERVICE,
+                    Item::Fn("acquire_push_compaction_lease"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_DURABLE_PUSH,
+                    Item::Fn("acquire_durable_push_lease"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_WORKER_PULL,
+                    Item::Fn("transact"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
                 ),
                 does(
                     Read,
@@ -1911,7 +1950,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits",
+            note: "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits. The record also keeps evidence of each workspace's acquisitions, which is recorded and unused; see ADR-046",
         },
         Family {
             id: "control-plane-root-lock",

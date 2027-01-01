@@ -103,6 +103,16 @@ pub struct OrchestrationCompactionResponse {
     /// Whether post-commit repair is still pending.
     #[serde(default)]
     pub repair_pending: bool,
+
+    /// Whether this request's event batch is visible through a manifest that the request
+    /// published, or a twin with the same batch and fence did, and the epoch of that
+    /// manifest equals the request's fencing token.
+    ///
+    /// False if nothing changed, if the manifest did not become visible, if it kept a
+    /// higher epoch, or if the answer describes an earlier publication. Compactors that
+    /// predate this field leave it out, which reads as false.
+    #[serde(default)]
+    pub published: bool,
 }
 
 #[cfg(test)]
@@ -155,5 +165,17 @@ mod tests {
             parsed.required_fold_capabilities,
             ["dependency_release.verified_output.v1"]
         );
+    }
+
+    #[test]
+    fn a_response_from_an_older_compactor_does_not_confirm_a_publication() {
+        let response: super::OrchestrationCompactionResponse =
+            serde_json::from_value(serde_json::json!({
+                "events_processed": 1,
+                "manifest_revision": "01J",
+                "visibility_status": "visible"
+            }))
+            .expect("the released response shape");
+        assert!(!response.published);
     }
 }

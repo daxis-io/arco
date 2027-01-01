@@ -94,6 +94,7 @@ jsonwebtoken = { version = "10", default-features = false }
 prost-types = { workspace = true }
 
 [dev-dependencies]
+arco-core = { path = "../arco-core", default-features = false, features = ["test-utils"] }
 tokio-test = { workspace = true }
 criterion = { workspace = true }
 tower = { workspace = true }

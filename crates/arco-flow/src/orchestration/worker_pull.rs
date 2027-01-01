@@ -1724,7 +1724,8 @@ impl WorkerPull {
         let lock = DistributedLock::new(
             self.storage.backend().clone(),
             orchestration_compaction_lock_path(),
-        );
+        )
+        .with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id());
         let work_deadline = deadline - LOCK_RELEASE_RESERVE;
         let lock = if self.pointer_claim_enabled {
             lock.with_acquisition_identity()

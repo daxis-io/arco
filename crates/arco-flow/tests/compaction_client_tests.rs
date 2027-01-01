@@ -56,6 +56,7 @@ async fn compact_handler(
                     pointer_version: String::new(),
                     visibility_status: VisibilityStatus::Visible,
                     repair_pending: false,
+                    published: true,
                 },
             ),
         );
@@ -79,6 +80,7 @@ async fn compact_handler(
                             pointer_version: String::new(),
                             visibility_status: VisibilityStatus::Visible,
                             repair_pending: false,
+                            published: true,
                         },
                     ),
                 );
@@ -108,6 +110,7 @@ async fn compact_handler(
                 pointer_version: "ptr-1".to_string(),
                 visibility_status: VisibilityStatus::Visible,
                 repair_pending: false,
+                published: true,
             },
         ),
     )

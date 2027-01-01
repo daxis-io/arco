@@ -472,6 +472,7 @@ async fn compact_handler(
         pointer_version,
         visibility_status,
         repair_pending,
+        published,
     } = state
         .compactor
         .compact_events_fenced_requiring(
@@ -490,6 +491,7 @@ async fn compact_handler(
         pointer_version,
         visibility_status: visibility_status.into(),
         repair_pending,
+        published,
     }))
 }
 
@@ -523,6 +525,7 @@ async fn salvage_rebuild_handler(
         pointer_version,
         visibility_status,
         repair_pending,
+        published,
     } = state
         .compactor
         .salvage_from_ledger_manifest_path_fenced(
@@ -540,6 +543,7 @@ async fn salvage_rebuild_handler(
         pointer_version,
         visibility_status: visibility_status.into(),
         repair_pending,
+        published,
     }))
 }
 
@@ -581,6 +585,7 @@ async fn restore_handler(
         pointer_version,
         visibility_status,
         repair_pending,
+        published,
     } = state
         .compactor
         .restore_selected_cut(
@@ -598,6 +603,7 @@ async fn restore_handler(
         pointer_version,
         visibility_status: visibility_status.into(),
         repair_pending,
+        published,
     }))
 }
 

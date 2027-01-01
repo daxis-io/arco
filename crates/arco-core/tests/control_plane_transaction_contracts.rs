@@ -148,6 +148,7 @@ fn orchestration_compaction_response_includes_repair_pending() {
         pointer_version: "ptr-2".to_string(),
         visibility_status: VisibilityStatus::Visible,
         repair_pending: true,
+        published: true,
     };
 
     let json = serde_json::to_value(&response).expect("serialize");

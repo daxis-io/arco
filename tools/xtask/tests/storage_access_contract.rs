@@ -1950,7 +1950,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits. The record also keeps evidence of each workspace's acquisitions, which is recorded and unused; see ADR-046",
+            note: "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits. The flow compactor only reads it, to validate a caller's fence. Its two capability refresh endpoints try to acquire it when they have to publish, so under these grants such a refresh fails and writes nothing. The record also keeps evidence of each workspace's acquisitions, which is recorded and unused; see ADR-046",
         },
         Family {
             id: "control-plane-root-lock",

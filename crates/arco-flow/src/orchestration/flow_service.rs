@@ -25,7 +25,7 @@ use arco_core::storage::StorageBackend;
 
 use crate::compaction_client::{
     compact_orchestration_events_fenced_requiring, publish_fenced_compaction,
-    refresh_remote_capability,
+    refresh_remote_lease_expiry,
 };
 use crate::error::Result;
 use crate::orchestration::LedgerWriter;
@@ -53,9 +53,88 @@ fn orchestration_compaction_lock(storage: &ScopedStorage) -> DistributedLock<dyn
         .with_workspace_appends(storage.tenant_id(), storage.workspace_id())
 }
 
+/// Response header in which the compactor says how a lease expiry refresh ended.
+pub const LEASE_EXPIRY_REFRESH_HEADER: &str = "x-arco-lease-expiry-refresh";
+
+/// How a lease expiry refresh ended on the compactor.
+///
+/// A code names the step, not the cause. It is for logs and operators, and no
+/// code may decide what a caller does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseExpiryRefresh {
+    /// This compactor is not configured as ready. It read and wrote nothing.
+    Disabled,
+    /// The selected manifest already has the marker.
+    AlreadySelected,
+    /// The marker was published and is visible.
+    Published,
+    /// The workspace uses worker pull, which has no refresh.
+    WorkerPull,
+    /// The selected manifest could not be loaded.
+    LoadFailed,
+    /// Every attempt to take the compaction lock found it held or lost it to
+    /// another writer. The holder can have changed between attempts.
+    LockContended,
+    /// Taking the compaction lock failed for any other reason: storage refused
+    /// or failed a request, the lock record could not be read or written as
+    /// JSON, or its fencing sequence is used up.
+    LockFailed,
+    /// The lock was taken, and the publication returned an error. It may still
+    /// have become visible.
+    PublishUnconfirmed,
+    /// The publication was stored and did not become visible.
+    NotVisible,
+}
+
+impl LeaseExpiryRefresh {
+    /// Every code.
+    pub const ALL: [Self; 9] = [
+        Self::Disabled,
+        Self::AlreadySelected,
+        Self::Published,
+        Self::WorkerPull,
+        Self::LoadFailed,
+        Self::LockContended,
+        Self::LockFailed,
+        Self::PublishUnconfirmed,
+        Self::NotVisible,
+    ];
+
+    /// The value sent in [`LEASE_EXPIRY_REFRESH_HEADER`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::AlreadySelected => "already_selected",
+            Self::Published => "published",
+            Self::WorkerPull => "worker_pull",
+            Self::LoadFailed => "load_failed",
+            Self::LockContended => "lock_contended",
+            Self::LockFailed => "lock_failed",
+            Self::PublishUnconfirmed => "publish_unconfirmed",
+            Self::NotVisible => "not_visible",
+        }
+    }
+
+    /// Every HTTP status the compactor can send with this code. A caller treats
+    /// any other pair as unclassified.
+    #[must_use]
+    pub const fn statuses(self) -> &'static [u16] {
+        match self {
+            Self::Disabled | Self::AlreadySelected | Self::Published => &[204],
+            Self::WorkerPull => &[409],
+            Self::LockContended | Self::NotVisible => &[500],
+            Self::LockFailed => &[404, 409, 500],
+            Self::LoadFailed | Self::PublishUnconfirmed => &[400, 404, 409, 500],
+        }
+    }
+}
+
 /// Attempts the reader rollout refresh and returns the reloaded projection on success.
 ///
 /// A failed request or reload leaves the caller's original projection in use.
+/// A remote compactor's answer, whatever it is, never makes the caller take the
+/// compaction lock or send a compaction: only the reloaded manifest counts.
 pub async fn refresh_lease_expiry_support(
     storage: &ScopedStorage,
     compactor: &MicroCompactor,
@@ -86,19 +165,28 @@ pub async fn refresh_lease_expiry_support(
         return None;
     }
 
+    let mut answer = None;
     let refreshed = async {
         // A remote controller must not take a fence an older compactor cannot publish.
         if let Some(url) = orch_compactor_url {
-            refresh_remote_capability(url, "refresh-fold-capability").await?;
+            answer = Some(refresh_remote_lease_expiry(url).await?);
         } else {
-            publish_lease_expiry_marker(storage, compactor).await?;
+            publish_lease_expiry_marker(storage, compactor)
+                .await
+                .map_err(|(_, error)| error)?;
         }
         compactor.load_state().await
     }
     .await;
     let error = match &refreshed {
         Ok((manifest, _)) if manifest_supports(manifest, LEASE_EXPIRY_V1) => return refreshed.ok(),
-        Ok(_) => "refreshed manifest does not advertise lease_expiry.v1".to_owned(),
+        Ok(_) => {
+            let missing = "refreshed manifest does not advertise lease_expiry.v1";
+            answer.map_or_else(
+                || missing.to_owned(),
+                |answer| format!("{missing}; the compactor answered {answer}"),
+            )
+        }
         Err(error) => error.to_string(),
     };
     tracing::warn!(%error, "lease expiry refresh failed; continuing with legacy semantics");
@@ -168,27 +256,43 @@ pub async fn establish_fold_capability_barrier(
 /// Publishes the lease expiry marker with the configured compactor under a fence.
 ///
 /// Callers check that the feature is enabled and the workspace uses push compaction.
+/// This does not check whether an earlier acquisition of the lock left an append
+/// unpublished, and its publication hides such a gap.
 ///
 /// # Errors
 ///
-/// Returns an error if the refresh cannot be made visible.
+/// Returns the step that failed, with its error, if the refresh cannot be made visible.
 pub async fn publish_lease_expiry_marker(
     storage: &ScopedStorage,
     compactor: &MicroCompactor,
-) -> Result<()> {
+) -> std::result::Result<(), (LeaseExpiryRefresh, crate::error::Error)> {
     let lock_path = orchestration_compaction_lock_path();
     let guard = orchestration_compaction_lock(storage)
         .acquire(DEFAULT_LOCK_TTL, 10)
-        .await?;
+        .await
+        .map_err(|error| {
+            let code = if matches!(error, arco_core::Error::LockContended { .. }) {
+                LeaseExpiryRefresh::LockContended
+            } else {
+                LeaseExpiryRefresh::LockFailed
+            };
+            (code, crate::error::Error::from(error))
+        })?;
     let result = compactor
         .compact_events_fenced(vec![], guard.fencing_token().sequence(), lock_path)
         .await;
     if let Err(error) = guard.release_unappended().await {
-        tracing::warn!(%error, "failed to release compaction lock after feature refresh");
+        let cause = crate::error::Error::from(error).log_safe_cause();
+        tracing::warn!(
+            cause,
+            "failed to release compaction lock after feature refresh"
+        );
     }
-    if result?.visibility_status != CompactionVisibility::Visible {
-        return Err(crate::error::Error::dispatch(
-            "feature refresh did not become visible",
+    let published = result.map_err(|error| (LeaseExpiryRefresh::PublishUnconfirmed, error))?;
+    if published.visibility_status != CompactionVisibility::Visible {
+        return Err((
+            LeaseExpiryRefresh::NotVisible,
+            crate::error::Error::dispatch("feature refresh did not become visible"),
         ));
     }
     Ok(())
@@ -1626,7 +1730,7 @@ mod tests {
             LedgerFreshness::Current
         ));
         assert!(
-            refresh_remote_capability(&format!("http://{address}"), "refresh-fold-capability")
+            refresh_remote_lease_expiry(&format!("http://{address}"))
                 .await
                 .is_err()
         );
@@ -1635,6 +1739,228 @@ mod tests {
             LedgerFreshness::Current
         ));
         server.abort();
+    }
+
+    /// `NEXT_REFRESH` is one slot per process. A test that uses it holds this.
+    static REFRESH_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Log lines written on this thread.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(line);
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn lock_record(storage: &ScopedStorage) -> Bytes {
+        storage
+            .backend()
+            .get(orchestration_compaction_lock_path())
+            .await
+            .expect("lock record")
+    }
+
+    /// Whatever the compactor answers, the caller sends nothing else, takes no
+    /// lock, counts one failure, and logs only a known code and the status.
+    #[tokio::test]
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    #[allow(clippy::too_many_lines)]
+    async fn no_refresh_answer_leads_to_a_lock_or_a_compaction() {
+        use axum::http::{Response, StatusCode};
+
+        const SENTINEL: &str = "remote-text-7f3a";
+        let _slot = REFRESH_SLOT.lock().await;
+        let storage = memory_storage();
+        let manifest = publish(&storage, "refresh-answers").await;
+        let lock = lock_record(&storage).await;
+        let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(true);
+
+        let cases: Vec<(u16, Vec<&str>, &str)> = vec![
+            (204, vec!["disabled"], "disabled"),
+            (204, vec!["already_selected"], "already_selected"),
+            (204, vec!["published"], "published"),
+            (409, vec!["worker_pull"], "worker_pull"),
+            (500, vec!["load_failed"], "load_failed"),
+            (500, vec!["lock_contended"], "lock_contended"),
+            (500, vec!["lock_failed"], "lock_failed"),
+            (409, vec!["lock_failed"], "lock_failed"),
+            (500, vec!["publish_unconfirmed"], "publish_unconfirmed"),
+            (500, vec!["not_visible"], "not_visible"),
+            // No code: an older compactor, a proxy, or a refused caller.
+            (204, vec![], "unclassified"),
+            (401, vec![], "unclassified"),
+            (404, vec![], "unclassified"),
+            (500, vec![], "unclassified"),
+            // Unknown, malformed, duplicate, or contradicting the status.
+            (500, vec![SENTINEL], "unclassified"),
+            (500, vec![""], "unclassified"),
+            (500, vec!["LOCK_FAILED"], "unclassified"),
+            (500, vec!["lock_failed, lock_failed"], "unclassified"),
+            (500, vec!["lock_failed", "lock_failed"], "unclassified"),
+            (500, vec!["lock_failed", SENTINEL], "unclassified"),
+            (500, vec!["published"], "unclassified"),
+            (204, vec!["lock_failed"], "unclassified"),
+            (200, vec!["published"], "unclassified"),
+            (304, vec!["load_failed"], "unclassified"),
+            (401, vec!["lock_failed"], "unclassified"),
+            (500, vec!["worker_pull"], "unclassified"),
+        ];
+        for (status, codes, logged) in cases {
+            let mut answer = Response::builder()
+                .status(status)
+                .header("x-detail", SENTINEL);
+            for code in &codes {
+                answer = answer.header(LEASE_EXPIRY_REFRESH_HEADER, *code);
+            }
+            // The shape a compactor uses for its own errors.
+            let body = if matches!(status, 200 | 204 | 304) {
+                String::new()
+            } else {
+                format!(r#"{{"error":"permission denied {SENTINEL}"}}"#)
+            };
+            let answer = Arc::new(std::sync::Mutex::new(Some(answer.body(body).unwrap())));
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                seen.lock().unwrap().push(uri.path().to_owned());
+                let answer = answer.lock().unwrap().take();
+                async move {
+                    answer.unwrap_or_else(|| {
+                        Response::builder()
+                            .status(StatusCode::IM_A_TEAPOT)
+                            .body(String::new())
+                            .unwrap()
+                    })
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let metrics = recorder.handle();
+            let logs = Logs::default();
+            let writer = logs.clone();
+            NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
+
+            {
+                let _recorder = metrics::set_default_local_recorder(&recorder);
+                let _logs = tracing::subscriber::set_default(
+                    tracing_subscriber::fmt()
+                        .with_ansi(false)
+                        .with_writer(move || writer.clone())
+                        .finish(),
+                );
+                let refreshed =
+                    refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest).await;
+                // A success status only means that the state was loaded again.
+                assert_eq!(
+                    refreshed.is_some(),
+                    matches!(status, 200 | 204),
+                    "{status} {codes:?}"
+                );
+            }
+
+            server.abort();
+            assert_eq!(
+                *requests.lock().unwrap(),
+                ["/internal/refresh-fold-capability"],
+                "{status} {codes:?}"
+            );
+            assert_eq!(
+                lock_record(&storage).await,
+                lock,
+                "{status} {codes:?} changed the lock"
+            );
+            let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                logs.contains(&format!("{logged} (status {status})")),
+                "{status} {codes:?}: {logs}"
+            );
+            assert!(!logs.contains(SENTINEL), "{status} {codes:?}: {logs}");
+            assert!(!logs.contains("permission"), "{status} {codes:?}: {logs}");
+            assert!(
+                metrics
+                    .render()
+                    .lines()
+                    .any(|line| line == "arco_flow_lease_expiry_refresh_failed_total 1"),
+                "{status} {codes:?}: {}",
+                metrics.render()
+            );
+        }
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Current
+        );
+    }
+
+    /// A redirect target is chosen by the remote side too.
+    #[tokio::test]
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    async fn a_refresh_transport_error_does_not_quote_the_remote_side() {
+        use axum::http::{StatusCode, header::LOCATION};
+
+        let app = axum::Router::new().fallback(|| async {
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(LOCATION, "/remote-text-7f3a")],
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let error = refresh_remote_lease_expiry(&url)
+            .await
+            .expect_err("an endless redirect")
+            .to_string();
+
+        server.abort();
+        assert!(error.contains("got no response"), "{error}");
+        assert!(!error.contains("remote-text-7f3a"), "{error}");
+    }
+
+    /// Without a remote compactor the controller publishes the marker itself,
+    /// at most once a minute, and only where it is missing.
+    #[tokio::test]
+    async fn an_in_process_refresh_publishes_once_and_then_waits() {
+        let _slot = REFRESH_SLOT.lock().await;
+        let storage = memory_storage();
+        let before = publish(&storage, "in-process-refresh").await;
+        let off = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+        let on = off.clone().with_lease_expiry_fold_support(true);
+        NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
+
+        let lock = lock_record(&storage).await;
+        assert!(
+            refresh_lease_expiry_support(&storage, &off, None, &before)
+                .await
+                .is_none()
+        );
+        assert_eq!(lock_record(&storage).await, lock);
+
+        let (after, _) = refresh_lease_expiry_support(&storage, &on, None, &before)
+            .await
+            .expect("the marker is published");
+        assert!(manifest_supports(&after, LEASE_EXPIRY_V1));
+
+        // The minute is not over, and then the marker is there.
+        let lock = lock_record(&storage).await;
+        for manifest in [&before, &after] {
+            assert!(
+                refresh_lease_expiry_support(&storage, &on, None, manifest)
+                    .await
+                    .is_none()
+            );
+            NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
+        }
+        assert_eq!(lock_record(&storage).await, lock);
     }
 
     #[tokio::test]

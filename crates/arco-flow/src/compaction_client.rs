@@ -15,6 +15,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+use crate::orchestration::flow_service::{LEASE_EXPIRY_REFRESH_HEADER, LeaseExpiryRefresh};
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -22,9 +24,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+const UNCLASSIFIED_REFRESH: &str = "unclassified";
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-pub(crate) async fn refresh_remote_capability(url: &str, route: &str) -> Result<()> {
+async fn capability_refresh_request(url: &str, route: &str) -> Result<reqwest::RequestBuilder> {
     let client = shared_http_client()?;
     let (compact_endpoint, bearer_token) = build_compactor_endpoint(url)?;
     let auth = build_auth_header(client, &compact_endpoint, bearer_token, METADATA_TIMEOUT).await?;
@@ -38,7 +42,13 @@ pub(crate) async fn refresh_remote_capability(url: &str, route: &str) -> Result<
     if let Some(auth) = auth {
         request = request.header(reqwest::header::AUTHORIZATION, auth);
     }
-    let response = request
+    Ok(request)
+}
+
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+pub(crate) async fn refresh_remote_capability(url: &str, route: &str) -> Result<()> {
+    let response = capability_refresh_request(url, route)
+        .await?
         .send()
         .await
         .map_err(|error| Error::dispatch(format!("capability refresh request failed: {error}")))?;
@@ -49,6 +59,90 @@ pub(crate) async fn refresh_remote_capability(url: &str, route: &str) -> Result<
         )));
     }
     Ok(())
+}
+
+/// What a remote compactor answered to a lease expiry refresh, for the log only.
+/// `Display` holds a known code or `unclassified`, and the numeric status.
+#[cfg_attr(
+    not(any(feature = "gcp", feature = "test-utils", feature = "http-client")),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LeaseExpiryRefreshAnswer {
+    code: &'static str,
+    status: u16,
+}
+
+impl std::fmt::Display for LeaseExpiryRefreshAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (status {})", self.code, self.status)
+    }
+}
+
+/// Asks the remote compactor to publish the lease expiry marker.
+///
+/// Neither the answer nor an error carries text the remote side chose, because
+/// callers log both. No decision may depend on the code.
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+pub(crate) async fn refresh_remote_lease_expiry(url: &str) -> Result<LeaseExpiryRefreshAnswer> {
+    let response = capability_refresh_request(url, "refresh-fold-capability")
+        .await
+        // A metadata server's error can quote its response.
+        .map_err(|_| {
+            Error::dispatch(
+                "lease expiry refresh was not sent: check the compactor URL and the identity token",
+            )
+        })?
+        .send()
+        .await
+        // A transport error can quote a redirect target.
+        .map_err(|error| {
+            Error::dispatch(if error.is_timeout() {
+                "lease expiry refresh timed out"
+            } else {
+                "lease expiry refresh got no response"
+            })
+        })?;
+    let status = response.status();
+    let answer = LeaseExpiryRefreshAnswer {
+        code: lease_expiry_refresh_code(status, response.headers()),
+        status: status.as_u16(),
+    };
+    if status.is_success() {
+        Ok(answer)
+    } else {
+        Err(Error::dispatch(format!(
+            "the compactor answered the lease expiry refresh with {answer}"
+        )))
+    }
+}
+
+/// The known code in the answer. Anything else is `unclassified`: no header, as
+/// from an older compactor or a proxy, more than one, an unknown value, or a
+/// value the compactor does not send with this status.
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+fn lease_expiry_refresh_code(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> &'static str {
+    let mut values = headers.get_all(LEASE_EXPIRY_REFRESH_HEADER).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return UNCLASSIFIED_REFRESH;
+    };
+    LeaseExpiryRefresh::ALL
+        .into_iter()
+        .find(|code| {
+            code.as_str().as_bytes() == value.as_bytes()
+                && code.statuses().contains(&status.as_u16())
+        })
+        .map_or(UNCLASSIFIED_REFRESH, LeaseExpiryRefresh::as_str)
+}
+
+#[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
+pub(crate) async fn refresh_remote_lease_expiry(_url: &str) -> Result<LeaseExpiryRefreshAnswer> {
+    Err(Error::configuration(
+        "orchestration compaction requires an HTTP client feature",
+    ))
 }
 
 #[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
@@ -271,6 +365,41 @@ fn map_http_error(status: reqwest::StatusCode, body: &str) -> Error {
 ))]
 mod tests {
     use super::*;
+
+    /// Written out, so that a wrong entry in the table the client uses shows.
+    #[test]
+    fn a_refresh_code_counts_only_with_a_status_the_compactor_sends() {
+        let sent: [(&str, &[u16]); 9] = [
+            ("disabled", &[204]),
+            ("already_selected", &[204]),
+            ("published", &[204]),
+            ("worker_pull", &[409]),
+            ("load_failed", &[400, 404, 409, 500]),
+            ("lock_contended", &[500]),
+            ("lock_failed", &[404, 409, 500]),
+            ("publish_unconfirmed", &[400, 404, 409, 500]),
+            ("not_visible", &[500]),
+        ];
+        for (code, statuses) in sent {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(LEASE_EXPIRY_REFRESH_HEADER, code.parse().unwrap());
+            for status in 100..600 {
+                let expected = if statuses.contains(&status) {
+                    code
+                } else {
+                    "unclassified"
+                };
+                assert_eq!(
+                    lease_expiry_refresh_code(
+                        reqwest::StatusCode::from_u16(status).unwrap(),
+                        &headers
+                    ),
+                    expected,
+                    "{code} with {status}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn fenced_empty_compaction_reaches_remote_compactor() {

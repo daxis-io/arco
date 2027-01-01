@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -42,6 +42,7 @@ use arco_flow::orchestration::compactor::{
     CompactionResult, MicroCompactor, OrchestrationReconciler, OrchestrationReconciliationReport,
     OrchestrationRepairResult, OrchestrationRepairScope,
 };
+use arco_flow::orchestration::flow_service::{LEASE_EXPIRY_REFRESH_HEADER, LeaseExpiryRefresh};
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
@@ -385,31 +386,83 @@ async fn health_handler() -> StatusCode {
     StatusCode::OK
 }
 
-async fn refresh_fold_capability_handler(
-    State(state): State<AppState>,
-) -> std::result::Result<StatusCode, ApiError> {
+/// A failed lease expiry refresh. The response may quote stored state or a
+/// provider, as it did before the header. `cause` never does, so it is what the
+/// log gets.
+struct RefreshFailure {
+    code: LeaseExpiryRefresh,
+    cause: &'static str,
+    response: ApiError,
+}
+
+impl RefreshFailure {
+    fn new(code: LeaseExpiryRefresh, error: Error) -> Self {
+        Self {
+            code,
+            cause: error.log_safe_cause(),
+            response: ApiError::from(error),
+        }
+    }
+}
+
+/// Answers with one bounded code in [`LEASE_EXPIRY_REFRESH_HEADER`]. Statuses and
+/// bodies are the ones callers had before the header.
+async fn refresh_fold_capability_handler(State(state): State<AppState>) -> Response {
+    let (code, mut response) = match refresh_lease_expiry(&state).await {
+        Ok(code) => {
+            tracing::info!(code = code.as_str(), "lease expiry refresh finished");
+            (code, StatusCode::NO_CONTENT.into_response())
+        }
+        Err(failure) => {
+            tracing::warn!(
+                code = failure.code.as_str(),
+                cause = failure.cause,
+                "lease expiry refresh failed"
+            );
+            (failure.code, failure.response.into_response())
+        }
+    };
+    response.headers_mut().insert(
+        LEASE_EXPIRY_REFRESH_HEADER,
+        HeaderValue::from_static(code.as_str()),
+    );
+    response
+}
+
+async fn refresh_lease_expiry(
+    state: &AppState,
+) -> std::result::Result<LeaseExpiryRefresh, RefreshFailure> {
     use arco_flow::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
     use arco_flow::orchestration::flow_service::publish_lease_expiry_marker;
 
     if !state.compactor.lease_expiry_fold_enabled() {
-        return Ok(StatusCode::NO_CONTENT);
+        return Ok(LeaseExpiryRefresh::Disabled);
     }
 
     let manifest = state
         .compactor
         .load_current_manifest_for_legacy_effects()
-        .await?;
+        .await
+        .map_err(|error| RefreshFailure::new(LeaseExpiryRefresh::LoadFailed, error))?;
     if manifest.uses_worker_pull() {
-        return Err(ApiError {
-            status: StatusCode::CONFLICT,
-            message: "fold capability refresh is not supported for worker-pull workspaces".into(),
-            conflict_code: "CONFLICT",
+        return Err(RefreshFailure {
+            code: LeaseExpiryRefresh::WorkerPull,
+            cause: "worker-pull workspace",
+            response: ApiError {
+                status: StatusCode::CONFLICT,
+                message: "fold capability refresh is not supported for worker-pull workspaces"
+                    .into(),
+                conflict_code: "CONFLICT",
+            },
         });
     }
-    if !manifest_supports(&manifest, LEASE_EXPIRY_V1) {
-        publish_lease_expiry_marker(&state.storage, &state.compactor).await?;
+    if manifest_supports(&manifest, LEASE_EXPIRY_V1) {
+        return Ok(LeaseExpiryRefresh::AlreadySelected);
     }
-    Ok(StatusCode::NO_CONTENT)
+    publish_lease_expiry_marker(&state.storage, &state.compactor)
+        .await
+        .map_err(|(code, error)| RefreshFailure::new(code, error))?;
+    Ok(LeaseExpiryRefresh::Published)
 }
 
 async fn refresh_verified_output_handler(
@@ -1097,6 +1150,10 @@ fn start(lifecycle: &Lifecycle) -> Result<FlowService> {
 }
 
 #[cfg(test)]
+#[path = "arco_flow_compactor/lease_expiry_rollout_tests.rs"]
+mod lease_expiry_rollout_tests;
+
+#[cfg(test)]
 // Advisory lint scope for test code (#331): the allowed pedantic/nursery
 // lints conflict with test ergonomics here; production code keeps them active.
 #[allow(clippy::iter_on_single_items)]
@@ -1167,6 +1224,10 @@ mod tests {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
         futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        test_state_with(storage)
+    }
+
+    pub fn test_state_with(storage: ScopedStorage) -> AppState {
         AppState {
             compactor: MicroCompactor::new(storage.clone()),
             storage,
@@ -1175,7 +1236,7 @@ mod tests {
         }
     }
 
-    fn test_internal_auth_state() -> Arc<InternalAuthState> {
+    pub fn test_internal_auth_state() -> Arc<InternalAuthState> {
         let config = InternalOidcConfig::hs256_for_tests(
             "https://accounts.google.com",
             "https://flow-compactor.internal",
@@ -1673,7 +1734,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    fn test_internal_authorization() -> String {
+    pub fn test_internal_authorization() -> String {
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
             &serde_json::json!({
@@ -1688,7 +1749,7 @@ mod tests {
         format!("Bearer {token}")
     }
 
-    fn refresh_request(authenticated: bool) -> Request<Body> {
+    pub fn refresh_request(authenticated: bool) -> Request<Body> {
         let mut request = Request::post("/internal/refresh-fold-capability");
         if authenticated {
             request = request.header("authorization", test_internal_authorization());
@@ -1893,6 +1954,11 @@ mod tests {
         let router = build_router(state.clone(), test_internal_auth_state());
         let response = router.oneshot(refresh_request(true)).await.unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        // The retired root manifest cannot select worker pull, so the load fails.
+        assert_eq!(
+            response.headers()[LEASE_EXPIRY_REFRESH_HEADER],
+            LeaseExpiryRefresh::LoadFailed.as_str()
+        );
         assert_refresh_lock_absent(&state).await;
     }
 

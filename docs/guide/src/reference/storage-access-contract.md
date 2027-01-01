@@ -230,7 +230,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `catalog-domain-locks` | `workspace` | `locks/{domain}.lock.json` | if-absent | if-match | the legacy writer holds the domain lock; the compactor acquires it for notifications and reads it to validate a sync compaction's fencing token |
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | if-absent | if-match | control-store GC and maintenance hold the workspace retention lease; catalog repair takes it before it deletes |
 | `control-store-worker-job-records` | `workspace` | `locks/control-store-worker/{domain}/selected-job.json` | unconditional | unconditional | the worker persists the selected maintenance job without a precondition and deletes it when the job finishes |
-| `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | if-absent | if-match | every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits. The record also keeps evidence of each workspace's acquisitions, which is recorded and unused; see ADR-046 |
+| `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | if-absent | if-match | every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits. The flow compactor only reads it, to validate a caller's fence. Its two capability refresh endpoints try to acquire it when they have to publish, so under these grants such a refresh fails and writes nothing. The record also keeps evidence of each workspace's acquisitions, which is recorded and unused; see ADR-046 |
 | `control-plane-root-lock` | `workspace` | `locks/root.lock.json` | if-absent | if-match | root control-plane transactions hold this lock; it is built over the request's scoped storage, so each workspace has its own |
 | `orchestration-batch-repair-locks` | `workspace` | `locks/transactions/orchestration/{tx_id}.repair.lock.json` | if-absent | if-match | orchestration batch repair and clean resume hold one lock per prepared transaction; built over the request's scoped storage |
 | `control-plane-commit-receipts` | `workspace` | `commits/{root\|orchestration}/{commit_id}.json` | if-absent | - | commit receipts are created once; a create conflict marks the transaction for repair |
@@ -764,6 +764,17 @@ Provider notes:
   limitation until a call-site tripwire exists.
 - **Anchors prove code, not reachability.** They show that the named code
   exists; the component that reaches it was assigned by reading the call paths.
+- **Two endpoints cannot publish under these grants.** When the flow compactor's
+  `/internal/refresh-fold-capability` or `/internal/refresh-verified-output` has
+  to publish a marker, it tries to acquire `orchestration-compaction-lock`, which
+  `flow-compactor` may only read. It then answers 500 and writes nothing. No
+  other component takes over, so do not rely on them. An answer of 204 does not
+  show that the endpoint can publish: both return it when the marker is already
+  selected, and the first also when its setting is off. The next publication through a ready compactor selects
+  `lease_expiry.v1`: see "Lease expiry rollout" in
+  `docs/runbooks/split-services-cutover.md`. Until an API run submission
+  publishes `dependency_release.verified_output.v1`, automation runs in the
+  workspace keep the legacy dependency-release rule.
 - **Reads are non-normative**, as described in [Operations](#operations).
 - **Verify conditional permissions on the target provider.** Prefix, path and
   list-prefix conditions behave differently across providers. A condition

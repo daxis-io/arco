@@ -332,11 +332,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   side effects, never `attempt_id`. The 30-second clock-skew budget is one-sided:
   it limits how far the reaper clock may be ahead of the heartbeat receiver.
   Upgrade all state readers before setting `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true`
-  on the compactors. For an idle workspace with a remote compactor, call its
-  authenticated `POST /internal/refresh-fold-capability` route, then verify
-  `lease_expiry.v1` on the selected manifest before enabling the flag on the
-  sweeper and reconciler. With in-process compaction, the sweeper can publish
-  the marker itself after readers are upgraded. See the
+  on the compactors. Leave it off on controllers that use a remote compactor.
+  The next publication through a ready compactor selects the permanent
+  `lease_expiry.v1` marker, so a new run or a new manifest deploy activates an
+  otherwise idle, provisioned push workspace. With in-process compaction, the sweeper can publish
+  the marker itself after readers are upgraded. A completion that was saved but
+  never published can still be expired. v0.3.0 and older releases do not support
+  the marker. See the
   [split-services cutover runbook](docs/runbooks/split-services-cutover.md).
   Once the marker is visible, heartbeat writers emit server heartbeat version 2,
   which folds timestamps monotonically. Events without the version retain their
@@ -535,6 +537,16 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+
+- The lease expiry rollout steps no longer prescribe a manual
+  `POST /internal/refresh-fold-capability`. The remote Flow compactor takes the
+  compaction lock there, which the storage access contract lets it only read, so
+  the request fails under the documented grants. The endpoint now names the step
+  that ended it in the `x-arco-lease-expiry-refresh` response header, and the
+  compactor logs that code with the kind of error, in fixed words. Statuses and bodies are unchanged.
+  The sweeper and the automation reconciler log only a known code, or
+  `unclassified` if the code is unknown or does not fit the status, and the
+  numeric status. No grant and no default changes.
 - **Breaking for Unity Catalog Delta clients:** `POST /api/2.1/unity-catalog/delta/preview/commits`
   with a `commit_info` object returns 501 `delta_preview_commit_unsupported` and writes
   nothing. It used to return 200 after publishing a log version that Arco built

@@ -150,7 +150,9 @@ async fn capability_refreshes_leave_the_entry_as_it_was() {
             if barrier {
                 establish_fold_capability_barrier(&a, &compactor, None, &capabilities).await
             } else {
-                publish_lease_expiry_marker(&a, &compactor).await
+                publish_lease_expiry_marker(&a, &compactor)
+                    .await
+                    .map_err(|(_, error)| error)
             }
             .expect("refresh");
             assert!(load_manifest(&a).await.epoch > published);

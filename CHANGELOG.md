@@ -211,7 +211,11 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   exist or has another format.
 - **Retries of Iceberg registration and of drops:** a failed registration rolls
   back only the table it registered, a keyed retry returns that table, and
-  `overwrite` no longer replaces a table of another format. On `control/v1`
+  `overwrite` no longer replaces a table of another format. A key that the
+  registration would refuse drops nothing. `overwrite` is still two commits, a
+  drop and a registration: if the server stops or the registration is refused
+  between them, the old catalog entry is gone. Its files stay and can be
+  registered again with a new key. On `control/v1`
   scopes a keyed drop through the Unity Catalog and Iceberg routes, and a keyed
   Unity Catalog delete of a catalog or schema, succeeds again after a lost reply.
 - **Iceberg REST authorization:** these routes checked only the workspace. They

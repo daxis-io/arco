@@ -485,6 +485,11 @@ no history tells which one the grant meant. The planner reports
 `ambiguous_historical_name` for every schema grant whose ID contains `~~` and no
 dot, and for every table grant whose name starts with such a schema.
 
+An exact approval supplies the destination and clears that reason, but not
+`legacy_baseline_target_ambiguous`. If the name matches one schema or table
+today, the report keeps that blocker and exits 2 with the approval in place. A
+table grant that names a catalog with `~~` in its name is treated the same way.
+
 A direct address must name a live ID and be unambiguous at effective
 admission. Catalogs, schemas and tables use the retained catalog window.
 External locations, managed roots and storage credentials use the settled

@@ -447,7 +447,7 @@ fn unity_cases() -> Vec<Case> {
             "PATCH",
             "/catalogs/lake",
             Some(json!({"new_name": "pond"})),
-            OWNER,
+            ADMIN,
             ok,
         ),
         case(
@@ -1824,5 +1824,66 @@ async fn a_grant_on_a_dotted_name_covers_only_its_own_schema() -> Result<()> {
             assert_eq!(reply.status, status, "{granted} {path}: {}", reply.text());
         }
     }
+    Ok(())
+}
+
+/// Grants follow the name of a catalog or schema, so a rename also takes the
+/// right to create the new name.
+#[tokio::test]
+async fn a_rename_needs_the_right_to_create_the_new_name() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let storage = &fixture.storage;
+    seed_principal(storage, CREATOR).await?;
+    for (privilege, object) in [
+        ("USE_CATALOG", ("CATALOG", "lake")),
+        ("MANAGE", ("SCHEMA", "lake.bronze")),
+    ] {
+        grant(storage, CREATOR, privilege, object).await?;
+    }
+    let patch = |path: &str, body| Change::Json("PATCH", format!("{UC}{path}"), Some(body));
+    let mut wrong = Vec::new();
+    for (what, user, path, body, expected) in [
+        (
+            "schema comment by its manager",
+            CREATOR,
+            "/schemas/lake.bronze",
+            json!({"comment": "x"}),
+            StatusCode::OK,
+        ),
+        (
+            "schema rename by its manager",
+            CREATOR,
+            "/schemas/lake.bronze",
+            json!({"new_name": "copper"}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "schema rename by the catalog's manager",
+            OWNER,
+            "/schemas/lake.bronze",
+            json!({"new_name": "copper"}),
+            StatusCode::OK,
+        ),
+        (
+            "catalog rename by its manager",
+            OWNER,
+            "/catalogs/lake",
+            json!({"new_name": "pond"}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "catalog rename by an administrator",
+            ADMIN,
+            "/catalogs/lake",
+            json!({"new_name": "pond"}),
+            StatusCode::OK,
+        ),
+    ] {
+        let reply = fixture.send(&patch(path, body), None, Some(user)).await?;
+        if reply.status != expected {
+            wrong.push(format!("{what}: {} {}", reply.status, reply.text()));
+        }
+    }
+    assert_none(&wrong);
     Ok(())
 }

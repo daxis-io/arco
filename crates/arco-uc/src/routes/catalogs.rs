@@ -418,10 +418,15 @@ pub(crate) async fn update_catalog(
         "unity catalog update catalog on authoritative catalog state"
     );
 
+    let access = if new_name.is_some() {
+        CatalogAccess::rename_catalog(&name)
+    } else {
+        CatalogAccess::manage_catalog(&name)
+    };
     common::require_catalog_access(
         &state,
         &ctx,
-        &CatalogAccess::manage_catalog(&name).with_storage_root(storage_root.is_some()),
+        &access.with_storage_root(storage_root.is_some()),
         "update_catalog_denied",
     )
     .await?;

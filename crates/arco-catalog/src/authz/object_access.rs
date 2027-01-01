@@ -237,6 +237,18 @@ impl CatalogAccess {
         )])
     }
 
+    /// Rename a catalog: the requirements of [`Self::manage_catalog`], and
+    /// `CREATE_CATALOG` on the metastore for the new name. Grants follow the
+    /// name, so the new one may already carry some.
+    #[must_use]
+    pub fn rename_catalog(catalog: &str) -> Self {
+        let mut access = Self::manage_catalog(catalog);
+        access
+            .requirements
+            .extend(Self::create_catalog().requirements);
+        access
+    }
+
     /// Create a schema: `USE_CATALOG` and `CREATE_SCHEMA` on the catalog.
     #[must_use]
     pub fn create_schema(catalog: &str) -> Self {
@@ -315,6 +327,17 @@ impl CatalogAccess {
             Self::requirement(Self::catalog(catalog), Privilege::UseCatalog),
             Self::requirement(Self::schema(catalog, schema), Privilege::Manage),
         ])
+    }
+
+    /// Rename a schema: the requirements of [`Self::manage_schema`], and
+    /// `CREATE_SCHEMA` on its catalog for the new name, as for a catalog.
+    #[must_use]
+    pub fn rename_schema(catalog: &str, schema: &str) -> Self {
+        let mut access = Self::manage_schema(catalog, schema);
+        access
+            .requirements
+            .extend(Self::create_schema(catalog).requirements);
+        access
     }
 
     /// Act on a table whose identity is not known: `MANAGE` on the metastore,

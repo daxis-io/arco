@@ -434,11 +434,15 @@ pub(crate) async fn update_schema(
         "unity catalog update schema on authoritative catalog state"
     );
 
+    let access = if new_name.is_some() {
+        CatalogAccess::rename_schema(&catalog_name, &schema_name)
+    } else {
+        CatalogAccess::manage_schema(&catalog_name, &schema_name)
+    };
     common::require_catalog_access(
         &state,
         &ctx,
-        &CatalogAccess::manage_schema(&catalog_name, &schema_name)
-            .with_storage_root(storage_root.is_some()),
+        &access.with_storage_root(storage_root.is_some()),
         "update_schema_denied",
     )
     .await?;

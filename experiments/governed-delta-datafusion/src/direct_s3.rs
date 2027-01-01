@@ -25,6 +25,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "direct_r2.rs"]
+mod r2;
+
 const SQL: &str = "SELECT COUNT(*) AS row_count, SUM(amount) AS total_amount FROM fixture";
 const READ_PATH: &str = "/api/2.1/unity-catalog/temporary-table-credentials";
 const TTL_SECONDS: i64 = 900;
@@ -236,6 +239,14 @@ struct Reads {
     data_get_during_execution: AtomicBool,
 }
 
+impl Reads {
+    fn complete(&self) -> bool {
+        self.log_list.load(Relaxed)
+            && self.log_get.load(Relaxed)
+            && self.data_get_during_execution.load(Relaxed)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct S3Transport {
     http: HttpClient,
@@ -256,6 +267,52 @@ enum ReadKind {
     LogGet,
     DataGet,
     Other,
+}
+
+fn object_kind(method: &Method, key: &str, log_prefix: &str) -> ReadKind {
+    match key.strip_prefix(log_prefix) {
+        Some(log)
+            if method == Method::GET && (log.ends_with(".json") || log.ends_with(".parquet")) =>
+        {
+            ReadKind::LogGet
+        }
+        None if method == Method::GET && key.ends_with(".parquet") => ReadKind::DataGet,
+        _ => ReadKind::Other,
+    }
+}
+
+fn refused(reason: &'static str) -> HttpError {
+    HttpError::new(HttpErrorKind::Decode, io::Error::other(reason))
+}
+
+fn remaining(expires_at: DateTime<Utc>) -> Result<Duration, HttpError> {
+    (expires_at - Utc::now())
+        .to_std()
+        .ok()
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| refused("read_expired"))
+}
+
+async fn execute(
+    http: &HttpClient,
+    reads: &Reads,
+    deadline: Duration,
+    kind: ReadKind,
+    request: HttpRequest,
+) -> Result<HttpResponse, HttpError> {
+    let executing = reads.executing.load(Relaxed);
+    let response = tokio::time::timeout(deadline, http.execute(request))
+        .await
+        .map_err(|_| refused("read_expired"))??;
+    if response.status().is_success() {
+        match kind {
+            ReadKind::LogList => reads.log_list.store(true, Relaxed),
+            ReadKind::LogGet => reads.log_get.store(true, Relaxed),
+            ReadKind::DataGet if executing => reads.data_get_during_execution.store(true, Relaxed),
+            _ => {}
+        }
+    }
+    Ok(response)
 }
 
 impl S3Transport {
@@ -280,51 +337,18 @@ impl S3Transport {
         if !key.starts_with(&self.prefix) || url.query().is_some() {
             return None;
         }
-        Some(match key.strip_prefix(&log_prefix) {
-            Some(log)
-                if request.method() == Method::GET
-                    && (log.ends_with(".json") || log.ends_with(".parquet")) =>
-            {
-                ReadKind::LogGet
-            }
-            None if request.method() == Method::GET && key.ends_with(".parquet") => {
-                ReadKind::DataGet
-            }
-            _ => ReadKind::Other,
-        })
+        Some(object_kind(request.method(), key, &log_prefix))
     }
 }
 
 #[async_trait::async_trait]
 impl HttpService for S3Transport {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let deadline = (self.expires_at - Utc::now())
-            .to_std()
-            .ok()
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| {
-                HttpError::new(HttpErrorKind::Decode, io::Error::other("read_expired"))
-            })?;
-        let kind = self.classify(&request).ok_or_else(|| {
-            HttpError::new(HttpErrorKind::Decode, io::Error::other("s3_scope_rejected"))
-        })?;
-        let executing = self.reads.executing.load(Relaxed);
-        let response = tokio::time::timeout(deadline, self.http.execute(request))
-            .await
-            .map_err(|_| {
-                HttpError::new(HttpErrorKind::Decode, io::Error::other("read_expired"))
-            })??;
-        if response.status().is_success() {
-            match kind {
-                ReadKind::LogList => self.reads.log_list.store(true, Relaxed),
-                ReadKind::LogGet => self.reads.log_get.store(true, Relaxed),
-                ReadKind::DataGet if executing => {
-                    self.reads.data_get_during_execution.store(true, Relaxed)
-                }
-                _ => {}
-            }
-        }
-        Ok(response)
+        let deadline = remaining(self.expires_at)?;
+        let kind = self
+            .classify(&request)
+            .ok_or_else(|| refused("s3_scope_rejected"))?;
+        execute(&self.http, &self.reads, deadline, kind, request).await
     }
 }
 
@@ -390,6 +414,9 @@ fn direct_store(
     deadline: DateTime<Utc>,
     reads: Arc<Reads>,
 ) -> ProofResult<Arc<dyn ObjectStore>> {
+    if r2::is_r2_token(&creds.session_token) {
+        return Err("session_provider_mismatch");
+    }
     let (bucket, prefix) = binding
         .url
         .strip_prefix("s3://")
@@ -419,9 +446,7 @@ fn direct_store(
     Ok(Arc::new(PrefixStore::new(store, prefix)))
 }
 
-async fn run(admission: Preflight) -> ProofResult<Value> {
-    let binding = &admission.admitted_read;
-    let expected = &admission.expected_read;
+fn read_token() -> ProofResult<String> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
         return Err("private_stdin_required");
@@ -439,8 +464,15 @@ async fn run(admission: Preflight) -> ProofResult<Value> {
     {
         return Err("invalid_read_token");
     }
+    Ok(trimmed.to_owned())
+}
+
+async fn run(admission: Preflight) -> ProofResult<Value> {
+    let binding = &admission.admitted_read;
+    let expected = &admission.expected_read;
+    let token = read_token()?;
     let request_id = Uuid::new_v4().to_string();
-    let session = vend(&client()?, binding, trimmed, &request_id).await?;
+    let session = vend(&client()?, binding, &token, &request_id).await?;
     drop(token);
     let expires_at =
         DateTime::from_timestamp_millis(session.expiration_time).ok_or("session_expiry_invalid")?;
@@ -463,10 +495,7 @@ async fn run(admission: Preflight) -> ProofResult<Value> {
     if completed_at >= deadline {
         return Err("read_expired");
     }
-    if !reads.log_list.load(Relaxed)
-        || !reads.log_get.load(Relaxed)
-        || !reads.data_get_during_execution.load(Relaxed)
-    {
+    if !reads.complete() {
         return Err("s3_read_evidence_missing");
     }
     Ok(json!({
@@ -496,19 +525,26 @@ async fn run(admission: Preflight) -> ProofResult<Value> {
     }))
 }
 
+fn block_on(read: impl Future<Output = ProofResult<Value>>) -> ProofResult<Value> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|_| "runtime_failed")?
+        .block_on(read)
+}
+
 fn main() -> ExitCode {
     // Upstream panics can include request or provider internals.
     std::panic::set_hook(Box::new(|_| {
         let _ = writeln!(io::stderr().lock(), "runner_panic");
     }));
-    let result = admit(&std::env::args_os().skip(1).collect::<Vec<_>>()).and_then(|admission| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|_| "runtime_failed")?
-            .block_on(run(admission))
-    });
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let result = if args.first().is_some_and(|mode| mode == "run-r2") {
+        r2::admit(&args).and_then(|target| block_on(r2::run(target)))
+    } else {
+        admit(&args).and_then(|admission| block_on(run(admission)))
+    };
     match result {
         Ok(receipt) if writeln!(io::stdout().lock(), "{receipt}").is_ok() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,

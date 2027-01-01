@@ -8,7 +8,7 @@ default-run = "governed-delta-datafusion"
 [workspace]
 
 [features]
-direct-s3 = ["object_store/aws", "dep:chrono", "dep:reqwest", "dep:serde", "dep:uuid", "tokio/time"]
+direct-s3 = ["object_store/aws", "dep:chrono", "dep:reqwest", "dep:serde", "dep:uuid", "tokio/sync", "tokio/time"]
 
 [[bin]]
 name = "catalog-direct-s3"

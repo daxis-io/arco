@@ -4,11 +4,12 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::parquet::arrow::ArrowWriter;
 use object_store::client::HttpRequestBody;
 
-const BUCKET: &str = "arco-test-fixtures";
+pub(super) const BUCKET: &str = "arco-test-fixtures";
 const HOST: &str = "arco-test-fixtures.s3.us-east-2.amazonaws.com";
-const PREFIX: &str = "arco-qualification/catalog-sts/019b2345-789a-7000-8000-0123456789ab/table/";
-const LOG: &str = "_delta_log/00000000000000000000.json";
-const LATER_LOG: &str = "_delta_log/00000000000000000001.json";
+pub(super) const PREFIX: &str =
+    "arco-qualification/catalog-sts/019b2345-789a-7000-8000-0123456789ab/table/";
+pub(super) const LOG: &str = "_delta_log/00000000000000000000.json";
+pub(super) const LATER_LOG: &str = "_delta_log/00000000000000000001.json";
 const REMOVE: &[u8] =
     br#"{"remove":{"path":"part.parquet","deletionTimestamp":0,"dataChange":true}}"#;
 
@@ -80,13 +81,13 @@ fn rejects_missing_preflight_before_live_execution() {
 }
 
 #[derive(Debug)]
-struct FixtureS3 {
+pub(super) struct FixtureS3 {
     log: Vec<u8>,
     parquet: Vec<u8>,
 }
 
 impl FixtureS3 {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "amount",
             DataType::Int64,
@@ -124,33 +125,40 @@ impl FixtureS3 {
         .into_bytes();
         Self { log, parquet }
     }
-}
 
-#[async_trait::async_trait]
-impl HttpService for FixtureS3 {
-    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        assert_eq!(request.uri().host(), Some(HOST));
-        assert_eq!(request.headers()["x-amz-security-token"], "fixture-session");
-        let auth = request.headers()["authorization"].to_str().unwrap();
-        assert!(auth.contains("Credential=fixture-access-key/"));
-        assert!(auth.contains("/us-east-2/s3/"));
-        let key = request.uri().path().trim_start_matches('/');
+    pub(super) fn list_page(&self, logs: std::ops::Range<usize>, next: Option<&str>) -> Vec<u8> {
+        let mut result = format!(
+            "<ListBucketResult><IsTruncated>{}</IsTruncated>",
+            next.is_some()
+        );
+        for (log, size) in &[(LOG, self.log.len()), (LATER_LOG, REMOVE.len())][logs] {
+            result.push_str(&format!(
+                "<Contents><Key>{PREFIX}{log}</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>fixture</ETag><Size>{size}</Size></Contents>"
+            ));
+        }
+        if let Some(token) = next {
+            result.push_str(&format!(
+                "<NextContinuationToken>{token}</NextContinuationToken>"
+            ));
+        }
+        result.push_str("</ListBucketResult>");
+        result.into_bytes()
+    }
+
+    pub(super) fn serve(
+        &self,
+        request: &HttpRequest,
+        key: &str,
+    ) -> Result<HttpResponse, HttpError> {
         let mut response = http::Response::builder();
         let body = if key.is_empty() {
             let url = Url::parse(&request.uri().to_string()).unwrap();
+            let log_prefix = format!("{PREFIX}_delta_log/");
             assert!(
-                url.query_pairs().any(
-                    |(name, value)| name == "prefix" && value == format!("{PREFIX}_delta_log/")
-                )
+                url.query_pairs()
+                    .any(|(name, value)| name == "prefix" && value == log_prefix)
             );
-            let mut result = "<ListBucketResult><IsTruncated>false</IsTruncated>".to_owned();
-            for (log, size) in [(LOG, self.log.len()), (LATER_LOG, REMOVE.len())] {
-                result.push_str(&format!(
-                    "<Contents><Key>{PREFIX}{log}</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>fixture</ETag><Size>{size}</Size></Contents>"
-                ));
-            }
-            result.push_str("</ListBucketResult>");
-            result.into_bytes()
+            self.list_page(0..2, None)
         } else {
             let data: &[u8] = match key.strip_prefix(PREFIX) {
                 Some(LOG) => &self.log,
@@ -197,6 +205,19 @@ impl HttpService for FixtureS3 {
             .header("content-length", body.len())
             .body(body.into())
             .unwrap())
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpService for FixtureS3 {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        assert_eq!(request.uri().host(), Some(HOST));
+        assert_eq!(request.headers()["x-amz-security-token"], "fixture-session");
+        let auth = request.headers()["authorization"].to_str().unwrap();
+        assert!(auth.contains("Credential=fixture-access-key/"));
+        assert!(auth.contains("/us-east-2/s3/"));
+        let key = request.uri().path().trim_start_matches('/');
+        self.serve(&request, key)
     }
 }
 

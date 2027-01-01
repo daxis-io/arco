@@ -14,7 +14,7 @@
 mod tests;
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -22,16 +22,22 @@ use ulid::Ulid;
 
 use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::{ScopedStorage, WritePrecondition, WriteResult};
-use arco_worker_contract::PublicationDescriptor;
+use arco_worker_contract::{PublicationDescriptor, TaskOutputVisibilityState};
 
 use super::callbacks::{key_segment, resolves_into_task_output_family, task_output_path};
-use super::events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome};
+use super::events::{
+    OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, TaskOutcome,
+};
 
 /// The only record format this build writes and understands.
 ///
-/// Any change to the stored fields, including those of the saved event, needs
-/// a new number.
+/// Any change to the record's own fields needs a new number. A change to the
+/// saved event needs a new [`EVENT_VERSION`].
 pub const FORMAT_VERSION: u32 = 1;
+
+/// The only version of a saved completion event that this build understands.
+/// It is the version that the server gives every event it builds.
+pub const EVENT_VERSION: u32 = 1;
 
 /// Limit for a whole encoded record. Writer and reader share it, so no writer
 /// can create a record that a reader refuses for its size.
@@ -78,14 +84,18 @@ pub enum Decision {
 }
 
 /// What a controller saw when it decided to expire an attempt.
+///
+/// The mark has to be plausible on its own. It does not have to match the
+/// current task row, which can change after the mark was made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpiringMark {
     /// The controller that made the mark.
     pub component: ExpiryComponent,
-    /// Version of the observed task row.
+    /// Version of the observed task row: the ULID of the event that wrote it.
     pub observed_row_version: String,
-    /// Last observed heartbeat.
+    /// Last observed heartbeat. It must be at least the timeout before the
+    /// record's own time.
     pub observed_last_heartbeat_at: Option<DateTime<Utc>>,
     /// Observed heartbeat timeout, in seconds.
     pub heartbeat_timeout_sec: u32,
@@ -121,27 +131,34 @@ pub enum Claim {
 
 /// Why a record could not be created or read.
 ///
-/// An absent record is not an error: [`read`] returns `None` for it. The
-/// messages never quote stored content, which can be sensitive.
-#[derive(Debug, thiserror::Error)]
+/// An absent record is not an error: [`read`] returns `None` for it. Errors
+/// hold fixed words only. Stored content and a provider's own text can be
+/// sensitive, so neither reaches `Display`, `Debug` or an error source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RecordError {
     /// Storage did not answer. A later attempt can succeed.
-    #[error("completion record storage is unavailable")]
-    Outage(#[source] arco_core::Error),
+    #[error("completion record storage is unavailable: {0}")]
+    Outage(&'static str),
     /// Storage refused this identity, so the record may or may not exist.
     #[error("completion record access was denied")]
-    Denied(#[source] arco_core::Error),
+    Denied,
+    /// This storage adapter cannot do what a record needs. Retrying is useless.
+    #[error("completion records are not supported by this storage adapter")]
+    Unsupported,
     /// The stored bytes are damaged or contradict themselves.
     #[error("completion record is corrupt: {0}")]
     Corrupt(&'static str),
-    /// A build that knows more than this one wrote the record.
-    #[error("completion record needs a newer build (format version {0})")]
+    /// The record has a format version that this build does not know.
+    #[error("completion record has unknown format version {0}")]
     UnknownVersion(u64),
+    /// The record is intact, but a newer build wrote the event in it.
+    #[error("completion record holds an event from a newer build: {0}")]
+    UnknownEvent(&'static str),
     /// The record is well formed but belongs somewhere else.
     #[error("completion record belongs to another {0}")]
     Foreign(&'static str),
-    /// The proposed record is invalid. Nothing was written.
-    #[error("completion record was not written: {0}")]
+    /// The request is invalid. Storage was not touched.
+    #[error("completion record request is invalid: {0}")]
     Invalid(&'static str),
     /// The proposed record exceeds [`MAX_RECORD_BYTES`]. Nothing was written.
     #[error("completion record of {0} bytes exceeds the limit")]
@@ -154,9 +171,10 @@ impl RecordError {
     pub const fn class(&self) -> &'static str {
         match self {
             Self::Outage(_) => "outage",
-            Self::Denied(_) => "denied",
+            Self::Denied => "denied",
+            Self::Unsupported => "unsupported",
             Self::Corrupt(_) => "corrupt",
-            Self::UnknownVersion(_) => "unknown_version",
+            Self::UnknownVersion(_) | Self::UnknownEvent(_) => "unknown_version",
             Self::Foreign(_) => "foreign",
             Self::Invalid(_) => "invalid",
             Self::TooLarge(_) => "too_large",
@@ -164,20 +182,40 @@ impl RecordError {
     }
 
     fn from_storage(error: arco_core::Error) -> Self {
-        let denied = matches!(
-            &error,
-            arco_core::Error::Storage { source: Some(source), .. } if matches!(
+        match &error {
+            arco_core::Error::UnsupportedOperation { .. } => return Self::Unsupported,
+            arco_core::Error::Storage {
+                source: Some(source),
+                ..
+            } if matches!(
                 source.downcast_ref(),
                 Some(
                     object_store::Error::PermissionDenied { .. }
                         | object_store::Error::Unauthenticated { .. }
                 )
-            )
-        );
-        if denied {
-            Self::Denied(error)
+            ) =>
+            {
+                return Self::Denied;
+            }
+            _ => {}
+        }
+        Self::Outage(crate::error::Error::from(error).log_safe_cause())
+    }
+
+    /// Picks the error to report when a create and the read after it both
+    /// failed: the one that a retry helps least. The create wins a tie.
+    fn least_transient(create: Self, read: Self) -> Self {
+        let rank = |error: &Self| match error {
+            Self::Outage(_) => 0,
+            Self::Unsupported => 1,
+            Self::Denied => 2,
+            // Anything else was found in a stored record.
+            _ => 3,
+        };
+        if rank(&read) > rank(&create) {
+            read
         } else {
-            Self::Outage(error)
+            create
         }
     }
 }
@@ -203,6 +241,8 @@ enum StoredDecision {
     // The event stays raw JSON here, so that its digest also covers fields
     // this build does not know.
     Reported { event: Value, event_sha256: String },
+    // A mark has no digest. It decides only by existing, its identity is
+    // checked against the key, and the rest of it is diagnostic.
     Expiring(ExpiringMark),
 }
 
@@ -214,7 +254,9 @@ enum StoredDecision {
 /// # Errors
 ///
 /// Returns an error if the proposal is invalid or too large, if the outcome of
-/// the create cannot be determined, or if the record that won is unusable.
+/// the create cannot be determined, or if the record that won is unusable. If
+/// the create and the read after it both fail, a damaged record is reported
+/// first, then a denial, then an unsupported adapter, then an outage.
 pub async fn create(
     storage: &ScopedStorage,
     key: &AttemptKey,
@@ -238,12 +280,11 @@ pub async fn create(
         (Ok(Some(stored)), _) => {
             decode(storage, key, &stored).map(|record| Claim::Lost(Box::new(record)))
         }
-        (Err(error @ RecordError::Corrupt(_)), _) | (Err(error), None) | (_, Some(error)) => {
-            Err(error)
-        }
-        (Ok(None), None) => Err(RecordError::Outage(arco_core::Error::storage(
+        (Err(read), Some(create)) => Err(RecordError::least_transient(create, read)),
+        (Err(error), None) | (Ok(None), Some(error)) => Err(error),
+        (Ok(None), None) => Err(RecordError::Outage(
             "a create conflicted with a record that cannot be found",
-        ))),
+        )),
     }
 }
 
@@ -258,6 +299,7 @@ pub async fn read(
     storage: &ScopedStorage,
     key: &AttemptKey,
 ) -> Result<Option<AttemptRecord>, RecordError> {
+    require_workspace_root(storage)?;
     read_bytes(storage, &key.path())
         .await?
         .map(|stored| decode(storage, key, &stored))
@@ -276,21 +318,31 @@ pub fn event_sha256(event: &OrchestrationEvent) -> Result<String, RecordError> {
         .map_err(|_| RecordError::Invalid("the event cannot be serialized"))
 }
 
+/// Push attempts belong to a workspace. Storage with another root would place
+/// their records outside it, while still naming a workspace as its context.
+fn require_workspace_root(storage: &ScopedStorage) -> Result<(), RecordError> {
+    if storage.scope().workspace_id().is_none() {
+        return Err(RecordError::Invalid("storage has no workspace root"));
+    }
+    Ok(())
+}
+
 async fn read_bytes(storage: &ScopedStorage, path: &str) -> Result<Option<Bytes>, RecordError> {
     let error = match storage.get_bounded_with_meta(path, MAX_RECORD_BYTES).await {
         Ok((stored, _)) => return Ok(Some(stored)),
         Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
             return Ok(None);
         }
-        Err(error) => error,
+        Err(error) => RecordError::from_storage(error),
     };
     // Adapters report an object over the limit as a plain storage error.
-    if let Ok(Some(meta)) = storage.head_raw(path).await
+    if matches!(error, RecordError::Outage(_))
+        && let Ok(Some(meta)) = storage.head_raw(path).await
         && !usize::try_from(meta.size).is_ok_and(|size| size <= MAX_RECORD_BYTES)
     {
         return Err(RecordError::Corrupt("it exceeds the size limit"));
     }
-    Err(RecordError::from_storage(error))
+    Err(error)
 }
 
 fn encode(
@@ -299,6 +351,20 @@ fn encode(
     decision: &Decision,
     recorded_at: DateTime<Utc>,
 ) -> Result<Bytes, RecordError> {
+    let encoded = encode_unbounded(storage, key, decision, recorded_at)?;
+    if encoded.len() > MAX_RECORD_BYTES {
+        return Err(RecordError::TooLarge(encoded.len()));
+    }
+    Ok(encoded)
+}
+
+fn encode_unbounded(
+    storage: &ScopedStorage,
+    key: &AttemptKey,
+    decision: &Decision,
+    recorded_at: DateTime<Utc>,
+) -> Result<Bytes, RecordError> {
+    require_workspace_root(storage)?;
     let decision = match decision {
         Decision::Reported(event) => {
             check_event(storage, key, event).map_err(RecordError::Invalid)?;
@@ -308,9 +374,12 @@ fn encode(
                     .map_err(|_| RecordError::Invalid("the event cannot be serialized"))?,
             }
         }
-        Decision::Expiring(mark) => StoredDecision::Expiring(mark.clone()),
+        Decision::Expiring(mark) => {
+            check_mark(mark, recorded_at).map_err(RecordError::Invalid)?;
+            StoredDecision::Expiring(mark.clone())
+        }
     };
-    let encoded = to_canonical_bytes(&Document {
+    to_canonical_bytes(&Document {
         format_version: FORMAT_VERSION,
         tenant_id: storage.tenant_id().to_owned(),
         workspace_id: storage.workspace_id().to_owned(),
@@ -322,11 +391,8 @@ fn encode(
         recorded_at,
         decision,
     })
-    .map_err(|_| RecordError::Invalid("the record cannot be serialized"))?;
-    if encoded.len() > MAX_RECORD_BYTES {
-        return Err(RecordError::TooLarge(encoded.len()));
-    }
-    Ok(Bytes::from(encoded))
+    .map(Bytes::from)
+    .map_err(|_| RecordError::Invalid("the record cannot be serialized"))
 }
 
 fn decode(
@@ -365,7 +431,10 @@ fn decode(
         }
     }
     let decision = match document.decision {
-        StoredDecision::Expiring(mark) => Decision::Expiring(mark),
+        StoredDecision::Expiring(mark) => {
+            check_mark(&mark, document.recorded_at).map_err(RecordError::Corrupt)?;
+            Decision::Expiring(mark)
+        }
         StoredDecision::Reported {
             event,
             event_sha256,
@@ -375,13 +444,7 @@ fn decode(
             if sha256(&saved) != event_sha256 {
                 return Err(RecordError::Corrupt("its event does not match its digest"));
             }
-            // The digest shows that the event is as written. If this build
-            // would not write it back unchanged, a newer one wrote it, and
-            // publishing it from here would drop what this build cannot see.
-            let event = serde_json::from_value::<OrchestrationEvent>(event)
-                .ok()
-                .filter(|event| to_canonical_bytes(event).is_ok_and(|known| known == saved))
-                .ok_or(RecordError::UnknownVersion(version))?;
+            let event = decode_event(event)?;
             check_event(storage, key, &event).map_err(RecordError::Corrupt)?;
             Decision::Reported(Box::new(event))
         }
@@ -392,14 +455,78 @@ fn decode(
     })
 }
 
-/// Checks that `event` is the completion of exactly this attempt.
+/// Parses an event whose digest matched, so it is exactly as it was written.
+///
+/// The event version tells a newer event from a damaged one. A field that this
+/// build does not know is also a newer event, even under a known version:
+/// calling it damaged would invite a repair that throws finished work away,
+/// and publishing it from here would silently drop the field.
+fn decode_event(saved: Value) -> Result<OrchestrationEvent, RecordError> {
+    let version = saved
+        .get("event_version")
+        .and_then(Value::as_u64)
+        .ok_or(RecordError::Corrupt("its event has no version"))?;
+    if version != u64::from(EVENT_VERSION) {
+        return Err(RecordError::UnknownEvent("its event version is unknown"));
+    }
+    let event: OrchestrationEvent = serde_json::from_value(saved.clone())
+        .map_err(|_| RecordError::Corrupt("its event does not match its version"))?;
+    let known = serde_json::to_value(&event)
+        .map_err(|_| RecordError::Corrupt("its event cannot be serialized"))?;
+    if known == saved {
+        Ok(event)
+    } else if only_adds_fields(&saved, &known) {
+        Err(RecordError::UnknownEvent("its event has unknown fields"))
+    } else {
+        Err(RecordError::Corrupt("its event is not in the written form"))
+    }
+}
+
+/// Whether `saved` equals `known` except for additional object fields.
+fn only_adds_fields(saved: &Value, known: &Value) -> bool {
+    match (saved, known) {
+        (Value::Object(saved), Value::Object(known)) => known.iter().all(|(name, known)| {
+            saved
+                .get(name)
+                .is_some_and(|saved| only_adds_fields(saved, known))
+        }),
+        _ => saved == known,
+    }
+}
+
+/// Checks that a mark could have been made by a controller at `recorded_at`.
+///
+/// A timeout of zero is allowed, because push plans allow it.
+fn check_mark(mark: &ExpiringMark, recorded_at: DateTime<Utc>) -> Result<(), &'static str> {
+    if !is_canonical_ulid(&mark.observed_row_version) {
+        return Err("the observed row version is not a ULID");
+    }
+    let timeout = Duration::seconds(i64::from(mark.heartbeat_timeout_sec));
+    if mark
+        .observed_last_heartbeat_at
+        .is_some_and(|heartbeat| recorded_at.signed_duration_since(heartbeat) < timeout)
+    {
+        return Err("the observed heartbeat had not timed out");
+    }
+    Ok(())
+}
+
+fn is_canonical_ulid(value: &str) -> bool {
+    Ulid::from_string(value).is_ok_and(|id| id.to_string() == value)
+}
+
+/// Checks that `event` is the completion of exactly this attempt, in the form
+/// in which the server builds it.
 fn check_event(
     storage: &ScopedStorage,
     key: &AttemptKey,
     event: &OrchestrationEvent,
 ) -> Result<(), &'static str> {
-    if !Ulid::from_string(&event.event_id).is_ok_and(|id| id.to_string() == event.event_id) {
+    if !is_canonical_ulid(&event.event_id) {
         return Err("the event ID is not a ULID");
+    }
+    if event.event_version != EVENT_VERSION {
+        return Err("the event version is unknown");
     }
     if event.tenant_id != storage.tenant_id() || event.workspace_id != storage.workspace_id() {
         return Err("the event belongs to another workspace");
@@ -409,6 +536,9 @@ fn check_event(
         task_key,
         attempt,
         attempt_id,
+        outcome,
+        output,
+        output_visibility,
         ..
     } = &event.data
     else {
@@ -425,7 +555,37 @@ fn check_event(
     if event.idempotency_key != event.data.idempotency_key() {
         return Err("the idempotency key does not match the event");
     }
-    if publication_claim(&event.data).is_some_and(|claim| {
+    let reported = output
+        .as_ref()
+        .and_then(|output| output.publication.as_ref());
+    // A worker cannot vouch for its own output.
+    if output.as_ref().is_some_and(|output| {
+        output.published_at.is_some()
+            || output.publish_error.is_some()
+            || !matches!(
+                output.output_visibility_state,
+                None | Some(TaskOutputVisibilityState::Pending)
+            )
+    }) || reported.is_some_and(|publication| publication.owner_evidence.is_some())
+    {
+        return Err("the event claims a verified output");
+    }
+    // The fold takes the publication from either field, so they must agree.
+    let claim = publication_claim(&event.data);
+    let consistent = match output_visibility {
+        None => claim.is_none(),
+        Some(update) => {
+            *outcome == TaskOutcome::Succeeded
+                && update.visibility_state == OutputVisibilityState::Pending
+                && update.published_at.is_none()
+                && update.publish_error.is_none()
+                && update.publication.as_ref() == claim
+        }
+    };
+    if !consistent {
+        return Err("the output visibility does not match the report");
+    }
+    if claim.is_some_and(|claim| {
         resolves_into_task_output_family(&claim.object_path)
             && claim.object_path != task_output_path(run_id, task_key, *attempt, attempt_id)
     }) {

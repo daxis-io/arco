@@ -3,16 +3,21 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use arco_core::{MemoryBackend, ObjectMeta, StorageBackend};
+use arco_core::{ControlPlaneScope, MemoryBackend, ObjectMeta, StorageBackend};
+use arco_worker_contract::PublicationOwnerEvidence;
 use serde_json::json;
+use tokio::sync::Barrier;
 
 use super::*;
 use crate::orchestration::callbacks::{ErrorCategory, TaskError, TaskMetrics, TaskOutput};
-use crate::orchestration::events::{OutputVisibilityState, OutputVisibilityUpdate};
+use crate::orchestration::events::OutputVisibilityUpdate;
 use crate::orchestration::ledger::LedgerWriter;
 
 const TENANT: &str = "tenant";
 const WORKSPACE: &str = "workspace";
+const ROW_VERSION: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+/// Text that a provider or a worker might send, and no error may repeat.
+const SENSITIVE: &str = "sensitive";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fault {
@@ -22,6 +27,8 @@ enum Fault {
     PutAnswer,
     /// Every read fails.
     Read(Refusal),
+    /// The write and every read fail, each in its own way.
+    Both(Refusal, Refusal),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,13 +36,14 @@ enum Refusal {
     Outage,
     Denied,
     Unauthenticated,
+    Unsupported,
 }
 
 impl Refusal {
     /// The errors that the object-store adapter returns.
     fn error(self) -> arco_core::Error {
-        let path = "path".to_string();
-        let source = "injected".into();
+        let path = SENSITIVE.to_string();
+        let source = SENSITIVE.into();
         match self {
             Self::Outage => arco_core::Error::storage_with_source(
                 "object store error",
@@ -52,6 +60,9 @@ impl Refusal {
                 "unauthenticated",
                 object_store::Error::Unauthenticated { path, source },
             ),
+            Self::Unsupported => arco_core::Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            },
         }
     }
 }
@@ -60,17 +71,26 @@ impl Refusal {
 struct FaultyBackend {
     objects: MemoryBackend,
     fault: Mutex<Option<Fault>>,
+    /// Every call that reached storage.
+    calls: Mutex<Vec<String>>,
+    /// Holds each write until all expected writers have arrived.
+    writers: Option<Barrier>,
 }
 
 impl FaultyBackend {
+    fn record(&self, call: String) {
+        self.calls.lock().expect("calls").push(call);
+    }
+
     fn set(&self, fault: Option<Fault>) {
         *self.fault.lock().expect("fault") = fault;
     }
 
-    fn check_read(&self) -> arco_core::Result<()> {
+    fn check_read(&self, path: &str) -> arco_core::Result<()> {
+        self.record(format!("read {path}"));
         let fault = *self.fault.lock().expect("fault");
         match fault {
-            Some(Fault::Read(refusal)) => Err(refusal.error()),
+            Some(Fault::Read(refusal) | Fault::Both(_, refusal)) => Err(refusal.error()),
             _ => Ok(()),
         }
     }
@@ -79,7 +99,7 @@ impl FaultyBackend {
 #[async_trait::async_trait]
 impl StorageBackend for FaultyBackend {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
-        self.check_read()?;
+        self.check_read(path)?;
         self.objects.get(path).await
     }
 
@@ -88,12 +108,12 @@ impl StorageBackend for FaultyBackend {
         path: &str,
         max_bytes: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
-        self.check_read()?;
+        self.check_read(path)?;
         self.objects.get_bounded_with_meta(path, max_bytes).await
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
-        self.check_read()?;
+        self.check_read(path)?;
         self.objects.get_range(path, range).await
     }
 
@@ -103,8 +123,12 @@ impl StorageBackend for FaultyBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        self.record(format!("put {precondition:?} {path}"));
+        if let Some(writers) = &self.writers {
+            writers.wait().await;
+        }
         let fault = *self.fault.lock().expect("fault");
-        if let Some(Fault::Put(refusal)) = fault {
+        if let Some(Fault::Put(refusal) | Fault::Both(refusal, _)) = fault {
             return Err(refusal.error());
         }
         let result = self.objects.put(path, data, precondition).await?;
@@ -123,7 +147,7 @@ impl StorageBackend for FaultyBackend {
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
-        self.check_read()?;
+        self.check_read(path)?;
         self.objects.head(path).await
     }
 
@@ -199,7 +223,7 @@ fn reported(event: &OrchestrationEvent) -> Decision {
 fn mark(component: ExpiryComponent) -> Decision {
     Decision::Expiring(ExpiringMark {
         component,
-        observed_row_version: "row".to_string(),
+        observed_row_version: ROW_VERSION.to_string(),
         observed_last_heartbeat_at: None,
         heartbeat_timeout_sec: 300,
     })
@@ -215,6 +239,24 @@ fn output(publication: Option<PublicationDescriptor>) -> TaskOutput {
         delta_version: None,
         delta_partition: None,
         output_visibility_state: None,
+        published_at: None,
+        publish_error: None,
+        publication,
+    }
+}
+
+/// The payload that the server builds for a success with `publication`.
+fn published(key: &AttemptKey, publication: &PublicationDescriptor) -> Value {
+    let mut output = output(Some(publication.clone()));
+    output.output_visibility_state = Some(TaskOutputVisibilityState::Pending);
+    let visibility = pending(Some(publication.clone()));
+    let changes = json!({"output": output, "output_visibility": visibility});
+    serde_json::to_value(changed(&completion(key), &changes)).expect("serialize")
+}
+
+fn pending(publication: Option<PublicationDescriptor>) -> OutputVisibilityUpdate {
+    OutputVisibilityUpdate {
+        visibility_state: OutputVisibilityState::Pending,
         published_at: None,
         publish_error: None,
         publication,
@@ -262,9 +304,8 @@ fn document(storage: &ScopedStorage, key: &AttemptKey, event: &OrchestrationEven
 
 /// Stores `document` as canonical JSON, with the digest its event needs.
 async fn plant_document(storage: &ScopedStorage, key: &AttemptKey, mut document: Value) {
-    let saved = document["decision"]["reported"]["event"].clone();
-    if !saved.is_null() {
-        let digest = sha256(&to_canonical_bytes(&saved).expect("canonical"));
+    if let Some(saved) = document.pointer("/decision/reported/event") {
+        let digest = sha256(&to_canonical_bytes(saved).expect("canonical"));
         document["decision"]["reported"]["event_sha256"] = json!(digest);
     }
     plant(
@@ -277,6 +318,89 @@ async fn plant_document(storage: &ScopedStorage, key: &AttemptKey, mut document:
 
 async fn read_class(storage: &ScopedStorage, key: &AttemptKey) -> &'static str {
     read(storage, key).await.expect_err("unusable").class()
+}
+
+/// Format version 1. These bytes must never change: records outlive the build
+/// that wrote them. Neither they nor the digests come from this library.
+const V1_KEY: &str =
+    "claims/orchestration/attempts/00000000010000000000000001/run/task/attempt-1-attempt.json";
+const V1_REPORTED: &str = concat!(
+    r#"{"attempt":1,"attempt_id":"attempt","decision":{"reported":{"event":{"correlation_id":"r"#,
+    r#"un","data":{"attempt":1,"attempt_id":"attempt","outcome":"succeeded","output":{"outputVi"#,
+    r#"sibilityState":"PENDING","publication":{"byteSize":4,"checksumSha256":"aaaaaaaaaaaaaaaaa"#,
+    r#"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","format":"parquet","manifestId":"sha256"#,
+    r#":aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","objectPath":"outputs"#,
+    r#"/run/task/attempt-1-attempt/part-00000.parquet","objectVersion":"1","schemaRef":"sha256:"#,
+    r#"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#parquet-schema","versio"#,
+    r#"n":1},"rowCount":3},"output_visibility":{"publication":{"byteSize":4,"checksumSha256":"a"#,
+    r#"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","format":"parquet","man"#,
+    r#"ifestId":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","obje"#,
+    r#"ctPath":"outputs/run/task/attempt-1-attempt/part-00000.parquet","objectVersion":"1","sch"#,
+    r#"emaRef":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#parquet"#,
+    r#"-schema","version":1},"visibility_state":"pending"},"run_id":"run","task_key":"task","ty"#,
+    r#"pe":"task_completion_recorded","worker_id":"worker"},"event_id":"01ARZ3NDEKTSV4RRFFQ69G5"#,
+    r#"FAV","event_type":"TaskCompletionRecorded","event_version":1,"idempotency_key":"finished"#,
+    r#":run:task:1","source":"arco-flow/tenant/workspace","tenant_id":"tenant","timestamp":"202"#,
+    r#"7-01-01T00:00:00.123456789Z","workspace_id":"workspace"},"event_sha256":"00f51b180cc6a8c"#,
+    r#"ebb8ab59b4380898c3119085f9805010c9c497d81c38aa6c6"}},"format_version":1,"history_id":"00"#,
+    r#"000000010000000000000001","recorded_at":"2027-01-01T00:00:00.123456789Z","run_id":"run","#,
+    r#""task_key":"task","tenant_id":"tenant","workspace_id":"workspace"}"#,
+);
+const V1_REPORTED_EVENT_SHA256: &str =
+    "00f51b180cc6a8cebb8ab59b4380898c3119085f9805010c9c497d81c38aa6c6";
+const V1_REPORTED_SHA256: &str = "4df210687630c0c1311642eaab0d9d374f41361ee44056c7df8ec6c0ac79c020";
+const V1_EXPIRING: &str = concat!(
+    r#"{"attempt":1,"attempt_id":"attempt","decision":{"expiring":{"component":"sweeper","heart"#,
+    r#"beat_timeout_sec":300,"observed_last_heartbeat_at":"2026-12-31T23:55:00Z","observed_row_"#,
+    r#"version":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}},"format_version":1,"history_id":"000000000100000"#,
+    r#"00000000001","recorded_at":"2027-01-01T00:00:00.123456789Z","run_id":"run","task_key":"t"#,
+    r#"ask","tenant_id":"tenant","workspace_id":"workspace"}"#,
+);
+const V1_EXPIRING_SHA256: &str = "0fe1ee343c7f3fd0b339b094e719e3d5bef93db708a86e723e2cafa3dc55177d";
+
+#[tokio::test]
+async fn version_one_is_frozen() {
+    let key = key();
+    assert_eq!(key.path(), V1_KEY);
+    let output = publication(&task_output_path("run", "task", 1, "attempt"));
+    let event = OrchestrationEvent {
+        event_id: ROW_VERSION.to_string(),
+        ..event(serde_json::from_value(published(&key, &output)).expect("event data"))
+    };
+    assert_eq!(
+        event_sha256(&event).as_deref(),
+        Ok(V1_REPORTED_EVENT_SHA256)
+    );
+    let mark = ExpiringMark {
+        component: ExpiryComponent::Sweeper,
+        observed_row_version: ROW_VERSION.to_string(),
+        observed_last_heartbeat_at: DateTime::from_timestamp(1_798_761_300, 0),
+        heartbeat_timeout_sec: 300,
+    };
+    for (decision, literal, digest) in [
+        (reported(&event), V1_REPORTED, V1_REPORTED_SHA256),
+        (Decision::Expiring(mark), V1_EXPIRING, V1_EXPIRING_SHA256),
+    ] {
+        let storage = storage();
+        let claim = create(&storage, &key, &decision, now()).await;
+        assert!(matches!(claim, Ok(Claim::Won)), "{claim:?}");
+        let stored = stored_bytes(&storage, &key).await.expect("stored");
+        assert_eq!(std::str::from_utf8(&stored), Ok(literal));
+        assert_eq!(sha256(&stored), digest);
+
+        // A later build must still read what this one wrote.
+        let storage = self::storage();
+        plant(&storage, &key, literal).await;
+        let record = read(&storage, &key).await.expect("valid").expect("stored");
+        assert_eq!(record.recorded_at, now());
+        match (record.decision, decision) {
+            (Decision::Reported(read), Decision::Reported(written)) => {
+                assert_eq!(event_sha256(&read), event_sha256(&written));
+            }
+            (Decision::Expiring(read), Decision::Expiring(written)) => assert_eq!(read, written),
+            other => panic!("another decision: {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -346,22 +470,73 @@ async fn the_first_creator_wins_in_either_order() {
     assert_eq!(stored.observed_last_heartbeat_at, None);
 }
 
+/// Both creators have passed every check of their own and reach storage before
+/// either write is applied, so only the create-only condition can decide.
 #[tokio::test]
-async fn concurrent_creators_have_one_winner() {
+async fn two_creators_at_the_write_boundary_have_one_winner() {
     let key = key();
-    let storage = storage();
     let report = reported(&report(&key));
     let mark = mark(ExpiryComponent::Sweeper);
-    let (report, mark) = tokio::join!(
-        create(&storage, &key, &report, now()),
-        create(&storage, &key, &mark, now()),
-    );
-    let won = [report, mark]
-        .into_iter()
-        .map(|claim| claim.expect("decided"))
-        .filter(|claim| matches!(claim, Claim::Won))
-        .count();
-    assert_eq!(won, 1);
+    for report_first in [true, false] {
+        let backend = Arc::new(FaultyBackend {
+            writers: Some(Barrier::new(2)),
+            ..FaultyBackend::default()
+        });
+        let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scope");
+        let (first, second) = if report_first {
+            (&report, &mark)
+        } else {
+            (&mark, &report)
+        };
+        let claims = tokio::join!(
+            create(&storage, &key, first, now()),
+            create(&storage, &key, second, now()),
+        );
+        let claims = [claims.0.expect("decided"), claims.1.expect("decided")];
+        let won = claims.iter().filter(|claim| matches!(claim, Claim::Won));
+        assert_eq!(won.count(), 1, "{claims:?}");
+
+        let calls = backend.calls.lock().expect("calls").clone();
+        let create = format!(
+            "put DoesNotExist tenant={TENANT}/workspace={WORKSPACE}/{}",
+            key.path()
+        );
+        assert_eq!(calls[..2], [create.clone(), create], "{calls:?}");
+        assert!(
+            calls[2..].iter().all(|call| call.starts_with("read ")),
+            "{calls:?}"
+        );
+    }
+}
+
+/// Storage under a metastore root still names a workspace as its context.
+#[tokio::test]
+async fn only_a_workspace_root_can_hold_records() {
+    let key = key();
+    let backend = Arc::new(FaultyBackend::default());
+    let scope = ControlPlaneScope::new(TENANT, WORKSPACE, "metastore").expect("scope");
+    let metastore =
+        ScopedStorage::new_metastore_scoped(backend.clone(), &scope).expect("metastore root");
+    assert_eq!(metastore.workspace_id(), WORKSPACE);
+    for decision in [reported(&report(&key)), mark(ExpiryComponent::Sweeper)] {
+        let error = create(&metastore, &key, &decision, now()).await;
+        assert_eq!(error.expect_err("refused").class(), "invalid");
+    }
+    assert_eq!(read_class(&metastore, &key).await, "invalid");
+    assert_eq!(*backend.calls.lock().expect("calls"), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn workspaces_on_one_backend_do_not_share_records() {
+    let key = key();
+    let backend = Arc::new(FaultyBackend::default());
+    let [first, second] = [WORKSPACE, "other"]
+        .map(|workspace| ScopedStorage::new(backend.clone(), TENANT, workspace).expect("scope"));
+    for storage in [&first, &second] {
+        assert!(read(storage, &key).await.expect("absent").is_none());
+        let claim = create(storage, &key, &mark(ExpiryComponent::Sweeper), now()).await;
+        assert!(matches!(claim, Ok(Claim::Won)), "{claim:?}");
+    }
 }
 
 #[tokio::test]
@@ -409,6 +584,47 @@ async fn a_failed_create_without_a_record_decides_nothing() {
     }
 }
 
+/// The error that a retry helps least is reported; the create wins a tie.
+#[tokio::test]
+async fn when_the_create_and_the_read_fail_the_lasting_problem_is_reported() {
+    use Refusal::{Denied, Outage, Unauthenticated, Unsupported};
+    let key = key();
+    for (put, get, class) in [
+        (Outage, Outage, "outage"),
+        (Outage, Denied, "denied"),
+        (Denied, Outage, "denied"),
+        (Denied, Unauthenticated, "denied"),
+        (Outage, Unsupported, "unsupported"),
+        (Denied, Unsupported, "denied"),
+        (Unsupported, Outage, "unsupported"),
+    ] {
+        let (backend, storage) = faulty_storage();
+        backend.set(Some(Fault::Both(put, get)));
+        let error = create(&storage, &key, &mark(ExpiryComponent::Sweeper), now()).await;
+        assert_eq!(
+            error.expect_err("undecided").class(),
+            class,
+            "{put:?} {get:?}"
+        );
+    }
+
+    // A damaged record is a finding, so it also outranks the failed create.
+    let (backend, storage) = faulty_storage();
+    for damaged in [vec![b' '; MAX_RECORD_BYTES + 1], b"{".to_vec()] {
+        plant(&storage, &key, damaged).await;
+        backend.set(Some(Fault::Put(Refusal::Denied)));
+        let error = create(&storage, &key, &mark(ExpiryComponent::Sweeper), now()).await;
+        assert_eq!(error.expect_err("damaged").class(), "corrupt");
+        backend.set(None);
+    }
+}
+
+#[test]
+fn a_tie_keeps_the_error_of_the_create() {
+    let (create, read) = (RecordError::Outage("create"), RecordError::Outage("read"));
+    assert_eq!(RecordError::least_transient(create, read), create);
+}
+
 #[tokio::test]
 async fn absent_outage_and_denied_are_told_apart() {
     let key = key();
@@ -418,6 +634,7 @@ async fn absent_outage_and_denied_are_told_apart() {
         (Refusal::Outage, "outage"),
         (Refusal::Denied, "denied"),
         (Refusal::Unauthenticated, "denied"),
+        (Refusal::Unsupported, "unsupported"),
     ] {
         backend.set(Some(Fault::Read(refusal)));
         assert_eq!(read_class(&storage, &key).await, class);
@@ -454,11 +671,27 @@ async fn the_size_limit_covers_the_whole_record() {
     assert!(read(&storage, &key).await.expect("readable").is_some());
 }
 
+/// A record that is valid in every other way is refused for one byte.
 #[tokio::test]
-async fn a_stored_object_over_the_limit_is_corrupt() {
+async fn a_valid_record_over_the_limit_is_corrupt() {
     let key = key();
     let storage = storage();
-    plant(&storage, &key, vec![b' '; MAX_RECORD_BYTES + 1]).await;
+    let sized = |length: usize| {
+        let event = event(changed(
+            &completion(&key),
+            &json!({"outcome": "failed", "error_message": "x".repeat(length)}),
+        ));
+        encode_unbounded(&storage, &key, &reported(&event), now()).expect("encode")
+    };
+    let largest = MAX_RECORD_BYTES - (sized(1).len() - 1);
+
+    plant(&storage, &key, sized(largest)).await;
+    assert!(read(&storage, &key).await.expect("fits").is_some());
+
+    let oversized = sized(largest + 1);
+    assert_eq!(oversized.len(), MAX_RECORD_BYTES + 1);
+    assert!(decode(&storage, &key, &oversized).is_ok());
+    plant(&storage, &key, oversized).await;
     assert_eq!(read_class(&storage, &key).await, "corrupt");
 }
 
@@ -561,6 +794,112 @@ async fn an_event_with_an_unknown_field_needs_a_newer_build() {
     }
 }
 
+/// The event version tells a newer event from a damaged one. The digest fits
+/// in every case, so nothing else could.
+#[tokio::test]
+async fn a_damaged_known_event_is_not_a_newer_one() {
+    let key = key();
+    let storage = storage();
+    for (case, pointer, value, class) in [
+        (
+            "newer version",
+            "/event_version",
+            json!(2),
+            "unknown_version",
+        ),
+        ("no version", "/event_version", json!("1"), "corrupt"),
+        ("wrong type", "/data/attempt", json!("1"), "corrupt"),
+        ("unknown outcome", "/data/outcome", json!("lost"), "corrupt"),
+        ("unknown kind", "/data/type", json!("other"), "corrupt"),
+        ("missing data", "/data", json!({}), "corrupt"),
+        (
+            "other form of the same time",
+            "/timestamp",
+            json!("2027-01-01T00:00:00.123456789+00:00"),
+            "corrupt",
+        ),
+    ] {
+        let mut document = document(&storage, &key, &report(&key));
+        let saved = &mut document["decision"]["reported"]["event"];
+        *saved.pointer_mut(pointer).expect(case) = value;
+        plant_document(&storage, &key, document).await;
+        assert_eq!(read_class(&storage, &key).await, class, "{case}");
+    }
+
+    let newer = OrchestrationEvent {
+        event_version: 2,
+        ..report(&key)
+    };
+    let error = create(&storage, &key, &reported(&newer), now()).await;
+    assert_eq!(error.expect_err("refused").class(), "invalid");
+}
+
+#[tokio::test]
+async fn a_mark_must_be_plausible_when_written_and_when_read() {
+    let key = key();
+    let valid = ExpiringMark {
+        component: ExpiryComponent::Sweeper,
+        observed_row_version: ROW_VERSION.to_string(),
+        observed_last_heartbeat_at: Some(now() - Duration::seconds(300)),
+        heartbeat_timeout_sec: 300,
+    };
+    let no_timeout = ExpiringMark {
+        observed_last_heartbeat_at: Some(now()),
+        heartbeat_timeout_sec: 0,
+        ..valid.clone()
+    };
+    for mark in [&valid, &no_timeout] {
+        let storage = storage();
+        let claim = create(&storage, &key, &Decision::Expiring(mark.clone()), now()).await;
+        assert!(matches!(claim, Ok(Claim::Won)), "{mark:?}: {claim:?}");
+        let record = read(&storage, &key).await.expect("valid").expect("stored");
+        assert!(matches!(record.decision, Decision::Expiring(stored) if stored == *mark));
+    }
+    for (case, mark) in [
+        (
+            "no row version",
+            ExpiringMark {
+                observed_row_version: String::new(),
+                ..valid.clone()
+            },
+        ),
+        (
+            "row version in lower case",
+            ExpiringMark {
+                observed_row_version: ROW_VERSION.to_lowercase(),
+                ..valid.clone()
+            },
+        ),
+        (
+            "heartbeat within the timeout",
+            ExpiringMark {
+                observed_last_heartbeat_at: Some(now() - Duration::seconds(299)),
+                ..valid.clone()
+            },
+        ),
+        (
+            "heartbeat after the mark",
+            ExpiringMark {
+                observed_last_heartbeat_at: Some(now() + Duration::seconds(1)),
+                heartbeat_timeout_sec: 0,
+                ..valid.clone()
+            },
+        ),
+    ] {
+        let storage = storage();
+        let mut document: Value = serde_json::from_slice(
+            &encode(&storage, &key, &Decision::Expiring(valid.clone()), now()).expect("encode"),
+        )
+        .expect("JSON");
+        document["decision"]["expiring"] = serde_json::to_value(&mark).expect("mark");
+        let error = create(&storage, &key, &Decision::Expiring(mark), now()).await;
+        assert_eq!(error.expect_err(case).class(), "invalid", "{case}");
+        assert_eq!(stored_bytes(&storage, &key).await, None, "{case}");
+        plant_document(&storage, &key, document).await;
+        assert_eq!(read_class(&storage, &key).await, "corrupt", "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_record_from_elsewhere_is_foreign() {
     let key = key();
@@ -634,10 +973,28 @@ async fn the_event_must_be_the_completion_of_this_attempt() {
         ..key.clone()
     };
     let with_output = |path: &str| {
-        event(changed(
-            &completion(&key),
-            &json!({"output": output(Some(publication(path)))}),
-        ))
+        event(serde_json::from_value(published(&key, &publication(path))).expect("event data"))
+    };
+    let own = publication(&task_output_path("run", "task", 1, "attempt"));
+    let foreign = publication(&task_output_path("run", "task", 2, "other"));
+    let verified = PublicationDescriptor {
+        owner_evidence: Some(PublicationOwnerEvidence {
+            verified_at: now(),
+            object_version: "1".to_string(),
+            etag: None,
+        }),
+        ..own.clone()
+    };
+    // Starts from a valid published success and changes one of its fields.
+    let published_but = |changes: Value| {
+        let data = serde_json::from_value(published(&key, &own)).expect("event data");
+        event(changed(&data, &changes))
+    };
+    let mut claims_visible = output(Some(own.clone()));
+    claims_visible.output_visibility_state = Some(TaskOutputVisibilityState::Visible);
+    let visible = OutputVisibilityUpdate {
+        visibility_state: OutputVisibilityState::Visible,
+        ..pending(Some(own.clone()))
     };
     let invalid = [
         (
@@ -686,7 +1043,39 @@ async fn the_event_must_be_the_completion_of_this_attempt() {
         ),
         (
             "output of another attempt",
-            with_output(&task_output_path("run", "task", 2, "other")),
+            with_output(&foreign.object_path),
+        ),
+        (
+            "second descriptor of another attempt",
+            published_but(json!({"output_visibility": pending(Some(foreign.clone()))})),
+        ),
+        (
+            "first descriptor missing",
+            published_but(json!({"output": null})),
+        ),
+        (
+            "second descriptor missing",
+            published_but(json!({"output_visibility": pending(None)})),
+        ),
+        (
+            "visibility missing",
+            published_but(json!({"output_visibility": null})),
+        ),
+        (
+            "output already visible",
+            published_but(json!({"output_visibility": visible})),
+        ),
+        (
+            "output claims to be visible",
+            published_but(json!({"output": claims_visible})),
+        ),
+        (
+            "visibility of a failure",
+            published_but(json!({"outcome": "failed"})),
+        ),
+        (
+            "evidence in both descriptors",
+            event(serde_json::from_value(published(&key, &verified)).expect("event data")),
         ),
     ];
     for (case, event) in invalid {
@@ -710,18 +1099,49 @@ async fn the_event_must_be_the_completion_of_this_attempt() {
         let claim = create(&storage(), &key, &reported(&with_output(path)), now()).await;
         assert!(matches!(claim, Ok(Claim::Won)), "{path}: {claim:?}");
     }
+    // A required output can still be missing when the success is reported, and
+    // a failure can name an output that nothing will publish.
+    let awaited = changed(
+        &completion(&key),
+        &json!({"output_visibility": pending(None)}),
+    );
+    let failed = changed(
+        &completion(&key),
+        &json!({"outcome": "failed", "output": output(Some(foreign))}),
+    );
+    for data in [awaited, failed] {
+        let claim = create(&storage(), &key, &reported(&event(data)), now()).await;
+        assert!(matches!(claim, Ok(Claim::Won)), "{claim:?}");
+    }
 }
 
-/// Error texts reach logs, and stored reports can hold sensitive text.
+/// Error texts reach logs. Stored reports and provider texts can be sensitive.
 #[tokio::test]
-async fn errors_do_not_quote_the_record() {
+async fn errors_repeat_neither_the_record_nor_the_provider() {
     let key = key();
+    let mut errors = Vec::new();
+    for refusal in [Refusal::Outage, Refusal::Denied, Refusal::Unauthenticated] {
+        assert!(format!("{:?}", refusal.error()).contains(SENSITIVE));
+        let (backend, storage) = faulty_storage();
+        for fault in [Fault::Put(refusal), Fault::Read(refusal)] {
+            backend.set(Some(fault));
+            let created = create(&storage, &key, &mark(ExpiryComponent::Sweeper), now()).await;
+            errors.extend(created.err());
+            errors.extend(read(&storage, &key).await.err());
+        }
+    }
     let storage = storage();
-    let mut document = document(&storage, &key, &report(&key));
-    document["attempt"] = json!("sensitive");
-    plant_document(&storage, &key, document).await;
-    let error = read(&storage, &key).await.expect_err("corrupt");
-    assert!(!format!("{error} {error:?}").contains("sensitive"));
+    for pointer in ["/attempt", "/decision/reported/event/data/attempt"] {
+        let mut document = document(&storage, &key, &report(&key));
+        *document.pointer_mut(pointer).expect("field") = json!(SENSITIVE);
+        plant_document(&storage, &key, document).await;
+        errors.push(read(&storage, &key).await.expect_err("corrupt"));
+    }
+    assert!(errors.len() >= 8, "{errors:?}");
+    for error in errors {
+        assert!(!format!("{error} {error:?}").contains(SENSITIVE), "{error}");
+        assert!(std::error::Error::source(&error).is_none());
+    }
 }
 
 /// A failed report that fills every field a worker controls.
@@ -767,17 +1187,11 @@ fn a_repeated_report_is_the_same_in_a_new_event() {
 #[test]
 fn fields_that_the_server_adds_do_not_count() {
     let base = full_report(&key());
-    let visibility = OutputVisibilityUpdate {
-        visibility_state: OutputVisibilityState::Pending,
-        published_at: None,
-        publish_error: None,
-        publication: None,
-    };
     for changes in [
         json!({"asset_key": "asset"}),
         json!({"partition_key": "partition"}),
         json!({"code_version": "version"}),
-        json!({"output_visibility": visibility}),
+        json!({"output_visibility": pending(None)}),
     ] {
         let other = changed(&base, &changes);
         assert_eq!(compare(&base, &other), ReportMatch::Same, "{changes}");
@@ -789,16 +1203,40 @@ fn every_field_of_the_worker_counts() {
     let base = full_report(&key());
     for changes in [
         json!({"worker_id": "other"}),
+        json!({"outcome": "succeeded"}),
         json!({"outcome": "cancelled"}),
+        json!({"materialization_id": "other"}),
         json!({"materialization_id": null}),
         json!({"error_message": "other"}),
+        json!({"error_message": null}),
         json!({"output": null}),
+        json!({"output": {}}),
         json!({"output": {"rowCount": 4}}),
+        json!({"output": {"rowCount": 3, "materializationId": "other"}}),
+        json!({"output": {"rowCount": 3, "byteSize": 1}}),
+        json!({"output": {"rowCount": 3, "outputPath": "other"}}),
+        json!({"output": {"rowCount": 3, "deltaTable": "other"}}),
+        json!({"output": {"rowCount": 3, "deltaVersion": 1}}),
+        json!({"output": {"rowCount": 3, "deltaPartition": "other"}}),
+        json!({"error": null}),
+        json!({"error": {"category": "TIMEOUT", "message": "message", "retryable": true}}),
         json!({"error": {"category": "USER_CODE", "message": "other", "retryable": true}}),
         json!({"error": {"category": "USER_CODE", "message": "message", "retryable": false}}),
+        json!({"error": {
+            "category": "USER_CODE",
+            "message": "message",
+            "stackTrace": "other",
+            "retryable": true,
+        }}),
+        json!({"metrics": null}),
         json!({"metrics": {"cpuTimeMs": 2}}),
+        json!({"metrics": {"cpuTimeMs": 1, "peakMemoryBytes": 1}}),
+        json!({"metrics": {"cpuTimeMs": 1, "ioReadBytes": 1}}),
+        json!({"metrics": {"cpuTimeMs": 1, "ioWriteBytes": 1}}),
         json!({"cancelled_during_phase": "other"}),
+        json!({"cancelled_during_phase": null}),
         json!({"partial_progress_json": "[]"}),
+        json!({"partial_progress_json": null}),
     ] {
         let other = changed(&base, &changes);
         assert_eq!(compare(&base, &other), ReportMatch::Different, "{changes}");
@@ -812,8 +1250,7 @@ fn only_adding_a_publication_to_the_same_success_is_an_addition() {
     let plain = changed(&base, &json!({"output": output(None)}));
     let published = |path: &str| {
         let mut output = output(Some(publication(path)));
-        output.output_visibility_state =
-            Some(crate::orchestration::callbacks::TaskOutputVisibilityState::Pending);
+        output.output_visibility_state = Some(TaskOutputVisibilityState::Pending);
         changed(&base, &json!({"output": output}))
     };
     let first = published("outputs/first.parquet");
@@ -827,8 +1264,14 @@ fn only_adding_a_publication_to_the_same_success_is_an_addition() {
         ReportMatch::Different
     );
     // So is an addition that changes anything else.
-    let other_worker = changed(&first, &json!({"worker_id": "other"}));
-    assert_eq!(compare(&plain, &other_worker), ReportMatch::Different);
+    for changes in [
+        json!({"worker_id": "other"}),
+        json!({"materialization_id": "other"}),
+        json!({"metrics": {"cpuTimeMs": 1}}),
+    ] {
+        let other = changed(&first, &changes);
+        assert_eq!(compare(&plain, &other), ReportMatch::Different, "{changes}");
+    }
     // Only a success has an output to publish.
     let failed = json!({"outcome": "failed"});
     assert_eq!(

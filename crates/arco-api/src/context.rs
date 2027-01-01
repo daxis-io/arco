@@ -193,7 +193,7 @@ impl VerifiedCaller {
     /// Refuses a scope of another tenant or workspace than the credentials.
     pub fn for_scope(
         &self,
-        scope: &arco_core::ControlPlaneScope,
+        scope: &ControlPlaneScope,
     ) -> Result<arco_catalog::authz::enforce::CatalogCaller, ApiError> {
         if scope.tenant_id() != self.tenant || scope.workspace_id() != self.workspace {
             return Err(ApiError::forbidden("caller_scope_mismatch")

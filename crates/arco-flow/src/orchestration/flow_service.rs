@@ -70,9 +70,11 @@ pub enum LeaseExpiryRefresh {
     WorkerPull,
     /// The selected manifest could not be loaded.
     LoadFailed,
-    /// Another holder kept the compaction lock for the whole wait.
+    /// Every attempt to take the compaction lock found it held or lost it to
+    /// another writer. The holder can have changed between attempts.
     LockContended,
-    /// Taking the compaction lock failed for any other reason.
+    /// Taking the compaction lock failed for any other reason: storage refused
+    /// or failed a request, or the lock's fencing sequence is used up.
     LockFailed,
     /// The lock was taken, and the publication returned an error. It may still
     /// have become visible.
@@ -111,13 +113,17 @@ impl LeaseExpiryRefresh {
         }
     }
 
-    /// Whether the compactor sends this code with a success status.
+    /// Every HTTP status the compactor can send with this code. A caller treats
+    /// any other pair as unclassified.
     #[must_use]
-    pub const fn succeeded(self) -> bool {
-        matches!(
-            self,
-            Self::Disabled | Self::AlreadySelected | Self::Published
-        )
+    pub const fn statuses(self) -> &'static [u16] {
+        match self {
+            Self::Disabled | Self::AlreadySelected | Self::Published => &[204],
+            Self::WorkerPull => &[409],
+            Self::LockContended | Self::NotVisible => &[500],
+            Self::LockFailed => &[404, 409, 500],
+            Self::LoadFailed | Self::PublishUnconfirmed => &[400, 404, 409, 500],
+        }
     }
 }
 
@@ -1751,18 +1757,17 @@ mod tests {
         let lock = lock_record(&storage).await;
         let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(true);
 
-        let mut cases: Vec<(u16, Vec<&str>, &str)> = LeaseExpiryRefresh::ALL
-            .into_iter()
-            .map(|code| {
-                let status = match code {
-                    code if code.succeeded() => 204,
-                    LeaseExpiryRefresh::WorkerPull => 409,
-                    _ => 500,
-                };
-                (status, vec![code.as_str()], code.as_str())
-            })
-            .collect();
-        cases.extend([
+        let cases: Vec<(u16, Vec<&str>, &str)> = vec![
+            (204, vec!["disabled"], "disabled"),
+            (204, vec!["already_selected"], "already_selected"),
+            (204, vec!["published"], "published"),
+            (409, vec!["worker_pull"], "worker_pull"),
+            (500, vec!["load_failed"], "load_failed"),
+            (500, vec!["lock_contended"], "lock_contended"),
+            (500, vec!["lock_failed"], "lock_failed"),
+            (409, vec!["lock_failed"], "lock_failed"),
+            (500, vec!["publish_unconfirmed"], "publish_unconfirmed"),
+            (500, vec!["not_visible"], "not_visible"),
             // No code: an older compactor, a proxy, or a refused caller.
             (204, vec![], "unclassified"),
             (401, vec![], "unclassified"),
@@ -1777,7 +1782,11 @@ mod tests {
             (500, vec!["lock_failed", SENTINEL], "unclassified"),
             (500, vec!["published"], "unclassified"),
             (204, vec!["lock_failed"], "unclassified"),
-        ]);
+            (200, vec!["published"], "unclassified"),
+            (304, vec!["load_failed"], "unclassified"),
+            (401, vec!["lock_failed"], "unclassified"),
+            (500, vec!["worker_pull"], "unclassified"),
+        ];
         for (status, codes, logged) in cases {
             let mut answer = Response::builder()
                 .status(status)
@@ -1786,7 +1795,7 @@ mod tests {
                 answer = answer.header(LEASE_EXPIRY_REFRESH_HEADER, *code);
             }
             // The shape a compactor uses for its own errors.
-            let body = if status == 204 {
+            let body = if matches!(status, 200 | 204 | 304) {
                 String::new()
             } else {
                 format!(r#"{{"error":"permission denied {SENTINEL}"}}"#)
@@ -1826,7 +1835,11 @@ mod tests {
                 let refreshed =
                     refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest).await;
                 // A success status only means that the state was loaded again.
-                assert_eq!(refreshed.is_some(), status == 204, "{status} {codes:?}");
+                assert_eq!(
+                    refreshed.is_some(),
+                    matches!(status, 200 | 204),
+                    "{status} {codes:?}"
+                );
             }
 
             server.abort();

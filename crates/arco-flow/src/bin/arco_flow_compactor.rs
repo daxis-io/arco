@@ -386,6 +386,62 @@ async fn health_handler() -> StatusCode {
     StatusCode::OK
 }
 
+/// A failed lease expiry refresh. The response may quote stored state or a
+/// provider, as it did before the header. `cause` never does, so it is what the
+/// log gets.
+struct RefreshFailure {
+    code: LeaseExpiryRefresh,
+    cause: &'static str,
+    response: ApiError,
+}
+
+impl RefreshFailure {
+    fn new(code: LeaseExpiryRefresh, error: Error) -> Self {
+        Self {
+            code,
+            cause: log_safe_cause(&error),
+            response: ApiError::from(error),
+        }
+    }
+}
+
+/// Names the kind of `error` in fixed words.
+fn log_safe_cause(error: &Error) -> &'static str {
+    use arco_core::Error as CoreError;
+
+    match error {
+        Error::Storage { message, .. } | Error::Core(CoreError::Storage { message, .. }) => {
+            // The object store adapter's own descriptions. Any other message
+            // can hold a path or a provider's text.
+            match message.as_str() {
+                "permission denied" => "storage error: permission denied",
+                "unauthenticated" => "storage error: unauthenticated",
+                "object store error" => "storage error: object store error",
+                _ => "storage error",
+            }
+        }
+        Error::MissingManifestPointer { .. } => "manifest pointer is missing",
+        Error::ConcurrentPublish => "another writer published first",
+        Error::StaleFencingToken { .. } => "stale fencing token",
+        Error::FencingLockUnavailable { .. } => "fencing lock is missing or expired",
+        Error::Serialization { .. } | Error::Core(CoreError::Serialization { .. }) => {
+            "serialization error"
+        }
+        Error::Parquet { .. } => "parquet error",
+        Error::Configuration { .. } => "configuration error",
+        Error::Dispatch { .. } => "dispatch error",
+        Error::Core(CoreError::LockContended { .. }) => "lock attempts ran out",
+        Error::Core(CoreError::PreconditionFailed { .. }) => "precondition failed",
+        Error::Core(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. }) => "not found",
+        Error::Core(
+            CoreError::InvalidInput(_) | CoreError::InvalidId { .. } | CoreError::Validation { .. },
+        ) => "invalid input or state",
+        Error::Core(CoreError::Internal { .. }) => "internal error",
+        Error::Core(CoreError::UnsupportedOperation { .. }) => "unsupported storage operation",
+        _ => "other error",
+    }
+}
+
 /// Answers with one bounded code in [`LEASE_EXPIRY_REFRESH_HEADER`]. Statuses and
 /// bodies are the ones callers had before the header.
 async fn refresh_fold_capability_handler(State(state): State<AppState>) -> Response {
@@ -394,13 +450,13 @@ async fn refresh_fold_capability_handler(State(state): State<AppState>) -> Respo
             tracing::info!(code = code.as_str(), "lease expiry refresh finished");
             (code, StatusCode::NO_CONTENT.into_response())
         }
-        Err((code, error)) => {
+        Err(failure) => {
             tracing::warn!(
-                code = code.as_str(),
-                error = %error.message,
+                code = failure.code.as_str(),
+                cause = failure.cause,
                 "lease expiry refresh failed"
             );
-            (code, error.into_response())
+            (failure.code, failure.response.into_response())
         }
     };
     response.headers_mut().insert(
@@ -412,7 +468,7 @@ async fn refresh_fold_capability_handler(State(state): State<AppState>) -> Respo
 
 async fn refresh_lease_expiry(
     state: &AppState,
-) -> std::result::Result<LeaseExpiryRefresh, (LeaseExpiryRefresh, ApiError)> {
+) -> std::result::Result<LeaseExpiryRefresh, RefreshFailure> {
     use arco_flow::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
     use arco_flow::orchestration::flow_service::publish_lease_expiry_marker;
 
@@ -424,24 +480,25 @@ async fn refresh_lease_expiry(
         .compactor
         .load_current_manifest_for_legacy_effects()
         .await
-        .map_err(|error| (LeaseExpiryRefresh::LoadFailed, ApiError::from(error)))?;
+        .map_err(|error| RefreshFailure::new(LeaseExpiryRefresh::LoadFailed, error))?;
     if manifest.uses_worker_pull() {
-        return Err((
-            LeaseExpiryRefresh::WorkerPull,
-            ApiError {
+        return Err(RefreshFailure {
+            code: LeaseExpiryRefresh::WorkerPull,
+            cause: "worker-pull workspace",
+            response: ApiError {
                 status: StatusCode::CONFLICT,
                 message: "fold capability refresh is not supported for worker-pull workspaces"
                     .into(),
                 conflict_code: "CONFLICT",
             },
-        ));
+        });
     }
     if manifest_supports(&manifest, LEASE_EXPIRY_V1) {
         return Ok(LeaseExpiryRefresh::AlreadySelected);
     }
     publish_lease_expiry_marker(&state.storage, &state.compactor)
         .await
-        .map_err(|(code, error)| (code, ApiError::from(error)))?;
+        .map_err(|(code, error)| RefreshFailure::new(code, error))?;
     Ok(LeaseExpiryRefresh::Published)
 }
 

@@ -119,7 +119,7 @@ pub(crate) async fn refresh_remote_lease_expiry(url: &str) -> Result<LeaseExpiry
 
 /// The known code in the answer. Anything else is `unclassified`: no header, as
 /// from an older compactor or a proxy, more than one, an unknown value, or a
-/// value that contradicts the status.
+/// value the compactor does not send with this status.
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 fn lease_expiry_refresh_code(
     status: reqwest::StatusCode,
@@ -132,7 +132,8 @@ fn lease_expiry_refresh_code(
     LeaseExpiryRefresh::ALL
         .into_iter()
         .find(|code| {
-            code.as_str().as_bytes() == value.as_bytes() && code.succeeded() == status.is_success()
+            code.as_str().as_bytes() == value.as_bytes()
+                && code.statuses().contains(&status.as_u16())
         })
         .map_or(UNCLASSIFIED_REFRESH, LeaseExpiryRefresh::as_str)
 }
@@ -363,6 +364,41 @@ fn map_http_error(status: reqwest::StatusCode, body: &str) -> Error {
 ))]
 mod tests {
     use super::*;
+
+    /// Written out, so that a wrong entry in the table the client uses shows.
+    #[test]
+    fn a_refresh_code_counts_only_with_a_status_the_compactor_sends() {
+        let sent: [(&str, &[u16]); 9] = [
+            ("disabled", &[204]),
+            ("already_selected", &[204]),
+            ("published", &[204]),
+            ("worker_pull", &[409]),
+            ("load_failed", &[400, 404, 409, 500]),
+            ("lock_contended", &[500]),
+            ("lock_failed", &[404, 409, 500]),
+            ("publish_unconfirmed", &[400, 404, 409, 500]),
+            ("not_visible", &[500]),
+        ];
+        for (code, statuses) in sent {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(LEASE_EXPIRY_REFRESH_HEADER, code.parse().unwrap());
+            for status in 100..600 {
+                let expected = if statuses.contains(&status) {
+                    code
+                } else {
+                    "unclassified"
+                };
+                assert_eq!(
+                    lease_expiry_refresh_code(
+                        reqwest::StatusCode::from_u16(status).unwrap(),
+                        &headers
+                    ),
+                    expected,
+                    "{code} with {status}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn fenced_empty_compaction_reaches_remote_compactor() {

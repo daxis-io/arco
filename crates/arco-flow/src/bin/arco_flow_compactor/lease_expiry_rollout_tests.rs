@@ -8,17 +8,18 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock, LockGuard};
+use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock, LockGuard, LockInfo};
 use arco_core::storage::{ListPage, MemoryBackend, ObjectMeta, StorageBackend};
 use arco_core::{ScopedStorage, TaskTokenConfig, WritePrecondition, WriteResult};
 use arco_flow::dispatch::{EnqueueOptions, EnqueueResult, HttpTaskEnqueuer};
 use arco_flow::orchestration::LedgerWriter;
 use arco_flow::orchestration::compactor::fold::{RunState, TaskState};
 use arco_flow::orchestration::compactor::manifest::{
-    MANIFEST_SCHEMA_VERSION_WORKER_PULL, OrchestrationManifest,
+    MANIFEST_SCHEMA_VERSION_WORKER_PULL, OrchestrationManifest, TableArtifact,
 };
 use arco_flow::orchestration::compactor::{
     DurabilityMode, FoldState, LEASE_EXPIRY_V1, MicroCompactor, manifest_supports,
@@ -67,13 +68,30 @@ struct Grant {
     operations: BTreeSet<String>,
 }
 
-/// How the next writes of the manifest pointer end, whatever is granted.
+/// How one kind of write ends, whatever is granted.
 #[derive(Clone, Copy)]
-enum PointerFault {
-    /// Storage does not say whether the write was applied.
+enum Fault {
+    /// Storage does not say whether a manifest pointer write was applied.
     Unconfirmed,
-    /// Another writer replaced the pointer first.
+    /// Another writer replaced the manifest pointer first.
     LostRace,
+    /// Before each takeover of the expired lock, another holder takes it and
+    /// its lease expires too.
+    LostTakeover,
+    /// Writes of the lock fail with this description and a detailed source.
+    LockStorage(&'static str),
+    /// Writes of the lock find nothing, as in a bucket that is gone.
+    LockNotFound,
+}
+
+/// Text that a provider or a damaged object can put into an error.
+const SENTINEL: &str = "sensitive-sentinel";
+
+/// The record of a lease that has ended.
+fn expired_lock(holder: &str, sequence: u64) -> Bytes {
+    serde_json::to_vec(&LockInfo::new(holder, Duration::ZERO, sequence))
+        .expect("encode lock")
+        .into()
 }
 
 /// Storage as one component sees it: writes, deletes and listings that the
@@ -83,7 +101,8 @@ struct ContractBackend {
     inner: Arc<MemoryBackend>,
     grants: Vec<Grant>,
     denied: Mutex<Vec<String>>,
-    pointer_fault: Option<PointerFault>,
+    fault: Option<Fault>,
+    takeovers: AtomicU64,
 }
 
 impl ContractBackend {
@@ -122,12 +141,13 @@ impl ContractBackend {
             inner,
             grants,
             denied: Mutex::new(Vec::new()),
-            pointer_fault: None,
+            fault: None,
+            takeovers: AtomicU64::new(0),
         })
     }
 
-    /// Everything is granted, and writes of the manifest pointer end in `fault`.
-    fn failing_pointer(inner: Arc<MemoryBackend>, fault: PointerFault) -> Arc<Self> {
+    /// Everything is granted, and `fault` decides how its writes end.
+    fn failing(inner: Arc<MemoryBackend>, fault: Fault) -> Arc<Self> {
         let operations = ["create", "overwrite", "delete", "list"];
         Arc::new(Self {
             inner,
@@ -136,7 +156,8 @@ impl ContractBackend {
                 operations: operations.into_iter().map(str::to_owned).collect(),
             }],
             denied: Mutex::new(Vec::new()),
-            pointer_fault: Some(fault),
+            fault: Some(fault),
+            takeovers: AtomicU64::new(0),
         })
     }
 
@@ -152,9 +173,11 @@ impl ContractBackend {
         }
         let denied = format!("{operation} {path}");
         self.denied.lock().unwrap().push(denied.clone());
-        Err(arco_core::Error::storage(format!(
-            "403 permission denied: {denied}"
-        )))
+        // The shape the object store adapter gives a refusal.
+        Err(arco_core::Error::storage_with_source(
+            "permission denied",
+            std::io::Error::other(format!("403: {denied}")),
+        ))
     }
 
     fn denied(&self) -> Vec<String> {
@@ -187,16 +210,39 @@ impl StorageBackend for ContractBackend {
             }
         }
         if path.ends_with(orchestration_manifest_pointer_path()) {
-            match self.pointer_fault {
-                Some(PointerFault::Unconfirmed) => {
+            match self.fault {
+                Some(Fault::Unconfirmed) => {
                     return Err(arco_core::Error::storage("connection reset"));
                 }
-                Some(PointerFault::LostRace) => {
+                Some(Fault::LostRace) => {
                     return Ok(WriteResult::PreconditionFailed {
                         current_version: "newer".into(),
                     });
                 }
-                None => {}
+                _ => {}
+            }
+        }
+        if path == orchestration_compaction_lock_path() {
+            match self.fault {
+                Some(Fault::LostTakeover)
+                    if matches!(precondition, WritePrecondition::MatchesVersion(_)) =>
+                {
+                    let rival = self.takeovers.fetch_add(1, Ordering::Relaxed) + 1;
+                    let record = expired_lock(&format!("rival-{rival}"), 100 + rival);
+                    self.inner
+                        .put(path, record, WritePrecondition::None)
+                        .await?;
+                }
+                Some(Fault::LockStorage(message)) => {
+                    return Err(arco_core::Error::storage_with_source(
+                        message,
+                        std::io::Error::other(SENTINEL),
+                    ));
+                }
+                Some(Fault::LockNotFound) => {
+                    return Err(arco_core::Error::NotFound(SENTINEL.into()));
+                }
+                _ => {}
             }
         }
         self.inner.put(path, data, precondition).await
@@ -362,6 +408,28 @@ impl Deployment {
 
     fn api_storage(&self) -> ScopedStorage {
         ScopedStorage::new(self.api.clone(), TENANT, WORKSPACE).expect("storage")
+    }
+
+    /// Changes the selected manifest in place.
+    async fn edit_manifest(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+        let pointer = self
+            .operator
+            .get_raw(orchestration_manifest_pointer_path())
+            .await
+            .expect("pointer");
+        let pointer: serde_json::Value = serde_json::from_slice(&pointer).expect("parse pointer");
+        let path = pointer["manifest_path"].as_str().expect("manifest path");
+        let manifest = self.operator.get_raw(path).await.expect("manifest");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&manifest).expect("parse");
+        edit(&mut manifest);
+        self.operator
+            .put_raw(
+                path,
+                serde_json::to_vec(&manifest).expect("encode").into(),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("replace the manifest");
     }
 
     async fn has_marker(&self) -> bool {
@@ -645,38 +713,101 @@ async fn a_refresh_that_cannot_load_the_manifest_takes_no_lock() {
     assert_eq!(deployment.stored().await, before);
 }
 
+/// Each way a load can fail keeps the status its error always had.
+#[tokio::test]
+async fn a_failed_load_keeps_its_status() {
+    for (status, manifest_path) in [
+        (StatusCode::BAD_REQUEST, Some("../outside")),
+        (
+            StatusCode::NOT_FOUND,
+            Some("state/orchestration/manifests/gone.json"),
+        ),
+        (StatusCode::CONFLICT, None),
+    ] {
+        let deployment = Deployment::new().await;
+        deployment.publish(Vec::new()).await;
+        let pointer_path = orchestration_manifest_pointer_path();
+        if let Some(manifest_path) = manifest_path {
+            let pointer = deployment.operator.get_raw(pointer_path).await.unwrap();
+            let mut pointer: serde_json::Value = serde_json::from_slice(&pointer).unwrap();
+            pointer["manifest_path"] = manifest_path.into();
+            deployment
+                .operator
+                .put_raw(
+                    pointer_path,
+                    serde_json::to_vec(&pointer).unwrap().into(),
+                    WritePrecondition::None,
+                )
+                .await
+                .unwrap();
+        } else {
+            deployment.operator.delete(pointer_path).await.unwrap();
+        }
+        let before = deployment.stored().await;
+
+        let (answered, codes, body) = refresh(Deployment::compactor_state(
+            deployment.objects.clone(),
+            true,
+        ))
+        .await;
+
+        assert_eq!(answered, status, "{body}");
+        assert_eq!(codes, ["load_failed"]);
+        assert_eq!(deployment.stored().await, before);
+    }
+}
+
+/// A parse error quotes the value it could not read. The caller's body keeps
+/// it, and the log gets the kind of error only.
+#[tokio::test]
+async fn the_log_of_a_failed_load_does_not_quote_the_manifest() {
+    if ran_in_child("the_log_of_a_failed_load_does_not_quote_the_manifest", None) {
+        return;
+    }
+    let deployment = Deployment::new().await;
+    deployment.publish(Vec::new()).await;
+    deployment
+        .edit_manifest(|manifest| manifest["epoch"] = SENTINEL.into())
+        .await;
+    let logs = Logs::default();
+    let guard = logs.capture();
+
+    let (status, codes, body) = refresh(Deployment::compactor_state(
+        deployment.objects.clone(),
+        true,
+    ))
+    .await;
+
+    drop(guard);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(codes, ["load_failed"]);
+    assert!(body.contains(SENTINEL), "{body}");
+    let logs = logs.text();
+    assert!(
+        logs.contains("load_failed") && logs.contains("serialization error"),
+        "{logs}"
+    );
+    assert!(!logs.contains(SENTINEL), "{logs}");
+}
+
 /// The selected manifest uses worker pull, so the refusal comes after the load.
 #[tokio::test]
 async fn a_refresh_refuses_a_selected_worker_pull_workspace() {
     let deployment = Deployment::new().await;
     deployment.publish(Vec::new()).await;
-    let pointer = deployment
-        .operator
-        .get_raw(orchestration_manifest_pointer_path())
-        .await
-        .expect("pointer");
-    let pointer: serde_json::Value = serde_json::from_slice(&pointer).expect("parse pointer");
-    let path = pointer["manifest_path"].as_str().expect("manifest path");
-    let manifest = deployment.operator.get_raw(path).await.expect("manifest");
-    let mut manifest: serde_json::Value = serde_json::from_slice(&manifest).expect("parse");
-    manifest["schema_version"] = MANIFEST_SCHEMA_VERSION_WORKER_PULL.into();
-    manifest["worker_pull"] = serde_json::json!({
-        "config_id": "test",
-        "permits": [],
-        "last_generation": 0,
-        "accepted_runs": {},
-        "receipts": {},
-        "events": [],
-    });
     deployment
-        .operator
-        .put_raw(
-            path,
-            serde_json::to_vec(&manifest).expect("encode").into(),
-            WritePrecondition::None,
-        )
-        .await
-        .expect("select worker pull");
+        .edit_manifest(|manifest| {
+            manifest["schema_version"] = MANIFEST_SCHEMA_VERSION_WORKER_PULL.into();
+            manifest["worker_pull"] = serde_json::json!({
+                "config_id": "test",
+                "permits": [],
+                "last_generation": 0,
+                "accepted_runs": {},
+                "receipts": {},
+                "events": [],
+            });
+        })
+        .await;
     let before = deployment.stored().await;
 
     let (status, codes, body) = refresh(Deployment::compactor_state(
@@ -714,12 +845,148 @@ async fn a_refresh_reports_a_lock_that_stays_held() {
     guard.release().await.expect("release");
 }
 
+/// The lock is never held for long here: each attempt finds an expired lease,
+/// and another holder takes it first.
+#[tokio::test(start_paused = true)]
+async fn a_refresh_that_keeps_losing_the_takeover_reports_contention() {
+    let deployment = Deployment::new().await;
+    deployment.publish(Vec::new()).await;
+    let backend = ContractBackend::failing(deployment.objects.clone(), Fault::LostTakeover);
+
+    let (status, codes, _) = refresh(Deployment::compactor_state(backend.clone(), true)).await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(codes, ["lock_contended"]);
+    assert_eq!(backend.takeovers.load(Ordering::Relaxed), 10);
+    let lock: LockInfo = serde_json::from_slice(&deployment.lock_record().await).unwrap();
+    assert_eq!(lock.holder_id, "rival-10");
+    assert!(!deployment.has_marker().await);
+}
+
+/// An expired lock whose fencing sequence cannot grow is a conflict, not a wait.
+#[tokio::test]
+async fn a_refresh_reports_a_used_up_lock_sequence() {
+    let deployment = Deployment::new().await;
+    deployment.publish(Vec::new()).await;
+    deployment
+        .objects
+        .put(
+            orchestration_compaction_lock_path(),
+            expired_lock("last", u64::MAX),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("use up the sequence");
+    let before = deployment.stored().await;
+
+    let (status, codes, body) = refresh(Deployment::compactor_state(
+        deployment.objects.clone(),
+        true,
+    ))
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(codes, ["lock_failed"]);
+    assert!(body.contains("lock fencing sequence exhausted"), "{body}");
+    assert_eq!(deployment.stored().await, before);
+}
+
+/// The log keeps a description from the object store adapter's fixed set and
+/// drops everything else a storage error holds.
+#[tokio::test]
+async fn the_log_of_a_lock_failure_does_not_quote_storage() {
+    if ran_in_child("the_log_of_a_lock_failure_does_not_quote_storage", None) {
+        return;
+    }
+    let server_error = StatusCode::INTERNAL_SERVER_ERROR;
+    for (fault, status, cause) in [
+        (
+            Fault::LockStorage("permission denied"),
+            server_error,
+            "storage error: permission denied",
+        ),
+        (
+            Fault::LockStorage("unauthenticated"),
+            server_error,
+            "storage error: unauthenticated",
+        ),
+        (
+            Fault::LockStorage("object store error"),
+            server_error,
+            "storage error: object store error",
+        ),
+        (Fault::LockStorage(SENTINEL), server_error, "storage error"),
+        (Fault::LockNotFound, StatusCode::NOT_FOUND, "not found"),
+    ] {
+        let deployment = Deployment::new().await;
+        deployment.publish(Vec::new()).await;
+        let before = deployment.stored().await;
+        let backend = ContractBackend::failing(deployment.objects.clone(), fault);
+        let logs = Logs::default();
+        let guard = logs.capture();
+
+        let (answered, codes, _) = refresh(Deployment::compactor_state(backend, true)).await;
+
+        drop(guard);
+        assert_eq!(answered, status);
+        assert_eq!(codes, ["lock_failed"]);
+        assert_eq!(deployment.stored().await, before);
+        let logs = logs.text();
+        assert!(
+            logs.contains("lock_failed") && logs.contains(&format!("cause=\"{cause}\"")),
+            "{logs}"
+        );
+        assert!(!logs.contains(SENTINEL), "{logs}");
+    }
+}
+
+/// The lock was taken each time. What the publication then met sets the status.
+#[tokio::test]
+async fn a_failed_publication_keeps_its_status() {
+    // A schema this build cannot fold, and a base snapshot with a lost table.
+    for (status, unfoldable) in [
+        (StatusCode::BAD_REQUEST, true),
+        (StatusCode::NOT_FOUND, false),
+    ] {
+        let deployment = Deployment::new().await;
+        deployment.publish(Vec::new()).await;
+        deployment
+            .edit_manifest(|manifest| {
+                if unfoldable {
+                    manifest["schema_version"] = u32::MAX.into();
+                } else {
+                    let table = TableArtifact::legacy("state/orchestration/missing/runs.parquet");
+                    manifest["base_snapshot"]["snapshot_id"] = "missing".into();
+                    manifest["base_snapshot"]["tables"]["runs"] =
+                        serde_json::to_value(table).unwrap();
+                }
+            })
+            .await;
+
+        let (answered, codes, body) = refresh(Deployment::compactor_state(
+            deployment.objects.clone(),
+            true,
+        ))
+        .await;
+
+        assert_eq!(answered, status, "{body}");
+        assert_eq!(codes, ["publish_unconfirmed"]);
+        assert!(!deployment.has_marker().await);
+    }
+
+    let deployment = Deployment::new().await;
+    deployment.publish(Vec::new()).await;
+    let backend = ContractBackend::failing(deployment.objects.clone(), Fault::LostRace);
+    let (status, codes, body) = refresh(Deployment::compactor_state(backend, true)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(codes, ["publish_unconfirmed"]);
+}
+
 #[tokio::test]
 async fn a_refresh_reports_a_publication_it_cannot_confirm() {
     let deployment = Deployment::new().await;
     deployment.publish(Vec::new()).await;
-    let backend =
-        ContractBackend::failing_pointer(deployment.objects.clone(), PointerFault::Unconfirmed);
+    let backend = ContractBackend::failing(deployment.objects.clone(), Fault::Unconfirmed);
 
     let (status, codes, _) = refresh(Deployment::compactor_state(backend, true)).await;
 
@@ -732,8 +999,7 @@ async fn a_refresh_reports_a_publication_it_cannot_confirm() {
 async fn a_refresh_reports_a_publication_that_is_not_visible() {
     let deployment = Deployment::new().await;
     deployment.publish(Vec::new()).await;
-    let backend =
-        ContractBackend::failing_pointer(deployment.objects.clone(), PointerFault::LostRace);
+    let backend = ContractBackend::failing(deployment.objects.clone(), Fault::LostRace);
     let mut state = Deployment::compactor_state(backend, true);
     state.compactor = state
         .compactor
@@ -773,16 +1039,17 @@ async fn under_the_documented_grants_a_refresh_fails_at_the_lock_and_writes_noth
     assert_eq!(deployment.stored().await, before);
     let denied = format!("create {}", orchestration_compaction_lock_path());
     assert_eq!(deployment.compactor.denied(), [denied.as_str()]);
-    let error = format!("core error: storage error: 403 permission denied: {denied}");
+    let error = "core error: storage error: permission denied";
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({ "error": error })
     );
     let logs = logs.text();
     assert!(
-        logs.contains("lock_failed") && logs.contains(&error),
+        logs.contains("lock_failed") && logs.contains("storage error: permission denied"),
         "{logs}"
     );
+    assert!(!logs.contains(&denied), "{logs}");
 
     // The other refresh fails the same way and gets no code.
     let mut request = refresh_request(true);

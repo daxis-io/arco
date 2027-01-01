@@ -15,6 +15,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arco_catalog::idempotency::{CatalogIdempotencyMarker, CatalogOperation, IdempotencyStatus};
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{
     CatalogAuthority, CatalogAuthorityBinding, CatalogAuthorityBindings,
@@ -1132,6 +1133,81 @@ async fn register_with_a_key_of_another_request_drops_nothing() {
         let (status, body) = fixture.register(Some(KEY), true).await;
 
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(fixture.catalog_id().await, Some(existing), "{control_v1}");
+    }
+}
+
+/// Turns the registration marker of [`KEY`] back into a claim of an attempt
+/// that started `age` ago and has not finished.
+async fn unfinished_registration(fixture: &Fixture, age: chrono::Duration, reserved: bool) {
+    let hash = CatalogIdempotencyMarker::hash_key(KEY);
+    let path =
+        CatalogIdempotencyMarker::storage_path(CatalogOperation::RegisterTableInSchema, &hash);
+    let stored = fixture.storage.get_raw(&path).await.expect("marker");
+    let mut marker: CatalogIdempotencyMarker = serde_json::from_slice(&stored).expect("marker");
+    marker.status = IdempotencyStatus::InProgress;
+    marker.committed_at = None;
+    marker.started_at = chrono::Utc::now() - age;
+    if !reserved {
+        marker.entity_id = None;
+        marker.entity_name = None;
+    }
+    let bytes = serde_json::to_vec(&marker).expect("marker");
+    fixture
+        .storage
+        .put_raw(&path, Bytes::from(bytes), WritePrecondition::None)
+        .await
+        .expect("store marker");
+}
+
+/// Only the legacy authority has unfinished claims: `control/v1` writes its
+/// receipt in the transaction that registers the table.
+#[tokio::test]
+async fn overwrite_with_a_key_the_registration_refuses_drops_nothing() {
+    let fresh = chrono::Duration::zero();
+    let stale = chrono::Duration::hours(1);
+    for (first, age, answer) in [
+        ("returns", fresh, StatusCode::CONFLICT),
+        ("returns", stale, StatusCode::CONFLICT),
+        ("orders", fresh, StatusCode::CONFLICT),
+        ("orders", stale, StatusCode::OK),
+    ] {
+        for reserved in [false, true] {
+            let case = format!("{first}, {age}, reserved={reserved}");
+            let fixture = Fixture::with_import(false).await;
+            let body = json!({
+                "name": first, "metadata-location": IMPORTED, "overwrite": true
+            });
+            let (status, body) = fixture
+                .send("POST", REGISTER, Some(KEY), Some(body.to_string()))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            fixture
+                .catalog
+                .drop_native_table("sales", first, WriteOptions::default())
+                .await
+                .expect("drop the first table");
+            unfinished_registration(&fixture, age, reserved).await;
+            let existing = fixture.orders_by_another_writer("iceberg").await;
+
+            let (status, body) = fixture.register(Some(KEY), true).await;
+
+            assert_eq!(status, answer, "{case}: {body}");
+            let kept = fixture.catalog_id().await == Some(existing);
+            assert_eq!(kept, answer == StatusCode::CONFLICT, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn overwrite_with_an_invalid_key_drops_nothing() {
+    for control_v1 in [false, true] {
+        let fixture = Fixture::with_import(control_v1).await;
+        let existing = fixture.orders_by_another_writer("iceberg").await;
+
+        let (status, body) = fixture.register(Some("not-a-uuid"), true).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{control_v1}: {body}");
         assert_eq!(fixture.catalog_id().await, Some(existing), "{control_v1}");
     }
 }

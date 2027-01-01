@@ -47,13 +47,13 @@ use arco_core::{
 };
 
 use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
-use crate::catalog_authority::{KeyedRegistration, TableExpectation};
+use crate::catalog_authority::TableExpectation;
 use crate::error::{CatalogError, Result};
 use crate::event_writer::EventWriter;
 use crate::idempotency::{
     CatalogIdempotencyMarker, CatalogOperation, DEFAULT_STALE_TIMEOUT, IdempotencyCheck,
-    IdempotencyStatus, IdempotencyStore, IdempotencyStoreImpl, ObjectVersion, ReplayBindings,
-    canonical_request_hash, check_idempotency_bound,
+    IdempotencyStatus, IdempotencyStore, IdempotencyStoreImpl, MarkerStanding, ObjectVersion,
+    ReplayBindings, canonical_request_hash, check_idempotency_bound, validate_uuidv7,
 };
 use crate::lock::DistributedLock;
 use crate::managed_delta::{
@@ -5888,31 +5888,95 @@ impl CatalogWriter {
         Box::pin(self.register_table_in_schema_impl(catalog, schema, req, opts, None)).await
     }
 
-    /// What the idempotency key in `opts` records for a registration. Reads only.
-    pub(crate) async fn keyed_registration(
+    /// What the idempotency key of a registration is bound to.
+    fn registration_request(
+        catalog: &str,
+        schema: &str,
+        req: &RegisterTableInSchemaRequest,
+        opts: &WriteOptions,
+    ) -> serde_json::Value {
+        let mut request = serde_json::json!({
+            "catalog": catalog,
+            "schema": schema,
+            "name": req.name.clone(),
+            "description": req.description.clone(),
+            "location": req.location.clone(),
+            "format": req.format.clone(),
+            "table_type": req.table_type.clone(),
+            "properties": req.properties.clone(),
+            "columns": req.columns.iter().map(|column| serde_json::json!({
+                "name": column.name.clone(),
+                "data_type": column.data_type.clone(),
+                "is_nullable": column.is_nullable,
+                "ordinal": column.ordinal,
+                "description": column.description.clone(),
+            })).collect::<Vec<_>>(),
+            "if_match": opts.if_match.map(|version| version.as_u64()),
+        });
+        // Absent when unset, so the hashes of other requests stay the same.
+        if let (Some(digest), Some(fields)) = (&opts.request_digest, request.as_object_mut()) {
+            fields.insert("request_digest".to_string(), digest.as_str().into());
+        }
+        request
+    }
+
+    /// The registration marker of the key in `opts`. Reads only.
+    async fn registration_marker(
         &self,
         opts: &WriteOptions,
-    ) -> Result<Option<KeyedRegistration>> {
-        let operation = CatalogOperation::RegisterTableInSchema;
+    ) -> Result<Option<CatalogIdempotencyMarker>> {
         let Some(key) = &opts.idempotency_key else {
             return Ok(None);
         };
         let hash = CatalogIdempotencyMarker::hash_key(key.as_str());
-        let Some((marker, _)) = self.idempotency_store().load(operation, &hash).await? else {
+        let stored = self
+            .idempotency_store()
+            .load(CatalogOperation::RegisterTableInSchema, &hash)
+            .await?;
+        Ok(stored.map(|(marker, _)| marker))
+    }
+
+    /// The table that an earlier attempt with the key in `opts` registered or
+    /// reserved an ID for, if this caller may learn of it. Reads only.
+    pub(crate) async fn keyed_registration(&self, opts: &WriteOptions) -> Result<Option<String>> {
+        let Some(marker) = self.registration_marker(opts).await? else {
             return Ok(None);
         };
         let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
-        let binding = identity.request_binding(operation.as_str(), &marker.request_hash)?;
-        if !marker.admits(&marker.request_hash, binding.as_ref()) {
-            return Ok(Some(KeyedRegistration {
-                table_id: None,
-                settled: true,
-            }));
+        let family = CatalogOperation::RegisterTableInSchema.as_str();
+        let binding = identity.request_binding(family, &marker.request_hash)?;
+        Ok(marker
+            .admits(&marker.request_hash, binding.as_ref())
+            .then_some(marker.entity_id)
+            .flatten())
+    }
+
+    /// Whether this registration would claim its key and register a table,
+    /// rather than be answered or refused because of it. Reads only, and decides
+    /// with the request and the marker rule of the registration itself.
+    pub(crate) async fn registration_proceeds(
+        &self,
+        catalog: &str,
+        schema: &str,
+        req: &RegisterTableInSchemaRequest,
+        opts: &WriteOptions,
+    ) -> Result<bool> {
+        if let Some(key) = &opts.idempotency_key {
+            validate_uuidv7(key.as_str()).map_err(|error| CatalogError::Validation {
+                message: error.to_string(),
+            })?;
         }
-        Ok(Some(KeyedRegistration {
-            settled: marker.status != IdempotencyStatus::InProgress,
-            table_id: marker.entity_id,
-        }))
+        let Some(marker) = self.registration_marker(opts).await? else {
+            return Ok(true);
+        };
+        let request_hash = Self::idempotency_request_hash(&Self::registration_request(
+            catalog, schema, req, opts,
+        ))?;
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
+        let family = CatalogOperation::RegisterTableInSchema.as_str();
+        let binding = identity.request_binding(family, &request_hash)?;
+        let standing = marker.standing(&request_hash, binding.as_ref(), DEFAULT_STALE_TIMEOUT);
+        Ok(standing == MarkerStanding::Abandoned)
     }
 
     /// Allocates the owner verification fixture under a governed analytical root.
@@ -6000,28 +6064,7 @@ impl CatalogWriter {
         placement: Option<(&ManagedDeltaStorage, &ManagedDeltaAllocation)>,
     ) -> Result<(Table, bool)> {
         opts.reject_legacy_decision()?;
-        let mut request = serde_json::json!({
-            "catalog": catalog,
-            "schema": schema,
-            "name": req.name.clone(),
-            "description": req.description.clone(),
-            "location": req.location.clone(),
-            "format": req.format.clone(),
-            "table_type": req.table_type.clone(),
-            "properties": req.properties.clone(),
-            "columns": req.columns.iter().map(|column| serde_json::json!({
-                "name": column.name.clone(),
-                "data_type": column.data_type.clone(),
-                "is_nullable": column.is_nullable,
-                "ordinal": column.ordinal,
-                "description": column.description.clone(),
-            })).collect::<Vec<_>>(),
-            "if_match": opts.if_match.map(|version| version.as_u64()),
-        });
-        // Absent when unset, so the hashes of other requests stay the same.
-        if let (Some(digest), Some(fields)) = (&opts.request_digest, request.as_object_mut()) {
-            fields.insert("request_digest".to_string(), digest.as_str().into());
-        }
+        let request = Self::registration_request(catalog, schema, &req, &opts);
         let request_hash = if let Some((root, intent)) = placement {
             Self::idempotency_request_hash(&serde_json::json!({
                 "registration": request,

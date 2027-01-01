@@ -2722,17 +2722,6 @@ impl MutationTarget {
     }
 }
 
-/// What an idempotency key already records for a table registration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyedRegistration {
-    /// The table that an earlier attempt registered or reserved an ID for.
-    /// `None` when that attempt failed or belongs to another caller.
-    pub table_id: Option<String>,
-    /// A registration with this key registers nothing more: it answers with the
-    /// recorded outcome or a conflict.
-    pub settled: bool,
-}
-
 /// The result of a table registration, with what the caller may undo.
 #[derive(Debug, Clone)]
 pub struct TableRegistration {
@@ -4627,20 +4616,45 @@ impl CatalogAuthority {
         })
     }
 
-    /// Looks up what the idempotency key in `opts` records for a native table
-    /// registration, without writing anything. The request is not compared with
-    /// the recorded one: the registration does that.
+    /// The table that an earlier native registration with the idempotency key in
+    /// `opts` registered or reserved an ID for, without writing anything. The
+    /// request is not compared with the recorded one. `None` also when that
+    /// attempt failed or belongs to another caller.
     ///
     /// # Errors
     ///
     /// Returns record decoding and storage errors.
-    pub async fn keyed_native_registration(
-        &self,
-        opts: &WriteOptions,
-    ) -> Result<Option<KeyedRegistration>> {
+    pub async fn keyed_native_registration(&self, opts: &WriteOptions) -> Result<Option<String>> {
         match self {
             Self::Legacy { writer, .. } => writer.keyed_registration(opts).await,
             Self::ControlV1(authority) => authority.keyed_registration(opts).await,
+        }
+    }
+
+    /// Whether [`Self::register_native_table_reporting`] with the same arguments
+    /// would register a table as far as its idempotency key is concerned. It
+    /// writes nothing. `false` when the registration would answer with a recorded
+    /// outcome, or refuse a key that another request or a running attempt holds.
+    ///
+    /// The answer is not reserved: a request that claims the key after this call
+    /// makes the registration refuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid key, and record decoding and storage errors.
+    pub async fn native_registration_proceeds(
+        &self,
+        namespace: &str,
+        request: &RegisterTableInSchemaRequest,
+        opts: &WriteOptions,
+    ) -> Result<bool> {
+        match self {
+            Self::Legacy { writer, .. } => {
+                writer
+                    .registration_proceeds("default", namespace, request, opts)
+                    .await
+            }
+            Self::ControlV1(authority) => authority.registration_proceeds(opts).await,
         }
     }
 
@@ -7308,7 +7322,18 @@ impl ControlCatalogAuthority {
         }))
     }
 
-    async fn keyed_registration(&self, opts: &WriteOptions) -> Result<Option<KeyedRegistration>> {
+    /// A receipt is written in the transaction that registers the table, so a key
+    /// without one is unused, and one with any receipt registers nothing more.
+    async fn registration_proceeds(&self, opts: &WriteOptions) -> Result<bool> {
+        let Some(key) = &opts.idempotency_key else {
+            return Ok(true);
+        };
+        validate_write_options_idempotency(opts)?;
+        let key = receipt_key("register_table", &sha256_hex(key.as_str().as_bytes()));
+        Ok(self.store.get(&key).await?.is_none())
+    }
+
+    async fn keyed_registration(&self, opts: &WriteOptions) -> Result<Option<String>> {
         const FAMILY: &str = "register_table";
         let Some(key) = &opts.idempotency_key else {
             return Ok(None);
@@ -7328,13 +7353,10 @@ impl ControlCatalogAuthority {
         let binding = identity.request_binding(FAMILY, &digest)?;
         // Only a receipt of another caller does not admit its own digest.
         let response = receipt.replay(FAMILY, &digest, binding.as_ref()).ok();
-        Ok(Some(KeyedRegistration {
-            table_id: response
-                .as_ref()
-                .and_then(response_table_id)
-                .map(str::to_string),
-            settled: true,
-        }))
+        Ok(response
+            .as_ref()
+            .and_then(response_table_id)
+            .map(str::to_string))
     }
 
     fn execute(&self, frozen: FrozenMutation) -> impl Future<Output = Result<MutationResponseV1>> {

@@ -1217,9 +1217,9 @@ async fn register_table(
         Some(_) => catalog.keyed_native_registration(&options).await,
         None => Ok(None),
     };
-    let drops_existing = existing.as_ref().is_some_and(|existing| {
-        !matches!(&recorded, Ok(Some(key)) if key.table_id.as_deref() == Some(&existing.id))
-    });
+    let drops_existing = existing.as_ref().is_some_and(
+        |existing| !matches!(&recorded, Ok(Some(table_id)) if *table_id == existing.id),
+    );
     if let Some(existing) = existing.as_ref().filter(|_| drops_existing) {
         // The Iceberg routes do not show a table of another format, so an
         // overwrite does not drop one either.
@@ -1233,10 +1233,7 @@ async fn register_table(
         let access = CatalogAccess::manage_table(NATIVE_CATALOG, &namespace_name, &existing.id);
         authority::require(&state, &ctx, &access, "drop_table_denied").await?;
     }
-    // With a settled key nothing new is registered, so nothing is dropped.
-    let settled = recorded
-        .map_err(IcebergError::from)?
-        .is_some_and(|key| key.settled);
+    recorded.map_err(IcebergError::from)?;
 
     // The response returns this file, so it must not belong to another table.
     // Checked before the read, so the answer does not tell whether it exists.
@@ -1301,7 +1298,33 @@ async fn register_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    if let Some(existing) = existing.filter(|_| drops_existing && !settled) {
+    // The catalog entry does not record the source file, so the key binds it.
+    let request_digest = canonical_request_hash(&serde_json::json!({
+        "metadata-location": &req.metadata_location,
+    }))
+    .map_err(|e| IcebergError::Internal {
+        message: format!("Failed to hash register request: {e}"),
+    })?;
+    let request = RegisterTableInSchemaRequest {
+        name: req.name.clone(),
+        description: None,
+        location: Some(metadata.location.clone()),
+        format: Some("iceberg".to_string()),
+        table_type: None,
+        properties: Some(metadata.properties.clone().into_iter().collect()),
+        columns: vec![],
+    };
+    let registration_options = options.clone().with_request_digest(request_digest);
+
+    // A registration that its key answers or refuses drops nothing. The drop and
+    // the registration are two commits: if the second one fails, the old entry is
+    // gone. The files stay, and a new request can register them.
+    if let Some(existing) = existing.filter(|_| drops_existing)
+        && catalog
+            .native_registration_proceeds(&namespace_name, &request, &registration_options)
+            .await
+            .map_err(IcebergError::from)?
+    {
         catalog
             .drop_native_table_expecting(
                 &namespace_name,
@@ -1310,33 +1333,14 @@ async fn register_table(
                     id: existing.id,
                     format: TableFormat::Iceberg,
                 },
-                options.clone(),
+                options,
             )
             .await
             .map_err(IcebergError::from)?;
     }
 
-    // The catalog entry does not record the source file, so the key binds it.
-    let request_digest = canonical_request_hash(&serde_json::json!({
-        "metadata-location": &req.metadata_location,
-    }))
-    .map_err(|e| IcebergError::Internal {
-        message: format!("Failed to hash register request: {e}"),
-    })?;
     let mut registration = catalog
-        .register_native_table_reporting(
-            &namespace_name,
-            RegisterTableInSchemaRequest {
-                name: req.name.clone(),
-                description: None,
-                location: Some(metadata.location.clone()),
-                format: Some("iceberg".to_string()),
-                table_type: None,
-                properties: Some(metadata.properties.clone().into_iter().collect()),
-                columns: vec![],
-            },
-            options.with_request_digest(request_digest),
-        )
+        .register_native_table_reporting(&namespace_name, request, registration_options)
         .await
         .map_err(IcebergError::from)?;
     if registration.replayed {

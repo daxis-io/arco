@@ -337,6 +337,27 @@ impl CatalogIdempotencyMarker {
         self
     }
 
+    /// What this marker means for a request with `request_hash` and the caller
+    /// binding `request`. Every check of a stored marker decides with this.
+    #[must_use]
+    pub(crate) fn standing(
+        &self,
+        request_hash: &str,
+        request: Option<&arco_core::ReplayBinding>,
+        stale_timeout: chrono::Duration,
+    ) -> MarkerStanding {
+        if !self.admits(request_hash, request) {
+            return MarkerStanding::OtherRequest;
+        }
+        match self.status {
+            IdempotencyStatus::InProgress if self.is_stale(stale_timeout) => {
+                MarkerStanding::Abandoned
+            }
+            IdempotencyStatus::InProgress => MarkerStanding::InProgress,
+            IdempotencyStatus::Committed | IdempotencyStatus::Failed => MarkerStanding::Settled,
+        }
+    }
+
     /// Returns whether this marker can be taken over (stale in-progress).
     #[must_use]
     pub fn is_stale(&self, timeout: chrono::Duration) -> bool {
@@ -1031,6 +1052,19 @@ impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
     }
 }
 
+/// What a stored marker means for a request with the same key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkerStanding {
+    /// It belongs to another request or caller: a conflict.
+    OtherRequest,
+    /// An attempt of this request may still be running.
+    InProgress,
+    /// An attempt of this request stopped. The request may take it over.
+    Abandoned,
+    /// This request has an outcome, which answers it.
+    Settled,
+}
+
 /// Result of checking idempotency for a request.
 #[derive(Debug)]
 pub enum IdempotencyCheck {
@@ -1156,7 +1190,9 @@ pub async fn check_idempotency_bound<S: StorageBackend>(
             // A claimant whose binding differs (or that has none) never
             // matches a bound marker, so a bound marker is never answered,
             // taken over or replaced for it.
-            if !existing.admits(request_hash, bindings.request.as_ref()) {
+            let standing =
+                existing.standing(request_hash, bindings.request.as_ref(), stale_timeout);
+            if standing == MarkerStanding::OtherRequest {
                 record_idempotency_check(op_str, "conflict");
                 return Ok(IdempotencyCheck::Conflict);
             }
@@ -1174,9 +1210,9 @@ pub async fn check_idempotency_bound<S: StorageBackend>(
             }
             let existing = Box::new(existing);
 
-            match existing.status {
-                IdempotencyStatus::InProgress => {
-                    if existing.is_stale(stale_timeout) {
+            match standing {
+                MarkerStanding::Abandoned | MarkerStanding::InProgress => {
+                    if standing == MarkerStanding::Abandoned {
                         if existing.has_reserved_entity() {
                             record_idempotency_check(op_str, "stale_reserved");
                             return Ok(IdempotencyCheck::StaleReserved {
@@ -1229,7 +1265,7 @@ pub async fn check_idempotency_bound<S: StorageBackend>(
                         })
                     }
                 }
-                IdempotencyStatus::Committed | IdempotencyStatus::Failed => {
+                MarkerStanding::OtherRequest | MarkerStanding::Settled => {
                     handle_marker_status_with_metrics(op_str, &existing)
                 }
             }

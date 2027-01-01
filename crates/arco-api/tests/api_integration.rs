@@ -3101,6 +3101,52 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         Ok(())
     }
 
+    async fn assert_scope_case_rejected(tenant: &str, workspace: &str, field: &str) -> Result<()> {
+        let backend: Arc<dyn arco_core::storage::StorageBackend> =
+            Arc::new(arco_core::storage::MemoryBackend::new());
+        seed_token_admin(&backend).await;
+        let router = Server::with_storage_backend(release_config(None), backend).test_router();
+
+        for (tenant, workspace, expected) in [
+            ("test-tenant", "test-workspace", StatusCode::OK),
+            (tenant, workspace, StatusCode::BAD_REQUEST),
+        ] {
+            let jwt = make_test_jwt(tenant, workspace)?;
+            let request = Request::builder()
+                .uri("/api/v1/namespaces")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header("X-Request-Id", "scope-case")
+                .body(Body::empty())?;
+            let response = router
+                .clone()
+                .oneshot(request)
+                .await
+                .map_err(|err| match err {})?;
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::BAD_REQUEST {
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+                let error: serde_json::Value = serde_json::from_slice(&body)?;
+                assert_eq!(error["code"], "BAD_REQUEST");
+                assert_eq!(error["requestId"], "scope-case");
+                assert_eq!(
+                    error["message"],
+                    format!("{field} contains invalid characters (allowed: a-z, 0-9, '-', '_')")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_uppercase_tenant_claim() -> Result<()> {
+        assert_scope_case_rejected("Test-tenant", "test-workspace", "tenant_id").await
+    }
+
+    #[tokio::test]
+    async fn rejects_uppercase_workspace_claim() -> Result<()> {
+        assert_scope_case_rejected("test-tenant", "Test-workspace", "workspace_id").await
+    }
+
     #[tokio::test]
     async fn test_production_mode_accepts_bearer_jwt() -> Result<()> {
         let backend: Arc<dyn arco_core::storage::StorageBackend> =

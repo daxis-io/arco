@@ -277,6 +277,49 @@ impl Error {
         }
     }
 
+    /// Names the kind of error in fixed words.
+    ///
+    /// The full text can quote stored state or a provider. This never does, so
+    /// it can go to a log.
+    #[must_use]
+    pub fn log_safe_cause(&self) -> &'static str {
+        use arco_core::Error as CoreError;
+
+        match self {
+            Self::Storage { message, .. } | Self::Core(CoreError::Storage { message, .. }) => {
+                // The object store adapter's own descriptions. Any other message
+                // can hold a path or a provider's text.
+                match message.as_str() {
+                    "permission denied" => "storage error: permission denied",
+                    "unauthenticated" => "storage error: unauthenticated",
+                    "object store error" => "storage error: object store error",
+                    _ => "storage error",
+                }
+            }
+            Self::MissingManifestPointer { .. } => "manifest pointer is missing",
+            Self::ConcurrentPublish => "another writer published first",
+            Self::StaleFencingToken { .. } => "stale fencing token",
+            Self::FencingLockUnavailable { .. } => "fencing lock is missing or expired",
+            Self::Serialization { .. } | Self::Core(CoreError::Serialization { .. }) => {
+                "serialization error"
+            }
+            Self::Parquet { .. } => "parquet error",
+            Self::Configuration { .. } => "configuration error",
+            Self::Dispatch { .. } => "dispatch error",
+            Self::Core(CoreError::LockContended { .. }) => "lock attempts ran out",
+            Self::Core(CoreError::PreconditionFailed { .. }) => "precondition failed",
+            Self::Core(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. }) => "not found",
+            Self::Core(
+                CoreError::InvalidInput(_)
+                | CoreError::InvalidId { .. }
+                | CoreError::Validation { .. },
+            ) => "invalid input or state",
+            Self::Core(CoreError::Internal { .. }) => "internal error",
+            Self::Core(CoreError::UnsupportedOperation { .. }) => "unsupported storage operation",
+            _ => "other error",
+        }
+    }
+
     /// Creates a new storage error.
     #[must_use]
     pub fn storage(message: impl Into<String>) -> Self {

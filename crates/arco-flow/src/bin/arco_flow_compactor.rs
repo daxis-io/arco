@@ -399,46 +399,9 @@ impl RefreshFailure {
     fn new(code: LeaseExpiryRefresh, error: Error) -> Self {
         Self {
             code,
-            cause: log_safe_cause(&error),
+            cause: error.log_safe_cause(),
             response: ApiError::from(error),
         }
-    }
-}
-
-/// Names the kind of `error` in fixed words.
-fn log_safe_cause(error: &Error) -> &'static str {
-    use arco_core::Error as CoreError;
-
-    match error {
-        Error::Storage { message, .. } | Error::Core(CoreError::Storage { message, .. }) => {
-            // The object store adapter's own descriptions. Any other message
-            // can hold a path or a provider's text.
-            match message.as_str() {
-                "permission denied" => "storage error: permission denied",
-                "unauthenticated" => "storage error: unauthenticated",
-                "object store error" => "storage error: object store error",
-                _ => "storage error",
-            }
-        }
-        Error::MissingManifestPointer { .. } => "manifest pointer is missing",
-        Error::ConcurrentPublish => "another writer published first",
-        Error::StaleFencingToken { .. } => "stale fencing token",
-        Error::FencingLockUnavailable { .. } => "fencing lock is missing or expired",
-        Error::Serialization { .. } | Error::Core(CoreError::Serialization { .. }) => {
-            "serialization error"
-        }
-        Error::Parquet { .. } => "parquet error",
-        Error::Configuration { .. } => "configuration error",
-        Error::Dispatch { .. } => "dispatch error",
-        Error::Core(CoreError::LockContended { .. }) => "lock attempts ran out",
-        Error::Core(CoreError::PreconditionFailed { .. }) => "precondition failed",
-        Error::Core(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. }) => "not found",
-        Error::Core(
-            CoreError::InvalidInput(_) | CoreError::InvalidId { .. } | CoreError::Validation { .. },
-        ) => "invalid input or state",
-        Error::Core(CoreError::Internal { .. }) => "internal error",
-        Error::Core(CoreError::UnsupportedOperation { .. }) => "unsupported storage operation",
-        _ => "other error",
     }
 }
 

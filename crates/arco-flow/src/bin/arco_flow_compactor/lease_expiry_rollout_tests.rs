@@ -80,6 +80,8 @@ enum Fault {
     LostTakeover,
     /// Writes of the lock fail with this description and a detailed source.
     LockStorage(&'static str),
+    /// Only the write that releases the lock fails, as above.
+    Release(&'static str),
     /// Writes of the lock find nothing, as in a bucket that is gone.
     LockNotFound,
 }
@@ -234,6 +236,16 @@ impl StorageBackend for ContractBackend {
                         .await?;
                 }
                 Some(Fault::LockStorage(message)) => {
+                    return Err(arco_core::Error::storage_with_source(
+                        message,
+                        std::io::Error::other(SENTINEL),
+                    ));
+                }
+                Some(Fault::Release(message))
+                    if serde_json::from_slice::<LockInfo>(&data)
+                        .unwrap()
+                        .is_expired() =>
+                {
                     return Err(arco_core::Error::storage_with_source(
                         message,
                         std::io::Error::other(SENTINEL),
@@ -940,6 +952,38 @@ async fn the_log_of_a_lock_failure_does_not_quote_storage() {
     }
 }
 
+/// The marker is published by then, so the refresh still succeeds.
+#[tokio::test]
+async fn the_log_of_a_failed_release_does_not_quote_storage() {
+    if ran_in_child("the_log_of_a_failed_release_does_not_quote_storage", None) {
+        return;
+    }
+    for (message, cause) in [
+        ("permission denied", "storage error: permission denied"),
+        (SENTINEL, "storage error"),
+    ] {
+        let deployment = Deployment::new().await;
+        deployment.publish(Vec::new()).await;
+        let backend = ContractBackend::failing(deployment.objects.clone(), Fault::Release(message));
+        let logs = Logs::default();
+        let guard = logs.capture();
+
+        let (status, codes, _) = refresh(Deployment::compactor_state(backend, true)).await;
+
+        drop(guard);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(codes, ["published"]);
+        assert!(deployment.has_marker().await);
+        let logs = logs.text();
+        assert!(
+            logs.contains("failed to release compaction lock")
+                && logs.contains(&format!("cause=\"{cause}\"")),
+            "{logs}"
+        );
+        assert!(!logs.contains(SENTINEL), "{logs}");
+    }
+}
+
 /// The lock was taken each time. What the publication then met sets the status.
 #[tokio::test]
 async fn a_failed_publication_keeps_its_status() {
@@ -962,6 +1006,8 @@ async fn a_failed_publication_keeps_its_status() {
                 }
             })
             .await;
+        let pointer_path = orchestration_manifest_pointer_path();
+        let pointer = deployment.operator.get_raw(pointer_path).await.unwrap();
 
         let (answered, codes, body) = refresh(Deployment::compactor_state(
             deployment.objects.clone(),
@@ -971,7 +1017,10 @@ async fn a_failed_publication_keeps_its_status() {
 
         assert_eq!(answered, status, "{body}");
         assert_eq!(codes, ["publish_unconfirmed"]);
-        assert!(!deployment.has_marker().await);
+        assert_eq!(
+            deployment.operator.get_raw(pointer_path).await.unwrap(),
+            pointer
+        );
     }
 
     let deployment = Deployment::new().await;

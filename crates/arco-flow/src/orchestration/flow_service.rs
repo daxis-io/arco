@@ -279,7 +279,11 @@ pub async fn publish_lease_expiry_marker(
         .compact_events_fenced(vec![], guard.fencing_token().sequence(), lock_path)
         .await;
     if let Err(error) = guard.release().await {
-        tracing::warn!(%error, "failed to release compaction lock after feature refresh");
+        let cause = crate::error::Error::from(error).log_safe_cause();
+        tracing::warn!(
+            cause,
+            "failed to release compaction lock after feature refresh"
+        );
     }
     let published = result.map_err(|error| (LeaseExpiryRefresh::PublishUnconfirmed, error))?;
     if published.visibility_status != CompactionVisibility::Visible {

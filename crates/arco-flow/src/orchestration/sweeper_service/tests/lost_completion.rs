@@ -9,10 +9,12 @@
 //! Times are seconds of the schedule in ADR-046. The compactor stamps a watermark with the
 //! real clock, so second 310, where the recovery publishes, is the real time at which a test
 //! starts. Everything earlier has explicit event IDs and timestamps, and the fixture ages the
-//! one stored watermark to match. Sweeps run at a pinned clock.
+//! one stored watermark to match. Sweeps run at a pinned clock. On a slow machine the recovery
+//! is stamped later than 310, and the last sweep then moves with it.
 
 use std::ops::Range;
 
+use arco_core::lock::WorkspaceAppend;
 use arco_core::storage::{ObjectMeta, WriteResult};
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -27,7 +29,8 @@ use crate::orchestration_manifest_pointer_path;
 
 /// The first sweep. The watermark is older than the five-minute lag guard.
 const RECOVERY: i64 = 310;
-/// The last sweep. A task started at 0 is past its 300 s timeout and 30 s grace.
+/// The last sweep, unless the recovery is stamped late. A task started at 0 is past its 300 s
+/// timeout and 30 s grace.
 const EXPIRY: i64 = 340;
 
 #[derive(Debug, Clone, Copy)]
@@ -180,6 +183,8 @@ struct Cut {
     revision: String,
     epoch: u64,
     sequence: u64,
+    /// The workspace's entry in the lock record.
+    evidence: Option<WorkspaceAppend>,
     /// The committed event ID and when it was processed.
     watermark: (Option<String>, chrono::DateTime<Utc>),
     fold: FoldState,
@@ -326,8 +331,10 @@ impl World {
         let storage = &self.worker.storage;
         let (manifest, fold) = self.worker.compactor.load_state().await.expect("state");
         let lock_path = orchestration_compaction_lock_path();
-        let lock = DistributedLock::new(storage.backend().clone(), lock_path);
+        let lock = DistributedLock::new(storage.backend().clone(), lock_path)
+            .with_workspace_appends(TENANT, WORKSPACE);
         let record = lock.read_lock_info().await.expect("read").expect("record");
+        let evidence = lock.read_workspace_append().await.expect("read the entry");
         assert!(record.is_expired(), "the lock must be free");
         let (mut completions, mut dispatches, mut expiries) = (Vec::new(), Vec::new(), 0);
         for event in read_ledger_events(storage).await {
@@ -355,6 +362,7 @@ impl World {
             revision: manifest.revision_ulid,
             epoch: manifest.epoch,
             sequence: record.sequence_number,
+            evidence,
             watermark: (
                 manifest.watermarks.last_committed_event_id,
                 manifest.watermarks.last_processed_at,
@@ -370,6 +378,27 @@ impl World {
         let (status, summary) = post_run_summary(at(&self.sweeper, now)).await;
         assert_eq!(status, StatusCode::OK, "{summary}");
         summary
+    }
+
+    /// When the last sweep runs: as scheduled, or as long after the last stamped publication
+    /// as the schedule intends, whichever is later.
+    fn expiry_time(&self, cut: &Cut) -> chrono::DateTime<Utc> {
+        let interval = chrono::Duration::seconds(EXPIRY - RECOVERY);
+        self.at(EXPIRY).max(cut.watermark.1 + interval)
+    }
+
+    async fn sweep_at_expiry(&self) -> Value {
+        let now = self.expiry_time(&self.cut().await);
+        self.sweep(now).await
+    }
+
+    /// Checks that only the task's silence can matter at `now`: the watermark is older than
+    /// `now` and inside the lag guard, and the task is past its timeout and grace.
+    fn assert_recent_watermark(&self, cut: &Cut, now: chrono::DateTime<Utc>) {
+        let lag = now - cut.watermark.1;
+        let guard = chrono::Duration::minutes(5);
+        assert!(lag > chrono::Duration::zero() && lag < guard, "lag {lag}");
+        assert!(now - self.at(0) > chrono::Duration::seconds(330));
     }
 
     async fn call_back(&self) -> CallbackResult<TaskCompletedResponse> {
@@ -398,11 +427,25 @@ impl World {
             let armed = self.faults.armed.lock().expect("armed fault").take();
             assert!(armed.is_none(), "the fault did not fire: {armed:?}");
         } else {
-            append_unpublished(&self.worker, Vec::new()).await;
+            // The lock of every real writer, released like a publication that failed.
+            let storage = &self.worker.storage;
+            let lock_path = orchestration_compaction_lock_path();
+            let guard = DistributedLock::new(storage.backend().clone(), lock_path)
+                .with_workspace_appends(TENANT, WORKSPACE)
+                .acquire(DEFAULT_LOCK_TTL, 1)
+                .await
+                .expect("acquire");
+            guard.release().await.expect("release");
         }
 
         let after = self.cut().await;
         assert_eq!(after.sequence, before.sequence + 1, "{worker:?}");
+        // The lock record says the same about every worker, so it cannot tell them apart.
+        let open = WorkspaceAppend {
+            sequence: after.sequence,
+            published: false,
+        };
+        assert_eq!(after.evidence, Some(open), "{worker:?}");
         if worker == Worker::ResponseLost {
             assert_eq!(after.epoch, after.sequence);
             assert_eq!(after.completions, [true]);
@@ -538,8 +581,7 @@ impl World {
         let cut = world.cut().await;
         let case = format!("{schedule:?} {worker:?} checked={checked}");
         assert_eq!(cut.epoch, cut.sequence, "{case}: no epoch looks open");
-        let lag = world.at(EXPIRY) - cut.watermark.1;
-        assert!(lag < chrono::Duration::minutes(5), "{case}: {lag}");
+        world.assert_recent_watermark(&cut, world.expiry_time(&cut));
         assert_eq!(cut.task(), reported.task(), "{case}");
         assert_eq!(cut.completions, reported.completions, "{case}");
         assert_eq!((cut.dispatches, cut.expiries), (vec![1], 0), "{case}");
@@ -582,6 +624,17 @@ impl World {
         assert_eq!(row.status, DispatchStatus::Pending);
     }
 
+    /// Replays the completion of an expired attempt.
+    async fn assert_replay_is_refused(&self) {
+        // Desired: the replay is accepted, and `assert_succeeded` holds.
+        let before = self.cut().await;
+        let replay = self.call_back().await;
+        assert!(matches!(replay, CallbackResult::Conflict(_)), "{replay:?}");
+        let after = self.cut().await;
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.task(), before.task());
+    }
+
     async fn assert_succeeded(&self) {
         let cut = self.cut().await;
         assert_eq!(cut.task().state, TaskState::Succeeded);
@@ -593,115 +646,192 @@ impl World {
 
 /// KNOWN FAULT. The worker finished and its completion is durable, but the sweep fails the
 /// attempt, exactly as it does for a dead worker.
-async fn assert_finished_task_is_expired(schedule: Schedule, final_attempt: bool) {
-    for checked in [false, true] {
-        let world = Box::pin(World::play(
-            schedule,
-            Worker::Finished,
-            final_attempt,
-            checked,
-        ))
-        .await;
-        let summary = world.sweep(world.at(EXPIRY)).await;
-        // Desired: no expiry and no second dispatch. `repairs_created` is 0, and instead of
-        // `assert_expired` the cut has `expiries == 0` and `dispatches == [1]`.
-        assert_eq!(
-            summary["repairs_created"], 1,
-            "checked={checked}: {summary}"
-        );
+async fn assert_finished_task_is_expired(schedule: Schedule, final_attempt: bool, checked: bool) {
+    let world = Box::pin(World::play(
+        schedule,
+        Worker::Finished,
+        final_attempt,
+        checked,
+    ))
+    .await;
+    let summary = world.sweep_at_expiry().await;
+    // Desired: no expiry and no second dispatch. Instead of `assert_expired`, the cut has
+    // `expiries == 0` and `dispatches == [1]`.
+    assert_eq!(summary["repairs_created"], 1, "{summary}");
+    world.assert_expired().await;
+    world.assert_replay_is_refused().await;
+}
+
+async fn assert_unreported_task_expires(schedule: Schedule, worker: Worker, checked: bool) {
+    for final_attempt in [false, true] {
+        let world = Box::pin(World::play(schedule, worker, final_attempt, checked)).await;
+        let summary = world.sweep_at_expiry().await;
+        assert_eq!(summary["repairs_created"], 1, "{summary}");
         world.assert_expired().await;
-
-        // Desired: the replay is accepted, and `world.assert_succeeded()` holds.
-        let before = world.cut().await;
-        let replay = world.call_back().await;
-        assert!(matches!(replay, CallbackResult::Conflict(_)), "{replay:?}");
-        let after = world.cut().await;
-        assert_eq!(after.revision, before.revision);
-        assert_eq!(after.task(), before.task());
-    }
-}
-
-async fn assert_unreported_task_expires(schedule: Schedule, worker: Worker) {
-    for checked in [false, true] {
-        for final_attempt in [false, true] {
-            let world = Box::pin(World::play(schedule, worker, final_attempt, checked)).await;
-            let summary = world.sweep(world.at(EXPIRY)).await;
-            assert_eq!(
-                summary["repairs_created"], 1,
-                "checked={checked}: {summary}"
-            );
-            world.assert_expired().await;
-        }
-    }
-}
-
-#[tokio::test]
-async fn known_fault_idle_retry_recovery_fails_a_finished_task() {
-    assert_finished_task_is_expired(Schedule::IdleRetry, true).await;
-}
-
-#[tokio::test]
-async fn known_fault_idle_retry_recovery_dispatches_a_finished_task_again() {
-    assert_finished_task_is_expired(Schedule::IdleRetry, false).await;
-}
-
-#[tokio::test]
-async fn idle_retry_recovery_still_expires_a_dead_worker() {
-    assert_unreported_task_expires(Schedule::IdleRetry, Worker::Dead).await;
-}
-
-#[tokio::test]
-async fn known_fault_backfill_planning_fails_a_finished_task() {
-    assert_finished_task_is_expired(Schedule::Backfill, true).await;
-}
-
-#[tokio::test]
-async fn known_fault_backfill_planning_dispatches_a_finished_task_again() {
-    assert_finished_task_is_expired(Schedule::Backfill, false).await;
-}
-
-#[tokio::test]
-async fn backfill_planning_still_expires_a_dead_worker() {
-    assert_unreported_task_expires(Schedule::Backfill, Worker::Dead).await;
-}
-
-#[tokio::test]
-async fn known_fault_empty_fence_after_a_delayed_start_fails_a_finished_task() {
-    assert_finished_task_is_expired(Schedule::DelayedStart, true).await;
-}
-
-#[tokio::test]
-async fn known_fault_empty_fence_after_a_delayed_start_dispatches_a_finished_task_again() {
-    assert_finished_task_is_expired(Schedule::DelayedStart, false).await;
-}
-
-#[tokio::test]
-async fn empty_fence_after_a_delayed_start_still_expires_a_dead_worker() {
-    assert_unreported_task_expires(Schedule::DelayedStart, Worker::Dead).await;
-}
-
-/// Storage holds nothing that separates this worker from a dead one.
-#[tokio::test]
-async fn a_completion_that_was_never_written_expires_like_a_dead_worker() {
-    for schedule in SCHEDULES {
-        assert_unreported_task_expires(schedule, Worker::WriteFailed).await;
     }
 }
 
 /// The worker saw an error, but its completion was selected. No later publication, here or
 /// in another workspace, takes the success back.
-#[tokio::test]
-async fn a_selected_completion_survives_when_only_its_response_was_lost() {
+async fn assert_selected_completion_survives(checked: bool) {
     for schedule in SCHEDULES {
-        for checked in [false, true] {
-            let world = Box::pin(World::play(schedule, Worker::ResponseLost, true, checked)).await;
-            world.sweep(world.at(EXPIRY)).await;
-            world.assert_succeeded().await;
-            world.publish_in_sibling().await;
-            world.sweep(world.at(EXPIRY)).await;
-            world.assert_succeeded().await;
-        }
+        let world = Box::pin(World::play(schedule, Worker::ResponseLost, true, checked)).await;
+        world.sweep_at_expiry().await;
+        world.assert_succeeded().await;
+        world.publish_in_sibling().await;
+        world.sweep_at_expiry().await;
+        world.assert_succeeded().await;
     }
+}
+
+#[tokio::test]
+async fn known_fault_legacy_idle_retry_recovery_fails_a_finished_task() {
+    assert_finished_task_is_expired(Schedule::IdleRetry, true, false).await;
+}
+
+#[tokio::test]
+async fn known_fault_checked_idle_retry_recovery_fails_a_finished_task() {
+    assert_finished_task_is_expired(Schedule::IdleRetry, true, true).await;
+}
+
+#[tokio::test]
+async fn known_fault_legacy_idle_retry_recovery_dispatches_a_finished_task_again() {
+    assert_finished_task_is_expired(Schedule::IdleRetry, false, false).await;
+}
+
+#[tokio::test]
+async fn known_fault_checked_idle_retry_recovery_dispatches_a_finished_task_again() {
+    assert_finished_task_is_expired(Schedule::IdleRetry, false, true).await;
+}
+
+#[tokio::test]
+async fn legacy_idle_retry_recovery_still_expires_a_dead_worker() {
+    assert_unreported_task_expires(Schedule::IdleRetry, Worker::Dead, false).await;
+}
+
+#[tokio::test]
+async fn checked_idle_retry_recovery_still_expires_a_dead_worker() {
+    assert_unreported_task_expires(Schedule::IdleRetry, Worker::Dead, true).await;
+}
+
+#[tokio::test]
+async fn known_fault_legacy_backfill_planning_fails_a_finished_task() {
+    assert_finished_task_is_expired(Schedule::Backfill, true, false).await;
+}
+
+#[tokio::test]
+async fn known_fault_checked_backfill_planning_fails_a_finished_task() {
+    assert_finished_task_is_expired(Schedule::Backfill, true, true).await;
+}
+
+#[tokio::test]
+async fn known_fault_legacy_backfill_planning_dispatches_a_finished_task_again() {
+    assert_finished_task_is_expired(Schedule::Backfill, false, false).await;
+}
+
+#[tokio::test]
+async fn known_fault_checked_backfill_planning_dispatches_a_finished_task_again() {
+    assert_finished_task_is_expired(Schedule::Backfill, false, true).await;
+}
+
+#[tokio::test]
+async fn legacy_backfill_planning_still_expires_a_dead_worker() {
+    assert_unreported_task_expires(Schedule::Backfill, Worker::Dead, false).await;
+}
+
+#[tokio::test]
+async fn checked_backfill_planning_still_expires_a_dead_worker() {
+    assert_unreported_task_expires(Schedule::Backfill, Worker::Dead, true).await;
+}
+
+#[tokio::test]
+async fn known_fault_legacy_empty_fence_after_a_delayed_start_fails_a_finished_task() {
+    assert_finished_task_is_expired(Schedule::DelayedStart, true, false).await;
+}
+
+#[tokio::test]
+async fn known_fault_checked_empty_fence_after_a_delayed_start_fails_a_finished_task() {
+    assert_finished_task_is_expired(Schedule::DelayedStart, true, true).await;
+}
+
+#[tokio::test]
+async fn known_fault_legacy_empty_fence_after_a_delayed_start_dispatches_a_finished_task_again() {
+    assert_finished_task_is_expired(Schedule::DelayedStart, false, false).await;
+}
+
+#[tokio::test]
+async fn known_fault_checked_empty_fence_after_a_delayed_start_dispatches_a_finished_task_again() {
+    assert_finished_task_is_expired(Schedule::DelayedStart, false, true).await;
+}
+
+#[tokio::test]
+async fn legacy_empty_fence_after_a_delayed_start_still_expires_a_dead_worker() {
+    assert_unreported_task_expires(Schedule::DelayedStart, Worker::Dead, false).await;
+}
+
+#[tokio::test]
+async fn checked_empty_fence_after_a_delayed_start_still_expires_a_dead_worker() {
+    assert_unreported_task_expires(Schedule::DelayedStart, Worker::Dead, true).await;
+}
+
+/// Storage holds nothing that separates this worker from a dead one.
+#[tokio::test]
+async fn legacy_expiry_treats_a_completion_that_was_never_written_like_a_dead_worker() {
+    for schedule in SCHEDULES {
+        assert_unreported_task_expires(schedule, Worker::WriteFailed, false).await;
+    }
+}
+
+/// Storage holds nothing that separates this worker from a dead one.
+#[tokio::test]
+async fn checked_expiry_treats_a_completion_that_was_never_written_like_a_dead_worker() {
+    for schedule in SCHEDULES {
+        assert_unreported_task_expires(schedule, Worker::WriteFailed, true).await;
+    }
+}
+
+#[tokio::test]
+async fn legacy_expiry_spares_a_selected_completion_whose_response_was_lost() {
+    assert_selected_completion_survives(false).await;
+}
+
+#[tokio::test]
+async fn checked_expiry_spares_a_selected_completion_whose_response_was_lost() {
+    assert_selected_completion_survives(true).await;
+}
+
+/// KNOWN FAULT. The empty fence alone exposes the finished task. Before it, the watermark is
+/// just as recent and the task just as silent, but the open epoch holds legacy expiry back.
+#[tokio::test]
+async fn known_fault_legacy_expiry_waits_on_the_open_epoch_until_an_empty_fence() {
+    let world = Box::pin(World::new(Schedule::DelayedStart, true, false)).await;
+    world.recover_idle_retry(async {}).await;
+    world.publish_delayed_start().await;
+    let reported = world.report(Worker::Finished).await;
+    let now = world.expiry_time(&reported);
+
+    let summary = world.sweep(now).await;
+    assert_eq!(summary["repairs_created"], 0, "{summary}");
+    assert_eq!(summary["skipped_due_to_lag"], 1, "{summary}");
+    let waiting = world.cut().await;
+    world.assert_recent_watermark(&waiting, now);
+    assert!(waiting.sequence > waiting.epoch, "the epoch is open");
+    assert_eq!(waiting.sequence, reported.sequence);
+    assert_eq!(waiting.revision, reported.revision);
+    let task = waiting.task();
+    assert_eq!((task.state, task.attempt), (TaskState::Running, 1));
+    assert_eq!((waiting.dispatches, waiting.expiries), (vec![1], 0));
+
+    world.publish_empty_fence().await;
+    let fenced = world.cut().await;
+    assert_eq!(fenced.epoch, fenced.sequence);
+    assert_eq!(fenced.task(), task);
+    world.assert_recent_watermark(&fenced, now);
+    let summary = world.sweep(now).await;
+    // Desired: as before the fence, the cut has `expiries == 0` and `dispatches == [1]`.
+    assert_eq!(summary["repairs_created"], 1, "{summary}");
+    world.assert_expired().await;
+    world.assert_replay_is_refused().await;
 }
 
 /// A publication in another workspace moves the shared lock sequence and nothing else. The
@@ -726,12 +856,12 @@ async fn legacy_expiry_waits_while_only_another_workspace_publishes() {
         if worker == Worker::Finished {
             let replay = world.call_back().await;
             assert!(matches!(replay, CallbackResult::Ok(_)), "{replay:?}");
-            world.sweep(world.at(EXPIRY)).await;
+            world.sweep_at_expiry().await;
             world.assert_succeeded().await;
         } else {
             let ordinary = in_run("run_ordinary", run_triggered());
             append_and_compact(&world.worker, vec![ordinary]).await;
-            world.sweep(world.at(EXPIRY)).await;
+            world.sweep_at_expiry().await;
             world.assert_expired().await;
         }
     }
@@ -744,7 +874,7 @@ async fn known_fault_checked_expiry_fails_a_finished_task_on_an_open_epoch() {
     let world = Box::pin(World::new(Schedule::IdleRetry, true, true)).await;
     let reported = world.report(Worker::Finished).await;
     assert!(reported.sequence > reported.epoch);
-    let summary = world.sweep(world.at(EXPIRY)).await;
+    let summary = world.sweep_at_expiry().await;
     // Desired: `repairs_created` is 0, and the cut has `expiries == 0`.
     assert_eq!(summary["repairs_created"], 1, "{summary}");
     world.assert_expired().await;

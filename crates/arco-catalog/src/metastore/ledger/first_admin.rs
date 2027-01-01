@@ -196,14 +196,18 @@ impl MetastoreLedger {
             }
         };
         let changed = !mutations.is_empty();
+        let first_sequence = sequence;
         // The events are planned on the state read above. Another writer that
         // takes one of their sequences makes the append fail.
         for mutation in mutations {
             let event =
                 MetastoreEvent::new_scoped(&scope, Ulid::new().to_string(), sequence, mutation);
             if let Err(error) = self.append_event(&event).await {
-                // The caller needs the ledger's error, also if this fails.
-                if self.append_did_not_land(&event).await
+                // A run that appended anything did not simply fail: its attempt
+                // stays open. The caller needs the ledger's error, also if
+                // recording the outcome fails.
+                if sequence == first_sequence
+                    && self.append_did_not_land(&event).await
                     && let Err(audit) = self
                         .finish_audit(&attempt, DecisionAuditOutcome::Failed)
                         .await

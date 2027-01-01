@@ -608,6 +608,28 @@ async fn an_append_that_may_have_landed_is_not_recorded_as_failed() -> Result<()
     Ok(())
 }
 
+/// The principal was registered, so the run changed the ledger and its audit
+/// attempt stays open. A run that finishes it records its own outcome.
+#[tokio::test]
+async fn a_partly_applied_grant_is_not_recorded_as_failed() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let faults = Faults::new(&backend);
+    set(&faults.puts, vec!["00000000000000000002.event_id"]);
+    let ledger = faults.ledger()?;
+    let error = ledger.grant_first_administrator("alice", "operator").await;
+    assert!(error.is_err(), "{error:?}");
+    let sequence = ledger.latest_watermark().await?.map(|mark| mark.sequence);
+    assert_eq!(sequence, Some(1), "the principal was registered");
+    assert!(outcomes(&backend).await?.is_empty());
+
+    set(&faults.puts, Vec::new());
+    ledger
+        .grant_first_administrator("alice", "operator")
+        .await?;
+    assert!(may_create_a_catalog(&backend, "alice").await?);
+    Ok(())
+}
+
 #[test]
 fn invalid_requests_exit_before_storage() -> Result<()> {
     for (args, expected) in [

@@ -35,6 +35,7 @@ use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::projections::ProjectionRegistry;
 use arco_catalog::metastore::publish::publish_current_metastore_projection;
 use arco_catalog::{CatalogReader, RegisterTableInSchemaRequest, WriteOptions};
+use arco_core::catalog_paths::{CatalogDomain, CatalogPaths};
 use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition};
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use arco_proto::arco::catalog::v1::{TableFormat, catalog_ddl_operation};
@@ -2039,6 +2040,22 @@ async fn delta_commits_follow_the_catalog_rules() -> Result<()> {
     if reply.status != StatusCode::FORBIDDEN {
         wrong.push(format!("MODIFY without usage: {}", reply.status));
     }
+    // Without a principal the catalog is not read, so its state does not matter.
+    let pointer = CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog);
+    let intact = storage.get_raw(&pointer).await?;
+    let damaged = Bytes::from_static(b"not json");
+    storage
+        .put_raw(&pointer, damaged, WritePrecondition::None)
+        .await?;
+    for (what, route) in &routes {
+        let reply = fixture.send(&route(&orders), Some(&key), None).await?;
+        if reply.status != StatusCode::FORBIDDEN {
+            wrong.push(format!("{what} without a principal: {}", reply.status));
+        }
+    }
+    storage
+        .put_raw(&pointer, intact, WritePrecondition::None)
+        .await?;
     grant(storage, CREATOR, "USE_CATALOG", ("CATALOG", "default")).await?;
     grant(storage, CREATOR, "USE_SCHEMA", ("SCHEMA", "default.sales")).await?;
     let reply = fixture.send(&stage(&orders), None, Some(CREATOR)).await?;

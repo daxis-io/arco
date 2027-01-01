@@ -397,6 +397,20 @@ pub(crate) async fn require_authz(
     Ok(())
 }
 
+/// Refuses a request without a principal as [`require_catalog_access`] does, for
+/// a route that reads an object before it knows what to require.
+pub(crate) fn require_principal(
+    ctx: &UnityCatalogRequestContext,
+    message_prefix: &str,
+) -> Result<(), UnityCatalogError> {
+    if ctx.user_id.as_deref().is_none_or(str::is_empty) {
+        return Err(UnityCatalogError::Forbidden {
+            message: format!("{message_prefix}:unauthenticated_principal"),
+        });
+    }
+    Ok(())
+}
+
 /// Authorizes a catalog, schema or table DDL operation against the request
 /// scope's compiled permission view.
 ///

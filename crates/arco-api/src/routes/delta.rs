@@ -724,13 +724,15 @@ async fn require_delta_modify(
     authority: &CatalogAuthority,
     table_id: Uuid,
 ) -> Result<(), ApiError> {
+    let required = || ApiError::forbidden("delta_modify_required");
+    catalog_authz::require_principal(ctx, "commit_table_denied").map_err(|_| required())?;
     let table_id = table_id.to_string();
     let parents = authority.table_parents(&table_id).await?;
     let parents = parents.as_ref().map(|(c, s)| (c.as_str(), s.as_str()));
     let access = CatalogAccess::table_by_id(parents, &table_id, Privilege::Modify);
     catalog_authz::require(state, ctx, &access, "commit_table_denied")
         .await
-        .map_err(|_| ApiError::forbidden("delta_modify_required"))
+        .map_err(|_| required())
 }
 
 async fn require_managed_delta_create_table(

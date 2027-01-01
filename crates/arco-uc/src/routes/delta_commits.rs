@@ -182,6 +182,7 @@ async fn require_catalog_managed_delta_table(
     table_uri: &str,
     privilege: Privilege,
 ) -> UnityCatalogResult<DeltaTarget> {
+    common::require_principal(ctx, "delta_preview_denied")?;
     if privilege == Privilege::Modify {
         // The production activation check for writes (ADR-045 section 14.3).
         common::require_format_access(

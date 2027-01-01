@@ -5209,7 +5209,11 @@ pub(crate) async fn rerun_run(
         dependency_release(&state.config, &compactor),
     )
     .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .map_err(|error| {
+        crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
+            ApiError::internal(error.to_string())
+        })
+    })?;
     let reservation = RunKeyReservation {
         run_key: run_key.clone(),
         run_id: run_id.clone(),
@@ -11533,6 +11537,60 @@ mod tests {
                 .contains("scope.daily"),
             "{body}"
         );
+        Ok(())
+    }
+
+    // The remote compactor is asked for the verified-output barrier before the
+    // plan is frozen. Its refusal of the workspace must not become a 500.
+    #[tokio::test]
+    async fn rerun_returns_a_remote_protected_workspace_refusal_as_conflict() -> Result<()> {
+        use arco_flow::error::PROTECTED_WORKSPACE_CODE;
+
+        let cutoff = Utc::now() - Duration::days(1);
+        let (state, ctx, storage) = partition_scope_fixture(Some(cutoff)).await?;
+        let key = scope_key("date", ScalarValue::String("2025-01-01".into()));
+        let parent = publish_old_shape_run(
+            &state,
+            &ctx,
+            &storage,
+            "scope.daily",
+            &key,
+            OldShapePlan::Frozen,
+        )
+        .await?;
+        fold_terminal_attempt(
+            &state,
+            &storage,
+            &ctx,
+            &parent,
+            "scope.daily",
+            TaskOutcome::Failed,
+        )
+        .await?;
+
+        let app = Router::new().fallback(|| async {
+            arco_flow::service::flow_conflict_response_with_code(
+                PROTECTED_WORKSPACE_CODE,
+                "it is protected",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let remote = Arc::new(AppState::new(
+            crate::config::Config {
+                orchestration_compactor_url: Some(url.into()),
+                ..state.config.clone()
+            },
+            state.storage_backend()?,
+        ));
+        let (status, body) = rerun_from_failure(&remote, &ctx, &parent, None).await?;
+        server.abort();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], PROTECTED_WORKSPACE_CODE);
+        assert_eq!(body["message"], "it is protected");
+        let (_, folded) = MicroCompactor::new(storage).load_state().await?;
+        assert_eq!(folded.runs.len(), 1, "only the parent run exists");
         Ok(())
     }
 

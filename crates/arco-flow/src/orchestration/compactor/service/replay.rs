@@ -50,10 +50,6 @@ fn invalid(error: impl std::fmt::Display) -> Error {
     )))
 }
 
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    serde_json::from_slice(bytes).map_err(invalid)
-}
-
 impl MicroCompactor {
     /// Supplies an earlier tenant key for batches recorded before key rotation.
     #[must_use]
@@ -211,7 +207,7 @@ impl MicroCompactor {
     ) -> Result<CompactionResult> {
         self.validate_fencing_lock(Some(fence), Some(lock_path))
             .await?;
-        let cut: RetainedCut = decode(bytes)?;
+        let cut: RetainedCut = serde_json::from_slice(bytes).map_err(invalid)?;
         if cut.profile != "push" {
             return Err(invalid("unsupported recovery profile"));
         }

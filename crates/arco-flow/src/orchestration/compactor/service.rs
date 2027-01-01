@@ -2145,8 +2145,9 @@ impl MicroCompactor {
             })?;
 
         let manifest_bytes = self.storage.get_raw(&orchestration.manifest_path).await?;
-        serde_json::from_slice(&manifest_bytes)
-            .map_err(|e| Error::serialization(format!("failed to parse pinned manifest: {e}")))
+        parse_manifest(&manifest_bytes, |e| {
+            Error::serialization(format!("failed to parse pinned manifest: {e}"))
+        })
     }
 
     pub(crate) async fn selected_worker_pull_manifest(

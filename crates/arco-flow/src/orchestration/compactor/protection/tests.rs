@@ -234,6 +234,83 @@ fn other_manifest_parser_errors_keep_the_words_of_their_reader() {
     }
 }
 
+/// Returns the calls in `source` that parse JSON into a manifest, or that do not
+/// name the type they parse into. Inference can hide a manifest there.
+fn direct_manifest_parses(source: &str) -> Vec<String> {
+    let is_manifest = |target: &str| {
+        target
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| word == "OrchestrationManifest")
+    };
+    // Unit tests may read what they wrote.
+    let source = source.split("\nmod tests {").next().unwrap();
+    if !is_manifest(source) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (at, _) in source.match_indices("serde_json::from_") {
+        let call = source[at..].split('(').next().unwrap();
+        let statement = source[..at].rsplit([';', '{', '}']).next().unwrap();
+        let target = call
+            .split_once("::<")
+            .or_else(|| statement.split_once("let ")?.1.split_once(':'))
+            .map(|(_, target)| target);
+        if target.is_none_or(is_manifest) {
+            found.push(format!("{}{call}", statement.trim_start()));
+        }
+    }
+    found
+}
+
+#[test]
+fn product_code_parses_manifests_only_with_parse_manifest() {
+    let uses = "fn f(m: OrchestrationManifest) {";
+    for (code, allowed) in [
+        (
+            "let m: OrchestrationManifest = serde_json::from_slice(b)?;",
+            false,
+        ),
+        ("serde_json::from_slice::<OrchestrationManifest>(b)", false),
+        ("serde_json::from_slice(b).map_err(e)", false),
+        ("let m = serde_json::from_value(v)?;", false),
+        (
+            "let p: OrchestrationManifestPointer = serde_json::from_slice(b)?;",
+            true,
+        ),
+        ("let r = serde_json::from_str::<Record>(s)?;", true),
+    ] {
+        let found = direct_manifest_parses(&format!("{uses} {code} }}"));
+        assert_eq!(found.is_empty(), allowed, "{code}");
+    }
+
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut pending = vec![crates.join("arco-flow/src"), crates.join("arco-api/src")];
+    let mut readers = 0;
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if name.contains("tests") {
+                continue;
+            }
+            if path.is_dir() {
+                pending.push(path);
+            } else if name.ends_with(".rs") && name != "protection.rs" {
+                let source = std::fs::read_to_string(&path).unwrap();
+                readers += source.matches("parse_manifest(&").count();
+                let found = direct_manifest_parses(&source);
+                assert!(
+                    found.is_empty(),
+                    "{}: use protection::parse_manifest for a manifest, and name the type \
+                     of anything else: {found:#?}",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(readers > 0, "the scan found no reader at all");
+}
+
 #[test]
 fn unknown_versions_are_not_called_damaged() {
     for version in [0, 1, 3, 99] {

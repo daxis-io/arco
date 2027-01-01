@@ -1164,6 +1164,7 @@ mod tests {
             serde_json::json!({
                 "code": arco_flow::error::PROTECTED_WORKSPACE_CODE,
                 "message": refusal,
+                "error": refusal,
             }),
         )
         .await;

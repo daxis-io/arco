@@ -200,9 +200,6 @@ impl MicroCompactor {
             return Err(refused("original PUT was admitted; recover the operation"));
         }
         if !record.abandoned {
-            // A workspace that this build refuses keeps its journal unchanged.
-            let observed = pointer::read(&self.storage, ReadPointer::DurableClaim).await?;
-            self.manifest_for_pointer(&observed.decoded.logical).await?;
             // Original admission and abandonment compete for this same journal version.
             record.owner = identity;
             record.abandoned = true;

@@ -52,13 +52,19 @@ pub(crate) async fn refresh_remote_capability(url: &str, route: &str) -> Result<
         .send()
         .await
         .map_err(|error| Error::dispatch(format!("capability refresh request failed: {error}")))?;
-    if !response.status().is_success() {
-        return Err(Error::dispatch(format!(
-            "capability refresh returned {}",
-            response.status()
-        )));
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
     }
-    Ok(())
+    // Callers go on without the capability after any other failure. Only a refused
+    // workspace must stop them, so only that answer keeps its type.
+    let body = response.text().await.unwrap_or_default();
+    if is_conflict_with_code(status, &body, crate::error::PROTECTED_WORKSPACE_CODE) {
+        return Err(map_http_error(status, &body));
+    }
+    Err(Error::dispatch(format!(
+        "capability refresh returned {status}"
+    )))
 }
 
 /// What a remote compactor answered to a lease expiry refresh, for the log only.
@@ -462,7 +468,13 @@ mod tests {
     #[test]
     fn a_protected_workspace_keeps_its_type_and_other_conflicts_do_not_gain_it() {
         let map = |status: u16, code: &str| {
-            let body = serde_json::json!({"code": code, "message": "protected"}).to_string();
+            // The three fields that `flow_conflict_response_with_code` writes.
+            let body = serde_json::json!({
+                "code": code,
+                "message": "protected",
+                "error": "protected",
+            })
+            .to_string();
             map_http_error(reqwest::StatusCode::from_u16(status).unwrap(), &body)
         };
         let code = crate::error::PROTECTED_WORKSPACE_CODE;

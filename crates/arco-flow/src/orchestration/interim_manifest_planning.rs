@@ -2155,6 +2155,55 @@ mod tests {
         }
     }
 
+    /// An automation preflight asks the refresh route, and a push preflight asks
+    /// `/compact`. This server gives both the same answer.
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    #[tokio::test]
+    async fn only_a_protected_workspace_answer_stops_a_remote_preflight() {
+        use crate::error::PROTECTED_WORKSPACE_CODE;
+        use crate::service::{flow_conflict_response, flow_conflict_response_with_code};
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse as _, Response};
+
+        let answers: [(fn() -> Response, bool); 4] = [
+            (
+                || flow_conflict_response_with_code(PROTECTED_WORKSPACE_CODE, "it is protected"),
+                true,
+            ),
+            (|| flow_conflict_response("it is protected"), false),
+            // An older compactor has no refresh route.
+            (|| StatusCode::NOT_FOUND.into_response(), false),
+            (|| StatusCode::INTERNAL_SERVER_ERROR.into_response(), false),
+        ];
+        for (answer, refused) in answers {
+            let storage =
+                ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+            MicroCompactor::provision_workspace(&storage).await.unwrap();
+            let compactor = MicroCompactor::new(storage.clone());
+            let app = axum::Router::new().fallback(move || async move { answer() });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let results = [
+                DependencyRelease::preflight(&storage, &compactor, Some(&url)).await,
+                DependencyRelease::preflight_push_submission(&storage, &compactor, Some(&url))
+                    .await,
+            ];
+            server.abort();
+            for result in results {
+                if refused {
+                    assert!(matches!(
+                        result,
+                        Err(Error::ProtectedWorkspace { message }) if message == "it is protected"
+                    ));
+                } else {
+                    assert!(matches!(result, Ok(DependencyRelease::Preflight(false))));
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn manifest_loading_fails_closed_and_binds_stored_bytes() {
         let storage =

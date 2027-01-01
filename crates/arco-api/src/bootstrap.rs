@@ -11,7 +11,9 @@ use arco_catalog::authz::decision::IdentityBinding;
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::ledger::bootstrap::{BootstrapSpec, NamedIdentityCut, OrphanRecovery};
 use arco_catalog::table_location::overlapping_tables;
-use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
+use arco_catalog::{
+    CatalogAuthority, CatalogAuthorityBindings, CatalogAuthorityKind, StateScope, Tier1Compactor,
+};
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use serde::Deserialize;
 
@@ -318,20 +320,147 @@ pub async fn list_overlapping_tables(args: impl Iterator<Item = String>) -> Resu
         .context("list-overlapping-tables requires ARCO_STORAGE_BUCKET")?;
     let storage = ScopedStorage::new(arco_storage::from_bucket(&bucket)?, tenant, workspace)?;
     let bindings = ApiConfig::from_env()?.catalog_authority_bindings()?;
-    let authority = match bindings.resolve(tenant, workspace) {
+    let report = overlap_report(storage, &bindings).await?;
+    writeln!(io::stdout().lock(), "{report}")?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn overlap_report(
+    storage: ScopedStorage,
+    bindings: &CatalogAuthorityBindings,
+) -> Result<serde_json::Value> {
+    let (tenant, workspace) = (
+        storage.tenant_id().to_owned(),
+        storage.workspace_id().to_owned(),
+    );
+    let authority = match bindings.resolve(&tenant, &workspace) {
         CatalogAuthorityKind::Legacy => {
             let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
             CatalogAuthority::legacy_existing(storage, compactor)
         }
         CatalogAuthorityKind::ControlV1 => CatalogAuthority::control_v1_bound(
             storage,
-            StateScope::new(tenant, workspace, "catalog"),
-            &bindings,
+            StateScope::new(&tenant, &workspace, "catalog"),
+            bindings,
         )?,
     };
     let (_, tables) = authority.tables_at_current_cut().await?;
-    let pairs = overlapping_tables(tenant, workspace, &tables);
-    let report = serde_json::json!({ "tables": tables.len(), "overlapping": pairs });
-    writeln!(io::stdout().lock(), "{report}")?;
-    Ok(ExitCode::SUCCESS)
+    let pairs = overlapping_tables(&tenant, &workspace, &tables);
+    Ok(serde_json::json!({ "tables": tables.len(), "overlapping": pairs }))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::time::Duration;
+
+    use arco_catalog::parquet_util::TableRecord;
+    use arco_catalog::{
+        CatalogDdlEvent, CatalogReader, CatalogWriter, RegisterTableInSchemaRequest, SyncCompactor,
+        Tier1Writer, WriteOptions,
+    };
+    use arco_core::storage::MemoryBackend;
+    use arco_core::sync_compact::SyncCompactRequest;
+    use arco_core::{CatalogDomain, CatalogPaths};
+
+    use super::*;
+
+    /// A table that an earlier release registered over another one is reported,
+    /// and a table with its own files is not.
+    #[tokio::test]
+    async fn tables_that_share_files_are_listed() {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "analytics")
+            .expect("storage");
+        let bindings = ApiConfig::default()
+            .catalog_authority_bindings()
+            .expect("bindings");
+        let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
+        let writer = CatalogWriter::new(storage.clone()).with_sync_compactor(compactor);
+        writer.initialize().await.expect("initialize");
+        writer
+            .create_catalog("lake", None, WriteOptions::default())
+            .await
+            .expect("catalog");
+        writer
+            .create_schema("lake", "sales", None, WriteOptions::default())
+            .await
+            .expect("schema");
+        let mut ids = Vec::new();
+        for name in ["orders", "returns"] {
+            let request = RegisterTableInSchemaRequest {
+                name: name.into(),
+                description: None,
+                location: Some(format!("s3://lake/{name}")),
+                format: Some("parquet".into()),
+                table_type: None,
+                properties: None,
+                columns: vec![],
+            };
+            let table = writer
+                .register_table_in_schema("lake", "sales", request, WriteOptions::default())
+                .await
+                .expect("table");
+            ids.push(table.id);
+        }
+        let report = overlap_report(storage.clone(), &bindings)
+            .await
+            .expect("report");
+        assert_eq!(report, serde_json::json!({"tables": 2, "overlapping": []}));
+
+        let schema = CatalogReader::new(storage.clone())
+            .list_schemas("lake")
+            .await
+            .expect("schemas")
+            .into_iter()
+            .find(|schema| schema.name == "sales")
+            .expect("sales");
+        let event = CatalogDdlEvent::TableRegistered {
+            table: TableRecord {
+                id: "earlier".into(),
+                namespace_id: schema.id,
+                name: "earlier".into(),
+                description: None,
+                location: Some("s3://lake/orders/2025".into()),
+                format: Some("parquet".into()),
+                created_at: 1,
+                updated_at: 1,
+                table_type: None,
+                properties_json: None,
+                owner_principal_id: None,
+            },
+            columns: vec![],
+        };
+        let tier1 = Tier1Writer::new(storage.clone());
+        let guard = tier1
+            .acquire_lock(Duration::from_secs(30), 5)
+            .await
+            .expect("lock");
+        let event_id = tier1
+            .append_ledger_event(&guard, CatalogDomain::Catalog, &event, "earlier-release")
+            .await
+            .expect("event");
+        let request = SyncCompactRequest {
+            domain: CatalogDomain::Catalog.as_str().to_string(),
+            event_paths: vec![CatalogPaths::ledger_event(
+                CatalogDomain::Catalog,
+                &event_id.to_string(),
+            )],
+            fencing_token: guard.fencing_token().sequence(),
+            lock_path: Some(storage.lock(CatalogDomain::Catalog)),
+            request_id: None,
+        };
+        SyncCompactor::sync_compact(&Tier1Compactor::new(storage.clone()), request)
+            .await
+            .expect("compaction");
+        guard.release().await.expect("release");
+
+        let report = overlap_report(storage, &bindings).await.expect("report");
+        assert_eq!(report["tables"], 3);
+        let pair = report["overlapping"][0].to_string();
+        assert_eq!(report["overlapping"].as_array().map(Vec::len), Some(1));
+        assert!(
+            pair.contains("earlier") && pair.contains(&ids[0]),
+            "{report}"
+        );
+    }
 }

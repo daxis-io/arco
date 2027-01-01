@@ -170,3 +170,22 @@ fn invalid_requests_exit_before_storage() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn overlap_listing_requires_a_workspace_and_a_bucket() -> Result<()> {
+    for (args, expected) in [
+        (vec!["tenant"], "usage:"),
+        (vec!["tenant", "workspace", "extra"], "usage:"),
+        (vec!["tenant", "workspace"], "ARCO_STORAGE_BUCKET"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_arco-api"))
+            .arg("list-overlapping-tables")
+            .args(args)
+            .env_remove("ARCO_STORAGE_BUCKET")
+            .output()?;
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{error}");
+    }
+    Ok(())
+}

@@ -467,6 +467,86 @@ async fn grpc_apply_catalog_ddl_and_lookup_round_trip() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn grpc_apply_catalog_ddl_supports_create_catalog_and_rename_table() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    catalog_grants::seed_metastore_admin(&scoped_storage(backend.clone()), TEST_USER_ID).await?;
+    let (mut client, handle) = spawn_grpc_client(backend.clone()).await?;
+
+    client
+        .apply_catalog_ddl(attach_transport_metadata(
+            catalog_create_catalog_request("idem-grpc-uc-cat-01", "req-grpc-uc-cat-01", "governed"),
+            TENANT,
+            WORKSPACE,
+            "idem-grpc-uc-cat-01",
+            "req-grpc-uc-cat-01",
+        ))
+        .await?;
+    client
+        .apply_catalog_ddl(attach_transport_metadata(
+            catalog_create_schema_request(
+                "idem-grpc-uc-schema-01",
+                "req-grpc-uc-schema-01",
+                "governed",
+                "bronze",
+            ),
+            TENANT,
+            WORKSPACE,
+            "idem-grpc-uc-schema-01",
+            "req-grpc-uc-schema-01",
+        ))
+        .await?;
+    client
+        .apply_catalog_ddl(attach_transport_metadata(
+            catalog_register_table_request(
+                "idem-grpc-uc-reg-01",
+                "req-grpc-uc-reg-01",
+                "governed",
+                "bronze",
+                "events",
+            ),
+            TENANT,
+            WORKSPACE,
+            "idem-grpc-uc-reg-01",
+            "req-grpc-uc-reg-01",
+        ))
+        .await?;
+    client
+        .apply_catalog_ddl(attach_transport_metadata(
+            catalog_rename_table_request(
+                "idem-grpc-uc-rename-01",
+                "req-grpc-uc-rename-01",
+                "governed",
+                "bronze",
+                "events",
+                "events_curated",
+            ),
+            TENANT,
+            WORKSPACE,
+            "idem-grpc-uc-rename-01",
+            "req-grpc-uc-rename-01",
+        ))
+        .await?;
+
+    let reader = CatalogReader::new(scoped_storage(backend));
+    assert!(reader.get_catalog("governed").await?.is_some());
+    assert!(
+        reader
+            .get_table_in_schema("governed", "bronze", "events")
+            .await?
+            .is_none()
+    );
+    assert!(
+        reader
+            .get_table_in_schema("governed", "bronze", "events_curated")
+            .await?
+            .is_some()
+    );
+
+    handle.abort();
+    Ok(())
+}
+
 /// Creating a catalog or schema and renaming a table over gRPC: refused with
 /// nothing written until the caller administers the metastore, then applied
 /// under the same key. A location change is refused even then.

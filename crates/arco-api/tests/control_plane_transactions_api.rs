@@ -58,14 +58,15 @@ use transaction_runs::seed_runs as seed_transaction_runs;
 
 use support::{
     SCHEMA, TENANT, USER, WORKSPACE, catalog_create_catalog_request,
-    catalog_create_default_schema_request, catalog_drop_table_request, catalog_grants,
-    catalog_register_table_in_schema_request,
+    catalog_create_default_schema_request, catalog_create_schema_request,
+    catalog_drop_table_request, catalog_grants, catalog_register_table_in_schema_request,
     catalog_register_table_in_schema_request_with_columns, catalog_register_table_request,
-    catalog_request, catalog_update_table_request, load_catalog_tx_record, load_idempotency_record,
-    load_orchestration_tx_record, load_root_tx_record, orchestration_request,
-    orchestration_request_with_event_id, post_error_json, post_protobuf,
-    post_protobuf_without_idempotency, root_request, scoped_storage, seed_catalog, test_router,
-    test_router_with_backend, test_router_with_config_backend,
+    catalog_rename_table_request, catalog_request, catalog_update_table_request,
+    load_catalog_tx_record, load_idempotency_record, load_orchestration_tx_record,
+    load_root_tx_record, orchestration_request, orchestration_request_with_event_id,
+    post_error_json, post_protobuf, post_protobuf_without_idempotency, root_request,
+    scoped_storage, seed_catalog, test_router, test_router_with_backend,
+    test_router_with_config_backend,
 };
 
 async fn load_root_super_manifest(
@@ -1301,6 +1302,116 @@ async fn apply_catalog_ddl_update_table_unspecified_format_clears_stored_format(
         .await?
         .context("updated table missing from reader")?;
     assert_eq!(table.format, None);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn apply_catalog_ddl_creates_catalogs_and_renames_tables_via_transaction_layer() -> Result<()>
+{
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    catalog_grants::seed_metastore_admin(&scoped_storage(backend.clone()), USER).await?;
+    let router = test_router_with_backend(backend.clone());
+
+    let create_catalog =
+        catalog_create_catalog_request("idem-cat-uc-cat-01", "req-cat-uc-cat-01", "governed");
+    let (_status, create_catalog_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
+        router.clone(),
+        "/api/v1/transactions/applyCatalogDdl",
+        &create_catalog,
+        "idem-cat-uc-cat-01",
+        "req-cat-uc-cat-01",
+    )
+    .await?;
+    assert!(
+        create_catalog_response.receipt.is_some(),
+        "catalog receipt missing"
+    );
+
+    let create_schema = catalog_create_schema_request(
+        "idem-cat-uc-schema-01",
+        "req-cat-uc-schema-01",
+        "governed",
+        "bronze",
+    );
+    let (_status, create_schema_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
+        router.clone(),
+        "/api/v1/transactions/applyCatalogDdl",
+        &create_schema,
+        "idem-cat-uc-schema-01",
+        "req-cat-uc-schema-01",
+    )
+    .await?;
+    assert!(
+        create_schema_response.receipt.is_some(),
+        "schema receipt missing"
+    );
+
+    let register = catalog_register_table_in_schema_request(
+        "idem-cat-uc-reg-01",
+        "req-cat-uc-reg-01",
+        "governed",
+        "bronze",
+        "events",
+    );
+    let (_status, register_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
+        router.clone(),
+        "/api/v1/transactions/applyCatalogDdl",
+        &register,
+        "idem-cat-uc-reg-01",
+        "req-cat-uc-reg-01",
+    )
+    .await?;
+    let register_receipt = register_response
+        .receipt
+        .context("register table receipt missing")?;
+
+    let rename = catalog_rename_table_request(
+        "idem-cat-uc-rename-01",
+        "req-cat-uc-rename-01",
+        "governed",
+        "bronze",
+        "events",
+        "events_curated",
+    );
+    let (_status, rename_response): (_, ApplyCatalogDdlResponse) = post_protobuf(
+        router,
+        "/api/v1/transactions/applyCatalogDdl",
+        &rename,
+        "idem-cat-uc-rename-01",
+        "req-cat-uc-rename-01",
+    )
+    .await?;
+    let rename_receipt = rename_response
+        .receipt
+        .context("rename table receipt missing")?;
+
+    let reader = CatalogReader::new(scoped_storage(backend.clone()));
+    let catalog = reader
+        .get_catalog("governed")
+        .await?
+        .context("created catalog missing from reader")?;
+    assert_eq!(catalog.name, "governed");
+
+    let old_table = reader
+        .get_table_in_schema("governed", "bronze", "events")
+        .await?;
+    assert!(
+        old_table.is_none(),
+        "old table name should no longer resolve"
+    );
+
+    let renamed_table = reader
+        .get_table_in_schema("governed", "bronze", "events_curated")
+        .await?
+        .context("renamed table missing from reader")?;
+    assert_eq!(renamed_table.name, "events_curated");
+
+    let register_record = load_catalog_tx_record(backend.clone(), &register_receipt.tx_id).await?;
+    assert_eq!(register_record.status, ControlPlaneTxStatus::Visible);
+
+    let rename_record = load_catalog_tx_record(backend, &rename_receipt.tx_id).await?;
+    assert_eq!(rename_record.status, ControlPlaneTxStatus::Visible);
 
     Ok(())
 }
@@ -4132,10 +4243,11 @@ async fn apply_catalog_ddl_claims_are_bound_to_their_principal_after_the_marker(
 }
 
 /// ADR-045 P2 (writer commit review, blocker 1): legacy transaction creates
-/// carry the request's caller. After the marker the table a principal registers
-/// through `ApplyCatalogDdl` is owned by it, the owner rides inside the
-/// transaction's create event, and the event source is the principal. Before
-/// the marker nothing is owned, and a create without a principal is refused.
+/// carry the request's caller. After the marker the catalog, schema and table
+/// a principal creates through `ApplyCatalogDdl` are owned by it, the owner
+/// rides inside each transaction's create event, and the event source is the
+/// principal. Before the marker nothing is owned, and a create without a
+/// principal is refused and writes no event.
 #[tokio::test]
 async fn apply_catalog_ddl_creates_record_their_principal_after_the_marker() -> Result<()> {
     use arco_catalog::authz::formats::{
@@ -4148,16 +4260,12 @@ async fn apply_catalog_ddl_creates_record_their_principal_after_the_marker() -> 
     let router = test_router_with_backend(Arc::clone(&backend));
     let storage = arco_core::ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
     catalog_grants::seed_metastore_admin(&storage, "alice").await?;
-    let register = |table: &'static str, principal: Option<&'static str>| {
+    let apply = |request: ApplyCatalogDdlRequest,
+                 key: &'static str,
+                 principal: Option<&'static str>| {
         let router = router.clone();
         async move {
-            let key = format!("idem-{table}");
-            let mut http = support::protobuf_request(
-                PATH,
-                &catalog_request(&key, &key, table),
-                &key,
-                &format!("req-{key}"),
-            )?;
+            let mut http = support::protobuf_request(PATH, &request, key, &format!("req-{key}"))?;
             http.headers_mut().remove("X-User-Id");
             if let Some(principal) = principal {
                 http.headers_mut()
@@ -4167,9 +4275,19 @@ async fn apply_catalog_ddl_creates_record_their_principal_after_the_marker() -> 
             anyhow::Ok(response.status())
         }
     };
+    // A catalog, a schema in it and a table in that, all named after `name`.
+    let creates = |name: &'static str| {
+        [
+            catalog_create_catalog_request("", "", name),
+            catalog_create_schema_request("", "", name, name),
+            catalog_register_table_in_schema_request("", "", name, name, name),
+        ]
+    };
 
     // Before the marker: unowned, but the principal is the actor.
-    assert_eq!(register("pre_tbl", Some("alice")).await?, StatusCode::OK);
+    for (request, key) in creates("pre").into_iter().zip(["pre-c", "pre-s", "pre-t"]) {
+        assert_eq!(apply(request, key, Some("alice")).await?, StatusCode::OK);
+    }
     let marker = FormatCapabilityMarkerV1::new(
         storage.scope(),
         MarkerAttestation {
@@ -4179,49 +4297,51 @@ async fn apply_catalog_ddl_creates_record_their_principal_after_the_marker() -> 
         },
     )?;
     publish_format_marker(&storage, &marker).await?;
-    assert_eq!(register("owned_tbl", Some("alice")).await?, StatusCode::OK);
-    assert_eq!(register("anon_tbl", None).await?, StatusCode::FORBIDDEN);
+    for (request, key) in creates("owned")
+        .into_iter()
+        .zip(["own-c", "own-s", "own-t"])
+    {
+        assert_eq!(apply(request, key, Some("alice")).await?, StatusCode::OK);
+    }
+    for (request, key) in creates("anon")
+        .into_iter()
+        .zip(["anon-c", "anon-s", "anon-t"])
+    {
+        assert_eq!(apply(request, key, None).await?, StatusCode::FORBIDDEN);
+    }
 
     let reader = CatalogReader::new(storage.clone());
-    for (table, owner) in [("pre_tbl", None), ("owned_tbl", Some("alice"))] {
-        let stored = reader
-            .get_table_in_schema("default", SCHEMA, table)
-            .await?
-            .with_context(|| format!("{table} missing from reader"))?;
-        assert_eq!(stored.owner_principal_id.as_deref(), owner, "{table}");
+    for (name, owner) in [("pre", None), ("owned", Some("alice"))] {
+        let catalog = reader.get_catalog(name).await?.context("catalog")?;
+        assert_eq!(catalog.owner_principal_id.as_deref(), owner, "{name}");
+        let table = reader.get_table_in_schema(name, name, name).await?;
+        let table = table.context("table")?;
+        assert_eq!(table.owner_principal_id.as_deref(), owner, "{name}");
     }
-    assert!(
-        reader
-            .get_table_in_schema("default", SCHEMA, "anon_tbl")
-            .await?
-            .is_none()
-    );
+    assert!(reader.get_catalog("anon").await?.is_none());
 
-    // Each table's create event: its owner and source.
-    let mut events = std::collections::BTreeMap::new();
+    // The owner and source of each record's create event.
+    let mut events = Vec::new();
     for path in storage.list("ledger/catalog/").await? {
         let event: serde_json::Value =
             serde_json::from_slice(&storage.get_raw(path.as_str()).await?)?;
-        let table = &event["payload"]["table"];
-        if let Some(name) = table["name"].as_str() {
-            events.insert(
-                name.to_string(),
-                (
-                    table["owner_principal_id"].as_str().map(str::to_string),
-                    event["source"].as_str().unwrap_or_default().to_string(),
-                ),
-            );
+        for kind in ["catalog", "namespace", "table"] {
+            let record = &event["payload"][kind];
+            let Some(name @ ("pre" | "owned" | "anon")) = record["name"].as_str() else {
+                continue;
+            };
+            let owner = record["owner_principal_id"].as_str().map(str::to_string);
+            let source = event["source"].as_str().unwrap_or_default().to_string();
+            events.push((name.to_string(), kind, owner, source));
         }
     }
-    assert_eq!(
-        events,
-        std::collections::BTreeMap::from([
-            ("pre_tbl".to_string(), (None, "alice".to_string())),
-            (
-                "owned_tbl".to_string(),
-                (Some("alice".to_string()), "alice".to_string())
-            ),
-        ])
-    );
+    events.sort();
+    let mut expected = Vec::new();
+    for (name, owner) in [("owned", Some("alice".to_string())), ("pre", None)] {
+        for kind in ["catalog", "namespace", "table"] {
+            expected.push((name.to_string(), kind, owner.clone(), "alice".to_string()));
+        }
+    }
+    assert_eq!(events, expected);
     Ok(())
 }

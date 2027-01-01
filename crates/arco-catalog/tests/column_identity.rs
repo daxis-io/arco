@@ -35,11 +35,6 @@ fn refuses_broken_catalog_sets() {
         column(&SECOND.to_uppercase(), "cost", 1),
         column(&SECOND.replace('-', ""), "cost", 1),
         column(FIRST, "cost", 1),
-        column(SECOND, " ", 1),
-        Column {
-            data_type: String::new(),
-            ..column(SECOND, "cost", 1)
-        },
         Column {
             table_id: "other".into(),
             ..column(SECOND, "cost", 1)

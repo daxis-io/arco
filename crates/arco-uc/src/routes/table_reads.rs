@@ -272,7 +272,7 @@ async fn authorized_table_read(
     }
 
     if request.include_catalog_columns == Some(true) {
-        validate_catalog_columns(&final_table, &final_columns)?;
+        validate_catalog_columns(ctx, &final_table, &final_columns)?;
     }
     audit::emit_table_read_allow(
         state,
@@ -790,9 +790,13 @@ const fn is_compact_thrift_value_type(value_type: u8) -> bool {
     )
 }
 
-fn validate_catalog_columns(table: &Table, columns: &[Column]) -> UnityCatalogResult<()> {
+fn validate_catalog_columns(
+    ctx: &UnityCatalogRequestContext,
+    table: &Table,
+    columns: &[Column],
+) -> UnityCatalogResult<()> {
     arco_catalog::column_identity::validate_catalog_columns(&table.id, columns).map_err(|error| {
-        tracing::error!(cause = %error, "invalid catalog columns for table descriptor");
+        tracing::error!(table_id = %table.id, request_id = %ctx.request_id, cause = %error, "invalid catalog columns for table descriptor");
         UnityCatalogError::Internal {
             message: "table_read_invalid_catalog_columns".to_string(),
         }

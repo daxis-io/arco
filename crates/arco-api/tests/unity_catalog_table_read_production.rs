@@ -348,18 +348,13 @@ async fn catalog_columns_preserve_sparse_and_repeated_legacy_ordinals() {
 }
 
 #[tokio::test]
-async fn invalid_catalog_columns_only_fail_opt_in_and_redact_ids() {
-    let (router, id, records) = descriptor_with_columns(vec![ColumnDefinition {
+async fn catalog_columns_preserve_blank_descriptive_fields() {
+    let (router, id, _) = descriptor_with_columns(vec![ColumnDefinition {
+        name: " ".into(),
         data_type: String::new(),
         ..revenue_column()
     }])
     .await;
-    let legacy = router
-        .clone()
-        .oneshot(table_descriptor_request(&id, READER, &json!({})))
-        .await
-        .unwrap();
-    assert_eq!(legacy.status(), StatusCode::OK);
     let response = router
         .oneshot(table_descriptor_request(
             &id,
@@ -368,16 +363,12 @@ async fn invalid_catalog_columns_only_fail_opt_in_and_redact_ids() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(!response.headers().contains_key(header::RETRY_AFTER));
-    let body =
-        String::from_utf8(to_bytes(response.into_body(), 4096).await.unwrap().to_vec()).unwrap();
-    assert!(!body.contains(&id));
-    assert!(!body.contains(&records.first().unwrap().id));
-    assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap(),
-        json!({"error":{"error_code":"INTERNAL","message":"table_read_invalid_catalog_columns"}})
-    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let descriptor: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    let column = &descriptor["catalog_columns"]["columns"][0];
+    assert_eq!(column["name"], " ");
+    assert_eq!(column["data_type"], "");
 }
 
 #[tokio::test]

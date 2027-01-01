@@ -9,8 +9,8 @@ use crate::{CatalogError, Column, Result, writer::runtime_uuid_v7_is_valid};
 ///
 /// # Errors
 ///
-/// Returns an invariant violation for invalid parentage, malformed or repeated
-/// IDs, or missing names or types. Messages omit record values.
+/// Returns an invariant violation for invalid parentage, malformed IDs or
+/// duplicate IDs. Messages omit record values.
 pub fn validate_catalog_columns(table_id: &str, records: &[Column]) -> Result<()> {
     let invalid = |message: &str| CatalogError::InvariantViolation {
         message: message.to_owned(),
@@ -28,9 +28,6 @@ pub fn validate_catalog_columns(table_id: &str, records: &[Column]) -> Result<()
         }
         if !ids.insert(&column.id) {
             return Err(invalid("duplicate catalog column ID"));
-        }
-        if column.name.trim().is_empty() || column.data_type.trim().is_empty() {
-            return Err(invalid("missing catalog column name or type"));
         }
     }
     Ok(())

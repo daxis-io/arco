@@ -501,7 +501,7 @@ async fn verify_snapshot(
             include_catalog_columns: true
         })
     ) {
-        super::validate_catalog_columns(&authority.table, &authority.columns)?;
+        super::validate_catalog_columns(ctx, &authority.table, &authority.columns)?;
     }
     audit::emit_table_read_allow(
         state,
@@ -1141,6 +1141,16 @@ mod tests {
             ),
         ];
         (table, columns)
+    }
+
+    #[test]
+    fn equal_ordinals_sort_by_id() {
+        let (_, mut columns) = descriptor_fixture();
+        columns[0].ordinal = columns[1].ordinal;
+        assert!(columns[0].id > columns[1].id);
+        let ordered = super::super::ordered_columns(&columns);
+        assert_eq!(ordered.first().unwrap().id, columns[1].id);
+        assert_eq!(ordered.last().unwrap().id, columns[0].id);
     }
 
     #[tokio::test]

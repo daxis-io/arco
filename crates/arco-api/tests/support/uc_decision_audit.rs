@@ -12,6 +12,93 @@ use arco_core::audit::{AuditAction, AuditEmitter, AuditEvent, TestAuditSink};
 const TABLE_CREDENTIALS: &str = "/api/2.1/unity-catalog/temporary-table-credentials";
 
 #[tokio::test]
+async fn invalid_catalog_columns_parquet() {
+    let backend = Arc::new(MemoryBackend::new());
+    let fixture = seed_table_read_fixture(backend.clone()).await;
+    assert_invalid_columns(backend, &fixture, json!({})).await;
+}
+
+#[tokio::test]
+async fn invalid_catalog_columns_delta() {
+    let backend = Arc::new(MemoryBackend::new());
+    let (fixture, router, paths) =
+        managed_delta_fixture(backend.clone(), STORAGE_ROOT, WORKSPACE).await;
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let log = delta_orders_commit(&fixture, &paths, 0, &[100], None).await;
+    commit_delta(&router, &fixture.table_id, &token, 0, &log).await;
+    assert_invalid_columns(backend, &fixture, json!({"delta_version":0})).await;
+}
+
+async fn assert_invalid_columns(
+    backend: Arc<dyn StorageBackend>,
+    fixture: &TableReadFixture,
+    mut body: Value,
+) {
+    use arco_catalog::parquet_util::{read_columns, write_columns};
+
+    // Corrupt the isolated snapshot after registration, before the router loads it.
+    let path = arco_catalog::CatalogReader::new(fixture.storage.clone())
+        .get_snapshot_artifact_paths(arco_core::CatalogDomain::Catalog)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|path| path.ends_with("/columns.parquet"))
+        .unwrap();
+    let mut records = read_columns(&fixture.storage.get_raw(&path).await.unwrap()).unwrap();
+    records
+        .iter_mut()
+        .find(|record| record.table_id == fixture.table_id)
+        .unwrap()
+        .id = "malformed-column-id".into();
+    fixture
+        .storage
+        .put_raw(
+            &path,
+            write_columns(&records).unwrap(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+
+    let sink = Arc::new(TestAuditSink::new());
+    let router = audited_router(backend, &sink);
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let route = extension_path("table-descriptors", &fixture.table_id);
+    let allowed = || {
+        sink.find_by_action(AuditAction::AuthAllow)
+            .iter()
+            .any(|event| event.resource.starts_with("uc_table_read:"))
+    };
+    let (status, legacy) = post_json(&router, &route, &token, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{legacy}");
+    assert!(allowed());
+    sink.clear();
+
+    body.as_object_mut()
+        .unwrap()
+        .insert("include_catalog_columns".into(), json!(true));
+    let response = router
+        .oneshot(
+            Request::post(route)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!allowed(), "invalid descriptor emitted uc_table_read allow");
+    assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    let error: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        error,
+        json!({"error":{"error_code":"INTERNAL","message":"table_read_invalid_catalog_columns"}})
+    );
+}
+
+#[tokio::test]
 async fn full_facade_records_table_read_decisions_under_their_advertised_ids() {
     let backend = Arc::new(MemoryBackend::new());
     let fixture = seed_table_read_fixture(Arc::clone(&backend)).await;

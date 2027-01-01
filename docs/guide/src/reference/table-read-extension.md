@@ -134,6 +134,7 @@ that identity. The catalog fingerprint already covers the complete catalog
 columns. The existing schema, semantic metadata digest and input identity are
 unchanged. Version 1 lists top-level columns by stored ordinal, then column ID.
 Legacy registrations can have gaps, repeated ordinals and repeated names.
+Names and data types are returned as stored and may be blank.
 An empty list means that no columns were registered.
 
 Delta already fills `schema[].meaning` from the description of the first catalog column with the same name. This text is descriptive only and never establishes identity.
@@ -278,6 +279,7 @@ enforcement selectors.
 | 404 | The authorized catalog table or selected object is absent. |
 | 409 | The catalog/object changed during the read, or the expected snapshot does not match. |
 | 413 | Request body or selected object exceeds its bounded limit. |
+| 500 | `table_read_invalid_catalog_columns` means the requested catalog column identities are invalid. Retrying will not help until the catalog records are corrected. |
 | 503 | Storage mapping, storage-governance projection, current watermark, object version, or storage operation is unavailable. |
 
 The public messages are stable reason codes. Detailed storage and authority
@@ -408,6 +410,7 @@ private Delta materialization and applies its own execution limits.
 | 404 | The version has yet to finalize or a required committed object is absent. |
 | 409 | `table_read_snapshot_mismatch`, `delta_read_object_identity_mismatch`, missing committed identity evidence, or a change in catalog identity. |
 | 413 | The request or snapshot exceeds a profile limit. |
+| 500 | `table_read_invalid_catalog_columns` means the requested catalog column identities are invalid. Retrying will not help until the catalog records are corrected. |
 | 503 | The storage mapping, authority, coordinator, or storage backend is unavailable, or the deadline was exceeded. |
 
 The production-router proof uses a local RS256 test issuer, real catalog

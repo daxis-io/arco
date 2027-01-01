@@ -879,6 +879,7 @@ mod tests {
     use crate::dispatch::EnqueueOptions;
     use crate::error::Result as FlowResult;
 
+    mod lost_completion;
     mod unused_evidence;
 
     use crate::orchestration::OrchestrationLedgerWriter;

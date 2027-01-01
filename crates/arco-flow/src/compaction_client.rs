@@ -88,7 +88,9 @@ impl std::fmt::Display for LeaseExpiryRefreshAnswer {
 /// Asks the remote compactor to publish the lease expiry marker.
 ///
 /// Neither the answer nor an error carries text the remote side chose, because
-/// callers log both. No decision may depend on the code.
+/// callers log both. No decision may depend on the code in the answer. The one
+/// exception is a compactor that refuses the workspace as protected: that is
+/// [`Error::ProtectedWorkspace`], in fixed words, and it must stop the caller.
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 pub(crate) async fn refresh_remote_lease_expiry(url: &str) -> Result<LeaseExpiryRefreshAnswer> {
     let response = capability_refresh_request(url, "refresh-fold-capability")
@@ -115,12 +117,20 @@ pub(crate) async fn refresh_remote_lease_expiry(url: &str) -> Result<LeaseExpiry
         status: status.as_u16(),
     };
     if status.is_success() {
-        Ok(answer)
-    } else {
-        Err(Error::dispatch(format!(
-            "the compactor answered the lease expiry refresh with {answer}"
-        )))
+        return Ok(answer);
     }
+    let body = response.text().await.unwrap_or_default();
+    if is_conflict_with_code(status, &body, crate::error::PROTECTED_WORKSPACE_CODE) {
+        return Err(Error::ProtectedWorkspace {
+            message: format!(
+                "{}: the compactor refused the workspace",
+                crate::error::PROTECTED_WORKSPACE
+            ),
+        });
+    }
+    Err(Error::dispatch(format!(
+        "the compactor answered the lease expiry refresh with {answer}"
+    )))
 }
 
 /// The known code in the answer. Anything else is `unclassified`: no header, as

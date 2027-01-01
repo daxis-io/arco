@@ -198,6 +198,11 @@ no single known code, or a code with a status that is not in its row, for exampl
 from an older compactor or a proxy. These callers wait six seconds, so they report
 a contended lock as a timeout.
 
+One answer stops the activation: a 409 whose body has the code
+`PROTECTED_WORKSPACE`. The caller then appends and enqueues nothing, answers 409
+itself, logs `lease expiry refresh refused; stopping this pass`, and increments
+the same counter. The next activation asks again at once.
+
 ### After activation
 
 The capability schema causes older compactors to halt on rollback. Other older

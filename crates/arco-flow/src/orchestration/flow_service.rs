@@ -135,17 +135,24 @@ impl LeaseExpiryRefresh {
 /// A failed request or reload leaves the caller's original projection in use.
 /// A remote compactor's answer, whatever it is, never makes the caller take the
 /// compaction lock or send a compaction: only the reloaded manifest counts.
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::ProtectedWorkspace`] if the compactor or the
+/// reload refuses the workspace. The caller must stop before it appends or
+/// enqueues anything. The next call then asks again without the usual wait,
+/// because a skipped refresh would let that pass go on.
 pub async fn refresh_lease_expiry_support(
     storage: &ScopedStorage,
     compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
     manifest: &OrchestrationManifest,
-) -> Option<(OrchestrationManifest, FoldState)> {
+) -> Result<Option<(OrchestrationManifest, FoldState)>> {
     if !compactor.lease_expiry_fold_enabled()
         || manifest.uses_worker_pull()
         || manifest_supports(manifest, LEASE_EXPIRY_V1)
     {
-        return None;
+        return Ok(None);
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -162,7 +169,7 @@ pub async fn refresh_lease_expiry_support(
             )
             .is_err()
     {
-        return None;
+        return Ok(None);
     }
 
     let mut answer = None;
@@ -179,7 +186,16 @@ pub async fn refresh_lease_expiry_support(
     }
     .await;
     let error = match &refreshed {
-        Ok((manifest, _)) if manifest_supports(manifest, LEASE_EXPIRY_V1) => return refreshed.ok(),
+        Ok((manifest, _)) if manifest_supports(manifest, LEASE_EXPIRY_V1) => {
+            return refreshed.map(Some);
+        }
+        Err(error @ crate::error::Error::ProtectedWorkspace { .. }) => {
+            NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
+            tracing::warn!(%error, "lease expiry refresh refused; stopping this pass");
+            metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
+                .increment(1);
+            return refreshed.map(Some);
+        }
         Ok(_) => {
             let missing = "refreshed manifest does not advertise lease_expiry.v1";
             answer.map_or_else(
@@ -191,7 +207,7 @@ pub async fn refresh_lease_expiry_support(
     };
     tracing::warn!(%error, "lease expiry refresh failed; continuing with legacy semantics");
     metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL).increment(1);
-    refreshed.ok()
+    Ok(refreshed.ok())
 }
 
 /// Publishes the shared fold-capability barrier for `capabilities` before the
@@ -1767,8 +1783,9 @@ mod tests {
             .expect("lock record")
     }
 
-    /// Whatever the compactor answers, the caller sends nothing else, takes no
-    /// lock, counts one failure, and logs only a known code and the status.
+    /// Whatever else the compactor answers, the caller goes on, sends nothing
+    /// else, takes no lock, counts one failure, and logs only a known code and
+    /// the status. Only a refused workspace stops it, which the next test covers.
     #[tokio::test]
     #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
     #[allow(clippy::too_many_lines)]
@@ -1858,7 +1875,9 @@ mod tests {
                         .finish(),
                 );
                 let refreshed =
-                    refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest).await;
+                    refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest)
+                        .await
+                        .expect("an ordinary failure does not stop the caller");
                 // A success status only means that the state was loaded again.
                 assert_eq!(
                     refreshed.is_some(),
@@ -1898,6 +1917,42 @@ mod tests {
             orchestration_ledger_freshness(&storage, &manifest).await,
             LedgerFreshness::Current
         );
+    }
+
+    /// A refused workspace stops the caller, in fixed words. The minute between
+    /// two requests must not hide the refusal from the next pass.
+    #[tokio::test]
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    async fn a_protected_refresh_answer_stops_every_pass() {
+        const SENTINEL: &str = "remote-text-7f3a";
+        let _slot = REFRESH_SLOT.lock().await;
+        let storage = memory_storage();
+        let manifest = publish(&storage, "protected-answer").await;
+        let lock = lock_record(&storage).await;
+        let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(true);
+        let app = axum::Router::new().fallback(|| async {
+            crate::service::flow_conflict_response_with_code(
+                crate::error::PROTECTED_WORKSPACE_CODE,
+                SENTINEL,
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
+
+        for _ in 0..2 {
+            let error = refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest)
+                .await
+                .expect_err("the compactor refused the workspace");
+            assert!(
+                matches!(error, crate::error::Error::ProtectedWorkspace { .. }),
+                "{error:?}"
+            );
+            assert!(!error.to_string().contains(SENTINEL), "{error}");
+        }
+        server.abort();
+        assert_eq!(lock_record(&storage).await, lock);
     }
 
     /// A redirect target is chosen by the remote side too.
@@ -1941,12 +1996,14 @@ mod tests {
         assert!(
             refresh_lease_expiry_support(&storage, &off, None, &before)
                 .await
+                .unwrap()
                 .is_none()
         );
         assert_eq!(lock_record(&storage).await, lock);
 
         let (after, _) = refresh_lease_expiry_support(&storage, &on, None, &before)
             .await
+            .unwrap()
             .expect("the marker is published");
         assert!(manifest_supports(&after, LEASE_EXPIRY_V1));
 
@@ -1956,6 +2013,7 @@ mod tests {
             assert!(
                 refresh_lease_expiry_support(&storage, &on, None, manifest)
                     .await
+                    .unwrap()
                     .is_none()
             );
             NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);

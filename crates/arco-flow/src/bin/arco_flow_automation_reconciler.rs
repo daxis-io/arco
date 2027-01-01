@@ -142,7 +142,7 @@ async fn run_handler(
     let release = DependencyRelease::preflight(&storage, &state.compactor, url).await?;
     let (mut manifest, mut fold_state) = state.compactor.load_state_for_legacy_effects().await?;
     if let Some(updated) =
-        refresh_lease_expiry_support(&storage, &state.compactor, url, &manifest).await
+        refresh_lease_expiry_support(&storage, &state.compactor, url, &manifest).await?
     {
         (manifest, fold_state) = updated;
     }
@@ -1509,6 +1509,82 @@ mod tests {
         assert!(summary.backfill_events > 0);
         let (_, folded) = state.compactor.load_state().await.unwrap();
         assert_eq!(folded.backfill_chunks.len(), 1);
+    }
+
+    /// A protected refusal of the refresh stops the pass before a due schedule is
+    /// appended. Any other failure lets the same pass append it. No other test
+    /// in this binary turns the refresh on, so its one slot per process is free.
+    #[tokio::test]
+    async fn a_protected_refresh_answer_stops_the_reconciler_before_any_append() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
+        let mut state = backfill_test_state(&storage, 0);
+        state.compactor = state.compactor.with_lease_expiry_fold_support(false);
+        let schedule = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::ScheduleDefinitionUpserted {
+                schedule_id: "busy".into(),
+                cron_expression: "* * * * *".into(),
+                timezone: "UTC".into(),
+                catchup_window_minutes: 2,
+                max_catchup_ticks: 1,
+                asset_selection: vec!["a.s".into()],
+                code_version: None,
+                enabled: true,
+            },
+        );
+        append_events_and_compact(&state.ledger, None, vec![schedule])
+            .await
+            .unwrap();
+
+        // Only the lease expiry refresh refuses. Everything else gets a 404.
+        let protected = Arc::new(AtomicBool::new(true));
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh = {
+            let (protected, refreshes) = (protected.clone(), refreshes.clone());
+            move || {
+                refreshes.fetch_add(1, SeqCst);
+                let protected = protected.load(SeqCst);
+                async move {
+                    if protected {
+                        arco_flow::service::flow_conflict_response_with_code(
+                            arco_flow::error::PROTECTED_WORKSPACE_CODE,
+                            "it is protected",
+                        )
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                }
+            }
+        };
+        let app = Router::new().route("/internal/refresh-fold-capability", post(refresh));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.orch_compactor_url =
+            Some(format!("http://{}", listener.local_addr().unwrap()).into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        state.compactor = state.compactor.with_lease_expiry_fold_support(true);
+        let appended = ledger_events(&storage).await.len();
+
+        // The second pass starts within the minute between two refreshes.
+        for pass in 1..=2 {
+            let error = Box::pin(run_handler(State(state.clone())))
+                .await
+                .expect_err("the compactor refused the workspace");
+            assert_eq!(error.status, StatusCode::CONFLICT, "{}", error.message);
+            assert_eq!(refreshes.load(SeqCst), pass);
+            assert_eq!(ledger_events(&storage).await.len(), appended);
+        }
+
+        // The same pass has an event to append. Its compaction then fails here.
+        protected.store(false, SeqCst);
+        let result = Box::pin(run_handler(State(state.clone()))).await;
+        assert!(result.is_err());
+        assert!(ledger_events(&storage).await.len() > appended);
+        server.abort();
     }
 
     #[tokio::test]

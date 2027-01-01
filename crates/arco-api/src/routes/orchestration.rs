@@ -5209,10 +5209,9 @@ pub(crate) async fn rerun_run(
         dependency_release(&state.config, &compactor),
     )
     .await
-    .map_err(|error| {
-        crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
-            ApiError::internal(error.to_string())
-        })
+    .map_err(|error| match error {
+        FlowError::ProtectedWorkspace { message } => ApiError::protected_flow_workspace(message),
+        error => ApiError::internal(error.to_string()),
     })?;
     let reservation = RunKeyReservation {
         run_key: run_key.clone(),
@@ -11541,9 +11540,10 @@ mod tests {
     }
 
     // The remote compactor is asked for the verified-output barrier before the
-    // plan is frozen. Its refusal of the workspace must not become a 500.
+    // plan is frozen. Its refusal of a protected workspace must not become a
+    // 500. Its refusal of a claimed ordinary pointer stays one.
     #[tokio::test]
-    async fn rerun_returns_a_remote_protected_workspace_refusal_as_conflict() -> Result<()> {
+    async fn rerun_returns_only_a_remote_protected_refusal_as_conflict() -> Result<()> {
         use arco_flow::error::PROTECTED_WORKSPACE_CODE;
 
         let cutoff = Utc::now() - Duration::days(1);
@@ -11568,27 +11568,42 @@ mod tests {
         )
         .await?;
 
-        let app = Router::new().fallback(|| async {
-            arco_flow::service::flow_conflict_response_with_code(
+        let claimed = "legacy Flow operation cannot use a claimed orchestration pointer";
+        for (code, message, expected, expected_code) in [
+            (
                 PROTECTED_WORKSPACE_CODE,
                 "it is protected",
-            )
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let remote = Arc::new(AppState::new(
-            crate::config::Config {
-                orchestration_compactor_url: Some(url.into()),
-                ..state.config.clone()
-            },
-            state.storage_backend()?,
-        ));
-        let (status, body) = rerun_from_failure(&remote, &ctx, &parent, None).await?;
-        server.abort();
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], PROTECTED_WORKSPACE_CODE);
-        assert_eq!(body["message"], "it is protected");
+                StatusCode::CONFLICT,
+                PROTECTED_WORKSPACE_CODE,
+            ),
+            (
+                "CONFLICT",
+                claimed,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL",
+            ),
+        ] {
+            let app = Router::new().fallback(move || async move {
+                arco_flow::service::flow_conflict_response_with_code(code, message)
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}", listener.local_addr()?);
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let remote = Arc::new(AppState::new(
+                crate::config::Config {
+                    orchestration_compactor_url: Some(url.into()),
+                    ..state.config.clone()
+                },
+                state.storage_backend()?,
+            ));
+            let (status, body) = rerun_from_failure(&remote, &ctx, &parent, None).await?;
+            server.abort();
+            assert_eq!(status, expected, "{body}");
+            assert_eq!(body["code"], expected_code, "{body}");
+            if expected == StatusCode::CONFLICT {
+                assert_eq!(body["message"], message);
+            }
+        }
         let (_, folded) = MicroCompactor::new(storage).load_state().await?;
         assert_eq!(folded.runs.len(), 1, "only the parent run exists");
         Ok(())

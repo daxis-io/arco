@@ -212,7 +212,23 @@ impl Authority {
     }
 }
 
+#[cfg(feature = "qualification-publication")]
+type PublicationObserver = fn(u64, usize, u8, &'static str);
+
+#[cfg(feature = "qualification-publication")]
+static PUBLICATION_OBSERVER: std::sync::OnceLock<PublicationObserver> = std::sync::OnceLock::new();
+
 impl PointTxn {
+    /// Installs one process-wide qualification hook for tracked publication
+    /// backpressure. Returns false if the actor already installed a hook.
+    /// Supplies the exact pinned HEAD sequence, pack count, number of command
+    /// slots through the open command and the engine's static refusal reason.
+    /// Does not inspect the current HEAD or expose a storage key or caller.
+    #[cfg(feature = "qualification-publication")]
+    pub fn observe_publication_backpressure(observer: fn(u64, usize, u8, &'static str)) -> bool {
+        PUBLICATION_OBSERVER.set(observer).is_ok()
+    }
+
     /// [`Authority::resolve`] on the HEAD that this transaction pinned. A pin
     /// that predates the attempt proves nothing. A receipt can be consulted
     /// privately here, but permission to disclose it needs a pin after proof.
@@ -230,6 +246,18 @@ impl PointTxn {
     /// Returns all attempted work even if publication fails.
     pub async fn publish_tracked(mut self) -> (Result<Token>, Work) {
         let result = self.publish_inner().await.map(|(token, _, _)| token);
+        #[cfg(feature = "qualification-publication")]
+        if let Err(Error::Backpressure(reason)) = &result
+            && let Some(observe) = PUBLICATION_OBSERVER.get()
+        {
+            let base = &self.session.head.metadata;
+            observe(
+                base.write.sequence,
+                base.packs.len(),
+                self.command() + 1,
+                reason,
+            );
+        }
         (result, self.session.work)
     }
 
@@ -336,7 +364,12 @@ impl PointTxn {
     async fn publish_inner(&mut self) -> Result<(Token, Head, String)> {
         self.ready()?;
         let authority = self.authority.clone();
+        // Publication consumes the transaction. Drop the rollback snapshot
+        // before validation and release all local nodes before encoding HEAD
+        // or waiting for storage. Only the final checked bytes are needed.
+        self.accepted.clear();
         let staged = authority.staged_pages(&self.trees, &self.session)?;
+        self.session.pending.clear();
         let [catalog, records] = self.trees.clone();
         let mut head = self.session.head.clone();
         let previous = head.metadata.current.committed_at_ms;

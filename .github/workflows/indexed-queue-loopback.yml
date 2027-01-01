@@ -1,0 +1,63 @@
+name: Indexed queue loopback
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/indexed-queue-loopback.yml
+      - tools/indexed-sustained.py
+      - crates/arco-api/tests/indexed_catalog_http/tenant_s3.rs
+      - crates/arco-indexed-state/src/publish.rs
+      - crates/arco-api/tests/indexed_catalog_http/tenant_s3/sustained.rs
+      - crates/arco-catalog/src/catalog_authority/indexed_commit/queue.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: indexed-queue-loopback-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  loopback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+      - name: Build the optimized JWT router test actor
+        run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+          cargo test --release --locked -p arco-api --features experimental-indexed-catalog \
+            --test indexed_catalog_http --no-run --message-format=json > "$RUNNER_TEMP/build.jsonl"
+          actor="$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "indexed_catalog_http" and .executable != null) | .executable' "$RUNNER_TEMP/build.jsonl")"
+          "$actor" --ignored --list | grep -Fx 'tenant_s3::sustained::indexed_sustained_s3: test'
+          printf '%s' "$actor" > "$RUNNER_TEMP/actor"
+      - name: Create an isolated versioned MinIO pair
+        run: |
+          docker compose up --detach --wait --wait-timeout 180 minio-init
+          docker compose exec -T minio-init mc mb emulator/arco-conformance-registry
+          docker compose exec -T minio-init mc version enable emulator/arco-conformance
+          docker compose exec -T minio-init mc version enable emulator/arco-conformance-registry
+      - name: Measure throughput, replay and actor peak RSS
+        run: |
+          python3 tools/indexed-sustained.py loopback "$(cat "$RUNNER_TEMP/actor")" \
+            "$RUNNER_TEMP/queue-results" --pressure --checkpoint-pairs 3 --observe
+          if grep -q '"met_target": false' "$RUNNER_TEMP/queue-results/results.jsonl"; then
+            echo '::warning::One or more loopback windows missed the requested rate. See results.jsonl.'
+          fi
+      - name: Retain each actor exit status and report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: indexed-queue-loopback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/queue-results/
+          if-no-files-found: warn

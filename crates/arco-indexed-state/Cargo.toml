@@ -7,6 +7,10 @@ license.workspace = true
 publish = false
 description = "Indexed catalog state with one conditionally written HEAD"
 
+[features]
+# Enabled only by the HTTP qualification actor's dev-dependencies.
+qualification-publication = []
+
 [dependencies]
 arco-core = { path = "../arco-core" }
 base64 = "0.22"

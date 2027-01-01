@@ -299,6 +299,17 @@ enum RootCheck {
     InlineOnly,
 }
 
+/// Only pages produced by this transaction's encoder. The node and its
+/// complete reference stay together until exclusion, replacement or publish.
+#[derive(Debug, PartialEq, Eq)]
+struct StagedPage {
+    reference: Ref,
+    node: Arc<Node>,
+    bytes: Bytes,
+}
+
+type StagedPages = BTreeMap<String, Arc<StagedPage>>;
+
 /// One pinned HEAD with everything an operation reads or stages below it.
 struct Session {
     read_paths: Option<BTreeSet<String>>,
@@ -309,7 +320,7 @@ struct Session {
     version: String,
     /// Revision being staged, whose pages are in `pending`.
     staging: Option<u64>,
-    pending: Pages,
+    pending: StagedPages,
     /// Checked indexes by their complete reference. A digest alone does not say
     /// which object or which revisions a reference selects.
     indexes: BTreeMap<PackRef, Arc<PackIndex>>,
@@ -331,7 +342,7 @@ impl Session {
             head,
             version,
             staging: None,
-            pending: Pages::new(),
+            pending: StagedPages::new(),
             indexes: BTreeMap::new(),
             packs: BTreeMap::new(),
             whole_bytes: 0,
@@ -916,11 +927,7 @@ impl Authority {
         exact_location: bool,
     ) -> Result<Arc<Node>> {
         if session.staging == Some(page.revision) {
-            let bytes = session
-                .pending
-                .get(&page.digest)
-                .ok_or_else(|| invalid("staged page is missing"))?;
-            return Ok(Arc::new(format::decode_page(self.scope(), page, bytes)?));
+            return Ok(session.staged_page(page)?.node.clone());
         }
         let inline = session.inline(page);
         session.used_pack |= !inline;

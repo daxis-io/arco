@@ -179,3 +179,67 @@ The test exits nonzero if it misses the target, after checking visibility
 and byte-identical receipt replay on a new router. Retain the JSON and
 exit status on misses. The harness does not simulate network forwarding,
 independent machines or regional latency on loopback.
+
+### Run the sustained matrix and measure process memory
+
+Build the release actor above on a clean checkout with Python 3.11 or later.
+Set `CARGO_PROFILE_RELEASE_LTO=false` and
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` before building to match the
+loopback workflow. After building, load the temporary environment for the two
+reserved, versioned buckets described in **Regional qualification**. Reserve
+the pair exclusively for the run and provide retention for both prefixes.
+
+```sh
+python3 tools/indexed-sustained.py regional "$actor" \
+  "regional-$(git rev-parse --short HEAD)-$(date -u +%Y%m%dT%H%M%SZ)" --seconds 10
+```
+
+This runs direct, queued and competing modes separately at 25 creates/s.
+Add `--pressure` to repeat queued and competing with three simultaneous
+issuers at 25 creates/s each. They submit three independent requests per
+40 ms tick through the same authenticated subject. In competing mode each
+issuer consistently targets one of the three independent bindings. The
+64-request limit remains shared. The actor accepts
+`ARCO_SUSTAINED_ISSUERS` from 1 through 3 and defaults to 1.
+
+For the local versioned fixture, use the same command with `loopback` and
+a new output directory. The runner passes only the selected fixture settings
+to each new actor process. Retain the manifest, full per-mode logs and
+`results.jsonl`. Linux `load_peak_rss_kib` is the actor's resident high-water
+mark through drain, including setup, caches, workers and load generation.
+It excludes the restart scan and the MinIO process. The setup peak provides
+context. Neither peak measures the live heap alone.
+
+The default runner exits nonzero after measured misses and stops immediately
+on invalid reports or failed verification. Diagnostic loopback CI uses
+`--observe` to retain misses as warnings and records the original nonzero
+actor status. CI success alone does not qualify a release. The regional
+runner always enforces the requested rate.
+
+### Measure earlier checkpoints with one queue
+
+Append `--checkpoint-pairs 3` to the runner command. This adds twelve
+fresh processes to the matrix. Each pair runs both arms at one rate,
+with the order reversed for the other rate and alternated on the next
+pair. Compare rows with matching positive `pair` and `rate`. Pair zero is
+the original matrix. The default does not add paired trials.
+
+Both arms call `pack_with_checkpoint` every second. Only the early arm
+samples the current HEAD every 250 ms. When at least 12 of its 16 pack
+slots are occupied, it runs `checkpoint` without packing. This method
+reads a fresh selection and still uses a conditional HEAD write. One
+maintenance task serializes all activity, with packing first on a tie.
+The sample and checkpoint can select different versions. A conflict
+consumes that attempt. There is no immediate retry.
+
+Compare on-time completions, maintenance and busy refusals, success p99,
+`indexed_head_gets` (GET requests for the HEAD object), conditional PUTs,
+HTTP 412s and replay. The full logs include individual sampling and
+operation times, outcomes, and the selected pack count before each early
+checkpoint. `publication_refusals` records the exact pinned HEAD sequence,
+occupied pack count, command slots and engine reason at tracked publication
+backpressure. This test hook is enabled by the API dev-dependency only.
+One rejected transaction can refuse several queued HTTP requests. A
+request can also fail outside tracked publication. Count HTTP outcomes
+from the observations, separately from these transaction diagnostics.
+Neither arm changes production maintenance or writer policy.

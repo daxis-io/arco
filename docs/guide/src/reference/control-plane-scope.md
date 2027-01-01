@@ -128,12 +128,19 @@ authority is not told about the earlier transaction, whatever state it is in:
 - If they may not make the requested change either, they get the same `403` as for
   an unused key. They do not learn that the key was used. A request without a
   principal is refused before its name or key is looked up.
-- If they may make the change, but the key was used for something they may not
-  manage, they get `403`, `idempotency_key_denied:authz_absence_of_allow`, and
-  need another key.
-- A root without a catalog operation gets `409`, as for a key used by any other
-  request. This does not say that the key belongs to a catalog change. A key used
-  without a catalog operation needs no catalog grant.
+- If they may make the change, they get `409` (`ABORTED` on gRPC), as for a key
+  that they used themselves for another request. The answer does not say whose
+  key it was or what for. They need another key.
+- A root without a catalog operation gets the same `409`. A key used without a
+  catalog operation needs no catalog grant.
+
+If storage fails while the earlier transaction is read, the answer is a server
+error and not a conflict.
+
+A location that may not be recorded is refused before the key is looked up, so
+that `400` does not depend on the key. One request is exempt: the retry of a
+registration that already committed returns its recorded outcome, also when its
+location is no longer governed. An unfinished registration is checked again.
 
 A claim from an earlier version does not record this. The same update or drop is
 then authorized on the table that the claim's event names. If no table can be

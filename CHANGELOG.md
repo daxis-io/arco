@@ -149,9 +149,9 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   satisfies them. The check runs before an idempotency key is claimed or an
   earlier outcome is returned, and a root checks every catalog operation before
   any participant runs. A retry is checked on the table its earlier attempt was
-  for. A caller without the authority that a used key records gets one `403`,
-  whatever the request contains, with no detail of the earlier transaction or of
-  whether the request matches it. A refusal is `403` (`PERMISSION_DENIED` on
+  for. A caller without the authority that a used key records gets the `403` of an
+  unused key, or `409` as for any used key if they may make the change that they
+  send. Neither tells them about the earlier transaction. A refusal is `403` (`PERMISSION_DENIED` on
   gRPC), and a catalog operation without a principal is refused. An update or
   drop binds the table ID it was authorized on, and gets `412`
   (`FAILED_PRECONDITION`) if the name refers to another table at commit.

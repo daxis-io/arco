@@ -30,14 +30,18 @@ use crate::error::ApiError;
 use crate::routes::catalog_authz;
 
 use super::{
-    CatalogMutation, ControlPlaneTransactionService, ResolvedRequestMetadata, RootMutation,
-    TxRecordLifecycle, VersionedValue,
+    CatalogMutation, ControlPlaneTransactionService, ExistingClaimDisposition,
+    IdempotencyClaimPolicy, ResolvedRequestMetadata, RootMutation, TxRecordLifecycle,
+    VersionedValue, admit_bound_claim, tx_kind_family,
 };
 
-/// The one refusal for an idempotency key whose claim the caller may not learn
-/// about. It names neither the request's operation nor the claim's, and tells
-/// neither the claim's state nor whether the request matches it.
-const CLAIM_DENIED: &str = "idempotency_key_denied";
+/// Why the evidence of an earlier attempt gives no answer.
+enum Evidence {
+    /// It is stored, but not in a form this binary understands.
+    Undecodable(ApiError),
+    /// Storage failed. It says nothing about the attempt.
+    Unread(ApiError),
+}
 
 /// What a catalog operation acts on.
 enum Target<'a> {
@@ -206,19 +210,9 @@ impl AuthorizedCatalogMutation {
     }
 }
 
-/// The answer to a caller who may not learn about the claim that holds its key.
-///
-/// A request without a catalog operation has no catalog decision to report. It
-/// gets the conflict that any other use of the key gives, which does not say that
-/// the key belongs to a catalog change.
-pub(super) fn claim_refusal(has_catalog_operation: bool, error: ApiError) -> ApiError {
-    if !has_catalog_operation && error.status() == axum::http::StatusCode::FORBIDDEN {
-        return key_conflict();
-    }
-    error
-}
-
-/// The conflict of a key that was used for another request.
+/// The conflict of a key that was used for another request. A caller who may not
+/// learn about the claim that holds its key gets it too, so it does not say whose
+/// key it was, what for, or in which state the earlier transaction is.
 pub(super) fn key_conflict() -> ApiError {
     ApiError::conflict("Idempotency-Key already used with different request body")
 }
@@ -289,12 +283,22 @@ impl ControlPlaneTransactionService<'_> {
                 root_hash,
             ));
         }
+        // A caller who may make the change learns first whether its location is
+        // refused, so that answer does not depend on the key.
+        let location_checked = current.is_ok();
+        if location_checked
+            && let Err(refusal) = self.require_locations(&command).await
+            && !self.is_committed_registration(&command, &keys).await
+        {
+            return Err(refusal);
+        }
         let mut claimed = None;
         for (domain, kind, meta, request_hash) in keys {
             let path = ControlPlaneTxPaths::idempotency(domain, &meta.idempotency_key);
             // A caller whom neither the current target nor the claim admits gets
             // the refusal of an unused key, so it does not learn that this one
-            // was used.
+            // was used. One whom only the current target admits gets the conflict
+            // of any used key.
             let claim = match self.load_claim(&path, true).await {
                 Ok(Some(claim)) => claim.value,
                 Ok(None) => continue,
@@ -327,8 +331,61 @@ impl ControlPlaneTransactionService<'_> {
             Some(scope) => scope,
             None => current?,
         };
-        self.require_locations(&command).await?;
+        if !location_checked {
+            self.require_locations(&command).await?;
+        }
         Ok(AuthorizedCatalogMutation { command, scope })
+    }
+
+    /// Whether `command` is a registration that already committed with one of
+    /// `keys`, so that claiming the key only returns the recorded outcome. Such a
+    /// retry records no location, whatever governs it now. An update that names a
+    /// location is never answered this way: no update may name one.
+    async fn is_committed_registration(
+        &self,
+        command: &CatalogMutation,
+        keys: &[(
+            ControlPlaneTxDomain,
+            ControlPlaneTxKind,
+            &ResolvedRequestMetadata,
+            &str,
+        )],
+    ) -> bool {
+        if !matches!(command, CatalogMutation::RegisterTable { .. }) {
+            return false;
+        }
+        for (domain, kind, meta, request_hash) in keys {
+            let path = ControlPlaneTxPaths::idempotency(*domain, &meta.idempotency_key);
+            let Ok(Some(claim)) = self.load_claim(&path, true).await else {
+                continue;
+            };
+            let claim = claim.value;
+            if claim.kind != *kind || claim.request_hash != *request_hash {
+                continue;
+            }
+            let bindings = Box::pin(arco_catalog::authz::ownership::request_replay_bindings(
+                &self.storage,
+                self.ctx.catalog_caller().as_ref(),
+                tx_kind_family(*kind),
+                request_hash,
+            ))
+            .await;
+            if bindings
+                .is_ok_and(|bindings| admit_bound_claim(&claim, bindings.request.as_ref()).is_ok())
+                && matches!(
+                    self.classify_existing_idempotency(
+                        *domain,
+                        &claim,
+                        IdempotencyClaimPolicy::LegacyReplaceRetryable,
+                    )
+                    .await,
+                    Ok(ExistingClaimDisposition::Visible)
+                )
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Refuses a table location that this service may not record. It runs after
@@ -475,8 +532,8 @@ impl ControlPlaneTransactionService<'_> {
     /// Claiming a key runs this before it compares, classifies, fences, repairs
     /// or returns the claim that holds it, whatever the request contains.
     /// `held` is the request's catalog operation, if it has one, and `same`
-    /// says whether the claim is for this same request body. Without a catalog
-    /// operation the refusal is the conflict of any used key.
+    /// says whether the claim is for this same request body. The refusal is the
+    /// conflict of any used key.
     pub(super) async fn require_claim(
         &self,
         held: Option<&AuthorizedCatalogMutation>,
@@ -489,8 +546,7 @@ impl ControlPlaneTransactionService<'_> {
         let held = held.map(AuthorizedCatalogMutation::scope);
         let scope = self
             .cover_claim(subject.as_ref(), held, domain, meta, claim, same)
-            .await
-            .map_err(|error| claim_refusal(held.is_some(), error))?;
+            .await?;
         if same
             && matches!(scope, Some(ClaimCatalogScope::Table { .. }))
             && scope.as_ref() != held
@@ -599,14 +655,26 @@ impl ControlPlaneTransactionService<'_> {
         same: bool,
     ) -> Result<Option<ClaimCatalogScope>, ApiError> {
         let scope = if claim.catalog_scope.is_some() {
-            claim.catalog_scope.clone()
+            Ok(claim.catalog_scope.clone())
         } else {
             self.unrecorded_scope(subject, domain, meta, claim, same)
                 .await
         };
-        self.require_scope(held, scope.as_ref()).await?;
-        Ok(scope)
+        // An administrator is covered whatever the evidence says. Anyone else
+        // gets a failed read as what it is, not as a conflict.
+        let (scope, unread) = match scope {
+            Ok(scope) => (scope, None),
+            Err(error) => (None, Some(error)),
+        };
+        match self.require_scope(held, scope.as_ref()).await {
+            Ok(()) => Ok(scope),
+            Err(refusal) => Err(unread.unwrap_or(refusal)),
+        }
     }
+
+    /// Requires that the principal may learn about a claim with `scope`. The
+    /// refusal is the conflict of any used key. A permission view that cannot be
+    /// read is `503`.
 
     async fn require_scope(
         &self,
@@ -619,14 +687,22 @@ impl ControlPlaneTransactionService<'_> {
         let Some(access) = required_access(scope) else {
             return Ok(());
         };
-        catalog_authz::require(self.state, &self.ctx, &access, CLAIM_DENIED)
-            .await
-            .map_err(|_| ApiError::forbidden(format!("{CLAIM_DENIED}:authz_absence_of_allow")))
+        // A root without a catalog operation may come without a principal.
+        if self.ctx.user_id.as_deref().is_none_or(str::is_empty) {
+            return Err(key_conflict());
+        }
+        let view = catalog_authz::TableReadView::resolve(self.state, &self.ctx).await?;
+        if view.allows(&access) {
+            Ok(())
+        } else {
+            Err(key_conflict())
+        }
     }
 
     /// The scope of a claim from a version that did not record one, or `None`
     /// when it cannot be known. An update or drop needs evidence of its table:
-    /// lost evidence looks the same as an attempt that changed nothing.
+    /// lost evidence looks the same as an attempt that changed nothing. The error
+    /// is a failed read.
     async fn unrecorded_scope(
         &self,
         subject: Option<&Subject<'_>>,
@@ -634,33 +710,63 @@ impl ControlPlaneTransactionService<'_> {
         meta: &ResolvedRequestMetadata,
         claim: &ControlPlaneIdempotencyRecord,
         same: bool,
-    ) -> Option<ClaimCatalogScope> {
+    ) -> Result<Option<ClaimCatalogScope>, ApiError> {
         if same {
             // The claim's hash covers the operation, its catalog and its schema.
             let Some(subject) = subject else {
-                return Some(ClaimCatalogScope::NoCatalogOperation);
+                return Ok(Some(ClaimCatalogScope::NoCatalogOperation));
             };
             if !subject.changes_existing() {
-                return Some(subject.scope(None));
+                return Ok(Some(subject.scope(None)));
             }
-            return match self.recorded_table(domain, meta, claim).await {
-                Ok(table) => table.map(|table| subject.scope(Some(table))),
-                Err(error) => {
-                    self.log_unreadable_claim(&error);
-                    None
-                }
-            };
+            let table = self.recorded_table(domain, meta, claim).await;
+            return Ok(self
+                .understood(table)?
+                .map(|table| subject.scope(Some(table))));
         }
         if domain == ControlPlaneTxDomain::Root {
-            let record: Option<RootTxRecord> = self
-                .claim_record::<RootTxReceipt>(domain, claim)
-                .await
-                .ok()?;
-            if !record?.result?.domain_commits.iter().any(is_catalog) {
-                return Some(ClaimCatalogScope::NoCatalogOperation);
+            let record = self.claim_record::<RootTxReceipt>(domain, claim).await;
+            let record: Option<RootTxRecord> = self.understood(record)?;
+            if record
+                .and_then(|record| record.result)
+                .is_some_and(|receipt| !receipt.domain_commits.iter().any(is_catalog))
+            {
+                return Ok(Some(ClaimCatalogScope::NoCatalogOperation));
             }
         }
-        None
+        Ok(None)
+    }
+
+    /// Evidence that cannot be decoded names nothing. A failed read is an error.
+    fn understood<T>(&self, evidence: Result<Option<T>, Evidence>) -> Result<Option<T>, ApiError> {
+        match evidence {
+            Ok(found) => Ok(found),
+            Err(Evidence::Undecodable(error)) => {
+                self.log_unreadable_claim(&error);
+                Ok(None)
+            }
+            Err(Evidence::Unread(error)) => {
+                self.log_unreadable_claim(&error);
+                Err(error)
+            }
+        }
+    }
+
+    async fn evidence<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<Option<T>, Evidence> {
+        match self.storage.get_raw(path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+                Evidence::Undecodable(ApiError::internal(format!(
+                    "failed to decode JSON at '{path}': {error}"
+                )))
+            }),
+            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
+                Ok(None)
+            }
+            Err(error) => Err(Evidence::Unread(ApiError::from(error))),
+        }
     }
 
     /// Whether the claim's attempt was aborted, so that its key can be claimed
@@ -685,11 +791,14 @@ impl ControlPlaneTransactionService<'_> {
         &self,
         domain: ControlPlaneTxDomain,
         claim: &ControlPlaneIdempotencyRecord,
-    ) -> Result<Option<ControlPlaneTxRecord<T>>, ApiError> {
-        match self.record_from_idempotency::<T>(claim)? {
+    ) -> Result<Option<ControlPlaneTxRecord<T>>, Evidence> {
+        match self
+            .record_from_idempotency::<T>(claim)
+            .map_err(Evidence::Undecodable)?
+        {
             Some(record) => Ok(Some(record)),
             None => {
-                self.load_json_required(&ControlPlaneTxPaths::record(domain, &claim.tx_id))
+                self.evidence(&ControlPlaneTxPaths::record(domain, &claim.tx_id))
                     .await
             }
         }
@@ -702,7 +811,7 @@ impl ControlPlaneTransactionService<'_> {
         domain: ControlPlaneTxDomain,
         meta: &ResolvedRequestMetadata,
         claim: &ControlPlaneIdempotencyRecord,
-    ) -> Result<Option<String>, ApiError> {
+    ) -> Result<Option<String>, Evidence> {
         let child = if domain == ControlPlaneTxDomain::Root {
             self.claim_record::<RootTxReceipt>(domain, claim)
                 .await?
@@ -713,7 +822,7 @@ impl ControlPlaneTransactionService<'_> {
         };
         let record: Option<CatalogTxRecord> = if let Some(child) = child {
             let path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &child.tx_id);
-            self.load_json_required(&path).await?
+            self.evidence(&path).await?
         } else {
             let marker;
             let claim = if domain == ControlPlaneTxDomain::Root {
@@ -723,7 +832,7 @@ impl ControlPlaneTransactionService<'_> {
                     &meta.idempotency_key,
                 );
                 marker = self
-                    .load_json_required::<ControlPlaneIdempotencyRecord>(&path)
+                    .evidence::<ControlPlaneIdempotencyRecord>(&path)
                     .await?;
                 let Some(marker) = &marker else {
                     return Ok(None);
@@ -741,10 +850,12 @@ impl ControlPlaneTransactionService<'_> {
         let append = record.durable_append.and_then(|append| append.event_json);
         let event: Option<CatalogEvent<CatalogDdlEvent>> = if let Some(json) = append {
             Some(serde_json::from_str(&json).map_err(|error| {
-                ApiError::internal(format!("failed to decode recorded catalog event: {error}"))
+                Evidence::Undecodable(ApiError::internal(format!(
+                    "failed to decode recorded catalog event: {error}"
+                )))
             })?)
         } else if let Some(receipt) = record.result {
-            self.load_json_required(&CatalogPaths::ledger_event(
+            self.evidence(&CatalogPaths::ledger_event(
                 CatalogDomain::Catalog,
                 &receipt.event_id,
             ))

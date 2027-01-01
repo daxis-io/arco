@@ -926,6 +926,11 @@ async fn iceberg_reads_follow_table_visibility() -> Result<()> {
 
 /// Approves the workspace prefix of [`ROOT_URL`] for governed storage.
 async fn govern_storage(storage: &ScopedStorage) -> Result<()> {
+    set_governed_storage(storage, LifecycleState::Active).await
+}
+
+/// Publishes the external location of [`ROOT_URL`] in the given state.
+async fn set_governed_storage(storage: &ScopedStorage, state: LifecycleState) -> Result<()> {
     let location = "location_object_authz";
     let owner = || "fixture-owner".to_string();
     let mutations = [
@@ -946,7 +951,7 @@ async fn govern_storage(storage: &ScopedStorage) -> Result<()> {
             url: object_url(""),
             credential_id: "credential_object_authz".to_string(),
             owner: owner(),
-            lifecycle_state: LifecycleState::Active,
+            lifecycle_state: state,
             updated_at_ms: 1,
             properties: BTreeMap::new(),
         }),
@@ -968,7 +973,7 @@ async fn govern_storage(storage: &ScopedStorage) -> Result<()> {
             .latest_watermark()
             .await?
             .map_or(1, |watermark| watermark.sequence + 1);
-        let event_id = format!("governed_storage_{index}");
+        let event_id = format!("governed_storage_{}_{index}", state.as_str());
         ledger
             .append_event(&MetastoreEvent::new_scoped(
                 &scope, &event_id, sequence, mutation,
@@ -1134,6 +1139,52 @@ async fn transaction_locations_are_fixed_and_governed() -> Result<()> {
         .send(&Change::Apply(governed), None, Some(ADMIN))
         .await?;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    Ok(())
+}
+
+/// A registration that committed is answered from its receipt, also when its
+/// location is no longer governed. Everything else on that location is refused
+/// alike, whether the key is unused or was used for something else.
+#[tokio::test]
+async fn a_committed_registration_replays_after_its_location_lost_governance() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    govern_storage(&fixture.storage).await?;
+    let register_at = |name: &str| {
+        let mut request = support::catalog_register_table_request("", "", "sales", name);
+        if let Some(catalog_ddl_operation::Op::RegisterTable(register)) =
+            request.ddl.as_mut().and_then(|ddl| ddl.op.as_mut())
+        {
+            register.location = Some(at(&format!("data/{name}")));
+        }
+        request
+    };
+    let routes: [(&str, fn(ApplyCatalogDdlRequest) -> Change); 2] =
+        [("first", Change::Apply), ("second", Change::Root)];
+    let mut committed = Vec::new();
+    for (name, wrap) in routes {
+        let reply = fixture
+            .send(&wrap(register_at(name)), Some(name), Some(ADMIN))
+            .await?;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        committed.push(reply.text());
+    }
+    set_governed_storage(&fixture.storage, LifecycleState::Disabled).await?;
+
+    let before = store_cut(&fixture.backend).await?;
+    for ((name, wrap), first) in routes.into_iter().zip(committed) {
+        let reply = fixture
+            .send(&wrap(register_at(name)), Some(name), Some(ADMIN))
+            .await?;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert_eq!(reply.text(), first, "{name}");
+        for key in [name, "unused-key"] {
+            let reply = fixture
+                .send(&wrap(register_at("another")), Some(key), Some(ADMIN))
+                .await?;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{name} {key}");
+        }
+    }
+    assert_eq!(fixture.changed(&before).await?, Vec::<String>::new());
     Ok(())
 }
 

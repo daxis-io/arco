@@ -31,6 +31,7 @@ use arco_core::control_plane_transactions::{
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
+use arco_proto::arco::catalog::v1::catalog_ddl_operation;
 use arco_proto::arco::controlplane::v1::{
     ApplyCatalogDdlRequest, ApplyCatalogDdlResponse, CommitRootTransactionRequest, DomainMutation,
     domain_mutation,
@@ -252,9 +253,9 @@ impl Fixture {
     ) -> Result<()> {
         let what = format!("{surface:?} {key} as {user:?}");
         let before = store_cut(&self.backend).await?;
-        send(&self.router, surface, request, key, user)
-            .await?
-            .assert_forbidden(message, &what);
+        let reply = send(&self.router, surface, request, key, user).await?;
+        assert_eq!(reply.status, refusal_status(message), "{what}");
+        assert_eq!(reply.message(), message, "{what}");
         assert_eq!(store_cut(&self.backend).await?, before, "{what} wrote");
         Ok(())
     }
@@ -560,7 +561,7 @@ async fn a_drop_retry_is_authorized_on_the_table_it_dropped() -> Result<()> {
             &drop_table(),
             "drop",
             Some(NEWCOMER),
-            CLAIM_DENIED,
+            BODY_CONFLICT,
         )
         .await?;
     assert_eq!(
@@ -571,9 +572,19 @@ async fn a_drop_retry_is_authorized_on_the_table_it_dropped() -> Result<()> {
 }
 
 const NEWCOMER: &str = "newcomer";
-/// The refusal for a caller who may make the change, but not with a key that
-/// was used for an object they may not manage.
-const CLAIM_DENIED: &str = "idempotency_key_denied:authz_absence_of_allow";
+
+/// The answer to a used key. A caller who may make the request they send gets it
+/// also when the key was used for an object they may not manage.
+const BODY_CONFLICT: &str = "Idempotency-Key already used with different request body";
+
+/// The status that the refusal `message` has.
+fn refusal_status(message: &str) -> StatusCode {
+    if message == BODY_CONFLICT {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::FORBIDDEN
+    }
+}
 
 /// A principal who may manage only `table_id`.
 async fn seed_newcomer(storage: &ScopedStorage, table_id: &str) -> Result<()> {
@@ -676,7 +687,13 @@ async fn a_claim_on_another_table_discloses_no_state() -> Result<()> {
                 .await?;
 
             fixture
-                .assert_refused(surface, &drop_table(), "drop", Some(NEWCOMER), CLAIM_DENIED)
+                .assert_refused(
+                    surface,
+                    &drop_table(),
+                    "drop",
+                    Some(NEWCOMER),
+                    BODY_CONFLICT,
+                )
                 .await?;
             for (user, reason) in [
                 (None, "unauthenticated_principal"),
@@ -749,11 +766,23 @@ async fn a_refused_key_does_not_tell_whether_the_body_matches() -> Result<()> {
 
             for body in ["changed", "different"] {
                 fixture
-                    .assert_refused(surface, &update(body), "used", Some(NEWCOMER), CLAIM_DENIED)
+                    .assert_refused(
+                        surface,
+                        &update(body),
+                        "used",
+                        Some(NEWCOMER),
+                        BODY_CONFLICT,
+                    )
                     .await?;
             }
             fixture
-                .assert_refused(surface, &drop_table(), "used", Some(NEWCOMER), CLAIM_DENIED)
+                .assert_refused(
+                    surface,
+                    &drop_table(),
+                    "used",
+                    Some(NEWCOMER),
+                    BODY_CONFLICT,
+                )
                 .await?;
             if state != ClaimState::Malformed {
                 let reply = send(
@@ -789,8 +818,6 @@ fn cancel_run(run: &str) -> DomainMutation {
         .pop()
         .expect("orchestration participant")
 }
-
-const BODY_CONFLICT: &str = "Idempotency-Key already used with different request body";
 
 async fn assert_body_conflict(
     fixture: &Fixture,
@@ -846,16 +873,16 @@ async fn a_catalog_root_key_refuses_every_uncovered_request_alike() -> Result<()
 
         let before = store_cut(&fixture.backend).await?;
         for (user, mutations, message) in [
-            (NEWCOMER, matching, CLAIM_DENIED),
+            (NEWCOMER, matching, BODY_CONFLICT),
             (
                 NEWCOMER,
                 vec![catalog_mutation(&update("changed"))],
-                CLAIM_DENIED,
+                BODY_CONFLICT,
             ),
             (
                 NEWCOMER,
                 vec![catalog_mutation(&drop_table())],
-                CLAIM_DENIED,
+                BODY_CONFLICT,
             ),
             (
                 "stranger",
@@ -864,9 +891,9 @@ async fn a_catalog_root_key_refuses_every_uncovered_request_alike() -> Result<()
             ),
         ] {
             let root = CommitRootTransactionRequest { mutations };
-            post(&fixture.router, ROOT, &root, "used", Some(user))
-                .await?
-                .assert_forbidden(message, &format!("{what} as {user}"));
+            let reply = post(&fixture.router, ROOT, &root, "used", Some(user)).await?;
+            assert_eq!(reply.status, refusal_status(message), "{what} as {user}");
+            assert_eq!(reply.message(), message, "{what} as {user}");
             assert_eq!(store_cut(&fixture.backend).await?, before, "{what} wrote");
         }
         for (user, run) in [
@@ -945,6 +972,74 @@ async fn a_key_without_a_catalog_operation_keeps_its_replies() -> Result<()> {
     Ok(())
 }
 
+/// A caller who may make the change they send gets one answer for a key that was
+/// used, whether for an object of their own or for one they may not manage. The
+/// location refusal comes first, so it does not depend on the key.
+#[tokio::test]
+async fn a_permitted_request_does_not_tell_whose_key_it_hit() -> Result<()> {
+    for surface in SURFACES {
+        let fixture = Fixture::new().await?;
+        let own = register_table(&fixture.storage, SCHEMA, "own", USER).await?;
+        seed_newcomer(&fixture.storage, &own).await?;
+        let change = |table: &str, text: &str, location: Option<&str>| {
+            let mut request = catalog_update_table_request("", "", SCHEMA, table, Some(text));
+            if let Some(catalog_ddl_operation::Op::UpdateTable(update)) =
+                request.ddl.as_mut().and_then(|ddl| ddl.op.as_mut())
+            {
+                update.location = location.map(str::to_string);
+            }
+            request
+        };
+        for (key, table, user) in [("foreign", TABLE, ADMIN), ("own", "own", NEWCOMER)] {
+            send(
+                &fixture.router,
+                surface,
+                &change(table, "first", None),
+                key,
+                Some(user),
+            )
+            .await?
+            .assert_ok(key);
+        }
+
+        let before = store_cut(&fixture.backend).await?;
+        let mut answers = Vec::new();
+        for (location, keys) in [
+            (None, vec!["foreign", "own"]),
+            (Some("data/elsewhere"), vec!["foreign", "own", "unused"]),
+        ] {
+            let mut alike = Vec::new();
+            for key in keys {
+                let request = change("own", "second", location);
+                let reply = send(&fixture.router, surface, &request, key, Some(NEWCOMER)).await?;
+                let mut body: Value = serde_json::from_slice(&reply.body)?;
+                let fields = body.as_object_mut().context("error body")?;
+                fields.retain(|name, _| !name.to_lowercase().contains("request"));
+                alike.push((reply.status, body));
+            }
+            alike.dedup();
+            answers.push(alike);
+        }
+        let [conflict, location] = answers.as_slice() else {
+            anyhow::bail!("two kinds of request");
+        };
+        assert_eq!(conflict.len(), 1, "{surface:?}: {conflict:?}");
+        assert_eq!(location.len(), 1, "{surface:?}: {location:?}");
+        let statuses: Vec<_> = answers
+            .iter()
+            .flatten()
+            .map(|(status, _)| *status)
+            .collect();
+        assert_eq!(statuses, [StatusCode::CONFLICT, StatusCode::BAD_REQUEST]);
+        assert_eq!(
+            store_cut(&fixture.backend).await?,
+            before,
+            "{surface:?} wrote"
+        );
+    }
+    Ok(())
+}
+
 /// The key of a registration is covered by `CREATE_TABLE` on its schema, not by
 /// what the caller may do with the operation they send.
 #[tokio::test]
@@ -963,7 +1058,7 @@ async fn a_registration_key_needs_the_registration_grant() -> Result<()> {
                 &update("changed"),
                 "used",
                 Some(NEWCOMER),
-                CLAIM_DENIED,
+                BODY_CONFLICT,
             )
             .await?;
         let schema = format!("default.{SCHEMA}");
@@ -1036,7 +1131,7 @@ async fn a_claim_is_covered_on_its_own_schema() -> Result<()> {
             let mismatch =
                 catalog_update_table_request("", "", OTHER, TABLE, Some("another table"));
             fixture
-                .assert_refused(surface, &mismatch, "used", Some(NEWCOMER), CLAIM_DENIED)
+                .assert_refused(surface, &mismatch, "used", Some(NEWCOMER), BODY_CONFLICT)
                 .await?;
             for key in ["used", "unused"] {
                 let message = "update_table_denied:authz_absence_of_allow";
@@ -1065,7 +1160,7 @@ async fn a_claim_is_covered_on_its_own_schema() -> Result<()> {
                 // Nothing says which schema this claim is in, so telling another
                 // request about it takes a metastore administrator.
                 fixture
-                    .assert_refused(surface, &mismatch, "used", Some(NEWCOMER), CLAIM_DENIED)
+                    .assert_refused(surface, &mismatch, "used", Some(NEWCOMER), BODY_CONFLICT)
                     .await?;
             }
         }
@@ -1107,7 +1202,7 @@ async fn a_root_claim_without_a_catalog_claim_discloses_no_state() -> Result<()>
                 &drop_table(),
                 "drop",
                 Some(NEWCOMER),
-                CLAIM_DENIED,
+                BODY_CONFLICT,
             )
             .await?;
         let reply = send(
@@ -1131,7 +1226,7 @@ const SCHEMA_MANAGER: &str = "schema-manager";
 /// Anyone else gets the refusal of an unused key.
 fn drop_refusal(user: &str) -> &'static str {
     if user == SCHEMA_MANAGER {
-        CLAIM_DENIED
+        BODY_CONFLICT
     } else {
         "drop_table_denied:authz_absence_of_allow"
     }
@@ -1325,7 +1420,8 @@ impl Fixture {
         reply: &Reply,
         kept: &BTreeMap<String, Bytes>,
     ) -> Result<Option<String>> {
-        if reply.status != StatusCode::FORBIDDEN || reply.message() != drop_refusal(user) {
+        let refusal = drop_refusal(user);
+        if reply.status != refusal_status(refusal) || reply.message() != refusal {
             return Ok(Some(format!("{} {}", reply.status, reply.message())));
         }
         let changed = store_cut(&self.backend).await? != *kept;
@@ -1359,6 +1455,17 @@ async fn unresolvable_evidence_is_not_an_attempt_without_a_table() -> Result<()>
                 if user == USER && evidence.names_the_table() {
                     if reply.status != StatusCode::OK || reply.body != first.body {
                         wrong.push(format!("{what} as {user}: {}", reply.message()));
+                    }
+                } else if user == SCHEMA_MANAGER && evidence == Evidence::EventReadFails {
+                    // A failed read says nothing about the key. It is no conflict.
+                    if reply.status != StatusCode::INTERNAL_SERVER_ERROR
+                        || store_cut(&fixture.backend).await? != before
+                    {
+                        wrong.push(format!(
+                            "{what} as {user}: {} {}",
+                            reply.status,
+                            reply.message()
+                        ));
                     }
                 } else if let Some(problem) = fixture.not_refused(user, &reply, &before).await? {
                     wrong.push(format!("{what} as {user}: {problem}"));
@@ -1452,7 +1559,7 @@ async fn an_unrecorded_registration_is_covered_only_for_its_own_request() -> Res
         assert_eq!(retry.body, first.body, "{what}");
         for request in [update("changed"), drop_table()] {
             fixture
-                .assert_refused(surface, &request, "register", Some(USER), CLAIM_DENIED)
+                .assert_refused(surface, &request, "register", Some(USER), BODY_CONFLICT)
                 .await?;
         }
 
@@ -1466,7 +1573,7 @@ async fn an_unrecorded_registration_is_covered_only_for_its_own_request() -> Res
         for table in [TABLE, "another"] {
             let register = catalog_request("", "", table);
             fixture
-                .assert_refused(surface, &register, "drop", Some(USER), CLAIM_DENIED)
+                .assert_refused(surface, &register, "drop", Some(USER), BODY_CONFLICT)
                 .await?;
         }
     }
@@ -1610,7 +1717,7 @@ async fn a_late_claim_is_covered_before_it_is_decoded_or_fenced() -> Result<()> 
                 "{what}: the claim did not appear"
             );
             let mut after = store_cut(&fixture.backend).await?;
-            let refused = reply.status == StatusCode::FORBIDDEN && reply.message() == CLAIM_DENIED;
+            let refused = reply.status == StatusCode::CONFLICT && reply.message() == BODY_CONFLICT;
             if refused && surface == Surface::Root && domain == ControlPlaneTxDomain::Catalog {
                 fixture
                     .take_aborted_root("late", &mut kept, &mut after)

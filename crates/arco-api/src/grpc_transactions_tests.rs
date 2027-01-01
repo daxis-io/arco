@@ -888,6 +888,60 @@ async fn grpc_drop_retry_succeeds_after_a_lost_reply() -> Result<()> {
     Ok(())
 }
 
+/// A key that was used on a table the caller may not manage gives the answer of a
+/// key that the caller used themselves.
+#[tokio::test]
+async fn grpc_a_permitted_request_does_not_tell_whose_key_it_hit() -> Result<()> {
+    const ADMIN: &str = "fixture-admin";
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let storage = scoped_storage(backend.clone());
+    catalog_grants::seed_table_fixture(&storage, SCHEMA, TEST_USER_ID).await?;
+    catalog_grants::seed_metastore_admin(&storage, ADMIN).await?;
+    catalog_grants::register_table(&storage, SCHEMA, "foreign", TEST_USER_ID).await?;
+    let own = catalog_grants::register_table(&storage, SCHEMA, "own", TEST_USER_ID).await?;
+    catalog_grants::grant(&storage, TEST_USER_ID, "MANAGE", ("TABLE", &own)).await?;
+    let (mut client, handle) = spawn_grpc_client(backend.clone()).await?;
+    let update = |table: &str, text: &str| {
+        Some(CatalogDdlOperation {
+            op: Some(catalog_ddl_operation::Op::UpdateTable(UpdateTableOp {
+                catalog: "default".to_string(),
+                schema: SCHEMA.to_string(),
+                table: table.to_string(),
+                description: Some(text.to_string()),
+                location: None,
+                format: None,
+            })),
+        })
+    };
+    for root in [false, true] {
+        let keys = [
+            (format!("foreign-{root}"), "foreign", ADMIN),
+            (format!("own-{root}"), "own", TEST_USER_ID),
+        ];
+        for (key, table, user) in &keys {
+            send_catalog(&mut client, root, update(table, key), key, Some(user)).await?;
+        }
+        let before = catalog_grants::store_cut(&backend).await?;
+        for (key, ..) in &keys {
+            let again = update("own", "again");
+            let refused = send_catalog(&mut client, root, again, key, Some(TEST_USER_ID))
+                .await
+                .expect_err("used key");
+            assert_eq!(
+                (refused.code(), refused.message()),
+                (
+                    Code::Aborted,
+                    "Idempotency-Key already used with different request body"
+                ),
+                "{key}"
+            );
+        }
+        assert_eq!(catalog_grants::store_cut(&backend).await?, before);
+    }
+    handle.abort();
+    Ok(())
+}
+
 fn as_user<T>(message: T, key: &str, user: Option<&'static str>) -> tonic::Request<T> {
     let mut request = attach_transport_metadata(message, TENANT, WORKSPACE, key, key);
     request.metadata_mut().remove("x-user-id");

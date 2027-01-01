@@ -31,7 +31,11 @@ pub const NATIVE_CATALOG: &str = "default";
 
 /// Returns the request principal, or the refusal that [`require`] gives without
 /// one.
-pub(crate) fn require_principal<'a>(
+///
+/// # Errors
+///
+/// Returns `403` when the request has no principal.
+pub fn require_principal<'a>(
     ctx: &'a RequestContext,
     operation: &str,
 ) -> Result<&'a str, ApiError> {

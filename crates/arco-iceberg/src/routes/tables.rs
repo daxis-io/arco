@@ -1217,10 +1217,10 @@ async fn register_table(
         Some(_) => catalog.keyed_native_registration(&options).await,
         None => Ok(None),
     };
-    let replaces = existing.as_ref().is_some_and(|existing| {
+    let drops_existing = existing.as_ref().is_some_and(|existing| {
         !matches!(&recorded, Ok(Some(key)) if key.table_id.as_deref() == Some(&existing.id))
     });
-    if let Some(existing) = existing.as_ref().filter(|_| replaces) {
+    if let Some(existing) = existing.as_ref().filter(|_| drops_existing) {
         // The Iceberg routes do not show a table of another format, so an
         // overwrite does not drop one either.
         if !req.overwrite || !is_iceberg_table(existing.format.as_deref()) {
@@ -1301,7 +1301,7 @@ async fn register_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    if let Some(existing) = existing.filter(|_| replaces && !settled) {
+    if let Some(existing) = existing.filter(|_| drops_existing && !settled) {
         catalog
             .drop_native_table_expecting(
                 &namespace_name,

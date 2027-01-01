@@ -157,6 +157,13 @@ Storage access:
   whenever another workspace took the lock after its last publish, so its due
   retries and stuck tasks wait for its next publish. This lasts until the lock
   is scoped to each workspace.
+- The record can carry an optional `workspaces` field: per workspace, a SHA-256
+  of the tenant and workspace, the `sequence` of an acquisition, and
+  `published`. It is recorded for diagnosis and later use. No
+  service decides anything from it, so it does not keep an idle workspace
+  current. Do not edit it. Removing it is safe. Binaries from before the field
+  remove it each time they take the lock. See
+  [ADR-046](../adr/adr-046-flow-acceptance-frontier.md#workspace-evidence-on-the-shared-lock).
 - Once the sweeper can read the lock object, it re-drives due retries and stuck
   READY or DISPATCHED tasks in idle workspaces. It still force-fails a stale
   RUNNING task only while compaction is current by wall clock, so expect
@@ -203,6 +210,9 @@ deleted or corrupted:
    replace a held record: that ends a live holder's lease while it appends and
    fences off its compaction, so its batch is never published. If the
    conditional write fails, read the record again and repeat steps 2 and 3.
+   Leave `workspaces` out, also when you restore a saved record. On a store with
+   content ETags, identical restored bytes look like a record that never changed,
+   so an old entry would survive.
 4. Each workspace then reports stale until it next publishes; after that its
    lock sequence and published epoch move together again.
 

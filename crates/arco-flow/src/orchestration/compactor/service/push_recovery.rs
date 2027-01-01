@@ -246,6 +246,8 @@ impl MicroCompactor {
                 pointer_version,
                 visibility_status: CompactionVisibility::Visible,
                 repair_pending: false,
+                // The recovered candidate belongs to an earlier attempt.
+                published: false,
             },
         })
     }

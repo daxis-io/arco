@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The orchestration compaction lock record keeps a bounded map from hashed
+  workspace identity to the last acquisition that may have appended there or
+  fenced it, and whether its publish was confirmed. This is recorded and unused: freshness,
+  planning, repairs and lease expiry do not change, and an idle workspace still
+  waits after another workspace in the bucket takes the lock. The `workspaces`
+  field is optional, and older binaries read the record and drop the field when
+  they take the lock. These locks read the record in one body-bound request, so a
+  store that fails that request but serves HEAD and GET now fails the lock
+  operation. The compaction response has a new `published` field: the
+  batch is visible at an epoch equal to the request's fence. In `arco-flow`,
+  `fence_earlier_publishers` returns whether the compactor reported a publish at
+  the fence. New in
+  `arco-core`: `DistributedLock::with_workspace_appends`, `LockGuard::release_published` and `release_unappended`. Catalog and other lock
+  records do not change. See
+  [ADR-046](docs/adr/adr-046-flow-acceptance-frontier.md#workspace-evidence-on-the-shared-lock).
+
 - A build with the default-off `experimental-indexed-catalog` feature can serve
   catalog create and get from one indexed metastore. See
   [configuration](docs/guide/src/reference/configuration.md#experimental-indexed-catalog-server).

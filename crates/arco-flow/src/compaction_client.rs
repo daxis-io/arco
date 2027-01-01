@@ -115,6 +115,7 @@ pub async fn compact_orchestration_events_fenced_requiring(
             pointer_version: String::new(),
             visibility_status: arco_core::VisibilityStatus::Visible,
             repair_pending: false,
+            published: false,
         });
     }
 
@@ -296,6 +297,7 @@ mod tests {
                         pointer_version: "version".into(),
                         visibility_status: arco_core::VisibilityStatus::Visible,
                         repair_pending: false,
+                        published: true,
                     })
                 },
             ),
@@ -358,6 +360,7 @@ mod tests {
                                     pointer_version: "version".into(),
                                     visibility_status: arco_core::VisibilityStatus::Visible,
                                     repair_pending: false,
+                                    published: true,
                                 })
                                 .unwrap(),
                             ),

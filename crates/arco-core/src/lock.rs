@@ -41,6 +41,11 @@ use crate::error::{Error, Result};
 use crate::publish::{FencingToken, PermitIssuer};
 use crate::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 
+mod workspaces;
+
+pub use workspaces::WorkspaceAppend;
+use workspaces::WorkspaceAppends;
+
 /// Borrowed metadata returned by bounded lock I/O.
 #[derive(Debug, Clone, Copy)]
 pub enum LockResponseMetadata<'a> {
@@ -136,9 +141,57 @@ struct LockRecord {
     info: LockInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acquisition_id: Option<Uuid>,
+    /// Read separately by [`Self::parse`], so that bad evidence cannot fail the record.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    workspaces: Option<Box<WorkspaceAppends>>,
+}
+
+/// Only the evidence of a [`LockRecord`].
+#[derive(Deserialize)]
+struct RecordedWorkspaces {
+    #[serde(default)]
+    workspaces: Option<Box<WorkspaceAppends>>,
 }
 
 impl LockRecord {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut record: Self = serde_json::from_slice(bytes).map_err(|error| Error::Internal {
+            message: format!("parse lock: {error}"),
+        })?;
+        if bytes.len() <= BOUNDED_LOCK_RECORD_BYTES {
+            record.workspaces = serde_json::from_slice::<RecordedWorkspaces>(bytes)
+                .ok()
+                .and_then(|recorded| recorded.workspaces)
+                .filter(|workspaces| workspaces.is_consistent(record.info.sequence_number));
+        }
+        Ok(record)
+    }
+
+    /// Encodes the record, giving up evidence until it fits the record limit. The lowest
+    /// sequences go first and the entry of `own` last. Without evidence, the size is the
+    /// caller's to check.
+    fn encode(&mut self, own: Option<&str>) -> Result<Bytes> {
+        loop {
+            let bytes = serde_json::to_vec(self).map_err(|error| Error::Internal {
+                message: format!("serialize lock: {error}"),
+            })?;
+            let excess = bytes.len().saturating_sub(BOUNDED_LOCK_RECORD_BYTES);
+            match &mut self.workspaces {
+                Some(workspaces) if excess > 0 => {
+                    workspaces.evict(excess.div_ceil(workspaces::MAX_ENTRY_BYTES), own);
+                    if workspaces.is_empty() {
+                        self.workspaces = None;
+                    }
+                }
+                _ => return Ok(bytes.into()),
+            }
+        }
+    }
+
+    fn append_of(&self, workspace: Option<&str>) -> Option<WorkspaceAppend> {
+        self.workspaces.as_ref()?.get(workspace?)
+    }
+
     fn is_live_acquisition(&self, sequence: u64, acquisition_id: Option<Uuid>) -> bool {
         self.acquisition_id == acquisition_id
             && self.info.sequence_number == sequence
@@ -149,6 +202,17 @@ impl LockRecord {
         self.info.expires_at = crate::wall_clock() - chrono::Duration::seconds(1);
         self.info.operation = operation;
     }
+}
+
+/// What a releasing holder can say about its own workspace.
+#[derive(Debug, Clone, Copy)]
+enum Closing {
+    /// Nothing. An open entry stays open.
+    Unconfirmed,
+    /// Everything this acquisition appended is published.
+    Published,
+    /// This acquisition appended nothing, so the preceding entry still holds.
+    Unappended,
 }
 
 /// A renewal that storage confirmed while its period was still running.
@@ -191,6 +255,24 @@ pub struct DistributedLock<S: StorageBackend + ?Sized> {
     holder_id: String,
     bounded_records: bool,
     acquisition_identity: bool,
+    /// Boxed so that locks without it, and the futures holding them, stay small.
+    tracking: Option<Box<LockTracking>>,
+}
+
+/// The workspace a lock is taken for.
+#[derive(Debug, Clone)]
+struct LockTracking {
+    /// Hashed workspace identity.
+    key: String,
+}
+
+/// What a guard knows about its workspace's entry.
+#[derive(Debug, Clone)]
+struct GuardTracking {
+    key: String,
+    /// The entry in the record this acquisition replaced.
+    preceding: Option<WorkspaceAppend>,
+    closing: Closing,
 }
 
 // Manual Clone implementation to avoid requiring S: Clone
@@ -203,6 +285,7 @@ impl<S: StorageBackend + ?Sized> Clone for DistributedLock<S> {
             holder_id: self.holder_id.clone(),
             bounded_records: self.bounded_records,
             acquisition_identity: self.acquisition_identity,
+            tracking: self.tracking.clone(),
         }
     }
 }
@@ -219,7 +302,33 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
             holder_id: crate::fresh_nonce().to_string(),
             bounded_records: false,
             acquisition_identity: false,
+            tracking: None,
         }
+    }
+
+    /// Records in the shared lock which workspace each acquisition may append to.
+    ///
+    /// Every acquisition marks the workspace open in the same write that takes the lock,
+    /// so a holder that dies leaves it open. [`LockGuard::release_published`] and
+    /// [`LockGuard::release_unappended`] close it. Entries of other workspaces are kept.
+    /// The record holds a hash, not the names.
+    ///
+    /// This only records evidence. It changes neither who gets the lock nor when, and
+    /// nothing may decide on the entries yet. ADR-046 says why.
+    ///
+    /// A lock built without this drops all entries when it acquires, as older binaries do.
+    /// So does storage that does not support reading a body and its version from one
+    /// response.
+    ///
+    /// On a store that repeats version tokens, a deleted record that is restored with
+    /// identical bytes cannot be told from one that never changed. Whoever restores a
+    /// record must remove `workspaces` from it.
+    #[must_use]
+    pub fn with_workspace_appends(mut self, tenant: &str, workspace: &str) -> Self {
+        self.tracking = Some(Box::new(LockTracking {
+            key: workspaces::key(tenant, workspace),
+        }));
+        self
     }
 
     /// Persists a fresh acquisition ID on each successful acquisition of this lock.
@@ -233,12 +342,41 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         self
     }
 
-    fn new_record(&self, ttl: Duration, sequence: u64, operation: Option<String>) -> LockRecord {
+    fn workspace_key(&self) -> Option<&str> {
+        self.tracking.as_ref().map(|tracking| tracking.key.as_str())
+    }
+
+    fn guard_tracking(&self, preceding: Option<WorkspaceAppend>) -> Option<Box<GuardTracking>> {
+        self.tracking.as_ref().map(|tracking| {
+            Box::new(GuardTracking {
+                key: tracking.key.clone(),
+                preceding,
+                closing: Closing::Unconfirmed,
+            })
+        })
+    }
+
+    fn new_record(
+        &self,
+        ttl: Duration,
+        sequence: u64,
+        operation: Option<String>,
+        workspaces: Option<Box<WorkspaceAppends>>,
+    ) -> LockRecord {
         let mut info = LockInfo::new(&self.holder_id, ttl, sequence);
         info.operation = operation;
         LockRecord {
             info,
             acquisition_id: self.acquisition_identity.then(Uuid::new_v4),
+            workspaces: self.tracking.as_ref().map(|tracking| {
+                let mut workspaces = workspaces.unwrap_or_default();
+                let open = WorkspaceAppend {
+                    sequence,
+                    published: false,
+                };
+                workspaces.set(&tracking.key, Some(open));
+                workspaces
+            }),
         }
     }
 
@@ -357,13 +495,10 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     ) -> std::result::Result<LockGuard<S>, LockError> {
         // First, try to create lock with DoesNotExist precondition
         // New locks start with sequence_number = 1
-        let record = self.new_record(ttl, 1, operation.clone());
-
-        let lock_bytes = Bytes::from(serde_json::to_vec(&record).map_err(|e| {
-            LockError::Storage(Error::Internal {
-                message: format!("serialize lock: {e}"),
-            })
-        })?);
+        let mut record = self.new_record(ttl, 1, operation.clone(), None);
+        let lock_bytes = record
+            .encode(self.workspace_key())
+            .map_err(LockError::Storage)?;
 
         check_lock_record_size(self.bounded_records, lock_bytes.len())
             .map_err(LockError::Storage)?;
@@ -388,6 +523,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                     confirms_renewals: false,
                     released: false,
                     bounded_records: self.bounded_records,
+                    tracking: self.guard_tracking(None),
                 });
             }
             WriteResult::PreconditionFailed { .. } => {
@@ -419,6 +555,33 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         }
     }
 
+    /// Reads the record and the version of those exact bytes, for a workspace-tracking lock.
+    ///
+    /// The map, the sequence and the CAS token must describe one record. On a store that
+    /// repeats version tokens, separate requests can mix two. An adapter that does not
+    /// support a body-bound read keeps the lock but loses the map. Its sequence can still
+    /// go down on such a store, as for a lock without tracking. Other errors propagate.
+    async fn read_tracked(&self) -> Result<Option<(LockRecord, ObjectMeta)>> {
+        match read_bound(self.storage.as_ref(), &self.lock_path, self.read_limit()).await {
+            Ok((bytes, meta)) => return Ok(Some((LockRecord::parse(&bytes)?, meta))),
+            Err(Error::NotFound(_) | Error::ResourceNotFound { .. }) => return Ok(None),
+            Err(Error::UnsupportedOperation { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        let Some(meta) = self.storage.head(&self.lock_path).await? else {
+            return Ok(None);
+        };
+        let record = read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records);
+        Ok(record.await?.map(|mut record| {
+            record.workspaces = None;
+            (record, meta)
+        }))
+    }
+
+    const fn read_limit(&self) -> usize {
+        tracked_read_limit(self.bounded_records)
+    }
+
     async fn take_over_expired(
         &self,
         ttl: Duration,
@@ -427,54 +590,64 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         expected_sequence: Option<u64>,
     ) -> std::result::Result<LockGuard<S>, LockError> {
         // Lock exists, check if we can take it over.
-        // CRITICAL: Get version FIRST, then read contents. This ensures the
-        // expiry decision is bound to the same version used for CAS.
-        // If another writer takes over between HEAD and GET, we'll either:
-        // - See their non-expired lock → retry normally
-        // - CAS will fail (version changed) → retry
-        let meta = self
-            .storage
-            .head(&self.lock_path)
-            .await
-            .map_err(LockError::Storage)?;
+        let (meta, existing) = if self.tracking.is_some() {
+            let read = Box::pin(self.read_tracked()).await;
+            let Some((record, meta)) = read.map_err(LockError::Storage)? else {
+                return Err(LockError::AlreadyHeld("race".into()));
+            };
+            if let Some(observer) = observer.as_deref_mut() {
+                observer(LockResponseMetadata::Head(&meta)).map_err(LockError::Storage)?;
+            }
+            (meta, Some(record))
+        } else {
+            // CRITICAL: Get version FIRST, then read contents. If another writer takes
+            // over between HEAD and GET, we either see its live lock or the CAS fails.
+            // Only a store that repeats version tokens can break this, when the exact
+            // record that HEAD saw is deleted and restored around the GET.
+            let meta = self
+                .storage
+                .head(&self.lock_path)
+                .await
+                .map_err(LockError::Storage)?;
 
-        let Some(meta) = meta else {
-            // Lock disappeared between our DoesNotExist check and now - retry
-            return Err(LockError::AlreadyHeld("race".into()));
+            let Some(meta) = meta else {
+                // Lock disappeared between our DoesNotExist check and now - retry
+                return Err(LockError::AlreadyHeld("race".into()));
+            };
+
+            if let Some(observer) = observer.as_deref_mut() {
+                observer(LockResponseMetadata::Head(&meta)).map_err(LockError::Storage)?;
+            }
+            let existing = read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records)
+                .await
+                .map_err(LockError::Storage)?;
+            (meta, existing)
         };
 
-        if let Some(observer) = observer.as_deref_mut() {
-            observer(LockResponseMetadata::Head(&meta)).map_err(LockError::Storage)?;
-        }
-        let existing = read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records)
-            .await
-            .map_err(LockError::Storage)?;
-
-        match existing.map(|record| record.info) {
-            Some(info)
+        let preceding = existing
+            .as_ref()
+            .and_then(|record| record.append_of(self.workspace_key()));
+        match existing.map(|record| (record.info, record.workspaces)) {
+            Some((info, workspaces))
                 if info.is_expired()
                     && expected_sequence
                         .is_none_or(|seq| seq == info.sequence_number && seq < u64::MAX) =>
             {
-                // Expired lock - try to take it over using version from HEAD above.
+                // Expired lock - try to take it over using the version read above.
                 // Increment the sequence number for distributed fencing.
                 let new_sequence = info.sequence_number.checked_add(1).ok_or_else(|| {
                     LockError::Storage(Error::PreconditionFailed {
                         message: "lock fencing sequence exhausted".into(),
                     })
                 })?;
-                let record = self.new_record(ttl, new_sequence, operation);
-
-                let new_lock_bytes = Bytes::from(serde_json::to_vec(&record).map_err(|e| {
-                    LockError::Storage(Error::Internal {
-                        message: format!("serialize lock: {e}"),
-                    })
-                })?);
+                let mut record = self.new_record(ttl, new_sequence, operation, workspaces);
+                let new_lock_bytes = record
+                    .encode(self.workspace_key())
+                    .map_err(LockError::Storage)?;
 
                 check_lock_record_size(self.bounded_records, new_lock_bytes.len())
                     .map_err(LockError::Storage)?;
-                // This ensures atomicity: if another writer took over after our HEAD,
-                // the CAS will fail and we'll retry.
+                // If another writer took over after our read, the CAS fails and we retry.
                 let result = self
                     .storage
                     .put(
@@ -499,6 +672,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                         confirms_renewals: false,
                         released: false,
                         bounded_records: self.bounded_records,
+                        tracking: self.guard_tracking(preceding),
                     }),
                     WriteResult::PreconditionFailed { .. } => {
                         // Someone else took it or lock changed - retry
@@ -506,7 +680,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                     }
                 }
             }
-            Some(info) => Err(LockError::AlreadyHeld(info.holder_id)),
+            Some((info, _)) => Err(LockError::AlreadyHeld(info.holder_id)),
             None => {
                 // Lock disappeared after HEAD - retry from start
                 Err(LockError::AlreadyHeld("race".into()))
@@ -523,7 +697,9 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     ///
     /// The record is expired in place via CAS rather than deleted. This
     /// preserves its fencing sequence so the next holder always outranks the
-    /// holder being broken.
+    /// holder being broken. With [`Self::with_workspace_appends`], workspace entries are
+    /// kept too if the storage supports body-bound reads, and the broken holder's entry
+    /// stays open, because it may have appended. Otherwise they are dropped.
     ///
     /// # Errors
     ///
@@ -531,24 +707,27 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     /// change returns [`Error::PreconditionFailed`] and is safe to retry.
     pub async fn force_break(&self) -> Result<()> {
         // Bind the sequence decision to the version used for the CAS, matching
-        // the acquisition ordering. A change between HEAD and GET fails the
-        // precondition instead of overwriting the newer owner.
-        let Some(meta) = self.storage.head(&self.lock_path).await? else {
-            return Ok(());
-        };
-        let Some(mut record) =
-            read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records).await?
-        else {
-            return Ok(());
+        // the acquisition ordering.
+        let (mut record, meta) = if self.tracking.is_some() {
+            let Some(read) = Box::pin(self.read_tracked()).await? else {
+                return Ok(());
+            };
+            read
+        } else {
+            let Some(meta) = self.storage.head(&self.lock_path).await? else {
+                return Ok(());
+            };
+            let Some(mut record) =
+                read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records).await?
+            else {
+                return Ok(());
+            };
+            record.workspaces = None;
+            (record, meta)
         };
 
         record.expire(Some(FORCE_BREAK_OPERATION.to_string()));
-        let broken_bytes =
-            Bytes::from(
-                serde_json::to_vec(&record).map_err(|error| Error::Internal {
-                    message: format!("serialize broken lock: {error}"),
-                })?,
-            );
+        let broken_bytes = record.encode(None)?;
 
         check_lock_record_size(self.bounded_records, broken_bytes.len())?;
         match self
@@ -593,6 +772,20 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                 .await?
                 .map(|record| record.info),
         )
+    }
+
+    /// Reads what the record says about this lock's workspace. Only tests read it: nothing
+    /// may decide on this evidence yet, as ADR-046 explains.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock state could not be read.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn read_workspace_append(&self) -> Result<Option<WorkspaceAppend>> {
+        let record = read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records);
+        Ok(record
+            .await?
+            .and_then(|record| record.append_of(self.workspace_key())))
     }
 
     /// Checks that the observed record is live and matches the expected acquisition.
@@ -669,6 +862,7 @@ pub struct LockGuard<S: StorageBackend + ?Sized> {
     confirms_renewals: bool,
     released: bool,
     bounded_records: bool,
+    tracking: Option<Box<GuardTracking>>,
 }
 
 impl<S: StorageBackend + ?Sized> LockGuard<S> {
@@ -707,7 +901,66 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
         PermitIssuer::from_validated_token(self.fencing_token, &self.lock_path)
     }
 
+    /// Releases the lock and records that everything appended under it is published.
+    ///
+    /// Call this only after every append of this acquisition became visible.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock could not be released.
+    pub async fn release_published(self) -> Result<()> {
+        self.release_as(Closing::Published).await
+    }
+
+    /// Releases the lock and restores the workspace's preceding entry.
+    ///
+    /// Call this only if this acquisition never started an append.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock could not be released.
+    pub async fn release_unappended(self) -> Result<()> {
+        self.release_as(Closing::Unappended).await
+    }
+
+    fn workspace_key(&self) -> Option<&str> {
+        self.tracking.as_ref().map(|tracking| tracking.key.as_str())
+    }
+
+    async fn release_as(mut self, closing: Closing) -> Result<()> {
+        if let Some(tracking) = &mut self.tracking {
+            tracking.closing = closing;
+        }
+        self.release().await
+    }
+
+    /// Applies what this holder can say about its workspace to its own record.
+    fn close(&self, record: &mut LockRecord) {
+        let Some(tracking) = &self.tracking else {
+            return;
+        };
+        let sequence = self.fencing_token.sequence();
+        let key = tracking.key.as_str();
+        let own = record.append_of(Some(key));
+        let (Some(workspaces), Some(own)) = (&mut record.workspaces, own) else {
+            return;
+        };
+        let published = Some(WorkspaceAppend {
+            sequence,
+            published: true,
+        });
+        let is_open = !own.published && own.sequence == sequence;
+        match tracking.closing {
+            Closing::Published if is_open => workspaces.set(key, published),
+            Closing::Unappended if is_open => workspaces.set(key, tracking.preceding),
+            _ => {}
+        }
+    }
+
     /// Explicitly releases the lock.
+    ///
+    /// The workspace's entry stays as it is, so an acquisition that may have appended
+    /// stays open.
     ///
     /// This is called automatically on drop, but calling explicitly
     /// allows handling release errors.
@@ -755,17 +1008,19 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
             return Ok(());
         }
 
-        if let Some(mut record) =
+        let record = if self.tracking.is_some() {
+            Box::pin(self.read_own()).await?
+        } else {
             read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records).await?
+        };
+        if let Some(mut record) = record
             && record.info.holder_id == self.holder_id
             && (self.acquisition_id.is_none()
                 || record.is_live_acquisition(self.fencing_token.sequence(), self.acquisition_id))
         {
             record.expire(None);
-            let expired_bytes =
-                Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
-                    message: format!("serialize expired lock: {e}"),
-                })?);
+            self.close(&mut record);
+            let expired_bytes = record.encode(self.workspace_key())?;
 
             check_lock_record_size(self.bounded_records, expired_bytes.len())?;
             // CAS write with our version - if another holder took over,
@@ -792,6 +1047,27 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
 
         self.released = true;
         Ok(())
+    }
+
+    /// Reads the record at this guard's version. If the adapter does not support a
+    /// body-bound read, the map may belong to another version, so it is dropped.
+    async fn read_own(&self) -> Result<Option<LockRecord>> {
+        let limit = tracked_read_limit(self.bounded_records);
+        match read_bound(self.storage.as_ref(), &self.lock_path, limit).await {
+            Ok((bytes, meta)) if meta.version == self.version => {
+                LockRecord::parse(&bytes).map(Some)
+            }
+            Ok(_) | Err(Error::NotFound(_) | Error::ResourceNotFound { .. }) => Ok(None),
+            Err(Error::UnsupportedOperation { .. }) => {
+                let record =
+                    read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records);
+                Ok(record.await?.map(|mut record| {
+                    record.workspaces = None;
+                    record
+                }))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Renews a bounded-record lock, charging returned HEAD and PUT metadata before further I/O.
@@ -840,9 +1116,16 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
         if let Some(observer) = observer.as_deref_mut() {
             observer(LockResponseMetadata::Head(&meta))?;
         }
-        let mut record = read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records)
-            .await?
-            .ok_or_else(|| Error::NotFound(self.lock_path.clone()))?;
+        let mut record = if self.tracking.is_some() {
+            let own = Box::pin(self.read_own()).await?;
+            own.ok_or_else(|| Error::PreconditionFailed {
+                message: "lock lease is expired or held by a different owner".into(),
+            })?
+        } else {
+            read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records)
+                .await?
+                .ok_or_else(|| Error::NotFound(self.lock_path.clone()))?
+        };
 
         if meta.version != self.version
             || record.info.holder_id != self.holder_id
@@ -855,9 +1138,7 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
 
         record.info.expires_at = crate::wall_clock()
             + chrono::Duration::from_std(additional_ttl).unwrap_or(chrono::Duration::seconds(30));
-        let lock_bytes = Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
-            message: format!("serialize lock: {e}"),
-        })?);
+        let lock_bytes = record.encode(self.workspace_key())?;
 
         check_lock_record_size(self.bounded_records, lock_bytes.len())?;
         let result = self
@@ -916,9 +1197,7 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
         let deadline = Instant::now() + ttl;
         record.info.expires_at = crate::wall_clock()
             + chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::seconds(30));
-        let body = Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
-            message: format!("serialize lock: {e}"),
-        })?);
+        let body = record.encode(self.workspace_key())?;
         check_lock_record_size(true, body.len())?;
 
         // Record the attempt first, so a dropped call leaves it resolvable.
@@ -1052,16 +1331,13 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
     }
 
     async fn read_versioned(&self) -> Result<(Bytes, String, LockRecord)> {
-        let (bytes, meta) = self
-            .storage
-            .get_bounded_with_meta(&self.lock_path, BOUNDED_LOCK_RECORD_BYTES)
-            .await?;
-        if matches!(meta.version.trim(), "" | "*") || meta.size != bytes.len() as u64 {
-            return Err(Error::storage("lock read returned unusable metadata"));
-        }
-        let record = serde_json::from_slice(&bytes).map_err(|error| Error::Internal {
-            message: format!("parse lock: {error}"),
-        })?;
+        let (bytes, meta) = read_bound(
+            self.storage.as_ref(),
+            &self.lock_path,
+            BOUNDED_LOCK_RECORD_BYTES,
+        )
+        .await?;
+        let record = LockRecord::parse(&bytes)?;
         Ok((bytes, meta.version, record))
     }
 
@@ -1095,9 +1371,8 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
             }
             record.expire(None);
             record.info.expires_at = DateTime::UNIX_EPOCH;
-            let body = Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
-                message: format!("serialize expired lock: {e}"),
-            })?);
+            self.close(&mut record);
+            let body = record.encode(self.workspace_key())?;
             match self
                 .storage
                 .put(
@@ -1170,6 +1445,7 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
                     // This is the last attempt. Its own drop must not start another.
                     released: true,
                     bounded_records: false,
+                    tracking: self.tracking.clone(),
                 };
                 handle.spawn(async move {
                     let _ = unsettled.release_renewed().await;
@@ -1184,25 +1460,47 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
             let sequence = self.fencing_token.sequence();
             let acquisition_id = self.acquisition_id;
 
+            let workspace = self.workspace_key().map(str::to_owned);
+
             handle.spawn(async move {
                 // Write expired record via CAS - same approach as do_release().
                 // Avoids race where delete could remove a new holder's lock.
-                if let Ok(Some(meta)) = storage.head(&path).await
-                    && meta.version == version
-                    && let Ok(data) = storage.get(&path).await
-                    && let Ok(mut record) = serde_json::from_slice::<LockRecord>(&data)
+                let bound = if workspace.is_some() {
+                    match read_bound(storage.as_ref(), &path, tracked_read_limit(false)).await {
+                        Ok(read) => Some(read),
+                        Err(Error::UnsupportedOperation { .. }) => None,
+                        // Separate reads could mix two records. The TTL ends the lease.
+                        Err(_) => return,
+                    }
+                } else {
+                    None
+                };
+                let has_map = bound.is_some();
+                let read = match bound {
+                    Some((data, meta)) => Some((data, meta.version)),
+                    None => match storage.head(&path).await {
+                        Ok(Some(meta)) if meta.version == version => storage
+                            .get(&path)
+                            .await
+                            .ok()
+                            .map(|data| (data, meta.version)),
+                        _ => None,
+                    },
+                };
+                if let Some((data, read_version)) = read
+                    && read_version == version
+                    && let Ok(mut record) = LockRecord::parse(&data)
                     && record.info.holder_id == holder
                     && (acquisition_id.is_none()
                         || record.is_live_acquisition(sequence, acquisition_id))
                 {
                     record.expire(None);
-                    if let Ok(bytes) = serde_json::to_vec(&record) {
+                    if !has_map {
+                        record.workspaces = None;
+                    }
+                    if let Ok(bytes) = record.encode(workspace.as_deref()) {
                         let _ = storage
-                            .put(
-                                &path,
-                                Bytes::from(bytes),
-                                WritePrecondition::MatchesVersion(version),
-                            )
+                            .put(&path, bytes, WritePrecondition::MatchesVersion(version))
                             .await;
                     }
                 }
@@ -1218,6 +1516,29 @@ fn check_lock_record_size(bounded: bool, size: usize) -> Result<()> {
         return Err(Error::InvalidInput("lock record exceeds 64 KiB".into()));
     }
     Ok(())
+}
+
+/// A lock without bounded records reads any size, as [`read_lock`] does.
+/// [`LockRecord::parse`] ignores the map of a record over the bound.
+const fn tracked_read_limit(bounded: bool) -> usize {
+    if bounded {
+        BOUNDED_LOCK_RECORD_BYTES
+    } else {
+        u32::MAX as usize
+    }
+}
+
+/// Reads the record and the metadata of those exact bytes from one response.
+async fn read_bound<S: StorageBackend + ?Sized>(
+    storage: &S,
+    path: &str,
+    limit: usize,
+) -> Result<(Bytes, ObjectMeta)> {
+    let (bytes, meta) = storage.get_bounded_with_meta(path, limit).await?;
+    if matches!(meta.version.trim(), "" | "*") || meta.size != bytes.len() as u64 {
+        return Err(Error::storage("lock read returned unusable metadata"));
+    }
+    Ok((bytes, meta))
 }
 
 async fn read_lock<S: StorageBackend + ?Sized>(
@@ -1237,11 +1558,7 @@ async fn read_lock<S: StorageBackend + ?Sized>(
         Err(error) => return Err(error),
     };
     check_lock_record_size(bounded, bytes.len())?;
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|error| Error::Internal {
-            message: format!("parse lock: {error}"),
-        })
+    LockRecord::parse(&bytes).map(Some)
 }
 
 /// Internal lock acquisition errors.
@@ -1274,6 +1591,9 @@ pub mod paths {
     /// Lock file prefix for asset-level locks (future use).
     pub const ASSET_LOCK_PREFIX: &str = "locks/assets/";
 }
+
+#[cfg(test)]
+mod workspace_tests;
 
 #[cfg(test)]
 mod tests {

@@ -173,7 +173,7 @@ pub async fn append_events_and_compact_with_result(
         )));
     }
 
-    let lease = acquire_compaction_lease(config, storage)
+    let mut lease = acquire_compaction_lease(config, storage)
         .await
         .map_err(OrchestrationCommitError::Definite)?;
     let outcome = lease.append_and_compact(events, request_id).await;
@@ -189,6 +189,21 @@ pub struct CompactionLease<'a> {
     config: &'a Config,
     storage: ScopedStorage,
     guard: LockGuard<dyn StorageBackend>,
+    appends: Appends,
+}
+
+/// What a lease did to its workspace so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Appends {
+    /// It appended and published nothing.
+    Untouched,
+    /// It published a manifest that carries its fence, and everything it appended is
+    /// published.
+    Published,
+    /// It appended something that it does not know to be published, or its fence is not
+    /// the epoch of the manifest. A later batch or fence does not change that, so this
+    /// state is final.
+    Unpublished,
 }
 
 /// Only a lock that stays held is a conflict. A lock that cannot be read or
@@ -216,7 +231,8 @@ pub async fn acquire_compaction_lease(
     storage: ScopedStorage,
 ) -> Result<CompactionLease<'_>, ApiError> {
     let lock_path = orchestration_compaction_lock_path();
-    let lock = DistributedLock::new(storage.backend().clone(), lock_path);
+    let lock = DistributedLock::new(storage.backend().clone(), lock_path)
+        .with_workspace_appends(storage.tenant_id(), storage.workspace_id());
     let guard = lock
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await
@@ -225,6 +241,7 @@ pub async fn acquire_compaction_lease(
         config,
         storage,
         guard,
+        appends: Appends::Untouched,
     })
 }
 
@@ -234,8 +251,8 @@ impl CompactionLease<'_> {
     /// # Errors
     ///
     /// Returns an error if this lease has ended or the publication fails.
-    pub async fn fence_earlier_publishers(&self) -> Result<(), ApiError> {
-        arco_flow::orchestration::flow_service::fence_earlier_publishers(
+    pub async fn fence_earlier_publishers(&mut self) -> Result<(), ApiError> {
+        let confirmed = arco_flow::orchestration::flow_service::fence_earlier_publishers(
             &self.storage,
             self.config
                 .orchestration_compactor_url
@@ -244,7 +261,15 @@ impl CompactionLease<'_> {
             self.guard.fencing_token().sequence(),
         )
         .await
-        .map_err(map_flow_compaction_error)
+        .map_err(map_flow_compaction_error)?;
+        if self.appends == Appends::Untouched {
+            self.appends = if confirmed {
+                Appends::Published
+            } else {
+                Appends::Unpublished
+            };
+        }
+        Ok(())
     }
 
     /// Appends events and compacts them under this lease.
@@ -253,7 +278,7 @@ impl CompactionLease<'_> {
     ///
     /// Returns an error if the append, the compaction or its visibility fails.
     pub async fn append_and_compact(
-        &self,
+        &mut self,
         events: Vec<OrchestrationEvent>,
         request_id: Option<&str>,
     ) -> Result<OrchestrationCommitOutcome, OrchestrationCommitError> {
@@ -262,6 +287,11 @@ impl CompactionLease<'_> {
         let required_fold_capabilities = fold_capabilities::required_by(&events);
         let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
         let ledger = LedgerWriter::new(self.storage.clone());
+        // Set first, so that a failed or cancelled call leaves the batch unpublished.
+        let earlier = self.appends;
+        if !event_paths.is_empty() {
+            self.appends = Appends::Unpublished;
+        }
         ledger.append_all(events).await.map_err(|e| {
             OrchestrationCommitError::Definite(ApiError::internal(format!(
                 "failed to append orchestration events: {e}"
@@ -287,6 +317,11 @@ impl CompactionLease<'_> {
                 event_json: None,
             },
         })?;
+        if earlier == Appends::Published
+            || (earlier == Appends::Untouched && publish_result.published)
+        {
+            self.appends = Appends::Published;
+        }
 
         Ok(OrchestrationCommitOutcome {
             event_paths,
@@ -303,7 +338,12 @@ impl CompactionLease<'_> {
 
     /// Releases the lock, or leaves it to expire if that fails.
     pub async fn release(self) {
-        if let Err(error) = self.guard.release().await {
+        let released = match self.appends {
+            Appends::Untouched => self.guard.release_unappended().await,
+            Appends::Published => self.guard.release_published().await,
+            Appends::Unpublished => self.guard.release().await,
+        };
+        if let Err(error) = released {
             tracing::warn!(
                 error = %error,
                 "failed to release orchestration compaction lock after compaction; relying on TTL cleanup"
@@ -331,7 +371,8 @@ pub async fn compact_event_paths_with_result(
     }
 
     let lock_path = orchestration_compaction_lock_path();
-    let lock = DistributedLock::new(storage.backend().clone(), lock_path);
+    let lock = DistributedLock::new(storage.backend().clone(), lock_path)
+        .with_workspace_appends(storage.tenant_id(), storage.workspace_id());
     let guard = lock
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await
@@ -356,7 +397,13 @@ pub async fn compact_event_paths_with_result(
         Err(error) => Err(error),
     };
 
-    if let Err(error) = guard.release().await {
+    let published = publish_result.as_ref().is_ok_and(|result| result.published);
+    let released = if published {
+        guard.release_published().await
+    } else {
+        guard.release().await
+    };
+    if let Err(error) = released {
         tracing::warn!(
             error = %error,
             "failed to release orchestration compaction lock after repair compaction; relying on TTL cleanup"
@@ -440,6 +487,7 @@ async fn compact_orchestration_events_requiring(
             pointer_version: String::new(),
             repair_pending: false,
             visibility_status: VisibilityStatus::Visible,
+            published: false,
         });
     }
 
@@ -475,6 +523,7 @@ async fn compact_orchestration_events_requiring(
         pointer_version: result.pointer_version,
         repair_pending: result.repair_pending,
         visibility_status: result.visibility_status.into(),
+        published: result.published,
     })
 }
 
@@ -488,6 +537,7 @@ struct OrchestrationCompactionResult {
     pointer_version: String,
     repair_pending: bool,
     visibility_status: VisibilityStatus,
+    published: bool,
 }
 
 impl From<arco_core::orchestration_compaction::OrchestrationCompactionResponse>
@@ -502,6 +552,7 @@ impl From<arco_core::orchestration_compaction::OrchestrationCompactionResponse>
             pointer_version: value.pointer_version,
             repair_pending: value.repair_pending,
             visibility_status: value.visibility_status,
+            published: value.published,
         }
     }
 }
@@ -736,6 +787,7 @@ mod tests {
                                 pointer_version: "ptr-1".to_string(),
                                 visibility_status: VisibilityStatus::Visible,
                                 repair_pending: false,
+                                published: true,
                             })),
                         )
                     }
@@ -772,6 +824,7 @@ mod tests {
                             pointer_version: "ptr-1".to_string(),
                             visibility_status: VisibilityStatus::Visible,
                             repair_pending: false,
+                            published: true,
                         })),
                     )
                 }
@@ -900,6 +953,176 @@ mod tests {
         );
     }
 
+    fn run_triggered(run_id: &str) -> OrchestrationEvent {
+        OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::RunTriggered {
+                run_id: run_id.to_string(),
+                plan_id: format!("plan_{run_id}"),
+                trigger: TriggerInfo::Manual {
+                    user_id: "tester".to_string(),
+                },
+                root_assets: vec![],
+                run_key: None,
+                labels: std::collections::HashMap::new(),
+                code_version: None,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn a_lease_confirms_its_workspace_only_if_every_batch_was_published() {
+        let config = Config::default();
+        let storage = sample_storage();
+        let lock = DistributedLock::new(
+            storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        )
+        .with_workspace_appends("tenant", "workspace");
+        for (first_batch_fails, published) in [(false, true), (true, false)] {
+            let mut lease = acquire_compaction_lease(&config, storage.clone())
+                .await
+                .expect("lease");
+            if first_batch_fails {
+                let mut refused = run_triggered("refused");
+                refused.event_id = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ".to_string();
+                let result = lease.append_and_compact(vec![refused], None).await;
+                assert!(result.is_err(), "beyond the append horizon");
+            }
+            lease
+                .append_and_compact(vec![run_triggered("later")], None)
+                .await
+                .expect("publish");
+            lease.release().await;
+            let append = lock.read_workspace_append().await.expect("read");
+            let append = append.expect("entry");
+            assert_eq!(append.published, published);
+        }
+    }
+
+    /// The lock record is lost after an append at 6 was. When the new record reaches
+    /// this workspace's epoch again, a lease that publishes nothing must not confirm it.
+    #[tokio::test]
+    async fn a_lease_that_published_nothing_never_confirms_a_reached_epoch() {
+        let config = Config::default();
+        for case in ["untouched", "empty batch", "already folded repair"] {
+            let storage = sample_storage();
+            let lock_of = |workspace: &str| {
+                DistributedLock::new(
+                    storage.backend().clone(),
+                    orchestration_compaction_lock_path(),
+                )
+                .with_workspace_appends("tenant", workspace)
+            };
+            let mut paths = Vec::new();
+            for index in 0..5 {
+                let event = run_triggered(&format!("run_{index}"));
+                paths = append_events_and_compact(&config, storage.clone(), vec![event], None)
+                    .await
+                    .expect("publish");
+            }
+            std::mem::forget(lock_of("workspace").acquire(DEFAULT_LOCK_TTL, 1).await);
+            storage
+                .backend()
+                .delete(orchestration_compaction_lock_path())
+                .await
+                .expect("lose the record");
+            for _ in 0..4 {
+                let guard = lock_of("other").acquire(DEFAULT_LOCK_TTL, 1).await;
+                guard.expect("acquire").release().await.expect("release");
+            }
+
+            if case == "already folded repair" {
+                compact_event_paths_with_result(&config, storage.clone(), paths, None)
+                    .await
+                    .expect("repair");
+            } else {
+                let mut lease = acquire_compaction_lease(&config, storage.clone())
+                    .await
+                    .expect("lease");
+                assert_eq!(lease.guard.fencing_token().sequence(), 5);
+                if case == "empty batch" {
+                    let batch = lease.append_and_compact(Vec::new(), None).await;
+                    batch.expect("nothing to do");
+                }
+                lease.release().await;
+            }
+            let guard = lock_of("other").acquire(DEFAULT_LOCK_TTL, 1).await;
+            guard.expect("acquire").release().await.expect("release");
+
+            let compactor = MicroCompactor::new(storage.clone());
+            let (manifest, _) = compactor.load_state().await.expect("state");
+            assert_eq!(manifest.epoch, 5);
+            let append = lock_of("workspace").read_workspace_append().await;
+            let append = append.expect("read");
+            assert!(
+                append.is_none_or(|append| !append.published || append.sequence != 5),
+                "{case}: {append:?}"
+            );
+        }
+    }
+
+    /// A new lock record restarts below the manifest epoch, so the fence does not become
+    /// the epoch and proves nothing. A later batch under the lease does not change that.
+    #[tokio::test]
+    async fn a_fence_below_the_epoch_confirms_nothing() {
+        let config = Config::default();
+        let storage = sample_storage();
+        for run in ["one", "two", "three"] {
+            append_events_and_compact(&config, storage.clone(), vec![run_triggered(run)], None)
+                .await
+                .expect("publish");
+        }
+        let path = orchestration_compaction_lock_path();
+        storage.backend().delete(path).await.expect("lose it");
+        for appends in [false, true] {
+            let mut lease = acquire_compaction_lease(&config, storage.clone())
+                .await
+                .expect("lease");
+            lease.fence_earlier_publishers().await.expect("fence");
+            if appends {
+                let batch = vec![run_triggered("later")];
+                lease.append_and_compact(batch, None).await.expect("batch");
+            }
+            let fence = lease.guard.fencing_token().sequence();
+            lease.release().await;
+            let lock = DistributedLock::new(storage.backend().clone(), path)
+                .with_workspace_appends("tenant", "workspace");
+            let append = lock.read_workspace_append().await.expect("read");
+            let append = append.expect("entry");
+            assert_eq!((append.sequence, append.published), (fence, false));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_untouched_lease_restores_the_entry_and_a_fence_confirms_it() {
+        let config = Config::default();
+        let storage = sample_storage();
+        let lock = DistributedLock::new(
+            storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        )
+        .with_workspace_appends("tenant", "workspace");
+        let append = async || {
+            let append = lock.read_workspace_append().await.expect("read");
+            append.map(|append| (append.sequence, append.published))
+        };
+        append_events_and_compact(&config, storage.clone(), vec![run_triggered("first")], None)
+            .await
+            .expect("publish");
+        for (fences, expected) in [(false, (1, true)), (true, (3, true)), (false, (3, true))] {
+            let mut lease = acquire_compaction_lease(&config, storage.clone())
+                .await
+                .expect("lease");
+            if fences {
+                lease.fence_earlier_publishers().await.expect("fence");
+            }
+            lease.release().await;
+            assert_eq!(append().await, Some(expected));
+        }
+    }
+
     #[tokio::test]
     async fn append_events_and_compact_maps_remote_error_message() {
         let url = spawn_error_server(
@@ -974,6 +1197,7 @@ mod tests {
                                     pointer_version: "ptr-1".to_string(),
                                     visibility_status: VisibilityStatus::Visible,
                                     repair_pending: false,
+                                    published: true,
                                 })),
                             )
                         }
@@ -1303,6 +1527,7 @@ mod tests {
             manifest_revision: "manifest-rev".to_string(),
             pointer_version: "ptr-1".to_string(),
             repair_pending: false,
+            published: true,
             visibility_status: VisibilityStatus::PersistedNotVisible,
         })
         .expect_err("non-visible orchestration compaction must fail the API contract");

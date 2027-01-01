@@ -444,7 +444,7 @@ fn decode(
             if sha256(&saved) != event_sha256 {
                 return Err(RecordError::Corrupt("its event does not match its digest"));
             }
-            let event = decode_event(event)?;
+            let event = decode_event(&event)?;
             check_event(storage, key, &event).map_err(RecordError::Corrupt)?;
             Decision::Reported(Box::new(event))
         }
@@ -461,7 +461,7 @@ fn decode(
 /// build does not know is also a newer event, even under a known version:
 /// calling it damaged would invite a repair that throws finished work away,
 /// and publishing it from here would silently drop the field.
-fn decode_event(saved: Value) -> Result<OrchestrationEvent, RecordError> {
+fn decode_event(saved: &Value) -> Result<OrchestrationEvent, RecordError> {
     let version = saved
         .get("event_version")
         .and_then(Value::as_u64)
@@ -473,9 +473,9 @@ fn decode_event(saved: Value) -> Result<OrchestrationEvent, RecordError> {
         .map_err(|_| RecordError::Corrupt("its event does not match its version"))?;
     let known = serde_json::to_value(&event)
         .map_err(|_| RecordError::Corrupt("its event cannot be serialized"))?;
-    if known == saved {
+    if known == *saved {
         Ok(event)
-    } else if only_adds_fields(&saved, &known) {
+    } else if only_adds_fields(saved, &known) {
         Err(RecordError::UnknownEvent("its event has unknown fields"))
     } else {
         Err(RecordError::Corrupt("its event is not in the written form"))
@@ -571,16 +571,16 @@ fn check_event(
         return Err("the event claims an output state that the server did not set");
     }
     // The fold takes the publication from either field, so they must agree.
-    let consistent = match output_visibility {
-        None => claim.is_none(),
-        Some(update) => {
+    let consistent = output_visibility.as_ref().map_or_else(
+        || claim.is_none(),
+        |update| {
             *outcome == TaskOutcome::Succeeded
                 && update.visibility_state == OutputVisibilityState::Pending
                 && update.published_at.is_none()
                 && update.publish_error.is_none()
                 && update.publication.as_ref() == claim
-        }
-    };
+        },
+    );
     if !consistent {
         return Err("the output visibility does not match the report");
     }

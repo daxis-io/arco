@@ -671,6 +671,48 @@ async fn the_size_limit_covers_the_whole_record() {
     assert!(read(&storage, &key).await.expect("readable").is_some());
 }
 
+/// A report that is too large to save can still end its attempt: the server can
+/// save a small failure of its own in its place, without a new record format.
+#[tokio::test]
+async fn a_final_refusal_fits_the_record_of_a_report() {
+    let key = key();
+    let storage = storage();
+    let refusal = || {
+        let error = TaskError {
+            category: ErrorCategory::Configuration,
+            message: "the completion report was refused: too large".to_string(),
+            stack_trace: None,
+            retryable: Some(false),
+        };
+        event(changed(
+            &completion(&key),
+            &json!({"outcome": "failed", "error_message": error.message, "error": error}),
+        ))
+    };
+    let first = refusal();
+    let claim = create(&storage, &key, &reported(&first), now()).await;
+    assert!(matches!(claim, Ok(Claim::Won)), "{claim:?}");
+
+    // A repeated refusal is a new event, and it finds the first one.
+    let repeated = refusal();
+    let claim = create(&storage, &key, &reported(&repeated), now()).await;
+    let Ok(Claim::Lost(record)) = claim else {
+        panic!("{claim:?}");
+    };
+    let Decision::Reported(stored) = record.decision else {
+        panic!("{record:?}");
+    };
+    assert_eq!(stored.event_id, first.event_id);
+    assert_eq!(compare_reports(&stored, &repeated), Ok(ReportMatch::Same));
+    let OrchestrationEventData::TaskCompletionRecorded { error, .. } = &stored.data else {
+        panic!("{stored:?}");
+    };
+    assert_eq!(
+        error.as_ref().map(TaskError::effective_retryable),
+        Some(false)
+    );
+}
+
 /// A record that is valid in every other way is refused for one byte.
 #[tokio::test]
 async fn a_valid_record_over_the_limit_is_corrupt() {
@@ -1003,7 +1045,7 @@ async fn the_event_must_be_the_completion_of_this_attempt() {
         visibility_state: OutputVisibilityState::Visible,
         ..pending(Some(own.clone()))
     };
-    let invalid = [
+    let invalid = vec![
         (
             "event ID",
             OrchestrationEvent {

@@ -666,6 +666,12 @@ impl ControlPlaneTransactionService<'_> {
             Ok(scope) => (scope, None),
             Err(error) => (None, Some(error)),
         };
+        // A request without a catalog operation is never the one that made a
+        // catalog claim. That conflict needs no permissions, so it is the same
+        // when they cannot be read.
+        if subject.is_none() && required_access(scope.as_ref()).is_some() {
+            return Err(key_conflict());
+        }
         match self.require_scope(held, scope.as_ref()).await {
             Ok(()) => Ok(scope),
             Err(refusal) => Err(unread.unwrap_or(refusal)),

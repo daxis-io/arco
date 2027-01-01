@@ -1040,6 +1040,39 @@ async fn a_permitted_request_does_not_tell_whose_key_it_hit() -> Result<()> {
     Ok(())
 }
 
+/// Without a readable permission view a root that changes no table gets one
+/// answer for a used key, whatever the key was used for.
+#[tokio::test]
+async fn an_unreadable_ledger_does_not_tell_what_a_root_key_was_used_for() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    transaction_runs::seed_runs(&fixture.storage, &["run-root", "run-other"]).await?;
+    send(
+        &fixture.router,
+        Surface::Root,
+        &update("changed"),
+        "catalog",
+        Some(ADMIN),
+    )
+    .await?
+    .assert_ok("catalog root");
+    let root = CommitRootTransactionRequest {
+        mutations: vec![cancel_run("run-root")],
+    };
+    post(&fixture.router, ROOT, &root, "cancel", Some("stranger"))
+        .await?
+        .assert_ok("orchestration root");
+    support::catalog_grants::damage_watermarks(&fixture.backend).await?;
+    let before = store_cut(&fixture.backend).await?;
+    for user in ["stranger", ADMIN] {
+        for key in ["cancel", "catalog"] {
+            let other = vec![cancel_run("run-other")];
+            assert_body_conflict(&fixture, other, key, user, key).await?;
+        }
+    }
+    assert_eq!(store_cut(&fixture.backend).await?, before);
+    Ok(())
+}
+
 /// The key of a registration is covered by `CREATE_TABLE` on its schema, not by
 /// what the caller may do with the operation they send.
 #[tokio::test]

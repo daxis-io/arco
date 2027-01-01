@@ -52,6 +52,18 @@ fn invalid(error: impl std::fmt::Display) -> Error {
     )))
 }
 
+/// Refuses a history whose projection holds a time that only the original fold knew.
+///
+/// The recorded processing time is a later clock read and the event's own
+/// timestamp an earlier one. The value survives only in the projection that
+/// replay has to verify, so copying it from there would verify nothing.
+pub(super) fn clock_timer(timer_id: &str) -> Error {
+    invalid(format!(
+        "unsupported history: the fire time of timer {timer_id:?} came from the clock of the \
+         original fold, and no recorded input has it"
+    ))
+}
+
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(invalid)
 }

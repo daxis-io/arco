@@ -1266,6 +1266,11 @@ impl MicroCompactor {
                 }
             }
             state.partition_materialization_order = false;
+            if replay.is_some()
+                && let Some(timer_id) = state.clock_timer()
+            {
+                return Err(replay::clock_timer(timer_id));
+            }
 
             #[cfg(test)]
             if let (Some(update), Some(before)) = (pull, manifest.worker_pull.as_ref())

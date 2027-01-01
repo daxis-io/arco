@@ -368,7 +368,7 @@ async fn replay_follows_the_recorded_retention_window() -> Result<()> {
 }
 
 #[tokio::test]
-async fn replay_takes_every_capability_from_the_record() -> Result<()> {
+async fn replay_enables_a_recorded_capability_without_making_the_destination_ready() -> Result<()> {
     // No service publishes this marker in a push workspace. It is the only
     // capability whose readiness replay used to take from the live compactor.
     let (source, _) = create_test_compactor().await?;
@@ -381,13 +381,116 @@ async fn replay_takes_every_capability_from_the_record() -> Result<()> {
     let destination = everything_off(destination);
     assert!(!destination.wake_acknowledgement_ready());
     restore(&destination, &cut).await?;
-    assert_eq!(
-        destination
-            .load_current_manifest_only()
-            .await?
-            .fold_capabilities,
-        marker
-    );
+    let restored = destination.load_current_manifest_only().await?;
+    assert_eq!(restored.fold_capabilities, marker);
+
+    // The next live publication keeps the marker and grants no readiness.
+    publish(&destination, two_started_tasks()).await?;
+    let published = destination.load_current_manifest_only().await?;
+    assert_ne!(published.manifest_id, restored.manifest_id);
+    assert_eq!(published.fold_capabilities, marker);
+    assert!(!destination.wake_acknowledgement_ready());
+    Ok(())
+}
+
+/// The ingest service accepts this ID. Its epoch has no `DateTime`.
+const CLOCK_TIMER: &str = "timer:cron:schedule:9223372036854775807";
+
+fn timer_enqueued(ms: i64) -> OrchestrationEvent {
+    event(
+        OrchestrationEventData::TimerEnqueued {
+            timer_id: CLOCK_TIMER.into(),
+            run_id: None,
+            task_key: None,
+            attempt: None,
+            cloud_task_id: "cloud-task".into(),
+        },
+        ms,
+    )
+}
+
+fn timer_fired(ms: i64) -> OrchestrationEvent {
+    event(
+        OrchestrationEventData::TimerFired {
+            timer_id: CLOCK_TIMER.into(),
+            timer_type: TimerType::Cron,
+            run_id: None,
+            task_key: None,
+            attempt: None,
+        },
+        ms,
+    )
+}
+
+fn timer_requested(ms: i64) -> OrchestrationEvent {
+    event(
+        OrchestrationEventData::TimerRequested {
+            timer_id: CLOCK_TIMER.into(),
+            timer_type: TimerType::Cron,
+            run_id: None,
+            task_key: None,
+            attempt: None,
+            fire_at: at(60_000),
+        },
+        ms,
+    )
+}
+
+#[tokio::test]
+async fn replay_refuses_a_timer_that_took_its_time_from_the_live_clock() -> Result<()> {
+    for early in [timer_enqueued(10), timer_fired(10)] {
+        let name = early.event_type.clone();
+        let (live, _) = create_test_compactor().await?;
+        let before = Utc::now().timestamp_millis();
+        publish(&live, vec![early.clone()]).await?;
+        let after = Utc::now().timestamp_millis();
+
+        // Live folding stores the time of the fold, which is not the event's.
+        let (_, state) = live.load_state().await?;
+        let stored = state.timers[CLOCK_TIMER].fire_at;
+        assert!(
+            (before..=after).contains(&stored.timestamp_millis()),
+            "{name}: {stored}"
+        );
+        assert_ne!(stored, early.timestamp, "{name}");
+
+        let cut = live.export_selected_cut().await?;
+        let (destination, storage) = create_test_compactor().await?;
+        let pointer = orchestration_manifest_pointer_path();
+        let untouched = storage.get_raw(pointer).await?;
+        let error = restore(&destination, &cut)
+            .await
+            .expect_err("the stored time cannot be computed again")
+            .to_string();
+        assert!(
+            error.contains("unsupported history") && error.contains(CLOCK_TIMER),
+            "{name}: {error}"
+        );
+        assert_eq!(storage.get_raw(pointer).await?, untouched, "{name}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_accepts_a_timer_whose_request_supplied_the_time() -> Result<()> {
+    // The request replaces the clock value in the same publication, or comes
+    // first so that no clock is read.
+    for batches in [
+        vec![vec![timer_enqueued(10), timer_requested(20)]],
+        vec![vec![timer_fired(10), timer_requested(20)]],
+        vec![vec![timer_requested(10)], vec![timer_enqueued(20)]],
+        vec![vec![timer_requested(10)], vec![timer_fired(20)]],
+    ] {
+        let (live, _) = create_test_compactor().await?;
+        for batch in batches {
+            publish(&live, batch).await?;
+        }
+        let (_, state) = live.load_state().await?;
+        assert_eq!(state.timers[CLOCK_TIMER].fire_at, at(60_000));
+        let (destination, _) = create_test_compactor().await?;
+        restore(&destination, &live.export_selected_cut().await?).await?;
+        assert_eq!(destination.load_state().await?.1.timers, state.timers);
+    }
     Ok(())
 }
 

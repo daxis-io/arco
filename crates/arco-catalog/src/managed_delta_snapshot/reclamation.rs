@@ -370,13 +370,18 @@ impl HoldRecords {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "fixture setup and exact assertions")]
 mod tests {
-    use super::super::tests::{OTHER_PLAN, PLAN, fixture};
+    use super::super::tests::{
+        OTHER_PLAN, PLAN, advance_fixture_snapshot, count_exact_protections, fixture,
+    };
     use super::super::{
         Descriptor, HOLD_TTL, reader_hold_for_disclosure, release_reader_hold,
         retain_verified_snapshot,
     };
     use super::*;
-    use crate::retention_coordination::settled_epoch_version;
+    use crate::retention_coordination::{
+        ArmedReaderHoldDeletion, ExactPinVersion, recover_stale_retention_epoch,
+        settled_epoch_version,
+    };
     use crate::workspace_snapshot::{
         RETENTION_GC_LOCK_PATH, RetentionPinLatest, RetentionPinRevision,
     };
@@ -494,6 +499,312 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    const OFFLINE_AUTHORITY: &str = "offline-reader-hold-store";
+
+    #[derive(Clone, Copy)]
+    struct FakeHistory<'a> {
+        path: &'a str,
+        // A missing listing is unknown. A missing version within a listing is a delete marker.
+        complete_versions: Option<&'a [Option<&'a ExactPinVersion>]>,
+    }
+
+    struct FakeVersionAuthority<'a> {
+        id: &'static str,
+        storage: &'a ScopedStorage,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum InventoryProof {
+        ExactTargetsPresent,
+        SomeExactVersionsGone,
+        FullyReconciled,
+    }
+
+    impl FakeVersionAuthority<'_> {
+        fn verify(
+            &self,
+            intent: &ArmedReaderHoldDeletion,
+            reopened: &ScopedStorage,
+            histories: [FakeHistory<'_>; 3],
+        ) -> Result<InventoryProof> {
+            if self.id != intent.authority || !self.storage.same_root(reopened) {
+                return Err(invalid());
+            }
+            let mut missing = 0;
+            let mut present = 0;
+            for ((path, history), target) in
+                intent.paths()?.iter().zip(histories).zip(&intent.targets)
+            {
+                if history.path != path.as_str() {
+                    return Err(invalid());
+                }
+                match (history.complete_versions.ok_or_else(invalid)?, target) {
+                    ([], None) => {}
+                    ([], Some(_)) => missing += 1,
+                    ([Some(version)], Some(target)) if *version == target => present += 1,
+                    _ => return Err(invalid()),
+                }
+            }
+            Ok(if missing == 0 {
+                InventoryProof::ExactTargetsPresent
+            } else if present == 0 {
+                InventoryProof::FullyReconciled
+            } else {
+                InventoryProof::SomeExactVersionsGone
+            })
+        }
+    }
+
+    async fn verified_deletion_intent(
+        authority: &FakeVersionAuthority<'_>,
+        storage: &ScopedStorage,
+        pin: &str,
+        reference: &ManagedDeltaSnapshotRef,
+        now: DateTime<Utc>,
+        budget: &mut WorkspaceIoBudget,
+    ) -> (String, ArmedReaderHoldDeletion) {
+        assert!(authority.storage.same_root(storage));
+        let hold = HoldRecords::read(storage, PLAN, pin, reference, now, None, budget)
+            .await
+            .unwrap();
+        hold.check_protection(storage, now, budget).await.unwrap();
+        let mut targets = [None, None, None];
+        for ((path, expected_version), target) in hold.records().zip(&mut targets) {
+            let record = budget
+                .read_stable(storage, path, SELECTOR_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(
+                record.as_ref().map(|(_, version)| version.as_str()),
+                expected_version
+            );
+            *target = record.map(|(bytes, version)| ExactPinVersion {
+                version,
+                sha256: digest(&bytes),
+            });
+        }
+        (
+            hold.operation_id(pin),
+            ArmedReaderHoldDeletion {
+                authority: authority.id.into(),
+                tenant: storage.tenant_id().into(),
+                workspace: storage.workspace_id().into(),
+                pin: pin.into(),
+                descriptor_sha256: reference.descriptor_sha256.clone(),
+                targets,
+            },
+        )
+    }
+
+    fn assert_fake_version_evidence(
+        intent: &ArmedReaderHoldDeletion,
+        authority: &FakeVersionAuthority<'_>,
+        reopened: &ScopedStorage,
+    ) {
+        let [selector, release, initial] = intent.paths().unwrap();
+        let [current, no_release, original] = intent.targets.each_ref().map(Option::as_ref);
+        assert_eq!(no_release, None);
+        let old = ExactPinVersion {
+            version: "earlier-selector-incarnation".into(),
+            sha256: "00".repeat(32),
+        };
+        let other_storage = ScopedStorage::new(
+            Arc::new(arco_core::MemoryBackend::new()),
+            reopened.tenant_id(),
+            reopened.workspace_id(),
+        )
+        .unwrap();
+        let wrong_id = FakeVersionAuthority {
+            id: "other-authority",
+            storage: authority.storage,
+        };
+        let wrong_root = FakeVersionAuthority {
+            id: authority.id,
+            storage: &other_storage,
+        };
+        let matching = [current];
+        let previous = [Some(&old)];
+        let multiple = [current, Some(&old)];
+        let marker = [None];
+        let initial_history = [original];
+        let evidence = |source: &FakeVersionAuthority<'_>, selector_versions, initial_versions| {
+            source.verify(
+                intent,
+                reopened,
+                [
+                    FakeHistory {
+                        path: &selector,
+                        complete_versions: selector_versions,
+                    },
+                    FakeHistory {
+                        path: &release,
+                        complete_versions: Some(&[]),
+                    },
+                    FakeHistory {
+                        path: &initial,
+                        complete_versions: Some(initial_versions),
+                    },
+                ],
+            )
+        };
+        let inspect = |selector_versions| evidence(authority, selector_versions, &initial_history);
+        assert_eq!(
+            inspect(Some(&matching)).unwrap(),
+            InventoryProof::ExactTargetsPresent
+        );
+        for unproven in [
+            Some(previous.as_slice()),
+            Some(multiple.as_slice()),
+            Some(marker.as_slice()),
+            None,
+        ] {
+            assert!(inspect(unproven).is_err());
+        }
+        assert!(evidence(&wrong_id, Some(&[]), &initial_history).is_err());
+        assert!(evidence(&wrong_root, Some(&[]), &initial_history).is_err());
+        assert_eq!(
+            inspect(Some(&[])).unwrap(),
+            InventoryProof::SomeExactVersionsGone
+        );
+        assert_eq!(
+            evidence(authority, Some(&[]), &[]).unwrap(),
+            InventoryProof::FullyReconciled
+        );
+    }
+
+    async fn assert_generic_recovery_preserves(
+        storage: &ScopedStorage,
+        operation_id: &str,
+        budget: &mut WorkspaceIoBudget,
+    ) {
+        let before = storage
+            .get_raw(RETENTION_MUTATION_EPOCH_PATH)
+            .await
+            .unwrap();
+        let mut successor = budget
+            .acquire_retention_lock(storage.clone(), "takeover")
+            .await
+            .unwrap();
+        let claim = RetentionMutationEpoch::claim_bounded(
+            storage.clone(),
+            &mut successor,
+            KIND,
+            operation_id,
+            budget,
+        )
+        .await;
+        assert!(
+            matches!(claim, Err(CatalogError::PreconditionFailed { message })
+            if message == "a retention mutation epoch is already in flight")
+        );
+        let settlement = RetentionMutationEpoch::settle_terminal_matching_bounded(
+            storage,
+            &mut successor,
+            KIND,
+            &BTreeSet::from([operation_id.to_owned()]),
+            budget,
+        )
+        .await;
+        assert!(
+            matches!(settlement, Err(CatalogError::Validation { message })
+            if message == "generic settlement cannot clear an armed retention intent")
+        );
+        budget.release_retention_lock(successor).await.unwrap();
+        let recovery = recover_stale_retention_epoch(
+            &storage.clone().into(),
+            "operator supplied no exact evidence",
+        )
+        .await;
+        assert!(matches!(recovery, Err(CatalogError::Validation { message })
+            if message == "armed reader hold deletion requires exact reconciliation"));
+        assert_eq!(
+            storage
+                .get_raw(RETENTION_MUTATION_EPOCH_PATH)
+                .await
+                .unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn armed_reader_hold_deletion_blocks_recovery_and_preserves_live_s1() {
+        let (storage, descriptor, paths) = fixture().await;
+        let (s1, pin) = retain(&storage, &descriptor, PLAN).await;
+        let (_, live) = retain(&storage, &descriptor, OTHER_PLAN).await;
+        let s2 = advance_fixture_snapshot(&storage, &descriptor, &s1).await;
+        assert_eq!(s2.delta_version, s1.delta_version + 1);
+        assert_ne!(s1.descriptor_sha256, s2.descriptor_sha256);
+        let mut budget = WorkspaceIoBudget::new();
+        let (expired, _) = budget.read_pin(&storage, &pin).await.unwrap();
+        let now = expired.retained_until() + TimeDelta::nanoseconds(1);
+        let mut guard = budget
+            .acquire_retention_lock(storage.clone(), "arm-deletion")
+            .await
+            .unwrap();
+        let authority = FakeVersionAuthority {
+            id: OFFLINE_AUTHORITY,
+            storage: &storage,
+        };
+        let (operation_id, intent) =
+            verified_deletion_intent(&authority, &storage, &pin, &s1, now, &mut budget).await;
+        assert_fake_version_evidence(&intent, &authority, &storage);
+        let mut epoch = RetentionMutationEpoch::claim_bounded(
+            storage.clone(),
+            &mut guard,
+            KIND,
+            &operation_id,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        let mut mutation = epoch.begin_bounded_mutation();
+        mutation
+            .arm_reader_hold_deletion(intent.clone(), &mut guard, &mut budget)
+            .await
+            .unwrap();
+        mutation.finish(Ok(())).unwrap();
+        drop(epoch);
+        budget.release_retention_lock(guard).await.unwrap();
+
+        let reopened =
+            ScopedStorage::new(storage.backend().clone(), &s1.tenant, &s1.workspace).unwrap();
+        let mut budget = WorkspaceIoBudget::new();
+        assert_generic_recovery_preserves(&reopened, &operation_id, &mut budget).await;
+        let selected = RetentionMutationEpoch::read_armed_reader_hold_deletion(
+            &reopened,
+            &operation_id,
+            &mut budget,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected, intent);
+        assert_fake_version_evidence(&selected, &authority, &reopened);
+        let reclamation = reclaim_at(&reopened, PLAN, &pin, &s1, now).await;
+        assert!(
+            matches!(reclamation, Err(CatalogError::Validation { message })
+            if message == "generic settlement cannot clear an armed retention intent")
+        );
+        assert_eq!(
+            verified_deletion_intent(&authority, &reopened, &pin, &s1, now, &mut budget).await,
+            (operation_id, selected)
+        );
+
+        let protected = paths
+            .into_iter()
+            .chain([record_path(&s1.descriptor_sha256)])
+            .collect();
+        assert_eq!(
+            count_exact_protections(&reopened.clone().into(), now, &s1, &protected).await,
+            1
+        );
+        assert!(
+            reader_hold_for_disclosure(&reopened, OTHER_PLAN, &live, &s1, None)
+                .await
+                .is_err()
+        );
     }
 
     async fn assert_bad_predecessor_is_retained(

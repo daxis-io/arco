@@ -19,6 +19,15 @@ async fn read_epoch(
         return Ok(None);
     };
     let record = decode_record(&bytes)?;
+    if record
+        .armed_reader_hold_deletion
+        .as_ref()
+        .is_some_and(|intent| !intent.matches_scope(storage.scope()))
+    {
+        return Err(validation(
+            "reader hold deletion belongs to a different workspace",
+        ));
+    }
     if encode_record(&record)? != bytes {
         return Err(validation("bounded retention epoch is not canonical"));
     }
@@ -117,6 +126,37 @@ impl BoundedMutation<'_> {
         Ok(())
     }
 
+    // Local qualification seam. Arming persists evidence only; no send or replay is possible here.
+    #[cfg(test)]
+    pub(crate) async fn arm_reader_hold_deletion(
+        &mut self,
+        intent: super::ArmedReaderHoldDeletion,
+        guard: &mut LockGuard<ScopedStorage>,
+        budget: &mut WorkspaceIoBudget,
+    ) -> Result<()> {
+        if self.must_remain_uncertain
+            || self.epoch.record.has_armed_intent()
+            || !intent.matches_scope(self.epoch.bounded_storage()?.scope())
+        {
+            return Err(validation("reader hold deletion cannot arm this epoch"));
+        }
+        let mut armed = self.epoch.record.clone();
+        armed.armed_reader_hold_deletion = Some(Box::new(intent));
+        armed.version = super::ARMED_READER_HOLD_DELETION_VERSION;
+        armed.validate()?;
+        self.mark_uncertain();
+        self.epoch.refence_bounded(guard, budget).await?;
+        self.epoch.record = armed;
+        self.epoch.claimed_version = publish_epoch(
+            self.epoch.bounded_storage()?,
+            &self.epoch.record,
+            WritePrecondition::MatchesVersion(self.epoch.claimed_version.clone()),
+            budget,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Borrows the held epoch only for fenced read/refence operations.
     pub(crate) fn epoch(&self) -> &RetentionMutationEpoch {
         &*self.epoch
@@ -160,6 +200,21 @@ impl RetentionMutationEpoch {
         self.storage
             .as_legacy_scoped()
             .ok_or_else(|| validation("bounded workspace epoch requires scoped storage"))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn read_armed_reader_hold_deletion(
+        storage: &ScopedStorage,
+        operation_id: &str,
+        budget: &mut WorkspaceIoBudget,
+    ) -> Result<Option<super::ArmedReaderHoldDeletion>> {
+        Ok(read_epoch(storage, budget).await?.and_then(|(record, _)| {
+            if record.operation_id == operation_id {
+                record.armed_reader_hold_deletion.map(|intent| *intent)
+            } else {
+                None
+            }
+        }))
     }
 
     pub(crate) async fn last_reader_hold_reclamation(
@@ -220,7 +275,7 @@ impl RetentionMutationEpoch {
         }
         if record.has_armed_intent() {
             return Err(validation(
-                "generic settlement cannot clear an armed publication intent",
+                "generic settlement cannot clear an armed retention intent",
             ));
         }
         budget.extend_retention_lock(guard).await?;
@@ -733,6 +788,225 @@ mod tests {
         .await
         .expect("claim");
         (storage, budget, guard, epoch)
+    }
+
+    const DELETION_PIN: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+    fn deletion_operation_id() -> String {
+        format!("{DELETION_PIN}.descriptor-version.provider-version.-.provider-version")
+    }
+
+    fn deletion_intent() -> super::super::ArmedReaderHoldDeletion {
+        let target = super::super::ExactPinVersion {
+            version: "provider-version".into(),
+            sha256: "11".repeat(32),
+        };
+        super::super::ArmedReaderHoldDeletion {
+            authority: "offline-authority".into(),
+            tenant: "tenant".into(),
+            workspace: "workspace".into(),
+            pin: DELETION_PIN.into(),
+            descriptor_sha256: "22".repeat(32),
+            targets: [Some(target.clone()), None, Some(target)],
+        }
+    }
+
+    #[tokio::test]
+    async fn reader_hold_deletion_arming_recovers_only_persisted_intent() {
+        let kind = RetentionMutationKind::ManagedDeltaReaderHoldReclamation;
+        for fault in [
+            Fault::NoWrite,
+            Fault::PauseBefore,
+            Fault::PauseAfter,
+            Fault::CommitLost,
+        ] {
+            let (backend, storage, mut budget, mut guard) = fault_fixture().await;
+            let mut epoch = RetentionMutationEpoch::claim_bounded(
+                storage.clone(),
+                &mut guard,
+                kind,
+                &deletion_operation_id(),
+                &mut budget,
+            )
+            .await
+            .unwrap();
+            backend.set(fault);
+            let mut mutation = epoch.begin_bounded_mutation();
+            let mut arming = Box::pin(mutation.arm_reader_hold_deletion(
+                deletion_intent(),
+                &mut guard,
+                &mut budget,
+            ));
+            if matches!(fault, Fault::PauseBefore | Fault::PauseAfter) {
+                assert!(futures::poll!(arming.as_mut()).is_pending());
+                drop(arming);
+            } else {
+                assert_eq!(arming.await.is_ok(), fault == Fault::CommitLost);
+            }
+            mutation.finish(Ok(())).unwrap();
+            assert!(!epoch.can_settle_bounded());
+            backend.set(Fault::None);
+            budget.release_retention_lock(guard).await.unwrap();
+            let mut takeover_budget = WorkspaceIoBudget::new();
+            let successor = takeover_budget
+                .acquire_retention_lock(storage.clone(), "takeover")
+                .await
+                .unwrap();
+            let persisted = RetentionMutationEpoch::read_armed_reader_hold_deletion(
+                &storage,
+                &deletion_operation_id(),
+                &mut takeover_budget,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                persisted,
+                matches!(fault, Fault::PauseAfter | Fault::CommitLost).then(deletion_intent),
+            );
+            backend.counts(2, 1, 0);
+            takeover_budget
+                .release_retention_lock(successor)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reader_hold_deletion_arming_requires_scope_and_fresh_fence() {
+        for lose_lease in [false, true] {
+            let (backend, storage, mut budget, mut guard) = fault_fixture().await;
+            let mut epoch = RetentionMutationEpoch::claim_bounded(
+                storage.clone(),
+                &mut guard,
+                RetentionMutationKind::ManagedDeltaReaderHoldReclamation,
+                &deletion_operation_id(),
+                &mut budget,
+            )
+            .await
+            .unwrap();
+            let mut foreign = deletion_intent();
+            foreign.workspace = "other-workspace".into();
+            let mut mutation = epoch.begin_bounded_mutation();
+            backend.set(Fault::None);
+            assert!(
+                mutation
+                    .arm_reader_hold_deletion(foreign, &mut guard, &mut budget)
+                    .await
+                    .is_err()
+            );
+            backend.counts(0, 0, 0);
+            if lose_lease {
+                DistributedLock::new(Arc::new(storage), RETENTION_GC_LOCK_PATH)
+                    .force_break()
+                    .await
+                    .unwrap();
+            } else {
+                budget = WorkspaceIoBudget::new();
+                budget.charge_operations(OPERATIONS).unwrap();
+            }
+            assert!(
+                mutation
+                    .arm_reader_hold_deletion(deletion_intent(), &mut guard, &mut budget,)
+                    .await
+                    .is_err()
+            );
+            backend.counts(0, 0, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn reader_hold_deletion_refuses_mismatched_pin_before_write_and_on_readback() {
+        let (backend, storage, mut budget, mut guard) = fault_fixture().await;
+        let operation_id = deletion_operation_id();
+        let mut epoch = RetentionMutationEpoch::claim_bounded(
+            storage.clone(),
+            &mut guard,
+            RetentionMutationKind::ManagedDeltaReaderHoldReclamation,
+            &operation_id,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        let mut intent = deletion_intent();
+        intent.pin = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAW".into();
+        backend.set(Fault::None);
+        let mut mutation = epoch.begin_bounded_mutation();
+        let result = mutation
+            .arm_reader_hold_deletion(intent.clone(), &mut guard, &mut budget)
+            .await;
+        let mismatch = "reader hold deletion operation identity does not match the pin";
+        assert!(matches!(result, Err(CatalogError::Validation { message }) if message == mismatch));
+        assert_eq!(backend.writes.load(SeqCst), 0);
+        mutation.finish(Ok(())).unwrap();
+
+        // Seed bytes directly so the test exercises the reader's validation independently.
+        let mut malformed = epoch.record.clone();
+        malformed.version = super::super::ARMED_READER_HOLD_DELETION_VERSION;
+        malformed.armed_reader_hold_deletion = Some(Box::new(intent));
+        let outcome = storage
+            .put_raw(
+                RETENTION_MUTATION_EPOCH_PATH,
+                serde_jcs::to_vec(&malformed).unwrap().into(),
+                WritePrecondition::MatchesVersion(epoch.claimed_version().into()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, WriteResult::Success { .. }));
+        budget.release_retention_lock(guard).await.unwrap();
+        let readback = RetentionMutationEpoch::read_armed_reader_hold_deletion(
+            &storage,
+            &operation_id,
+            &mut budget,
+        )
+        .await;
+        assert!(
+            matches!(readback, Err(CatalogError::Validation { message }) if message == mismatch)
+        );
+    }
+
+    #[test]
+    fn reader_hold_deletion_epoch_requires_its_own_validated_envelope() {
+        let mut record = RetentionMutationEpochRecord::in_flight(
+            1,
+            "holder",
+            RetentionMutationKind::ManagedDeltaReaderHoldReclamation,
+            "delete",
+        )
+        .unwrap();
+        let legacy = encode_record(&record).unwrap();
+        assert_eq!(
+            encode_record(&decode_record(&legacy).unwrap()).unwrap(),
+            legacy
+        );
+        record.operation_id = deletion_operation_id();
+        record.armed_reader_hold_deletion = Some(Box::new(deletion_intent()));
+        record.version = super::super::ARMED_READER_HOLD_DELETION_VERSION;
+        let armed = encode_record(&record).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&armed).unwrap();
+        // The pre-#652 decoder ignores the deletion field and admits v2 only for restore.
+        let legacy_version = if json["armed_restore_publication"].is_null() {
+            1
+        } else {
+            2
+        };
+        assert_ne!(json["version"], legacy_version);
+        assert_eq!(decode_record(&armed).unwrap(), record);
+        for invalid in [
+            serde_json::json!({"version": 1}),
+            serde_json::json!({"operation_id": DELETION_PIN}),
+            serde_json::json!({"armed_reader_hold_deletion": null}),
+            serde_json::json!({"operation_kind": "control_gc"}),
+            serde_json::json!({"state": "IDLE"}),
+        ] {
+            let mut changed = json.clone();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(decode_record(&serde_jcs::to_vec(&changed).unwrap()).is_err());
+        }
+        json["armed_reader_hold_deletion"]["targets"][0]["version"] = "null".into();
+        assert!(decode_record(&serde_jcs::to_vec(&json).unwrap()).is_err());
     }
 
     fn restore_intent() -> super::super::ArmedRestorePublicationIntent {
@@ -1361,6 +1635,7 @@ mod tests {
         heads: std::sync::atomic::AtomicUsize,
         head_owned_bytes: std::sync::atomic::AtomicUsize,
         puts: std::sync::atomic::AtomicUsize,
+        writes: std::sync::atomic::AtomicUsize,
         lock_ranges: std::sync::atomic::AtomicUsize,
         pointer_puts: std::sync::atomic::AtomicUsize,
         ranges: std::sync::Mutex<Vec<std::ops::Range<u64>>>,
@@ -1387,6 +1662,7 @@ mod tests {
             self.heads.store(0, SeqCst);
             self.head_owned_bytes.store(0, SeqCst);
             self.puts.store(0, SeqCst);
+            self.writes.store(0, SeqCst);
             self.ranges.lock().expect("ranges").clear();
         }
         fn counts(&self, heads: usize, ranges: usize, puts: usize) {
@@ -1403,6 +1679,7 @@ mod tests {
             self.inner.get(path).await
         }
         async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.writes.fetch_add(1, SeqCst);
             self.inner.delete(path).await
         }
         async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
@@ -1465,6 +1742,7 @@ mod tests {
             bytes: Bytes,
             precondition: WritePrecondition,
         ) -> arco_core::Result<WriteResult> {
+            self.writes.fetch_add(1, SeqCst);
             if path.ends_with("retained/v1/current.json") {
                 self.pointer_puts.fetch_add(1, SeqCst);
             }

@@ -27,14 +27,14 @@ use tokio::sync::{Mutex, RwLock};
 use super::delta_object_range::{RangeProbe, preview_config, preview_router, range_probe};
 use super::*;
 
-const ORDERS_TABLE: &str = "default.analytics.orders";
+pub const ORDERS_TABLE: &str = "default.analytics.orders";
 const DECOY_TABLE: &str = "archive.analytics.orders";
 const ORDERS_SQL: &str = "SELECT status, CAST(day AS VARCHAR) AS day, COUNT(*) AS order_count, \
     SUM(amount_cents) AS total_cents FROM orders WHERE status = 'paid' GROUP BY status, day \
     ORDER BY day";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HookPoint {
+pub enum HookPoint {
     AfterPrepareOk(usize),
     AfterObjectsOk(usize),
 }
@@ -54,14 +54,14 @@ struct LoopbackState {
     hooks: Mutex<Vec<ScheduledHook>>,
 }
 
-struct LoopbackHost {
-    base_url: String,
+pub struct LoopbackHost {
+    pub base_url: String,
     state: Arc<LoopbackState>,
     server: tokio::task::JoinHandle<()>,
 }
 
 impl LoopbackHost {
-    async fn start(router: Router) -> Self {
+    pub async fn start(router: Router) -> Self {
         let state = Arc::new(LoopbackState {
             router: RwLock::new(router),
             prepare_attempts: AtomicUsize::new(0),
@@ -84,7 +84,7 @@ impl LoopbackHost {
         }
     }
 
-    async fn on<F, Fut>(&self, when: HookPoint, action: F)
+    pub async fn on<F, Fut>(&self, when: HookPoint, action: F)
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -95,15 +95,15 @@ impl LoopbackHost {
         });
     }
 
-    fn prepare_ok_count(&self) -> usize {
+    pub fn prepare_ok_count(&self) -> usize {
         self.state.prepare_ok.load(Ordering::SeqCst)
     }
 
-    fn prepare_attempt_count(&self) -> usize {
+    pub fn prepare_attempt_count(&self) -> usize {
         self.state.prepare_attempts.load(Ordering::SeqCst)
     }
 
-    fn objects_ok_count(&self) -> usize {
+    pub fn objects_ok_count(&self) -> usize {
         self.state.objects_ok.load(Ordering::SeqCst)
     }
 
@@ -173,13 +173,13 @@ fn reader_script_path() -> PathBuf {
         .expect("scripts/governed_delta_datafusion_read.py must exist")
 }
 
-struct ExternalOutput {
-    success: bool,
-    stdout: String,
-    stderr: String,
+pub struct ExternalOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
 }
 
-async fn run_external_reader(
+pub async fn run_external_reader(
     python: &OsStr,
     base_url: &str,
     token_file: &Path,
@@ -229,7 +229,7 @@ async fn run_external_reader(
     }
 }
 
-fn parse_error_code(output: &ExternalOutput) -> (String, Option<u64>, Option<String>) {
+pub fn parse_error_code(output: &ExternalOutput) -> (String, Option<u64>, Option<String>) {
     assert!(
         !output.success,
         "expected external reader failure, got success: {}",

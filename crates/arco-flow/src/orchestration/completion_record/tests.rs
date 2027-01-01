@@ -612,7 +612,7 @@ async fn when_the_create_and_the_read_fail_the_lasting_problem_is_reported() {
     let (backend, storage) = faulty_storage();
     for damaged in [vec![b' '; MAX_RECORD_BYTES + 1], b"{".to_vec()] {
         plant(&storage, &key, damaged).await;
-        backend.set(Some(Fault::Put(Refusal::Denied)));
+        backend.set(Some(Fault::Put(Denied)));
         let error = create(&storage, &key, &mark(ExpiryComponent::Sweeper), now()).await;
         assert_eq!(error.expect_err("damaged").class(), "corrupt");
         backend.set(None);

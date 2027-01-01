@@ -74,6 +74,8 @@ access.
 | Table | change location | none | Refused: a location is fixed at registration |
 | Table | register over another table's files | none | Refused for every principal, whatever it holds |
 | Table | create table | `USE_CATALOG` and `USE_SCHEMA` on the parent, plus `CREATE_TABLE` on the schema (metastore admin satisfies) | Enforced on native `/namespaces/{ns}/tables`, native `/catalogs/{c}/schemas/{s}/tables` and UC `POST /tables`, before any durable effect |
+| Browser snapshot | Mint URLs for `catalog`, `lineage`, `search` | Metastore `SELECT` | Enforced before path validation. Metastore `MANAGE` satisfies the current compiler. ADR-045 section 10.4 will require explicit `SELECT` for administrators too. |
+| Browser snapshot | Mint URLs for `executions` | Workspace access | Enforced by workspace scoping and the manifest allowlist |
 | Table | read metadata, point read and listing | Visible when `BROWSE` on the metastore or catalog, or `USE_CATALOG` and `USE_SCHEMA` plus `SELECT`, `MODIFY` or `MANAGE` on the table (ADR-045 section 10.1). A hidden table answers the same `404` as a missing one. | Enforced on native and UC table point reads and listings. Governed discovery keeps its existing `BROWSE` or `SELECT` predicate in this slice. |
 | Table | write data/commit | `USE_CATALOG`, `USE_SCHEMA` and `MODIFY` on the table | Enforced on Iceberg commits and on Delta stage, commit and preview backfill, before the answer depends on the table. For a table ID that no longer exists `MODIFY` on it is enough to be told so; storage authorization planned |
 | View | create/read/update/delete | table-like privileges on parent schema and referenced objects | Planned |

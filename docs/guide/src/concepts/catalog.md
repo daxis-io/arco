@@ -102,7 +102,10 @@ derived read models, not the commit point for control-plane truth.
 ## Security and Isolation
 
 - Tenant/workspace scoped paths are mandatory.
-- Access controls are enforced before URL minting and data-path exposure.
+- Browser URLs for workspace-wide `catalog`, `lineage` and `search` snapshots
+  require metastore `SELECT` before path validation. Metastore `MANAGE` currently
+  implies `SELECT`, but will no longer do so under ADR-045 section 10.4.
+  Execution snapshots retain workspace-level access.
 - Existence-privacy posture is defined in ADRs and can be tightened without redesigning the storage model.
 - Future grants, credential vending, governed paths, and sensitive system tables
   must deny by default, redact by schema, and audit allow and deny decisions.

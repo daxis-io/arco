@@ -276,6 +276,267 @@ async fn production_owner_path_returns_pinned_dataset_descriptor() {
     );
 }
 
+async fn descriptor_with_columns(
+    columns: Vec<ColumnDefinition>,
+) -> (Router, String, Vec<arco_catalog::Column>) {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
+    let writer = table_read_catalog(&storage).await;
+    let table = writer
+        .register_table(
+            RegisterTableRequest {
+                namespace: "analytics".into(),
+                name: "orders".into(),
+                description: None,
+                location: Some(format!(
+                    "{STORAGE_ROOT}/tenant={TENANT}/workspace={WORKSPACE}/{OBJECT_PATH}"
+                )),
+                format: Some("parquet".into()),
+                columns,
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    storage
+        .put_raw(
+            OBJECT_PATH,
+            single_column_parquet(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    seed_table_read_authority(&storage, STORAGE_ROOT, &table.id, &table.name, READER, true).await;
+    let (_, records) = arco_catalog::CatalogReader::new(storage)
+        .get_table_with_columns_by_id(&table.id)
+        .await
+        .unwrap()
+        .unwrap();
+    (production_router(backend), table.id, records)
+}
+
+#[tokio::test]
+async fn catalog_columns_preserve_sparse_and_repeated_legacy_ordinals() {
+    let (router, id, mut records) = descriptor_with_columns(
+        [10, 5, 5, 1]
+            .map(|ordinal| ColumnDefinition {
+                ordinal,
+                ..revenue_column()
+            })
+            .into(),
+    )
+    .await;
+    let response = router
+        .oneshot(table_descriptor_request(
+            &id,
+            READER,
+            &json!({"include_catalog_columns":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let descriptor: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    records.sort_by_key(|record| (record.ordinal, record.id.clone()));
+    let columns = descriptor["catalog_columns"]["columns"].as_array().unwrap();
+    assert_eq!(columns.len(), 4);
+    for ((column, record), ordinal) in columns.iter().zip(records).zip([1, 5, 5, 10]) {
+        assert_eq!(column["ordinal"], ordinal);
+        assert_eq!(column["column_id"], record.id);
+        assert_eq!(column["name"], "revenue");
+    }
+}
+
+#[tokio::test]
+async fn catalog_columns_preserve_blank_descriptive_fields() {
+    let (router, id, _) = descriptor_with_columns(vec![ColumnDefinition {
+        name: " ".into(),
+        data_type: String::new(),
+        ..revenue_column()
+    }])
+    .await;
+    let response = router
+        .oneshot(table_descriptor_request(
+            &id,
+            READER,
+            &json!({"include_catalog_columns":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let descriptor: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    let column = &descriptor["catalog_columns"]["columns"][0];
+    assert_eq!(column["name"], " ");
+    assert_eq!(column["data_type"], "");
+}
+
+#[tokio::test]
+async fn catalog_columns_require_current_select_in_the_exact_scope() {
+    let backend = Arc::new(MemoryBackend::new());
+    let fixture = seed_table_read_fixture(backend.clone()).await;
+    let other_scopes = [("tenant2", WORKSPACE), (TENANT, "workspace2")];
+    for (tenant, workspace) in other_scopes {
+        seed_table_read_fixture_in_scope(
+            backend.clone(),
+            tenant,
+            workspace,
+            None,
+            "parquet",
+            single_column_parquet(),
+            true,
+        )
+        .await;
+    }
+    let router = production_router(backend);
+    let request = async |tenant: &str, workspace: &str| {
+        router
+            .clone()
+            .oneshot(table_descriptor_request_in_scope(
+                &fixture.table_id,
+                tenant,
+                workspace,
+                READER,
+                &json!({"include_catalog_columns":true}),
+            ))
+            .await
+            .unwrap()
+    };
+    assert_eq!(request(TENANT, WORKSPACE).await.status(), StatusCode::OK);
+    for (tenant, workspace) in other_scopes {
+        assert_uc_error(
+            request(tenant, workspace).await,
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            None,
+        )
+        .await;
+    }
+    revoke_fixture_select(&fixture, READER).await;
+    assert_uc_error(
+        request(TENANT, WORKSPACE).await,
+        StatusCode::FORBIDDEN,
+        "FORBIDDEN",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn catalog_columns_require_an_authorized_descriptor_and_matching_pin() {
+    let backend = Arc::new(MemoryBackend::new());
+    let fixture = seed_table_read_fixture(Arc::clone(&backend)).await;
+    let router = production_router(backend);
+    let id = &fixture.table_id;
+    let request = async |body: Value| {
+        let response = router
+            .clone()
+            .oneshot(table_descriptor_request(id, READER, &body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), 65536).await.unwrap()
+    };
+    let legacy = request(json!({})).await;
+    assert_eq!(
+        legacy,
+        request(json!({"include_catalog_columns":false})).await
+    );
+    let old: Value = serde_json::from_slice(&legacy).unwrap();
+    assert!(old.get("catalog_columns").is_none());
+    let body = json!({
+        "include_catalog_columns": true,
+        "expected_snapshot_id": old["input_identity"]["snapshot_id"],
+    });
+    let mut extended: Value = serde_json::from_slice(&request(body.clone()).await).unwrap();
+    let extra = extended
+        .as_object_mut()
+        .unwrap()
+        .remove("catalog_columns")
+        .unwrap();
+    assert_eq!(extended, old);
+    let (_, columns) = arco_catalog::CatalogReader::new(fixture.storage.clone())
+        .get_table_with_columns_by_id(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(extra["table_id"], *id);
+    assert_eq!(
+        extra["table_fingerprint"],
+        old["input_identity"]["table_fingerprint"]
+    );
+    assert_eq!(extra["physical_binding"], "unresolved");
+    let registered = &columns.first().unwrap().id;
+    assert_eq!(extra["columns"][0]["column_id"], *registered);
+
+    for (request, expected) in [
+        (
+            table_descriptor_request(id, INTRUDER, &body),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            table_read_request(id, READER, &body),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            table_descriptor_request(id, READER, &json!({"include_catalog_columns":null})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            table_descriptor_request(
+                id,
+                READER,
+                &json!({"include_catalog_columns":true,"expected_snapshot_id":"0".repeat(64)}),
+            ),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected);
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains(registered));
+    }
+}
+
+#[tokio::test]
+async fn catalog_columns_on_pinned_delta_keep_the_legacy_schema_and_ids() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let (fixture, router, paths) = managed_delta_fixture(backend, STORAGE_ROOT, WORKSPACE).await;
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let path = extension_path("table-descriptors", &fixture.table_id);
+    let txn = delta_orders_commit(&fixture, &paths, 0, &[100], None).await;
+    commit_delta(&router, &fixture.table_id, &token, 0, &txn).await;
+    let (status, old) = post_json(&router, &path, &token, json!({"delta_version":0})).await;
+    assert_eq!(status, StatusCode::OK);
+    let txn = delta_orders_commit(&fixture, &paths, 1, &[200], None).await;
+    commit_delta(&router, &fixture.table_id, &token, 1, &txn).await;
+    let request = json!({
+        "delta_version": 0,
+        "include_catalog_columns": true,
+        "expected_snapshot_id": old["input_identity"]["snapshot_id"],
+    });
+    let (status, mut extended) = post_json(&router, &path, &token, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let extra = extended
+        .as_object_mut()
+        .unwrap()
+        .remove("catalog_columns")
+        .unwrap();
+    assert_eq!(old, extended);
+    assert_eq!(extra["physical_binding"], "unresolved");
+    let (_, columns) = arco_catalog::CatalogReader::new(fixture.storage.clone())
+        .get_table_with_columns_by_id(&fixture.table_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(extra["columns"].as_array().unwrap().len(), columns.len());
+    for column in columns {
+        let i = usize::try_from(column.ordinal).unwrap();
+        assert_eq!(extra["columns"][i]["column_id"], column.id);
+        assert!(extended["schema"][i].get("column_id").is_none());
+    }
+}
+
 #[tokio::test]
 async fn production_owner_path_denies_descriptor_without_current_select() {
     let backend = Arc::new(MemoryBackend::new());

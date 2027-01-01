@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Parquet and Delta table descriptors can return top-level catalog column IDs
+  when requested with `include_catalog_columns: true`. Physical bindings remain
+  `unresolved`.
+
 - The orchestration compaction lock record keeps a bounded map from hashed
   workspace identity to the last acquisition that may have appended there or
   fenced it, and whether its publish was confirmed. This is recorded and unused: freshness,

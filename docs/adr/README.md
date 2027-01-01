@@ -62,3 +62,4 @@ Each ADR follows this structure:
 | [047](adr-047-table-format-protocol-libraries.md) | Upstream Libraries for Table-Format Protocols | Proposed |
 | [048](adr-048-independent-catalog-storage-identity.md) | Independent Catalog Storage Identity | Proposed |
 | [049](adr-049-indexed-catalog-authority.md) | Indexed Catalog Authority And Final Format | Proposed |
+| [052](adr-052-catalog-column-identity.md) | Catalog column identity | Proposed |

@@ -189,6 +189,7 @@ impl Manifest {
             || self.bucket.len() < 3
             || self.bucket.len() > 63
             || self.bucket.ends_with("--x-s3")
+            || self.bucket.ends_with("--xa-s3")
             || self.region != "us-east-2"
             || self.account.len() != 12
             || !self.account.bytes().all(|b| b.is_ascii_digit())
@@ -781,11 +782,16 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let config = root.join("config.json");
         fs::write(&config, b"{}").unwrap();
+        let manifest = manifest(&root);
+        Journal::create(Arc::new(manifest), &config, &hash(&config).unwrap()).unwrap()
+    }
+    fn manifest(root: &Path) -> Manifest {
+        let config = root.join("config.json");
         let artifact = || Artifact {
             path: config.clone(),
             sha256: hash(&config).unwrap(),
         };
-        let manifest = Manifest {
+        Manifest {
             schema: 1,
             gc_stage: None,
             gc_seed: None,
@@ -822,8 +828,7 @@ mod tests {
             request_cost_microusd: 5,
             stored_byte_cost_picousd: 44,
             aws_cli: artifact(),
-        };
-        Journal::create(Arc::new(manifest), &config, &hash(&config).unwrap()).unwrap()
+        }
     }
     #[test]
     fn gc_rehearsal_permissions_confine_writes_and_payload_reads() {
@@ -977,5 +982,24 @@ mod tests {
         );
         assert_eq!(journal.cost(2, 1), 11);
         fs::remove_dir_all(journal.manifest.evidence_dir.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn manifest_refuses_directory_buckets_and_their_access_points() {
+        let journal = fixture();
+        let root = journal.manifest.evidence_dir.parent().unwrap().to_owned();
+        let mut manifest = manifest(&root);
+        manifest.evidence_dir = root.join("unused-evidence");
+        // An ordinary bucket passes the identity checks and stops at the
+        // fixture's listing reserve, which is checked after them.
+        for (bucket, error) in [
+            ("gate7-xa-s3", "provider ceiling"),
+            ("gate7--use2-az1--x-s3", "invalid/incomplete"),
+            ("gate7--use2-az1--xa-s3", "invalid/incomplete"),
+        ] {
+            manifest.bucket = bucket.into();
+            let refused = manifest.validate(false).unwrap_err().to_string();
+            assert!(refused.starts_with(error), "{bucket}: {refused}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

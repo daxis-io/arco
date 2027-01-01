@@ -33,7 +33,8 @@ interrupted run.
 
 Each run that gets as far as a decision writes an attempt and its outcome to the
 durable audit, with `OPERATOR` as the principal. If the attempt cannot be
-written, nothing changes. An attempt without an outcome was interrupted.
+written, nothing changes. An attempt without an outcome was interrupted, or
+stopped on an error after which the ledger may have changed. Repeat the command.
 
 ## Tables that share files
 
@@ -61,13 +62,21 @@ changes nothing. The output is JSON:
 
 A new location is `scheme://bucket/folder` or a path in the workspace. The
 schemes are `s3`, `s3a`, `s3n`, `gs`, `gcs`, `abfs`, `abfss`, `wasb`, `wasbs`,
-`hdfs` and `file`, and `memory` for tests. Escape only what a path cannot hold as it is, such as `%20`
-for a space.
+`hdfs` and `file`, and `memory` for tests. Escape only what a path cannot hold
+as it is, such as `%20` for a space. A name cannot contain `?` or `#`, or have a
+space at either end, escaped or not.
 
 An Iceberg commit can change a `write.*.path` property only to the table's
 stored location or to that exact text followed by `/` and a folder. For example,
 a table at `s3://lake/raw/a` can use `s3://lake/raw/a/files`, but not
 `s3a://lake/raw/a/files`.
+
+### What this does not cover
+
+These rules cover the location of a table and its path properties. The catalog
+does not check the file paths inside Iceberg metadata, such as manifest lists.
+The isolation of data files depends on storage credentials that are limited to
+one table.
 
 ### Cost
 
@@ -76,7 +85,7 @@ format, reads every table of the workspace:
 
 - The legacy catalog does this while it holds the catalog lock, which expires
   after 30 seconds. On a development machine with storage in memory, the
-  comparison took 1.3 ms with 1,000 tables and 13 ms with 10,000. The whole
+  comparison took 1.4 ms with 1,000 tables and 14 ms with 10,000. The whole
   registration took 18 ms and 145 ms. Real storage adds its own latency.
 - The versioned catalog reads the tables in the transaction. A concurrent change
   of any table in the workspace makes the registration retry.

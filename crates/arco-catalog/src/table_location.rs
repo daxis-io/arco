@@ -131,10 +131,18 @@ struct Reading {
 fn readings(raw: &str) -> Vec<Reading> {
     let raw = raw.trim();
     let mut readings = Vec::with_capacity(1);
+    let whole = fold(raw);
     // A URL client stops at a query or fragment; an object key can have both.
     let cut = raw.find(['?', '#']).and_then(|end| raw.get(..end));
-    for text in std::iter::once(raw).chain(cut) {
-        let text = fold(text);
+    // So does one that decodes first. A name that starts with an escaped `#`
+    // does not count here: its table would claim the whole parent folder.
+    let decoded_cut = whole
+        .find(['?', '#'])
+        .and_then(|end| whole.get(..end))
+        .filter(|text| !text.ends_with('/'))
+        .map(Cow::Borrowed);
+    let texts = [Some(Cow::Borrowed(&*whole)), cut.map(fold), decoded_cut];
+    for text in texts.into_iter().flatten() {
         let (scheme, rest) = split_scheme(&text);
         let (authority, path) = match scheme {
             Some(_) => rest.split_once('/').unwrap_or((rest, "")),
@@ -147,12 +155,19 @@ fn readings(raw: &str) -> Vec<Reading> {
             .any(|segment| segment == "." || segment == "..")
             .then(|| resolve_dots(&literal));
         for segments in std::iter::once(literal).chain(resolved) {
-            let reading = Reading {
-                store: scheme.map(|scheme| store_of(scheme, authority, &segments)),
-                segments,
-            };
-            if !readings.contains(&reading) {
-                readings.push(reading);
+            let store = scheme.map(|scheme| store_of(scheme, authority, &segments));
+            // A store at an address of its own usually has the bucket in the path.
+            let own_address = store
+                .as_ref()
+                .is_some_and(|(store, _)| store.name.starts_with("http:"))
+                .then(|| Reading {
+                    store: Some(bucket_in_path("s3", "", &segments)),
+                    segments: segments.clone(),
+                });
+            for reading in std::iter::once(Reading { store, segments }).chain(own_address) {
+                if !readings.contains(&reading) {
+                    readings.push(reading);
+                }
             }
         }
     }
@@ -253,19 +268,6 @@ fn store_of(scheme: &str, authority: &str, path: &[String]) -> (Store, Vec<Strin
     let host = host.split(':').next().unwrap_or_default();
     let host = host.trim_end_matches('.');
     let whole = |name: String| (Store::new(name), path.to_vec());
-    // The first path segment names the bucket in path-style addresses.
-    let in_path = |provider: &str, account: &str| {
-        let (bucket, key) = path
-            .split_first()
-            .map_or(("", Vec::new()), |(bucket, key)| {
-                (bucket.as_str(), key.to_vec())
-            });
-        let store = Store {
-            name: format!("{provider}:{bucket}"),
-            account: account.to_string(),
-        };
-        (store, key)
-    };
     match scheme {
         "s3" | "s3a" | "s3n" => whole(format!("s3:{host}")),
         "gs" | "gcs" => whole(format!("gs:{host}")),
@@ -289,7 +291,7 @@ fn store_of(scheme: &str, authority: &str, path: &[String]) -> (Store, Vec<Strin
                 .or_else(|| host.strip_suffix(".amazonaws.com.cn"))
             {
                 if host == "s3" || host.starts_with("s3.") || host.starts_with("s3-") {
-                    return in_path("s3", "");
+                    return bucket_in_path("s3", "", path);
                 }
                 if let Some(end) = host.rfind(".s3").filter(|end| {
                     matches!(host.get(end + 3..), Some(rest) if rest.is_empty() || rest.starts_with(['.', '-']))
@@ -298,10 +300,10 @@ fn store_of(scheme: &str, authority: &str, path: &[String]) -> (Store, Vec<Strin
                 }
             }
             if host.ends_with(".r2.cloudflarestorage.com") {
-                return in_path("s3", "");
+                return bucket_in_path("s3", "", path);
             }
             if host == "storage.googleapis.com" {
-                return in_path("gs", "");
+                return bucket_in_path("gs", "", path);
             }
             if let Some(bucket) = host.strip_suffix(".storage.googleapis.com") {
                 return whole(format!("gs:{bucket}"));
@@ -310,12 +312,26 @@ fn store_of(scheme: &str, authority: &str, path: &[String]) -> (Store, Vec<Strin
                 .strip_suffix(".blob.core.windows.net")
                 .or_else(|| host.strip_suffix(".dfs.core.windows.net"))
             {
-                return in_path("az", account);
+                return bucket_in_path("az", account, path);
             }
             whole(format!("http:{host}"))
         }
         _ => whole(format!("{scheme}:{host}")),
     }
+}
+
+/// The store of an address whose first path segment names the bucket.
+fn bucket_in_path(provider: &str, account: &str, path: &[String]) -> (Store, Vec<String>) {
+    let (bucket, key) = path
+        .split_first()
+        .map_or(("", Vec::new()), |(bucket, key)| {
+            (bucket.as_str(), key.to_vec())
+        });
+    let store = Store {
+        name: format!("{provider}:{bucket}"),
+        account: account.to_string(),
+    };
+    (store, key)
 }
 
 fn refused(message: &str) -> CatalogError {
@@ -405,9 +421,6 @@ fn require_plain_path(path: &str) -> Result<()> {
             "." | ".." => return Err(refused("must not contain '.' or '..' segments")),
             _ => {}
         }
-        if segment.trim() != segment {
-            return Err(refused("must not have spaces around a name"));
-        }
     }
     let mut decoded = Vec::with_capacity(path.len());
     let mut rest = path.as_bytes();
@@ -418,6 +431,9 @@ fn require_plain_path(path: &str) -> Result<()> {
             continue;
         }
         let (value, after) = escape(rest).ok_or_else(|| refused("has an invalid escape"))?;
+        if matches!(value, b'?' | b'#') {
+            return Err(refused("must not contain '?' or '#', escaped or not"));
+        }
         if may_be_literal(value) || (value == b'%' && escape_follows(after)) {
             return Err(refused("must not escape a character that needs no escape"));
         }
@@ -425,6 +441,9 @@ fn require_plain_path(path: &str) -> Result<()> {
         rest = after;
     }
     let decoded = String::from_utf8(decoded).map_err(|_| refused("must decode to UTF-8 text"))?;
+    if decoded.split('/').any(|name| name.trim() != name) {
+        return Err(refused("must not have spaces around a name"));
+    }
     if decoded.contains(char::is_control) {
         return Err(refused("must not contain control characters"));
     }
@@ -491,14 +510,24 @@ impl Scope {
     fn places(&self, location: &str, bucket_ignored: bool) -> Vec<Place> {
         let mut places = Vec::with_capacity(3);
         for Reading { store, segments } in readings(location) {
-            // The services remove the workspace's prefix at the start only.
-            if let Some(below) = segments.strip_prefix(self.folded.as_slice()) {
-                places.push(Place::Workspace(below.to_vec()));
-            } else if self.folded.starts_with(&segments) {
-                // Above the workspace: it contains every table.
-                places.push(Place::Workspace(Vec::new()));
-            }
             let in_workspace = store.is_none() || bucket_ignored;
+            // The path without the bucket, if the URL names the bucket there.
+            let key = store
+                .as_ref()
+                .map(|(_, key)| key)
+                .filter(|key| **key != segments);
+            for path in std::iter::once(&segments).chain(key) {
+                // The services remove the workspace's prefix at the start only.
+                if let Some(below) = path.strip_prefix(self.folded.as_slice()) {
+                    places.push(Place::Workspace(below.to_vec()));
+                } else if self.folded.starts_with(path) {
+                    // Above the workspace: it contains every table.
+                    places.push(Place::Workspace(Vec::new()));
+                }
+            }
+            if let Some(key) = key.filter(|_| in_workspace) {
+                places.push(Place::Workspace(key.clone()));
+            }
             match store {
                 Some((store, path)) => places.push(Place::Store(store, path)),
                 // An engine reads a path without a scheme from its file system.
@@ -1121,7 +1150,6 @@ mod tests {
             "s3://lake/raw/a%20b",
             "s3://lake/raw/a b",
             "s3://lake/raw/100%25-complete",
-            "s3://lake/raw/query%3Flike",
             "s3://lake/raw/%C3%BCber",
             "s3://lake/raw/\u{fc}ber",
             "gs://my_bucket.example/raw",
@@ -1175,5 +1203,129 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// URLs that name their bucket in the path.
+    const PATH_STYLE: [&str; 6] = [
+        "https://s3.us-east-1.amazonaws.com/lake",
+        "https://storage.googleapis.com/lake",
+        "https://account.blob.core.windows.net/lake",
+        "https://account.dfs.core.windows.net/lake",
+        "https://account.r2.cloudflarestorage.com/lake",
+        "http://127.0.0.1:9000/lake",
+    ];
+
+    /// A change of format compares two stored tables, which can both have such
+    /// a URL. A new location cannot.
+    fn change(table: &Table, existing: &[Table]) -> Result<()> {
+        require_unshared_files("acme", Some("prod"), table, existing)
+    }
+
+    #[test]
+    fn a_bucket_in_the_path_does_not_hide_the_workspace() {
+        let mut wrong = Vec::new();
+        for root in PATH_STYLE {
+            let scoped = format!("{root}/tenant=acme/workspace=prod/raw/orders");
+            let plain = format!("{root}/raw/orders");
+            for (stored, stored_format) in [
+                (&scoped, "parquet"),
+                (&scoped, "delta"),
+                (&scoped, "iceberg"),
+                (&plain, "delta"),
+                (&plain, "iceberg"),
+            ] {
+                let stored = table("a", Some(stored), stored_format);
+                for format in ["delta", "iceberg"] {
+                    for new in [
+                        "raw/orders",
+                        "raw/orders/part",
+                        "raw",
+                        "s3://other/raw/orders",
+                        "s3://other/tenant=acme/workspace=prod/raw/orders",
+                    ] {
+                        let new = table("b", Some(new), format);
+                        for result in [
+                            register(&new, std::slice::from_ref(&stored)),
+                            change(&stored, std::slice::from_ref(&new)),
+                        ] {
+                            if status(result) != Some(409) {
+                                wrong.push(format!("{stored:?} {new:?}"));
+                            }
+                        }
+                    }
+                    for apart in ["raw/orders2", "raw/other", "s3://other/raw/other"] {
+                        let new = table("b", Some(apart), format);
+                        register(&new, std::slice::from_ref(&stored)).expect(apart);
+                        change(&stored, std::slice::from_ref(&new)).expect(apart);
+                    }
+                }
+            }
+            // Its own bucket is all that another Parquet table uses.
+            let parquet = table("a", Some(&plain), "parquet");
+            register(&table("b", Some("raw/orders"), "delta"), &[parquet]).expect(root);
+            let new = table("b", Some(&plain), "parquet");
+            assert_eq!(status(register(&new, &[])), Some(400), "{root}");
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    /// A location above the workspace has every table of it inside.
+    #[test]
+    fn a_bucket_in_the_path_can_be_above_the_workspace() {
+        let mut wrong = Vec::new();
+        for root in PATH_STYLE {
+            for above in ["", "/tenant=acme", "/tenant=acme/workspace=prod"] {
+                let above = format!("{root}{above}");
+                let result = register(
+                    &table("b", Some("raw/orders"), "delta"),
+                    &[table("a", Some(&above), "parquet")],
+                );
+                if status(result) != Some(409) {
+                    wrong.push(above);
+                }
+            }
+            let beside = format!("{root}/tenant=acme/workspace=other");
+            let stored = table("a", Some(&beside), "parquet");
+            register(&table("b", Some("raw/orders"), "delta"), &[stored]).expect(&beside);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn an_escaped_query_or_fragment_counts_both_ways() {
+        for stored in ["s3://lake/raw/orders%3Fv=1", "s3://lake/raw/orders%23part"] {
+            let stored = [table("a", Some(stored), "parquet")];
+            let result = register(
+                &table("b", Some("s3://lake/raw/orders"), "parquet"),
+                &stored,
+            );
+            assert_eq!(status(result), Some(409), "{stored:?}");
+        }
+        // A name that starts with the character does not claim its parent.
+        let stored = [table("a", Some("s3://lake/raw/%23old"), "parquet")];
+        register(
+            &table("b", Some("s3://lake/raw/orders"), "parquet"),
+            &stored,
+        )
+        .expect("apart");
+        for new in ["s3://lake/raw/orders%3Fv=1", "s3://lake/raw/%23old"] {
+            let result = register(&table("b", Some(new), "parquet"), &[]);
+            assert_eq!(status(result), Some(400), "{new}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_space_is_still_a_space_around_a_name() {
+        for outer in [
+            "s3://lake/raw/%20orders",
+            "s3://lake/raw/orders%20",
+            "s3://lake/%20/orders",
+            "raw%20/orders",
+            "s3://lake/raw/orders%C2%A0",
+        ] {
+            let result = register(&table("b", Some(outer), "parquet"), &[]);
+            assert_eq!(status(result), Some(400), "{outer}");
+        }
+        register(&table("b", Some("s3://lake/a%20b/c%20d"), "parquet"), &[]).expect("inside");
     }
 }

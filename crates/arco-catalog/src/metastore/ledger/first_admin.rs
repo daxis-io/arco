@@ -12,7 +12,7 @@ use arco_core::audit::DecisionAuditOutcome;
 use chrono::Utc;
 use ulid::Ulid;
 
-use super::{MetastoreLedger, protocol};
+use super::{MetastoreLedger, event_path, protocol, sequence_path};
 use crate::authz::compiler::compile_scope_permissions;
 use crate::authz::object_access::METASTORE_OBJECT_TYPE;
 use crate::authz::privileges::Privilege;
@@ -20,9 +20,7 @@ use crate::error::{CatalogError, Result};
 use crate::metastore::events::{
     GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind, PrincipalRecord,
 };
-use crate::metastore::publish::{
-    load_published_storage_governance_if_configured, publish_governance_of,
-};
+use crate::metastore::publish::republish_governance_if_configured;
 use crate::metastore::replay::MetastoreState;
 
 const MANAGE: &str = "MANAGE";
@@ -108,6 +106,26 @@ fn decide(
 }
 
 impl MetastoreLedger {
+    /// Whether a failed append is known to have left no event.
+    ///
+    /// The append can also fail after its event is durable, or while the write
+    /// may still arrive. The audit must not call that a failure.
+    async fn append_did_not_land(&self, event: &MetastoreEvent) -> bool {
+        match self.read_own_event_key(&event_path(&event.event_id)).await {
+            // Nothing can arrive unless the event holds its sequence.
+            Ok(None) => match self.storage.get_raw(&sequence_path(event.sequence)).await {
+                Ok(owner) => owner.as_ref() != event.event_id.as_bytes(),
+                Err(arco_core::Error::NotFound(_)) => true,
+                Err(_) => false,
+            },
+            // A filler at the key fences the event off.
+            Ok(Some(found)) => {
+                serde_json::from_slice::<MetastoreEvent>(&found).is_ok_and(|found| found != *event)
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Makes `principal` the first administrator of this workspace's metastore:
     /// registers it if needed and grants it `MANAGE` on the metastore.
     ///
@@ -120,7 +138,8 @@ impl MetastoreLedger {
     /// published again, because the server refuses one behind the ledger. Each
     /// decision is recorded in the durable audit before it has an effect; if
     /// that fails, nothing changes. An attempt without an outcome was
-    /// interrupted: run the command again.
+    /// interrupted, or stopped on an error after which the ledger may have
+    /// changed: run the command again.
     ///
     /// # Errors
     ///
@@ -180,23 +199,22 @@ impl MetastoreLedger {
         // The events are planned on the state read above. Another writer that
         // takes one of their sequences makes the append fail.
         for mutation in mutations {
-            self.append_event(&MetastoreEvent::new_scoped(
-                &scope,
-                Ulid::new().to_string(),
-                sequence,
-                mutation,
-            ))
-            .await?;
+            let event =
+                MetastoreEvent::new_scoped(&scope, Ulid::new().to_string(), sequence, mutation);
+            if let Err(error) = self.append_event(&event).await {
+                // The caller needs the ledger's error, also if this fails.
+                if self.append_did_not_land(&event).await
+                    && let Err(audit) = self
+                        .finish_audit(&attempt, DecisionAuditOutcome::Failed)
+                        .await
+                {
+                    tracing::warn!(error = %audit, "first administrator failure was not recorded");
+                }
+                return Err(error);
+            }
             sequence += 1;
         }
-        // This is an error when the projection is behind the ledger.
-        if load_published_storage_governance_if_configured(&self.storage)
-            .await
-            .is_err()
-        {
-            publish_governance_of(self).await?;
-            load_published_storage_governance_if_configured(&self.storage).await?;
-        }
+        republish_governance_if_configured(self, &self.storage).await?;
         self.finish_audit(&attempt, DecisionAuditOutcome::Committed)
             .await?;
         Ok(changed)

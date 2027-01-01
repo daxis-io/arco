@@ -70,6 +70,33 @@ pub(in crate::metastore) async fn publish_governance_of(ledger: &MetastoreLedger
         })
 }
 
+/// Publishes governance again if the workspace has a projection that cannot be
+/// served at the ledger's position.
+///
+/// Does nothing where governance was never published: an empty projection would
+/// refuse every table location. A storage error while looking for the pointer
+/// says nothing about that and is returned.
+///
+/// # Errors
+/// Returns an error if the storage cannot be read, or if the projection cannot
+/// be published or served afterwards. Repeating the call is safe.
+pub(in crate::metastore) async fn republish_governance_if_configured(
+    ledger: &MetastoreLedger,
+    storage: &ScopedStorage,
+) -> Result<()> {
+    let pointer = storage
+        .head_raw(METASTORE_PROJECTION_POINTER)
+        .await
+        .map_err(CatalogError::from)?;
+    if pointer.is_none() || load_published_storage_governance(storage).await.is_ok() {
+        return Ok(());
+    }
+    // The load does not tell a failed read from a stale projection. Either way
+    // the pointer exists, so this publishes what the ledger says.
+    publish_governance_of(ledger).await?;
+    load_published_storage_governance(storage).await.map(|_| ())
+}
+
 /// Outcome of the pointer compare-and-swap step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerPublishResult {

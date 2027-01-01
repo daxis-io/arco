@@ -2,7 +2,8 @@
 //! what that principal can then do over HTTP.
 
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Result;
 use arco_api::config::Config;
@@ -31,6 +32,8 @@ const TENANT: &str = "acme";
 const WORKSPACE: &str = "analytics";
 const UC: &str = "/api/2.1/unity-catalog";
 const ICEBERG: &str = "/iceberg/v1/arco";
+const POINTER: &str = "manifests/metastore_projection.pointer.json";
+const SEQUENCES: &str = "ledger/metastore-sequences/";
 
 fn storage(backend: &Arc<dyn StorageBackend>) -> Result<ScopedStorage> {
     Ok(ScopedStorage::new(Arc::clone(backend), TENANT, WORKSPACE)?)
@@ -300,6 +303,34 @@ async fn ungoverned_workspaces_stay_ungoverned() -> Result<()> {
     Ok(())
 }
 
+/// Operation, principal, reason and result of every recorded outcome.
+async fn outcomes(
+    backend: &Arc<dyn StorageBackend>,
+) -> Result<Vec<(String, String, String, String)>> {
+    let mut seen = Vec::new();
+    for object in backend.list("").await? {
+        if !object.path.contains("/decision-audit/v1/outcomes/") {
+            continue;
+        }
+        let record: Value = serde_json::from_slice(&backend.get(&object.path).await?)?;
+        let text = |pointer: &str| {
+            record
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        seen.push((
+            text("/fields/operation"),
+            text("/fields/principal"),
+            text("/fields/reason"),
+            text("/kind/outcome/result"),
+        ));
+    }
+    seen.sort();
+    Ok(seen)
+}
+
 /// Success and refusal both leave a durable record.
 #[tokio::test]
 async fn every_decision_is_recorded() -> Result<()> {
@@ -314,32 +345,7 @@ async fn every_decision_is_recorded() -> Result<()> {
             .await
             .is_err()
     );
-    let mut seen = Vec::new();
-    for object in backend.list("").await? {
-        if !object.path.contains("/decision-audit/v1/outcomes/") {
-            continue;
-        }
-        let record: Value = serde_json::from_slice(&backend.get(&object.path).await?)?;
-        seen.push((
-            record["fields"]["operation"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
-            record["fields"]["principal"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
-            record["fields"]["reason"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
-            record["kind"]["outcome"]["result"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
-        ));
-    }
-    seen.sort();
+    let seen = outcomes(&backend).await?;
     let expected = [
         ("alice", "first_administrator", "committed"),
         ("bob", "metastore_already_has_an_administrator", "failed"),
@@ -356,17 +362,59 @@ async fn every_decision_is_recorded() -> Result<()> {
     Ok(())
 }
 
-/// Storage that takes every write except those of the decision audit.
-struct NoAudit(Arc<dyn StorageBackend>);
+/// Storage that fails on request.
+struct Faults {
+    inner: Arc<dyn StorageBackend>,
+    /// Writes of a path that contains one of these fail.
+    puts: Mutex<Vec<&'static str>>,
+    /// The next read of the metadata of such a path fails.
+    head_once: Mutex<Option<&'static str>>,
+    /// The next read of such an object fails.
+    get_once: Mutex<Option<&'static str>>,
+    /// Another writer takes the next ledger sequence first.
+    lose_race: AtomicBool,
+}
+
+impl Faults {
+    fn new(inner: &Arc<dyn StorageBackend>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(inner),
+            puts: Mutex::new(Vec::new()),
+            head_once: Mutex::new(None),
+            get_once: Mutex::new(None),
+            lose_race: AtomicBool::new(false),
+        })
+    }
+
+    fn ledger(self: &Arc<Self>) -> Result<MetastoreLedger> {
+        let backend: Arc<dyn StorageBackend> = self.clone();
+        Ok(MetastoreLedger::new(storage(&backend)?)?)
+    }
+}
+
+fn hit(fault: &Mutex<Option<&'static str>>, path: &str) -> arco_core::Result<()> {
+    let mut fault = fault.lock().unwrap_or_else(PoisonError::into_inner);
+    if fault.is_some_and(|part| path.contains(part)) {
+        *fault = None;
+        drop(fault);
+        return Err(arco_core::Error::storage("injected"));
+    }
+    Ok(())
+}
+
+fn set<T>(fault: &Mutex<T>, value: T) {
+    *fault.lock().unwrap_or_else(PoisonError::into_inner) = value;
+}
 
 #[async_trait]
-impl StorageBackend for NoAudit {
+impl StorageBackend for Faults {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
-        self.0.get(path).await
+        hit(&self.get_once, path)?;
+        self.inner.get(path).await
     }
 
     async fn get_range(&self, path: &str, range: std::ops::Range<u64>) -> arco_core::Result<Bytes> {
-        self.0.get_range(path, range).await
+        self.inner.get_range(path, range).await
     }
 
     async fn put(
@@ -375,22 +423,33 @@ impl StorageBackend for NoAudit {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        if path.contains("/decision-audit/") {
-            return Err(arco_core::Error::storage("audit refused"));
+        let refused = {
+            let puts = self.puts.lock().unwrap_or_else(PoisonError::into_inner);
+            puts.iter().any(|part| path.contains(part))
+        };
+        if refused {
+            return Err(arco_core::Error::storage("injected"));
         }
-        self.0.put(path, data, precondition).await
+        if path.contains(SEQUENCES) && self.lose_race.swap(false, Ordering::SeqCst) {
+            let other = Bytes::from_static(b"another-event");
+            self.inner
+                .put(path, other, WritePrecondition::DoesNotExist)
+                .await?;
+        }
+        self.inner.put(path, data, precondition).await
     }
 
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
-        self.0.delete(path).await
+        self.inner.delete(path).await
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
-        self.0.list(prefix).await
+        self.inner.list(prefix).await
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
-        self.0.head(path).await
+        hit(&self.head_once, path)?;
+        self.inner.head(path).await
     }
 
     async fn signed_url(
@@ -398,15 +457,17 @@ impl StorageBackend for NoAudit {
         path: &str,
         expiry: std::time::Duration,
     ) -> arco_core::Result<String> {
-        self.0.signed_url(path, expiry).await
+        self.inner.signed_url(path, expiry).await
     }
 }
 
 #[tokio::test]
 async fn nothing_changes_without_the_audit() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
-    let no_audit: Arc<dyn StorageBackend> = Arc::new(NoAudit(Arc::clone(&backend)));
-    let refused = MetastoreLedger::new(storage(&no_audit)?)?
+    let faults = Faults::new(&backend);
+    set(&faults.puts, vec!["/decision-audit/"]);
+    let refused = faults
+        .ledger()?
         .grant_first_administrator("alice", "operator")
         .await;
     assert!(
@@ -414,6 +475,136 @@ async fn nothing_changes_without_the_audit() -> Result<()> {
         "{refused:?}"
     );
     assert!(backend.list("").await?.is_empty());
+    Ok(())
+}
+
+/// One unreadable answer about the projection is not a sign of governance.
+#[tokio::test]
+async fn a_storage_error_does_not_enable_governance() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let faults = Faults::new(&backend);
+    set(&faults.head_once, Some(POINTER));
+    let ledger = faults.ledger()?;
+    let failed = ledger.grant_first_administrator("alice", "operator").await;
+    let pointer = storage(&backend)?.head_raw(POINTER).await?;
+    assert!(pointer.is_none(), "{failed:?}");
+    assert!(
+        matches!(failed, Err(CatalogError::Storage { .. })),
+        "{failed:?}"
+    );
+
+    assert!(
+        !ledger
+            .grant_first_administrator("alice", "operator")
+            .await?
+    );
+    assert!(storage(&backend)?.head_raw(POINTER).await?.is_none());
+    assert!(may_create_a_catalog(&backend, "alice").await?);
+    Ok(())
+}
+
+/// With governance, one failed read leaves the workspace available, either at
+/// once or after the command is repeated.
+#[tokio::test]
+async fn a_storage_error_does_not_leave_governance_behind() -> Result<()> {
+    for by_head in [false, true] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let storage = storage(&backend)?;
+        seed_principal_of_kind(&storage, "other", PrincipalKind::User).await?;
+        publish_storage_governance_projection(&storage).await?;
+        let faults = Faults::new(&backend);
+        let fault = if by_head {
+            &faults.head_once
+        } else {
+            &faults.get_once
+        };
+        set(fault, Some(POINTER));
+        let ledger = faults.ledger()?;
+        let first = ledger.grant_first_administrator("alice", "operator").await;
+        assert_eq!(first.is_err(), by_head, "{first:?}");
+        if by_head {
+            ledger
+                .grant_first_administrator("alice", "operator")
+                .await?;
+        }
+        load_published_storage_governance(&storage).await?;
+    }
+    Ok(())
+}
+
+/// A grant that did not land is recorded as failed, and the caller gets the
+/// ledger's own error.
+#[tokio::test]
+async fn a_failed_append_is_recorded() -> Result<()> {
+    for lose_race in [true, false] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let faults = Faults::new(&backend);
+        if lose_race {
+            faults.lose_race.store(true, Ordering::SeqCst);
+        } else {
+            set(&faults.puts, vec![SEQUENCES]);
+        }
+        let error = faults
+            .ledger()?
+            .grant_first_administrator("alice", "operator")
+            .await;
+        if lose_race {
+            assert!(
+                matches!(&error, Err(CatalogError::PreconditionFailed { message })
+                    if message.contains("already reserved")),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, Err(CatalogError::Storage { .. })),
+                "{error:?}"
+            );
+        }
+        let results: Vec<_> = outcomes(&backend)
+            .await?
+            .into_iter()
+            .map(|(.., result)| result)
+            .collect();
+        assert_eq!(results, ["failed"], "lost race: {lose_race}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_audit_does_not_hide_the_append_error() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let faults = Faults::new(&backend);
+    set(
+        &faults.puts,
+        vec![SEQUENCES, "/decision-audit/v1/outcomes/"],
+    );
+    let error = faults
+        .ledger()?
+        .grant_first_administrator("alice", "operator")
+        .await;
+    assert!(
+        matches!(error, Err(CatalogError::Storage { .. })),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+/// An append can fail after its event is durable. That is no failure to
+/// record: the attempt stays open and the next run finishes.
+#[tokio::test]
+async fn an_append_that_may_have_landed_is_not_recorded_as_failed() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let faults = Faults::new(&backend);
+    set(&faults.puts, vec!["ledger/metastore-latest/watermark.json"]);
+    let ledger = faults.ledger()?;
+    let error = ledger.grant_first_administrator("alice", "operator").await;
+    assert!(error.is_err(), "{error:?}");
+    assert!(outcomes(&backend).await?.is_empty());
+    set(&faults.puts, Vec::new());
+    ledger
+        .grant_first_administrator("alice", "operator")
+        .await?;
+    assert!(may_create_a_catalog(&backend, "alice").await?);
     Ok(())
 }
 

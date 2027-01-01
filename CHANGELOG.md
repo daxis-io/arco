@@ -222,7 +222,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   that text followed by a folder. Another spelling of the same folder is
   refused. The rule now includes `write.object-storage.path`,
   `write.folder-storage.path` and `write.files.path`. Declare a separate path
-  when the table is created.
+  when the table is created. File paths inside Iceberg metadata are not checked:
+  isolating data files still needs storage credentials limited to one table.
 - **First administrator:** `arco-api grant-first-admin TENANT WORKSPACE OPERATOR
   --principal ID` makes the first metastore administrator of a workspace whose
   ledger protocol is not active. It uses the server's own rule for who is an

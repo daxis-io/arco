@@ -465,7 +465,8 @@ async fn a_refused_catalog_operation_stops_the_whole_root() -> Result<()> {
 }
 
 /// Replaying another principal's applied request, key and all, gives an
-/// unauthorized caller the one refusal for a used key.
+/// unauthorized caller the refusal of an unused key, so it does not learn that
+/// the key was used.
 #[tokio::test]
 async fn an_unauthorized_replay_does_not_disclose_the_outcome() -> Result<()> {
     for surface in SURFACES {
@@ -482,24 +483,15 @@ async fn an_unauthorized_replay_does_not_disclose_the_outcome() -> Result<()> {
             .await?
             .assert_ok(case.prefix);
 
-            for user in [Some(USER), None] {
-                fixture
-                    .assert_refused(surface, &case.request, "applied", user, CLAIM_DENIED)
-                    .await?;
-            }
             let unmet = case.unmet();
-            fixture
-                .assert_refused(surface, &case.request, "unused", Some(USER), &unmet)
-                .await?;
-            fixture
-                .assert_refused(
-                    surface,
-                    &case.request,
-                    "unused",
-                    None,
-                    &format!("{}:unauthenticated_principal", case.prefix),
-                )
-                .await?;
+            let anonymous = format!("{}:unauthenticated_principal", case.prefix);
+            for key in ["applied", "unused"] {
+                for (user, message) in [(Some(USER), &unmet), (None, &anonymous)] {
+                    fixture
+                        .assert_refused(surface, &case.request, key, user, message)
+                        .await?;
+                }
+            }
         }
     }
     Ok(())
@@ -579,7 +571,8 @@ async fn a_drop_retry_is_authorized_on_the_table_it_dropped() -> Result<()> {
 }
 
 const NEWCOMER: &str = "newcomer";
-/// The refusal for a used key whose claim the caller may not learn about.
+/// The refusal for a caller who may make the change, but not with a key that
+/// was used for an object they may not manage.
 const CLAIM_DENIED: &str = "idempotency_key_denied:authz_absence_of_allow";
 
 /// A principal who may manage only `table_id`.
@@ -690,10 +683,10 @@ async fn a_claim_on_another_table_discloses_no_state() -> Result<()> {
                 (Some("stranger"), "authz_absence_of_allow"),
                 (Some(USER), "authz_absence_of_allow"),
             ] {
-                let unused = format!("drop_table_denied:{reason}");
-                for (key, message) in [("drop", CLAIM_DENIED), ("unused", unused.as_str())] {
+                let message = format!("drop_table_denied:{reason}");
+                for key in ["drop", "unused"] {
                     fixture
-                        .assert_refused(surface, &drop_table(), key, user, message)
+                        .assert_refused(surface, &drop_table(), key, user, &message)
                         .await?;
                 }
             }
@@ -813,9 +806,10 @@ async fn assert_body_conflict(
     Ok(())
 }
 
-/// The key of a root with a catalog operation gives a caller who may not manage
-/// its table one refusal, whether the request is that root, another catalog
-/// operation, or has no catalog operation at all.
+/// The key of a root with a catalog operation tells a caller who may not manage
+/// its table nothing about that operation. A catalog request gets the refusal
+/// that its own authority calls for. A request without a catalog operation gets
+/// the conflict of any used key.
 #[tokio::test]
 async fn a_catalog_root_key_refuses_every_uncovered_request_alike() -> Result<()> {
     for state in [
@@ -851,19 +845,36 @@ async fn a_catalog_root_key_refuses_every_uncovered_request_alike() -> Result<()
             .await?;
 
         let before = store_cut(&fixture.backend).await?;
-        for (user, mutations) in [
-            (NEWCOMER, matching),
-            (NEWCOMER, vec![catalog_mutation(&update("changed"))]),
-            (NEWCOMER, vec![catalog_mutation(&drop_table())]),
-            (NEWCOMER, vec![cancel_run("run-root")]),
-            (NEWCOMER, vec![cancel_run("run-other")]),
-            ("stranger", vec![cancel_run("run-root")]),
-            ("stranger", vec![catalog_mutation(&update("changed"))]),
+        for (user, mutations, message) in [
+            (NEWCOMER, matching, CLAIM_DENIED),
+            (
+                NEWCOMER,
+                vec![catalog_mutation(&update("changed"))],
+                CLAIM_DENIED,
+            ),
+            (
+                NEWCOMER,
+                vec![catalog_mutation(&drop_table())],
+                CLAIM_DENIED,
+            ),
+            (
+                "stranger",
+                vec![catalog_mutation(&update("changed"))],
+                "update_table_denied:authz_absence_of_allow",
+            ),
         ] {
             let root = CommitRootTransactionRequest { mutations };
             post(&fixture.router, ROOT, &root, "used", Some(user))
                 .await?
-                .assert_forbidden(CLAIM_DENIED, &format!("{what} as {user}"));
+                .assert_forbidden(message, &format!("{what} as {user}"));
+            assert_eq!(store_cut(&fixture.backend).await?, before, "{what} wrote");
+        }
+        for (user, run) in [
+            (NEWCOMER, "run-root"),
+            (NEWCOMER, "run-other"),
+            ("stranger", "run-root"),
+        ] {
+            assert_body_conflict(&fixture, vec![cancel_run(run)], "used", user, &what).await?;
             assert_eq!(store_cut(&fixture.backend).await?, before, "{what} wrote");
         }
         if state != ClaimState::Malformed {
@@ -1027,10 +1038,8 @@ async fn a_claim_is_covered_on_its_own_schema() -> Result<()> {
             fixture
                 .assert_refused(surface, &mismatch, "used", Some(NEWCOMER), CLAIM_DENIED)
                 .await?;
-            for (key, message) in [
-                ("used", CLAIM_DENIED),
-                ("unused", "update_table_denied:authz_absence_of_allow"),
-            ] {
+            for key in ["used", "unused"] {
+                let message = "update_table_denied:authz_absence_of_allow";
                 fixture
                     .assert_refused(surface, &update("changed"), key, Some(NEWCOMER), message)
                     .await?;
@@ -1116,6 +1125,17 @@ async fn a_root_claim_without_a_catalog_claim_discloses_no_state() -> Result<()>
 }
 
 const SCHEMA_MANAGER: &str = "schema-manager";
+
+/// The refusal of a drop whose name is gone and whose key was used. The schema's
+/// manager may drop what the name resolves to, so the key is what refuses them.
+/// Anyone else gets the refusal of an unused key.
+fn drop_refusal(user: &str) -> &'static str {
+    if user == SCHEMA_MANAGER {
+        CLAIM_DENIED
+    } else {
+        "drop_table_denied:authz_absence_of_allow"
+    }
+}
 
 /// What is left of a completed drop whose claims do not record its table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1297,14 +1317,15 @@ impl Fixture {
         Ok(())
     }
 
-    /// How a reply to a used key differs from the uniform refusal, or what it
-    /// wrote. `kept` is the store the refusal must leave.
+    /// How a reply to a used drop key differs from the refusal of `user`, or what
+    /// it wrote. `kept` is the store the refusal must leave.
     async fn not_refused(
         &self,
+        user: &str,
         reply: &Reply,
         kept: &BTreeMap<String, Bytes>,
     ) -> Result<Option<String>> {
-        if reply.status != StatusCode::FORBIDDEN || reply.message() != CLAIM_DENIED {
+        if reply.status != StatusCode::FORBIDDEN || reply.message() != drop_refusal(user) {
             return Ok(Some(format!("{} {}", reply.status, reply.message())));
         }
         let changed = store_cut(&self.backend).await? != *kept;
@@ -1339,7 +1360,7 @@ async fn unresolvable_evidence_is_not_an_attempt_without_a_table() -> Result<()>
                     if reply.status != StatusCode::OK || reply.body != first.body {
                         wrong.push(format!("{what} as {user}: {}", reply.message()));
                     }
-                } else if let Some(problem) = fixture.not_refused(&reply, &before).await? {
+                } else if let Some(problem) = fixture.not_refused(user, &reply, &before).await? {
                     wrong.push(format!("{what} as {user}: {problem}"));
                 }
             }
@@ -1387,7 +1408,7 @@ async fn an_unrecorded_attempt_that_names_no_table_needs_an_administrator() -> R
             for user in [SCHEMA_MANAGER, USER] {
                 let reply =
                     send(&fixture.router, surface, &drop_table(), "drop", Some(user)).await?;
-                if let Some(problem) = fixture.not_refused(&reply, &before).await? {
+                if let Some(problem) = fixture.not_refused(user, &reply, &before).await? {
                     disclosed.push(format!("{what} as {user}: {problem}"));
                 }
             }
@@ -1483,8 +1504,9 @@ async fn an_unfinished_root_without_its_child_claim_needs_an_administrator() -> 
                 assert_eq!(reply.status, StatusCode::CONFLICT, "{what}");
                 assert!(reply.message().contains(&tx_id), "{what}");
             } else {
+                let message = drop_refusal(user);
                 fixture
-                    .assert_refused(root, &drop_table(), "drop", Some(user), CLAIM_DENIED)
+                    .assert_refused(root, &drop_table(), "drop", Some(user), message)
                     .await?;
             }
         }
@@ -1847,12 +1869,7 @@ async fn disclosure_refused_root_does_not_reserve_a_handle_key() -> Result<()> {
         .delete(&ControlPlaneTxPaths::handle_identity_authority(&handle, 1)?)
         .await?;
     let before = store_cut(&f.backend).await?;
-    let root = CommitRootTransactionRequest {
-        mutations: vec![cancel_run("run-root")],
-    };
-    post(&f.router, ROOT, &root, &key, Some(USER))
-        .await?
-        .assert_forbidden(CLAIM_DENIED, "root");
+    assert_body_conflict(&f, vec![cancel_run("run-root")], &key, USER, "root").await?;
     assert!(
         before == store_cut(&f.backend).await?,
         "refusal wrote a reservation"

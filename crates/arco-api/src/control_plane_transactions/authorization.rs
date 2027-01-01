@@ -206,6 +206,23 @@ impl AuthorizedCatalogMutation {
     }
 }
 
+/// The answer to a caller who may not learn about the claim that holds its key.
+///
+/// A request without a catalog operation has no catalog decision to report. It
+/// gets the conflict that any other use of the key gives, which does not say that
+/// the key belongs to a catalog change.
+pub(super) fn claim_refusal(has_catalog_operation: bool, error: ApiError) -> ApiError {
+    if !has_catalog_operation && error.status() == axum::http::StatusCode::FORBIDDEN {
+        return key_conflict();
+    }
+    error
+}
+
+/// The conflict of a key that was used for another request.
+pub(super) fn key_conflict() -> ApiError {
+    ApiError::conflict("Idempotency-Key already used with different request body")
+}
+
 impl ControlPlaneTransactionService<'_> {
     /// Authorizes one catalog operation for the request principal.
     ///
@@ -240,6 +257,8 @@ impl ControlPlaneTransactionService<'_> {
             .map_err(ApiError::from)?;
 
         let subject = Subject::of(&command);
+        // Without a principal nothing is read: neither the name nor a claim.
+        catalog_authz::require_principal(&self.ctx, subject.operation)?;
         // A rename also creates a name in the schema. No table scope covers
         // that, so it is required here for a first attempt and a retry alike.
         if let CatalogMutation::RenameTable {
@@ -273,14 +292,16 @@ impl ControlPlaneTransactionService<'_> {
         let mut claimed = None;
         for (domain, kind, meta, request_hash) in keys {
             let path = ControlPlaneTxPaths::idempotency(domain, &meta.idempotency_key);
-            let Some(claim) = self.load_claim(&path, true).await? else {
-                continue;
+            // A caller whom neither the current target nor the claim admits gets
+            // the refusal of an unused key, so it does not learn that this one
+            // was used.
+            let claim = match self.load_claim(&path, true).await {
+                Ok(Some(claim)) => claim.value,
+                Ok(None) => continue,
+                Err(error) => return Err(current.err().unwrap_or(error)),
             };
-            let claim = claim.value;
             let same = claim.kind == kind && claim.request_hash == request_hash;
-            // A caller the claim does not cover gets its one refusal, also when
-            // the current target refuses them.
-            let scope = self
+            let covered = self
                 .cover_claim(
                     Some(&subject),
                     current.as_ref().ok(),
@@ -289,7 +310,11 @@ impl ControlPlaneTransactionService<'_> {
                     &claim,
                     same,
                 )
-                .await?;
+                .await;
+            let scope = match covered {
+                Ok(scope) => scope,
+                Err(error) => return Err(current.err().unwrap_or(error)),
+            };
             if same
                 && matches!(scope, Some(ClaimCatalogScope::Table { .. }))
                 && !self.claim_is_freed(domain, &claim).await
@@ -450,7 +475,8 @@ impl ControlPlaneTransactionService<'_> {
     /// Claiming a key runs this before it compares, classifies, fences, repairs
     /// or returns the claim that holds it, whatever the request contains.
     /// `held` is the request's catalog operation, if it has one, and `same`
-    /// says whether the claim is for this same request body.
+    /// says whether the claim is for this same request body. Without a catalog
+    /// operation the refusal is the conflict of any used key.
     pub(super) async fn require_claim(
         &self,
         held: Option<&AuthorizedCatalogMutation>,
@@ -463,7 +489,8 @@ impl ControlPlaneTransactionService<'_> {
         let held = held.map(AuthorizedCatalogMutation::scope);
         let scope = self
             .cover_claim(subject.as_ref(), held, domain, meta, claim, same)
-            .await?;
+            .await
+            .map_err(|error| claim_refusal(held.is_some(), error))?;
         if same
             && matches!(scope, Some(ClaimCatalogScope::Table { .. }))
             && scope.as_ref() != held

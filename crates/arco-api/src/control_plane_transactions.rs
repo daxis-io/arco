@@ -82,7 +82,7 @@ mod handles;
 #[cfg(test)]
 mod handles_tests;
 
-use authorization::AuthorizedCatalogMutation;
+use authorization::{AuthorizedCatalogMutation, claim_refusal, key_conflict};
 
 #[cfg(test)]
 mod admission_tests {
@@ -2438,7 +2438,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
             && (admission.is_some()
                 || (legacy && guarded && handles::is_handle_identity(&meta.idempotency_key)))
         {
-            existing_claim = self.load_claim(&path, guarded).await?.is_some();
+            existing_claim = self
+                .load_claim(&path, guarded)
+                .await
+                .map_err(|error| claim_refusal(authorized.is_some(), error))?
+                .is_some();
             if !existing_claim && let Some(batch) = admission {
                 batch.validate_event_ids(Utc::now(), &self.state.config)?;
                 validate_cancellable_runs(self.storage.clone(), &batch.events).await?;
@@ -2474,15 +2478,18 @@ impl<'a> ControlPlaneTransactionService<'a> {
             match claim_write {
                 WriteOutcome::Written => return Ok(IdempotencyClaim::Fresh(claim)),
                 WriteOutcome::PreconditionFailed => {
-                    let existing = self.load_claim(&path, guarded).await?.ok_or_else(|| {
-                        if policy.is_frozen() {
-                            ApiError::conflict("frozen handle idempotency marker is missing")
-                        } else {
-                            ApiError::internal(
-                                "idempotency marker disappeared after claim conflict",
-                            )
-                        }
-                    })?;
+                    let existing = self.load_claim(&path, guarded).await;
+                    let existing = existing
+                        .map_err(|error| claim_refusal(authorized.is_some(), error))?
+                        .ok_or_else(|| {
+                            if policy.is_frozen() {
+                                ApiError::conflict("frozen handle idempotency marker is missing")
+                            } else {
+                                ApiError::internal(
+                                    "idempotency marker disappeared after claim conflict",
+                                )
+                            }
+                        })?;
                     if guarded {
                         let same = existing.value.kind == kind
                             && existing.value.request_hash == request_hash;
@@ -2511,9 +2518,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                     // request, so accepting a different body here would return a success receipt
                     // for events that were never appended.
                     if existing.value.request_hash != request_hash {
-                        return Err(ApiError::conflict(
-                            "Idempotency-Key already used with different request body",
-                        ));
+                        return Err(key_conflict());
                     }
                     admit_bound_claim(&existing.value, replay_bindings.request.as_ref())?;
                     if legacy && guarded && existing_claim {
@@ -3577,9 +3582,7 @@ fn admit_bound_claim(
     request: Option<&arco_core::ReplayBinding>,
 ) -> Result<(), ApiError> {
     match &existing.binding {
-        Some(binding) if binding.admits(request).is_err() => Err(ApiError::conflict(
-            "Idempotency-Key already used with different request body",
-        )),
+        Some(binding) if binding.admits(request).is_err() => Err(key_conflict()),
         _ => Ok(()),
     }
 }

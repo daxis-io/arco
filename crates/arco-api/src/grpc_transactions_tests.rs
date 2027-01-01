@@ -777,11 +777,20 @@ async fn grpc_drop_retry_succeeds_after_a_lost_reply() -> Result<()> {
 
     compactor.lose_replies.store(false, Ordering::SeqCst);
     let before = catalog_grants::store_cut(&backend).await?;
-    for user in [None, Some("stranger")] {
-        let refused = send_catalog(&mut client, false, Some(drop_orders()), "drop", user)
-            .await
-            .expect_err("unauthorized retry");
-        assert_eq!(refused.code(), Code::PermissionDenied, "{user:?}");
+    // The refusal does not say that the key was used.
+    for (user, reason) in [
+        (None, "unauthenticated_principal"),
+        (Some("stranger"), "authz_absence_of_allow"),
+    ] {
+        for root in [false, true] {
+            for key in ["drop", "unused"] {
+                let refused = send_catalog(&mut client, root, Some(drop_orders()), key, user)
+                    .await
+                    .expect_err("unauthorized retry");
+                assert_eq!(refused.code(), Code::PermissionDenied, "{user:?} {key}");
+                assert_eq!(refused.message(), format!("drop_table_denied:{reason}"));
+            }
+        }
     }
     assert_eq!(catalog_grants::store_cut(&backend).await?, before);
 

@@ -27,6 +27,18 @@ use crate::server::AppState;
 /// Catalog that native namespaces belong to.
 pub const NATIVE_CATALOG: &str = "default";
 
+/// Returns the request principal, or the refusal that [`require`] gives without
+/// one.
+pub(crate) fn require_principal<'a>(
+    ctx: &'a RequestContext,
+    operation: &str,
+) -> Result<&'a str, ApiError> {
+    ctx.user_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ApiError::forbidden(format!("{operation}:unauthenticated_principal")))
+}
+
 /// Authorizes `access` for the request principal, fail-closed.
 ///
 /// Returns `403` with a stable `{operation}:{reason}` message when the request
@@ -39,9 +51,7 @@ pub async fn require(
     operation: &str,
 ) -> Result<(), ApiError> {
     let denied = |reason: &str| ApiError::forbidden(format!("{operation}:{reason}"));
-    let Some(principal) = ctx.user_id.as_deref().filter(|id| !id.is_empty()) else {
-        return Err(denied("unauthenticated_principal"));
-    };
+    let principal = require_principal(ctx, operation)?;
     let scope = scope_of(ctx)?;
     let Some(permissions) = arco_uc::permissions::resolve_admitted_permissions(
         state.catalog_permissions.as_ref(),

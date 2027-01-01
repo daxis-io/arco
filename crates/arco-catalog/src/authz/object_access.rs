@@ -358,7 +358,8 @@ impl CatalogAccess {
 
     /// Evaluates this access for a principal against a compiled view.
     ///
-    /// A metastore administrator satisfies every requirement.
+    /// A metastore administrator satisfies every requirement. An access without
+    /// requirements is a programming error and admits nobody.
     ///
     /// # Errors
     ///
@@ -381,6 +382,13 @@ impl CatalogAccess {
             AuthzDecision::denial_reason(&request, permissions)
         };
 
+        if self.requirements.is_empty() {
+            return Err(CatalogAccessDenial {
+                reason_code: "absence_of_allow".to_owned(),
+                privilege: Privilege::Manage,
+                object_type: METASTORE_OBJECT_TYPE,
+            });
+        }
         let Some(denial) = self.requirements.iter().find_map(|requirement| {
             let reason_code = denial_reason(&requirement.securable, requirement.privilege)?;
             Some(CatalogAccessDenial {

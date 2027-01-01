@@ -4,6 +4,12 @@
 //! publication can differ from the order of the IDs. In a workspace whose manifest carries no
 //! fold capability, a reload merges task and run rows by ID, while receipts are kept whatever
 //! their order. A completion that is published late then loses its row and keeps its receipt.
+//! Such a workspace does not converge while the completion receipt is kept. With tombstone
+//! emission enabled, a receipt can be pruned after its 30-day retention.
+//!
+//! A capability prevents new losses. It does not repair old ones, and neither does the
+//! consolidation of the deltas into a base snapshot.
+//!
 //! Tests named `known_fault_*` assert that outcome as it is today. A fix must turn them red,
 //! and the comment beside each assertion says what it should become.
 //!
@@ -45,6 +51,7 @@ impl OrchestrationLedgerWriter for WaitingLedger {
 /// The selected projection beside the ledger.
 struct Cut {
     capabilities: BTreeSet<String>,
+    consolidated: bool,
     fold: FoldState,
     ledger: Vec<OrchestrationEvent>,
 }
@@ -54,6 +61,7 @@ impl Cut {
         let (manifest, fold) = state.compactor.load_state().await.expect("load state");
         Self {
             capabilities: manifest.fold_capabilities,
+            consolidated: manifest.base_snapshot.snapshot_id.is_some(),
             fold,
             ledger: read_ledger_events(&state.storage).await,
         }
@@ -89,11 +97,12 @@ impl Cut {
         event
     }
 
-    /// The sweeper's unconditional failures in the ledger.
-    fn legacy_expiries(&self) -> usize {
-        let expiries = self.ledger.iter().filter(|event| {
-            matches!(&event.data, OrchestrationEventData::TaskFinished { worker_id, .. }
-                if worker_id == "anti-entropy")
+    /// The sweeper's failures of silent tasks in the ledger, unconditional and checked.
+    fn expiries(&self) -> usize {
+        let expiries = self.ledger.iter().filter(|event| match &event.data {
+            OrchestrationEventData::TaskFinished { worker_id, .. } => worker_id == "anti-entropy",
+            OrchestrationEventData::TaskLeaseExpired { .. } => true,
+            _ => false,
         });
         expiries.count()
     }
@@ -256,14 +265,31 @@ async fn complete_overtaken_by(state: &SweeperServiceState, overtaking: impl Fut
     assert!(matches!(answer, CallbackResult::Ok(_)), "{answer:?}");
 }
 
-/// Sweeps when a task that was last heard from before this call is past its 60 s timeout and
-/// 30 s grace, and the watermark is inside the five-minute lag guard. Returns the repairs.
-async fn sweep_after_silence(state: &SweeperServiceState) -> serde_json::Value {
-    let now = Utc::now() + chrono::Duration::seconds(100);
+/// Publishes unrelated runs until the deltas are consolidated into a base snapshot.
+async fn consolidate(state: &SweeperServiceState) {
+    let limit = state.compactor.load_state().await.expect("load state").0;
+    for run in 0..=limit.l0_limits.max_count {
+        if Cut::load(state).await.consolidated {
+            return;
+        }
+        let unrelated = in_run(&format!("unrelated-{run}"), run_triggered());
+        append_and_compact(state, vec![unrelated]).await;
+    }
+    assert!(Cut::load(state).await.consolidated, "no base snapshot");
+}
+
+/// Sweeps 100 s after the selected watermark and returns how many silent tasks it failed.
+///
+/// That is inside the five-minute lag guard. Every heartbeat and start is older than the
+/// watermark, so its task is past the 60 s timeout and 30 s grace however slow the test is.
+async fn sweep_after_silence(state: &SweeperServiceState) -> usize {
+    let before = Cut::load(state).await.expiries();
+    let (manifest, _) = state.compactor.load_state().await.expect("load state");
+    let now = manifest.watermarks.last_processed_at + chrono::Duration::seconds(100);
     let (status, summary) = post_run_summary(at(state, now)).await;
     assert_eq!(status, StatusCode::OK, "{summary}");
     assert_eq!(summary["skipped_due_to_lag"], 0, "{summary}");
-    summary["repairs_created"].clone()
+    Cut::load(state).await.expiries() - before
 }
 
 #[tokio::test]
@@ -287,26 +313,42 @@ async fn known_fault_legacy_reload_drops_a_completion_published_after_a_newer_he
 }
 
 #[tokio::test]
-async fn known_fault_legacy_expiry_cannot_end_a_task_whose_completion_was_dropped() {
+async fn known_fault_legacy_expiry_cannot_end_a_task_while_the_dropped_completion_has_a_receipt() {
     let state = seed(true).await;
     complete_overtaken_by(&state, heartbeat(&state)).await;
 
-    for sweep in 1..=2 {
+    for _ in 0..2 {
         // Desired: 0, because the task has SUCCEEDED.
         assert_eq!(sweep_after_silence(&state).await, 1);
-        let cut = Cut::load(&state).await;
-        assert_eq!(cut.legacy_expiries(), sweep);
         // The failure uses the idempotency key of the completion, so the fold ignores it.
-        cut.assert_completion_lost();
+        Cut::load(&state).await.assert_completion_lost();
     }
+}
 
-    // A capability that is selected later orders only later deltas.
-    enable(&state, DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1).await;
-    // Desired: 0, as above.
-    assert_eq!(sweep_after_silence(&state).await, 1);
-    let cut = Cut::load(&state).await;
-    assert_eq!(cut.legacy_expiries(), 3);
-    cut.assert_completion_lost();
+#[tokio::test]
+async fn known_fault_a_capability_selected_after_the_loss_does_not_restore_the_completion() {
+    for capability in CAPABILITIES {
+        let state = seed(true).await;
+        complete_overtaken_by(&state, heartbeat(&state)).await;
+        Cut::load(&state).await.assert_completion_lost();
+
+        enable(&state, capability).await;
+        Cut::load(&state).await.assert_completion_lost();
+        consolidate(&state).await;
+        Cut::load(&state).await.assert_completion_lost();
+
+        // Desired: 0, because the task has SUCCEEDED.
+        assert_eq!(sweep_after_silence(&state).await, 1, "{capability}");
+        let cut = Cut::load(&state).await;
+        if capability == LEASE_EXPIRY_V1 {
+            // A checked expiry has its own key and applies, so the finished work runs again.
+            // Desired: SUCCEEDED.
+            assert_eq!(cut.task(TASK_KEY).state, TaskState::RetryWait);
+            cut.assert_receipt(cut.completion(TASK_KEY));
+        } else {
+            cut.assert_completion_lost();
+        }
+    }
 }
 
 #[tokio::test]
@@ -327,6 +369,28 @@ async fn known_fault_legacy_reload_drops_a_run_count_when_completions_publish_ou
     // Desired: (RunState::Succeeded, 2, 2), at the late completion.
     assert_eq!(cut.run(), (RunState::Running, 1, 1));
     assert_eq!(run_row(&cut.fold).row_version, early.event_id);
+}
+
+#[tokio::test]
+async fn known_fault_a_capability_selected_after_the_loss_does_not_restore_the_run_count() {
+    for capability in CAPABILITIES {
+        let state = seed(false).await;
+        complete_overtaken_by(&state, complete(&state, PEER_TASK_KEY)).await;
+        enable(&state, capability).await;
+        for consolidated in [false, true] {
+            if consolidated {
+                consolidate(&state).await;
+            }
+            assert_eq!(sweep_after_silence(&state).await, 0);
+            let cut = Cut::load(&state).await;
+            assert_eq!(cut.consolidated, consolidated);
+            for task_key in [TASK_KEY, PEER_TASK_KEY] {
+                assert_eq!(cut.task(task_key).state, TaskState::Succeeded);
+            }
+            // Desired: (RunState::Succeeded, 2, 2).
+            assert_eq!(cut.run(), (RunState::Running, 1, 1), "{capability}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -352,12 +416,11 @@ async fn legacy_expiry_ends_a_silent_task_without_a_completion() {
     heartbeat(&state).await;
     assert_eq!(sweep_after_silence(&state).await, 1);
     let cut = Cut::load(&state).await;
-    assert_eq!(cut.legacy_expiries(), 1);
     assert_eq!(cut.task(TASK_KEY).state, TaskState::RetryWait);
 }
 
 #[tokio::test]
-async fn a_completion_published_after_a_newer_heartbeat_survives_with_any_capability() {
+async fn a_capability_prevents_the_loss_of_a_completion_published_after_a_newer_heartbeat() {
     for capability in CAPABILITIES {
         // The capability is selected before the run's work, or only just before the completion.
         for selected_first in [true, false] {
@@ -388,7 +451,7 @@ async fn a_completion_published_after_a_newer_heartbeat_survives_with_any_capabi
 }
 
 #[tokio::test]
-async fn completions_published_out_of_id_order_are_all_counted_with_any_capability() {
+async fn a_capability_prevents_the_loss_of_a_run_count() {
     for capability in CAPABILITIES {
         let state = seed(false).await;
         enable(&state, capability).await;

@@ -971,12 +971,12 @@ mod tests {
             task_id: &str,
         ) -> impl Future<Output = Result<Option<CallbackTaskState>, String>> + Send {
             let task = parse_callback_task_id(task_id).expect("callback task ID");
-            let row = self.state.tasks.get(&(task.run_id, task.task_key)).cloned();
             let cancel_requested = self
                 .state
                 .runs
-                .get(RUN_ID)
+                .get(&task.run_id)
                 .is_some_and(|run| run.cancel_requested);
+            let row = self.state.tasks.get(&(task.run_id, task.task_key)).cloned();
             async move {
                 Ok(row.map(|row| CallbackTaskState {
                     state: match row.state {

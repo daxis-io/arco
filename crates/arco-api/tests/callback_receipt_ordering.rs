@@ -22,7 +22,6 @@ use arco_core::storage::{
 use arco_core::{ScopedStorage, mint_task_token_for_attempt};
 use arco_flow::orchestration::LedgerWriter;
 use arco_flow::orchestration::compactor::MicroCompactor;
-use arco_flow::orchestration::compactor::fold::{TaskRow, TaskState};
 use arco_flow::orchestration::controllers::{ReadyDispatchAction, ReadyDispatchController};
 use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskDef, TriggerInfo,
@@ -31,6 +30,7 @@ use arco_flow::orchestration::flow_service::{
     append_events_and_compact, establish_fold_capability_barrier,
 };
 use arco_flow::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+use arco_flow::orchestration::state::{OrchestrationStateService, TaskDetail, TaskStateView};
 use arco_flow::orchestration_compaction_lock_path;
 use arco_worker_contract::callback_task_id;
 use async_trait::async_trait;
@@ -260,11 +260,10 @@ impl Worker {
         answer
     }
 
-    async fn task(&self) -> TaskRow {
-        let compactor = MicroCompactor::new(self.storage.clone());
-        let (_, state) = compactor.load_state().await.expect("load state");
-        let key = (RUN_ID.to_string(), TASK_KEY.to_string());
-        state.tasks.get(&key).cloned().expect("task row")
+    async fn task(&self) -> TaskDetail {
+        let service = OrchestrationStateService::new(self.storage.clone());
+        let task = service.get_task(RUN_ID, TASK_KEY).await;
+        task.expect("load state").expect("task")
     }
 
     async fn ledger(&self) -> Vec<OrchestrationEvent> {
@@ -304,8 +303,8 @@ async fn known_fault_a_worker_is_told_that_its_dropped_completion_succeeded() {
     // The answer is right once the task is SUCCEEDED.
     assert_accepted(&worker.complete_overtaken_by_heartbeat().await);
     let dropped = worker.task().await;
-    // Desired: TaskState::Succeeded, here and after each request below.
-    assert_eq!(dropped.state, TaskState::Running);
+    // Desired: TaskStateView::Succeeded, here and after each request below.
+    assert_eq!(dropped.state, TaskStateView::Running);
 
     // The same report is appended again, and the first receipt answers for it.
     let before = worker.ledger().await.len();
@@ -326,7 +325,7 @@ async fn known_fault_a_worker_is_told_that_its_dropped_completion_succeeded() {
     let (status, answer) = worker.post("heartbeat", json!({})).await;
     // Desired: StatusCode::GONE, as in the control below.
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(worker.task().await.state, TaskState::Running);
+    assert_eq!(worker.task().await.state, TaskStateView::Running);
 }
 
 #[tokio::test]
@@ -334,7 +333,7 @@ async fn a_worker_gets_consistent_answers_with_a_capability() {
     let worker = Worker::start(Some(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)).await;
     assert_accepted(&worker.complete_overtaken_by_heartbeat().await);
     let completed = worker.task().await;
-    assert_eq!(completed.state, TaskState::Succeeded);
+    assert_eq!(completed.state, TaskStateView::Succeeded);
 
     let before = worker.ledger().await.len();
     assert_accepted(&worker.complete(1).await);

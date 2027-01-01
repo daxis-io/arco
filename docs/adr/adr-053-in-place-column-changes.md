@@ -6,44 +6,83 @@ Proposed. Nothing here is implemented. Accepting this ADR approves the rules and
 
 ## Context
 
-[ADR-052](adr-052-catalog-column-identity.md) gives each registered column a stable ID. Arco has no native operation that changes a table's columns. The only way to change them is to register the table again, which gives every column a new ID. Any binding, lineage or analysis that uses the old IDs stops there.
+[ADR-052](adr-052-catalog-column-identity.md) gives each registered column a stable ID. Arco has no native catalog operation that changes a table's columns. The only way to change them is to register the table again, which gives every column a new ID. Any binding, lineage or analysis that uses the old IDs stops there.
 
 Three facts limit what can be built now:
 
 1. ControlV1 refuses native Delta and Iceberg data commits. Only the legacy catalog authority can support a column change today. [ADR-049](adr-049-indexed-catalog-authority.md) proposes to replace both.
-2. The bounded Delta reader accepts a `metaData` action only at version 0, requires protocol (1,2), and stops at version 15. It cannot read a table after any schema change.
-3. The native Delta commit route stores a client's actions without parsing them. A client can change the physical schema, and the catalog will not show it.
+2. The bounded Delta reader requires protocol (1,2), stops after version 15, and refuses any requested version whose history includes a second `metaData` action. Earlier versions of that table stay readable.
+3. The native Delta commit route publishes a client's actions without parsing them. A client can change the physical schema, and the catalog will not show it.
 
 ## Decision
 
+The rule behind everything below: each committed schema change has exactly one durable identity outcome, and no reader that relies on column IDs sees an unverified mix of catalog and format state.
+
 ### Identity
 
-Every request names the table ID and the expected Delta version. A change to an existing column also names its column ID and current name. An add allocates one ID, and a retry of the same request returns it. All ADR-052 rules apply.
+Every request names the table ID and the expected Delta version. A change to an existing column also names its column ID and current name. An add allocates one ID and keeps it across retries. All ADR-052 rules apply.
 
 ### Order of writes
 
 The table-format log decides whether a change happened. The catalog follows it.
 
-1. Save an intent with the column IDs, the expected table ID and version, and the exact log bytes.
-2. Commit those bytes to the format log with a conditional write.
+1. Save an intent.
+2. Publish the log entry through the existing Delta coordinator, which reserves, writes, records a receipt and finalizes.
 3. Save a schema record for the new version.
-4. Update the catalog.
+4. Update the catalog and mark the intent settled.
 
-After a crash, recovery finishes from the intent and writes the same bytes and the same IDs. A new schema change must first finish or close any earlier one. If the table was dropped in the meantime, recovery closes the intent and leaves the catalog alone. Writing the catalog first is rejected because it could advertise a column that no reader can find.
+Writing the catalog first is rejected because it could advertise a column that no reader can find.
+
+An intent binds the authorized scope, caller, operation key, request digest, table ID, expected version, allocated column IDs and exact staged bytes. It ends in one durable outcome: settled or rejected. It is rejected only after the coordinator proves that another commit took the version, or after the writer is fenced so that it can no longer publish. Until then it stays pending.
+
+### What others may do while a change is pending
+
+A change is pending from the saved intent until it is settled or rejected.
+
+| State | Reads | Writes |
+|---|---|---|
+| Before the version is finalized | Earlier versions read as before. The new version is not visible | Another commit may win the version. The intent is then rejected |
+| Finalized but not settled | Earlier versions read as before. A read or new pin of the new version, or of the latest version, gets a retryable conflict | Refused with a retryable conflict until recovery settles the change |
+| Settled | The new version is readable with its schema record | Normal |
+
+Refusing reads of the new version for this short time is stricter than necessary. It is simpler than defining a partly verified read, and it can be relaxed later.
+
+### Recovery
+
+| Interruption | Required result |
+|---|---|
+| After the intent | Resume with the same bytes and IDs, or prove the change lost and reject it |
+| After the log write, before finalization | The coordinator completes or rejects the version. It stays unreadable until then |
+| After finalization | Check the version and digest, then write the schema record with the saved IDs |
+| After the schema record | Check the record, then apply the catalog event once |
+| After the catalog update, before the response | A retry finds the recorded result. It allocates no ID and writes no event |
+| A concurrent append wins | Reject the intent. Never attach its IDs to the append's version |
+| Dropped before publication | Fence the writer, then reject the intent |
+| Dropped after publication | Keep the schema record and receipt. Leave the catalog alone. Never touch a replacement table |
+
+Creating a schema record and applying a catalog event are both safe to repeat. An existing record with different contents stops recovery for investigation. Drop, relocation and restore must fence and settle a pending change first. Recovery writes need their own authorization, as [ADR-045](adr-045-catalog-authorization-enforcement.md) requires.
 
 ### Schema records
 
-Each schema change writes one create-only record, keyed by table ID and the Delta version of its `metaData` action. The record holds the full column list with IDs, the digest of that log entry, the operation ID and any link to a format field.
+Each record is create-only and keyed by table ID and the Delta version of its governing `metaData` action. It holds the full column list with IDs, the digest of that log entry, the operation ID, and for each column the evidence that ties it to the format field.
 
-To find the columns at version V, a reader takes the latest `metaData` at or before V and fetches that record. If the record is missing or its digest differs, the answer is `unresolved`. A reader never falls back to the current catalog columns.
+History needs a trusted start:
 
-### Links to format fields
+- A new table gets a record for version 0 when it is created.
+- An existing table needs verified evidence from its original registration, or a reviewer who names each column and field pair.
+- A change is refused if the schema before it cannot be accounted for. A later change cannot repair a gap by copying the current catalog IDs forward.
 
-A format field ID alone is not proof. It shows continuity only inside one table history that Arco has checked. A verified link records the Arco scope and table ID, the storage root, the format's own table identity, the governing log or metadata digest, the field ID, and the Arco operation that created the link. A mapped Delta link also records the mapping mode and physical name.
+To find the columns at version V, a reader checks the log from version 0 to V, takes the latest `metaData` and fetches its record. The answer is `unresolved` if a log entry or record is missing, a digest differs, or any `metaData` action on the way has no record. A reader never falls back to the current catalog columns. The first slice needs the complete log from version 0. Tables whose early log has been replaced by a checkpoint need a later decision.
 
-A link becomes `unresolved` if the format table identity, root or digest changes, or if the schema changed without an Arco operation.
+### Evidence for a link to a format field
 
-A reviewer may link the columns of an existing table by naming each pair. That link is labelled `asserted`. Arco never reports it as proven.
+A format field ID alone is not proof. It shows continuity only inside one table history that Arco has checked. Each link is one of:
+
+- **Recorded:** Arco made the change or created the table, and the record names the operation.
+- **Asserted:** a reviewer named the pair. It stays asserted in every later record. Arco never reports it as proven.
+- **Unresolved:** anything else.
+
+A link records the Arco scope and table ID, the storage root, the format's own table identity and the digest of the governing metadata. A mapped Delta link also records the mapping mode, field ID and physical name. A link becomes unresolved if the table identity or root changes, or if the schema changed without an Arco operation. An ordinary data append does not affect it.
 
 ### Delta tables without column mapping
 
@@ -51,14 +90,22 @@ A reviewer may link the columns of an existing table by naming each pair. That l
 |---|---|
 | Append a nullable column | Allowed in the first slice |
 | Add a column that is not nullable | Refused |
-| Add a name the table used before, or that an active data file already contains | Refused, because old values could reappear under a new ID |
+| Add a name the table used before, or that an active data file already contains | Refused, because old values could appear under a new ID |
 | Rename or drop a column | Refused until column mapping is supported |
 | Widen a type | Refused |
 | Reorder columns | Deferred |
 
+The name check reads the full metadata history and the Parquet schema of every active file in the same pinned version, then commits against that version. It compares names the way every required reader does, including case. File statistics are not enough. The bounded reader allows at most 32 active files, so the cost is small. If any history or file cannot be checked, the change is refused.
+
 ### Enabling column mapping
 
-Column mapping raises the Delta protocol version. Treat it as permanent. Each table lists the readers it must support. Arco may enable mapping only when every listed reader has passed a test for that exact build and mapping mode, and the caller confirms the change. An empty or unknown list means refuse. The bounded Delta reader and the standard browser engine both refuse mapped tables today, so this rule currently blocks mapping for any table that needs either one.
+On a protocol (1,2) table, column mapping requires a protocol upgrade. Arco treats enabling it as permanent. Each table lists the readers it must support. Arco may enable mapping only when every listed reader has passed a test for that exact build and mapping mode, and the caller confirms the change. An empty or unknown list means refuse. The bounded Delta reader and the standard browser engine both refuse mapped tables today, so this rule blocks mapping for any table that needs either one.
+
+### Permissions, retries and read holds
+
+A change needs the existing permissions to alter the table and to commit to it: `MANAGE` and `MODIFY` on the table, plus usage on its catalog and schema. A retry follows the ADR-045 replay rules. It keeps the original IDs, and shows them only if the caller may still see the table.
+
+Starting a change and taking a Flow read hold go through the same fence, so one of them always wins. A change is refused while a Flow hold is live, and a hold is refused while a change is pending. Named-owner holds from ADR-051 keep their files. They do not promise that an old catalog fingerprint stays valid.
 
 ### Conflicts
 
@@ -69,44 +116,46 @@ Column mapping raises the Delta protocol version. Treat it as permanent. Each ta
 | Two adds with the same name | First wins. The second gets a conflict and its ID is never used |
 | Two adds with different names | The second gets a conflict and may retry on the new version |
 | A schema change and a data append | The request with the old version gets a conflict |
-| The same request sent twice | Returns the original result and IDs |
 
 No conflict is merged automatically.
 
 ## First slice
 
-Append one nullable, top-level column of type `boolean`, `integer`, `long`, `string` or `date`. The table must be owned by Arco, unpartitioned, in its canonical location, at protocol (1,2), and no later than version 15 after the change. It uses the legacy authority. Usage, event-stream and placement-backed tables are excluded. Existing column IDs stay the same. The descriptor still reports `physical_binding: "unresolved"`, because a resolved binding needs its own contract.
+Append one nullable, top-level column of type `boolean`, `integer`, `long`, `string` or `date`. The table must be owned by Arco, unpartitioned, in its canonical location and at protocol (1,2). The table before and after the change must both pass every limit of the bounded reader, and this is checked before a version is reserved. Usage, event-stream and placement-backed tables are excluded. Existing column IDs stay the same. The descriptor still reports `physical_binding: "unresolved"`, because a resolved binding needs its own contract.
 
 | Step | Change | Done when |
 |---|---|---|
-| 1 | Reader fixture only: version 0, a column added at version 1, new data at version 2 | Every required reader returns correct rows at each version, with nulls for old rows |
-| 2 | Refuse `metaData` and `protocol` actions after version 0 on the native commit route | Ordinary appends and retries pass, and schema payloads write nothing |
-| 3 | The bounded reader and append check accept one appended nullable column | Rename, drop, type change, reorder and reused names are still refused |
-| 4 | A new catalog event version, with compactor support deployed before any writer | Replay changes nothing, and a wrong table or reused ID fails |
-| 5 | Intent, schema record and recovery, with no public route | A crash at every write ends with one Delta version and one column ID |
-| 6 | A public route, off by default, that requires both `Alter` and `Modify` | Every race above is tested, and ControlV1 refuses |
-| 7 | Lookup of columns by Delta version | A missing or altered record returns `unresolved` |
+| 1 | Shared fixtures: version 0, a column added at version 1, new data at version 2, and a file that hides a column with the new name | Each reader's behavior is recorded. The standard browser engine returns correct rows and nulls. The bounded reader's refusal is the expected result for now |
+| 2 | Refuse `metaData` and `protocol` actions after version 0 on the native commit route | See below |
+| 3 | The bounded reader and append check accept one appended nullable column | Both pass every fixture. Rename, drop, type change, reorder and reused names are still refused |
+| 4 | A new catalog event version, with compactor support deployed before any writer | The first apply adds exactly one new ID and keeps the rest. A repeat changes nothing. A wrong table, wrong predecessor or reused ID fails |
+| 5 | Version 0 records, lookup by version, and the pending rules for readers and writers | Lookup is right before and after a change, and gaps return `unresolved` |
+| 6 | Intents, coordinator integration, fences and recovery, with no public route | A crash at every write, and every row of the recovery table, ends with one version and one ID |
+| 7 | A public route, off by default | Every race, permission and hold rule above is tested. It may be enabled only after steps 1 to 6 are deployed |
 
-Step 1 tests the riskiest assumption, that every required reader handles a second `metaData` action and fills in nulls correctly. It needs no product code. If it fails, revisit this ADR before step 3.
+Step 1 tests the riskiest assumption, that the execution engines handle a second `metaData` action and fill in nulls correctly. It needs no product code. If the standard browser engine returns wrong rows, revisit this ADR before step 3.
+
+Step 2 changes a public write contract, so it needs its own decision and a notice to clients. It checks the exact staged bytes of every new commit before a version is reserved, including bytes staged before the rollout. Retries of completed commits still return their original result, and commits already reserved finish under the old rule.
 
 ## Consequences
 
 - A column change alters the table fingerprint. Existing snapshot pins stop matching, and Turntable bindings must be selected and reviewed again.
+- For a short time during each change, reads of the latest version return a retryable conflict.
 - Column descriptions are still matched by name. An old version can show a missing or wrong description after a later rename or name reuse. Descriptions never establish identity.
-- Step 2 can break a client that changes schemas through the native commit route.
 - Work on the legacy authority is temporary. Intents and schema records must not depend on it, so that they can move to the ADR-049 format.
 
 ## Decisions needed
 
 | Question | Recommendation |
 |---|---|
-| Build on the legacy authority although ADR-049 would retire it? | Yes, as a thin adapter. If no customer needs column changes soon, do steps 1 and 2 and then wait for ADR-049 |
-| Refuse schema changes through the native commit route? | Yes. Otherwise a client can bypass column identity |
-| May a column change invalidate pins and running reads? | Accept this for pins. Refuse the change while a Flow read hold is live |
+| Build on the legacy authority although ADR-049 would retire it? | Only if a customer needs column changes soon, and then as a thin adapter. Otherwise do step 1 and wait |
+| Refuse schema changes through the native commit route (step 2)? | Yes, after checking whether any client relies on it. Until then a client can bypass column identity |
+| May a column change invalidate snapshot pins? | Yes. Refuse the change only while a Flow hold is live |
+| Should a named-owner hold also block a column change? | No. It keeps its files but not its catalog view |
 | Which readers are required by default? | The bounded Delta reader and the standard browser engine |
-| May a reviewer link existing columns? | Yes, labelled `asserted` |
-| May Arco write this one Delta action by hand before [ADR-047](adr-047-table-format-protocol-libraries.md) is in place? | Yes, for this add only. Column mapping must use the upstream library |
+| May a reviewer link the columns of an existing table? | Yes, labelled `asserted` |
+| May Arco encode this one Delta action itself before [ADR-047](adr-047-table-format-protocol-libraries.md) is in place? | Prefer the upstream library. If delivery cannot wait, allow it for this add only, test it against the upstream library, and list it for removal in ADR-047 step D3 |
 
 ## Related work
 
-Pull request 838 limits native commits to tables Arco owns and should land before step 2. Pull request 580 changes the same Delta reader and coordinator, so agree the merge order before step 3. ADR-051, proposed in pull request 986, covers durable read holds and must agree with the rule on live holds.
+Pull request 838 limits native commits to tables Arco owns and should land before step 2. Pull request 580 changes the same Delta reader and coordinator, so agree the merge order before step 3. ADR-051, proposed in pull request 986, covers durable read holds and must agree with the hold rule above.

@@ -1910,6 +1910,20 @@ async fn a_rename_needs_the_right_to_create_the_new_name() -> Result<()> {
             StatusCode::FORBIDDEN,
         ),
         (
+            "schema rename to its own name by its manager",
+            CREATOR,
+            "/schemas/lake.bronze",
+            json!({"new_name": "bronze"}),
+            StatusCode::OK,
+        ),
+        (
+            "catalog rename to its own name by its manager",
+            OWNER,
+            "/catalogs/lake",
+            json!({"new_name": "lake"}),
+            StatusCode::OK,
+        ),
+        (
             "schema rename by the catalog's manager",
             OWNER,
             "/schemas/lake.bronze",

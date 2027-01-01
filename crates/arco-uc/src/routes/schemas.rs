@@ -434,7 +434,7 @@ pub(crate) async fn update_schema(
         "unity catalog update schema on authoritative catalog state"
     );
 
-    let access = if new_name.is_some() {
+    let access = if new_name.as_ref().is_some_and(|new| *new != schema_name) {
         CatalogAccess::rename_schema(&catalog_name, &schema_name)
     } else {
         CatalogAccess::manage_schema(&catalog_name, &schema_name)

@@ -418,7 +418,7 @@ pub(crate) async fn update_catalog(
         "unity catalog update catalog on authoritative catalog state"
     );
 
-    let access = if new_name.is_some() {
+    let access = if new_name.as_ref().is_some_and(|new| *new != name) {
         CatalogAccess::rename_catalog(&name)
     } else {
         CatalogAccess::manage_catalog(&name)

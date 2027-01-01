@@ -65,10 +65,10 @@ access.
 |---|---|---|---|
 | Catalog | create catalog | metastore admin or catalog create | Enforced on the native, transaction and UC routes |
 | Catalog | read/list | browse or ownership/inherited read | Partial: names are listed to every principal of the workspace; UC shows `properties` and `storage_root` only with `MANAGE` |
-| Catalog | update/delete | owner or manage; a `storage_root` also needs metastore `MANAGE`, and a rename needs the right to create a catalog | Enforced on the UC routes, the only ones with these operations |
+| Catalog | update/delete | owner or manage; a `storage_root` also needs metastore `MANAGE`, and a rename to another name needs the right to create a catalog | Enforced on the UC routes, the only ones with these operations |
 | Table | update/drop | `USE_CATALOG`, `USE_SCHEMA`, and `MANAGE` on the table; an absent table needs `MANAGE` on its schema | Enforced on native update/drop and UC delete, before any durable effect. The commit applies only to the authorized table ID, and refuses a table replaced since. A keyed `control/v1` replay, on the native, UC and Iceberg routes, is authorized on the table its receipt recorded; a drop receipt from before the scope's format marker records none and needs `MANAGE` on the schema |
 | Schema | create schema | catalog owner or schema create on parent catalog | Enforced on the native, transaction, UC and Iceberg routes |
-| Schema | update/delete | `USE_CATALOG` and `MANAGE` on the schema; a `storage_root` also needs metastore `MANAGE`, and a rename needs the right to create a schema in the catalog | Enforced on the native, UC and Iceberg routes |
+| Schema | update/delete | `USE_CATALOG` and `MANAGE` on the schema; a `storage_root` also needs metastore `MANAGE`, and a rename to another name needs the right to create a schema in the catalog | Enforced on the native, UC and Iceberg routes |
 | Schema | read/list | owner or inherited read | Partial: as for catalogs |
 | Table | rename | the table update grants, and `CREATE_TABLE` on the schema | Enforced on the transaction and Iceberg routes, bound to the authorized table ID |
 | Table | change location | none | Refused: a location is fixed at registration |

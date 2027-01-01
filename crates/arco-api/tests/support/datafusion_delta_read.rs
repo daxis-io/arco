@@ -551,6 +551,7 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
         .await
         .unwrap();
     assert_ne!(fixture.table_id, decoy.id);
+    arco_test_utils::seed_schema_usage(storage, "archive", "analytics", READER).await;
     for privilege in ["SELECT", "MODIFY"] {
         governed_catalog_read::append_grant(storage, &decoy.id, READER, privilege).await;
     }

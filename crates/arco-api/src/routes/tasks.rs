@@ -393,18 +393,8 @@ impl TaskStateLookup for ParquetTaskStateLookup {
             return Err("receipted event does not match the selected projection".into());
         }
 
-        let receipt = matching_report(&stored, event, current_attempt, claim, !reload)?
-            .unwrap_or_else(unapplied);
-        let judged = current_attempt.is_some_and(|row| {
-            matches!(
-                row.output_visibility_state,
-                Some(OutputVisibilityState::Visible | OutputVisibilityState::Failed)
-            )
-        });
-        Ok(match receipt {
-            CallbackReceipt::Applied if judged => CallbackReceipt::AppliedWithVerdict,
-            receipt => receipt,
-        })
+        let receipt = matching_report(&stored, event, current_attempt, claim, !reload)?;
+        Ok(receipt.map_or_else(unapplied, |receipt| with_verdict(receipt, current_attempt)))
     }
 
     async fn get_task_publication(
@@ -496,6 +486,18 @@ fn callback_attempt(data: &OrchestrationEventData) -> Result<(u32, &str), String
             ..
         } => Ok((*attempt, attempt_id.as_str())),
         _ => Err("unexpected callback event type".into()),
+    }
+}
+
+/// Notes on an accepted report that its attempt's output already has a verdict.
+fn with_verdict(receipt: CallbackReceipt, attempt: Option<&TaskRow>) -> CallbackReceipt {
+    let visibility = attempt.and_then(|row| row.output_visibility_state);
+    match (receipt, visibility) {
+        (
+            CallbackReceipt::Applied,
+            Some(OutputVisibilityState::Visible | OutputVisibilityState::Failed),
+        ) => CallbackReceipt::AppliedWithVerdict,
+        (receipt, _) => receipt,
     }
 }
 

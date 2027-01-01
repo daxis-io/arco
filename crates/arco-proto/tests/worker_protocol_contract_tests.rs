@@ -236,7 +236,7 @@ struct OldTaskCompletedResponse {
     #[prost(string, tag = "2")]
     final_state: String,
     #[prost(message, optional, tag = "3")]
-    server_time: Option<prost_types::Timestamp>,
+    server_time: Option<Timestamp>,
 }
 
 /// The two added fields alone, at the tags that are now fixed.

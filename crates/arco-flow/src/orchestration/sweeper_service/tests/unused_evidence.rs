@@ -249,7 +249,7 @@ async fn sweep_at(state: &SweeperServiceState, now: chrono::DateTime<Utc>) -> Va
     summary
 }
 
-fn backfill_created() -> OrchestrationEvent {
+pub(super) fn backfill_created() -> OrchestrationEvent {
     let data = OrchestrationEventData::BackfillCreated {
         backfill_id: "backfill".into(),
         client_request_id: "backfill".into(),

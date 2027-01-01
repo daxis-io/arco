@@ -750,6 +750,14 @@ async fn a_refresh_reports_a_publication_that_is_not_visible() {
 /// and keeps the old body. The cause is in its own log.
 #[tokio::test]
 async fn under_the_documented_grants_a_refresh_fails_at_the_lock_and_writes_nothing() {
+    // Alone in a process: a thread without a subscriber that logs the same line
+    // first can switch that line off for every thread.
+    if ran_in_child(
+        "under_the_documented_grants_a_refresh_fails_at_the_lock_and_writes_nothing",
+        None,
+    ) {
+        return;
+    }
     let deployment = Deployment::new().await;
     deployment.publish(Vec::new()).await;
     let before = deployment.stored().await;

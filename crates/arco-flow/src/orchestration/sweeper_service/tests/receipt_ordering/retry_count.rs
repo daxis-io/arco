@@ -9,8 +9,16 @@
 //! it were consolidated into a base snapshot makes no difference, and the test runs both ways.
 //! The controls retry a task without an earlier loss.
 //!
-//! A cancellation can be counted twice in the same way, without a checked expiry: a newer
-//! dispatch hides the cancelled row, and the sweeper then asks for the cancellation again.
+//! A cancellation can be counted twice in the same way, without a checked expiry. It needs a
+//! cancellation with an older ID than the dispatch of a task, published after that dispatch. The
+//! dispatch then hides the cancelled row, and the sweeper asks for the cancellation again.
+//!
+//! The cancel endpoint of a run does not give that order by itself, because it takes the
+//! compaction lock before it mints the ID. A control-plane transaction accepts a cancellation
+//! with the ID that its caller chose, within a time window, and takes the lock afterwards. The
+//! test appends such an event directly. It does not go through the transaction route.
+
+use chrono::{DateTime, Duration};
 
 use super::*;
 use crate::orchestration::callbacks::{
@@ -73,11 +81,31 @@ async fn report_failure(state: &SweeperServiceState, task_key: &str, retryable: 
     assert!(matches!(answer, CallbackResult::Ok(_)), "{answer:?}");
 }
 
-/// Sweeps when the retry of `extract` is due, and checks that this dispatches attempt 2.
-async fn dispatch_second_attempt(state: &SweeperServiceState) {
+/// The time of the last publication that the selected manifest covers.
+async fn watermark(state: &SweeperServiceState) -> DateTime<Utc> {
+    let (manifest, _) = state.compactor.load_state().await.expect("load state");
+    manifest.watermarks.last_processed_at
+}
+
+/// Sweeps when attempt 1 of `extract` is silent, checks that this fails it, and returns the
+/// time of the sweep. The margins are those of `sweep_after_silence`.
+async fn expire_first_attempt(state: &SweeperServiceState) -> DateTime<Utc> {
+    let before = Cut::load(state).await.expiries();
+    let now = watermark(state).await + Duration::seconds(100);
+    let (status, summary) = post_run_summary(at(state, now)).await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["skipped_due_to_lag"], 0, "{summary}");
+    assert_eq!(Cut::load(state).await.expiries(), before + 1);
+    now
+}
+
+/// Sweeps when the retry of `extract` is due, and checks that this dispatches attempt 2. The
+/// sweep is later than `previous`, so that the time of the sweeps never goes back.
+async fn dispatch_second_attempt(state: &SweeperServiceState, previous: DateTime<Utc>) {
     let waiting = Cut::load(state).await.task(TASK_KEY);
     assert_eq!((waiting.state, waiting.attempt), (TaskState::RetryWait, 1));
-    let due = waiting.retry_not_before.expect("retry deadline") + chrono::Duration::seconds(1);
+    let deadline = waiting.retry_not_before.expect("retry deadline");
+    let due = deadline.max(previous) + Duration::seconds(1);
     let (status, summary) = post_run_summary(at(state, due)).await;
     assert_eq!(status, StatusCode::OK, "{summary}");
     let dispatched = Cut::load(state).await.task(TASK_KEY);
@@ -95,7 +123,7 @@ async fn start_second_attempt(state: &SweeperServiceState) {
     let request = TaskStartedRequest {
         attempt: task.attempt,
         attempt_id: task.attempt_id.expect("attempt"),
-        worker_id: "worker-2".to_string(),
+        worker_id: "worker-1".to_string(),
         traceparent: None,
         started_at: None,
     };
@@ -107,6 +135,16 @@ async fn start_second_attempt(state: &SweeperServiceState) {
     assert!(matches!(answer, CallbackResult::Ok(_)), "{answer:?}");
     let started = Cut::load(state).await.task(TASK_KEY);
     assert_eq!((started.state, started.attempt), (TaskState::Running, 2));
+}
+
+impl Cut {
+    /// The only dispatch of `extract`.
+    fn dispatch(&self) -> &OrchestrationEvent {
+        self.only(|data| {
+            matches!(data, OrchestrationEventData::DispatchRequested { task_key, .. }
+                if task_key == TASK_KEY)
+        })
+    }
 }
 
 fn assert_second_attempt_succeeded(cut: &Cut) {
@@ -136,9 +174,9 @@ async fn retry_a_counted_task(consolidated: bool) -> SweeperServiceState {
     assert_eq!(cut.run(), (RunState::Running, 1, 1));
 
     // The checked expiry applies and leaves the count alone.
-    assert_eq!(sweep_after_silence(&state).await, 1);
+    let expired_at = expire_first_attempt(&state).await;
     assert_eq!(Cut::load(&state).await.run(), (RunState::Running, 1, 1));
-    dispatch_second_attempt(&state).await;
+    dispatch_second_attempt(&state, expired_at).await;
     start_second_attempt(&state).await;
     let cut = Cut::load(&state).await;
     assert_eq!(cut.run(), (RunState::Running, 1, 1));
@@ -157,6 +195,10 @@ async fn known_fault_a_retry_of_a_counted_task_ends_the_run_before_its_last_task
         // The dependent has not even been dispatched.
         let dependent = cut.task(PEER_TASK_KEY);
         assert_eq!((dependent.state, dependent.attempt), (TaskState::Ready, 0));
+        assert!(!cut.ledger.iter().any(|event| {
+            matches!(&event.data, OrchestrationEventData::DispatchRequested { task_key, .. }
+                if task_key == PEER_TASK_KEY)
+        }));
         // Desired: (RunState::Running, 1, 1).
         assert_eq!(cut.run(), (RunState::Succeeded, 2, 2));
         assert!(run_row(&cut.fold).completed_at.is_some());
@@ -196,15 +238,18 @@ async fn a_retried_task_without_an_earlier_loss_is_counted_once() {
     for first in [FirstAttempt::Failed, FirstAttempt::Silent] {
         let state = seed(true).await;
         enable(&state, LEASE_EXPIRY_V1).await;
-        match first {
-            FirstAttempt::Failed => report_failure(&state, TASK_KEY, true).await,
-            FirstAttempt::Silent => assert_eq!(sweep_after_silence(&state).await, 1),
-        }
+        let ended_at = match first {
+            FirstAttempt::Failed => {
+                report_failure(&state, TASK_KEY, true).await;
+                watermark(&state).await
+            }
+            FirstAttempt::Silent => expire_first_attempt(&state).await,
+        };
         let cut = Cut::load(&state).await;
         assert_eq!(cut.run(), (RunState::Running, 0, 0), "{first:?}");
         assert_eq!(cut.task(PEER_TASK_KEY).state, TaskState::Blocked);
 
-        dispatch_second_attempt(&state).await;
+        dispatch_second_attempt(&state, ended_at).await;
         start_second_attempt(&state).await;
         complete(&state, TASK_KEY).await;
         let cut = Cut::load(&state).await;
@@ -236,11 +281,14 @@ async fn a_late_success_of_an_expired_attempt_is_not_counted() {
                 enable(&state, capability).await;
             }
             // The lookup of these tests does not read receipts, so the answer to the late
-            // report says nothing. The selected state does.
+            // report says nothing. The ledger and the selected state do.
+            let first_attempt = Cut::load(&state).await.task(TASK_KEY).attempt_id;
+            let mut expired_at = None;
             complete_overtaken_by(&state, async {
-                assert_eq!(sweep_after_silence(&state).await, 1);
+                let now = expire_first_attempt(&state).await;
+                expired_at = Some(now);
                 if second >= Second::Dispatched {
-                    dispatch_second_attempt(&state).await;
+                    dispatch_second_attempt(&state, now).await;
                 }
                 if second >= Second::Running {
                     start_second_attempt(&state).await;
@@ -262,9 +310,17 @@ async fn a_late_success_of_an_expired_attempt_is_not_counted() {
             };
             let task = late.task(TASK_KEY);
             assert_eq!((task.state, task.attempt), (expected, attempt), "{case}");
+            // The late report was not dropped: the ledger has the success of attempt 1, with an
+            // ID from before the row that stands.
+            let success = late.only(|data| {
+                matches!(data, OrchestrationEventData::TaskCompletionRecorded {
+                    task_key, attempt: 1, attempt_id, outcome: TaskOutcome::Succeeded, ..
+                } if task_key == TASK_KEY && Some(attempt_id) == first_attempt.as_ref())
+            });
+            assert!(success.event_id < task.row_version, "{case}");
 
             if second < Second::Dispatched {
-                dispatch_second_attempt(&state).await;
+                dispatch_second_attempt(&state, expired_at.expect("expired")).await;
             }
             if second < Second::Running {
                 start_second_attempt(&state).await;
@@ -280,16 +336,17 @@ async fn a_late_success_of_an_expired_attempt_is_not_counted() {
     }
 }
 
-/// Cancels a run whose cancellation is minted before its tasks are dispatched and published
-/// after that, while one of the two tasks is running. Returns the state before and after the
-/// next sweep.
+/// Cancels a run with an event whose ID is minted before its tasks are dispatched and that is
+/// published after that, while one of the two tasks is running. Returns the state before and
+/// after the next sweep.
 async fn cancel_overtaken_by_dispatch(capability: Option<&str>) -> (Cut, Cut) {
     let state = test_state(memory_storage(), SweeperClock::system());
     if let Some(capability) = capability {
         enable(&state, capability).await;
     }
     append_and_compact(&state, vec![run_triggered()]).await;
-    let plan = plan_created_for(&[TASK_KEY, PEER_TASK_KEY], 60);
+    // An hour, so that the running task is not silent at the sweep however slow the test is.
+    let plan = plan_created_for(&[TASK_KEY, PEER_TASK_KEY], 3600);
     append_and_compact(&state, vec![plan]).await;
 
     let cancel = OrchestrationEventData::RunCancelRequested {
@@ -316,9 +373,10 @@ async fn cancel_overtaken_by_dispatch(capability: Option<&str>) -> (Cut, Cut) {
     let cancelled = Cut::load(&state).await;
     cancelled.assert_receipt(&cancel);
 
-    // Soon after the last publication, so the running task is not silent yet.
-    let (manifest, _) = state.compactor.load_state().await.expect("load state");
-    let now = manifest.watermarks.last_processed_at + chrono::Duration::seconds(1);
+    // The cancellation is older by its ID and was published later.
+    assert!(cancel.event_id < cancelled.dispatch().event_id);
+
+    let now = watermark(&state).await + Duration::seconds(1);
     let (status, summary) = post_run_summary(at(&state, now)).await;
     assert_eq!(status, StatusCode::OK, "{summary}");
     let swept = Cut::load(&state).await;
@@ -347,6 +405,8 @@ async fn known_fault_a_cancelled_task_behind_a_newer_dispatch_is_counted_twice()
     // Desired: (RunState::Running, 1, 0) with one cancelled task, because the other still runs.
     assert_eq!(swept.run(), (RunState::Cancelled, 2, 0));
     assert_eq!(run_row(&swept.fold).tasks_cancelled, 2);
-    // The cause. Desired: TaskState::Cancelled.
-    assert_eq!(cancelled.task(TASK_KEY).state, TaskState::Dispatched);
+    // The cause: the row of the dispatch stands. Desired: TaskState::Cancelled.
+    let task = cancelled.task(TASK_KEY);
+    assert_eq!(task.state, TaskState::Dispatched);
+    assert_eq!(task.row_version, cancelled.dispatch().event_id);
 }

@@ -304,6 +304,18 @@ async fn native_uc_and_iceberg_reads_resolve_one_control_v1_authority() -> Resul
         assert_eq!(error["code"], "CATALOG_AUTHORITY_PROJECTION_UNAVAILABLE");
     }
 
+    // Only authorized readers see the projection status.
+    let mut unprivileged = request(
+        Method::POST,
+        "/api/v1/browser/urls",
+        Some(json!({"domain": "catalog", "paths": []})),
+    )?;
+    unprivileged
+        .headers_mut()
+        .insert("x-user-id", "user_member".parse()?);
+    let (status, _, _) = call_request(native.clone(), unprivileged).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     let legacy_transaction = ApplyCatalogDdlRequest {
         ddl: Some(CatalogDdlOperation {
             op: Some(catalog_ddl_operation::Op::CreateCatalog(CreateCatalogOp {

@@ -20,7 +20,7 @@
           "browser"
         ],
         "summary": "Mint signed URLs for browser-based reads.",
-        "description": "POST /api/v1/browser/urls\n\n## Security\n\n- Only paths in the current manifest's `SnapshotInfo.files` are mintable\n- Ledger and manifest paths are rejected\n- Cross-tenant paths are rejected (tenant scoping)\n- Path traversal attempts are rejected\n- TTL is bounded to maximum 1 hour",
+        "description": "POST /api/v1/browser/urls\n\n## Security\n\n- Catalog, lineage and search require metastore SELECT. Executions uses workspace access.\n- Only paths in the current manifest's `SnapshotInfo.files` are mintable\n- Ledger and manifest paths are rejected\n- Cross-tenant paths are rejected (tenant scoping)\n- Path traversal attempts are rejected\n- TTL is bounded to maximum 1 hour",
         "operationId": "mint_urls",
         "requestBody": {
           "content": {
@@ -74,7 +74,7 @@
             }
           },
           "404": {
-            "description": "Not found",
+            "description": "Snapshot hidden or missing",
             "content": {
               "application/json": {
                 "schema": {
@@ -85,6 +85,16 @@
           },
           "500": {
             "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Authorization view or catalog projection unavailable",
             "content": {
               "application/json": {
                 "schema": {

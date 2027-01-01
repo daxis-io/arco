@@ -359,6 +359,15 @@ impl CatalogAccess {
         access
     }
 
+    /// Read a whole-workspace browser artifact (ADR-045 section 10.4).
+    #[must_use]
+    pub fn select_metastore() -> Self {
+        Self::ddl(vec![Self::requirement(
+            Securable::Metastore,
+            Privilege::Select,
+        )])
+    }
+
     /// Act on a table whose identity is not known: `MANAGE` on the metastore,
     /// which satisfies every requirement here.
     #[must_use]
@@ -926,7 +935,13 @@ mod tests {
                 row("alice", "main", "CATALOG", Privilege::UseCatalog),
                 row("alice", "main.sales", "SCHEMA", Privilege::UseSchema),
                 row("alice", TABLE_ID, "TABLE", Privilege::Select),
+                row("alice", METASTORE_ID, "METASTORE", Privilege::Select),
             ],
+        );
+        assert!(
+            CatalogAccess::select_metastore()
+                .evaluate(&stale, "alice", METASTORE_ID, "req")
+                .is_err()
         );
         let lens = visible(&stale, "alice");
         assert!(!lens.table_visible("main", "sales", TABLE_ID));

@@ -155,8 +155,7 @@ async fn test_router_with_fallback_storage() -> Result<(axum::Router, Arc<Memory
     ))
 }
 
-/// Every request in this file is sent as this administrator, which creates the
-/// namespaces and tables (ADR-045 3.6).
+/// The publication fixtures create namespaces and tables as this administrator.
 async fn seed_browser_admin(storage: &Arc<MemoryBackend>) -> Result<()> {
     arco_test_utils::seed_metastore_admin(
         &arco_core::ScopedStorage::new(storage.clone(), "test-tenant", "test-workspace")?,
@@ -270,6 +269,15 @@ async fn post_json(
     uri: &str,
     body: impl Serialize,
 ) -> Result<axum::response::Response> {
+    post_as(router, uri, body, BROWSER_ADMIN).await
+}
+
+async fn post_as(
+    router: &axum::Router,
+    uri: &str,
+    body: impl Serialize,
+    principal: &str,
+) -> Result<axum::response::Response> {
     let body_bytes = serde_json::to_vec(&body).context("serialize body")?;
 
     let request = Request::builder()
@@ -277,7 +285,7 @@ async fn post_json(
         .uri(uri)
         .header("X-Tenant-Id", "test-tenant")
         .header("X-Workspace-Id", "test-workspace")
-        .header("X-User-Id", BROWSER_ADMIN)
+        .header("X-User-Id", principal)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body_bytes))
         .context("build request")?;
@@ -298,6 +306,204 @@ async fn response_json<T: serde::de::DeserializeOwned>(
         .context("read body")?;
     serde_json::from_slice(&body)
         .with_context(|| format!("deserialize JSON: {}", String::from_utf8_lossy(&body)))
+}
+
+mod authorization {
+    use super::*;
+    use arco_catalog::manifest::DomainManifestPointer;
+    use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
+    use arco_core::{CatalogDomain, CatalogPaths, ControlPlaneScope, ScopedStorage};
+    use arco_test_utils::{StorageOp, TracingMemoryBackend, seed_grant, seed_principal};
+
+    const MEMBER: &str = "user_member";
+
+    // Use the reader's versioned legacy allowlist for Tier 1 and a published
+    // snapshot path for executions. No execution compaction is needed.
+    async fn publish(
+        storage: &ScopedStorage,
+        domain: CatalogDomain,
+        version: u64,
+    ) -> Result<String> {
+        let manifest_path = if domain == CatalogDomain::Executions {
+            CatalogPaths::domain_manifest(domain)
+        } else {
+            let pointer = storage
+                .get_raw(&CatalogPaths::domain_manifest_pointer(domain))
+                .await?;
+            serde_json::from_slice::<DomainManifestPointer>(&pointer)?.manifest_path
+        };
+        let mut manifest: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&storage.get_raw(&manifest_path).await?)?;
+        manifest.insert("snapshotVersion".into(), version.into());
+        if domain == CatalogDomain::Executions {
+            manifest.insert(
+                "snapshotPath".into(),
+                CatalogPaths::snapshot_file(domain, version, "runs.parquet").into(),
+            );
+        }
+        storage
+            .put_raw(
+                &manifest_path,
+                serde_json::to_vec(&manifest)?.into(),
+                WritePrecondition::None,
+            )
+            .await?;
+        let path = arco_catalog::CatalogReader::new(storage.clone())
+            .get_mintable_paths(domain)
+            .await?
+            .pop()
+            .context("published path")?;
+        storage
+            .put_raw(
+                &path,
+                Bytes::from_static(b"fixture"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        Ok(path)
+    }
+
+    async fn mint(
+        router: &axum::Router,
+        principal: &str,
+        domain: &str,
+        path: &str,
+    ) -> Result<(StatusCode, Bytes)> {
+        let response = post_as(
+            router,
+            "/api/v1/browser/urls",
+            serde_json::json!({"domain": domain, "paths": [path]}),
+            principal,
+        )
+        .await?;
+        Ok((
+            response.status(),
+            axum::body::to_bytes(response.into_body(), 8192).await?,
+        ))
+    }
+
+    #[tokio::test]
+    async fn hidden_snapshots_are_indistinguishable_before_path_checks() -> Result<()> {
+        let backend = Arc::new(TracingMemoryBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
+        arco_catalog::Tier1Writer::new(storage.clone())
+            .initialize()
+            .await?;
+        seed_principal(&storage, MEMBER).await;
+        let sink = Arc::new(TestAuditSink::new());
+        let router = Server::builder()
+            .config(test_config())
+            .storage_backend(backend.clone())
+            .audit_emitter(Arc::new(AuditEmitter::with_test_sink(sink.clone())))
+            .build()
+            .test_router();
+        for domain in [
+            CatalogDomain::Catalog,
+            CatalogDomain::Lineage,
+            CatalogDomain::Search,
+        ] {
+            let path = publish(&storage, domain, 1).await?;
+            backend.clear_operations();
+            let hidden = mint(&router, MEMBER, domain.as_str(), &path).await?;
+            assert_eq!(hidden.0, StatusCode::NOT_FOUND, "{domain}");
+            for other in ["invented.parquet", "../invalid", "commits.parquet"] {
+                assert_eq!(mint(&router, MEMBER, domain.as_str(), other).await?, hidden);
+            }
+            assert!(!backend.operations().iter().any(|op| matches!(op,
+                StorageOp::Get { path } if path.ends_with(CatalogPaths::ROOT_MANIFEST))));
+            let events = sink.events();
+            let denial = events
+                .iter()
+                .rev()
+                .find(|e| e.action == AuditAction::UrlMintDeny)
+                .context("mint denial")?;
+            assert_eq!(denial.resource, format!("browser/urls:{domain}"));
+            assert_eq!(denial.decision_reason, "metastore_select_required");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_metastore_select_or_current_admin_can_mint_catalog() -> Result<()> {
+        let (router, inner, signer) = dummy_router_with_storage();
+        let storage = ScopedStorage::new(inner, "test-tenant", "test-workspace")?;
+        arco_catalog::Tier1Writer::new(storage.clone())
+            .initialize()
+            .await?;
+        let path = publish(&storage, CatalogDomain::Catalog, 1).await?;
+        let scope =
+            ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())?;
+        arco_test_utils::seed_metastore_admin(&storage, BROWSER_ADMIN).await;
+        seed_principal(&storage, MEMBER).await;
+        let table_id = "0190d6a4-0000-7000-8000-000000000001";
+        arco_test_utils::seed_securable_owner(&storage, table_id, "TABLE", BROWSER_ADMIN).await;
+        seed_grant(&storage, table_id, "TABLE", MEMBER, "SELECT").await;
+        assert_eq!(
+            mint(&router, MEMBER, "CaTaLoG", &path).await?.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(signer.signed_url_calls(), 0);
+        seed_grant(
+            &storage,
+            scope.metastore_id(),
+            "METASTORE",
+            MEMBER,
+            "SELECT",
+        )
+        .await;
+        for principal in [MEMBER, BROWSER_ADMIN] {
+            let (status, body) = mint(&router, principal, "CaTaLoG", &path).await?;
+            assert_eq!(status, StatusCode::OK);
+            let result: MintUrlsResponse = serde_json::from_slice(&body)?;
+            assert_eq!(result.urls.first().context("signed URL")?.path, path);
+        }
+        assert_eq!(signer.signed_url_calls(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unavailable_view_blocks_catalog_but_executions_needs_no_grant() -> Result<()> {
+        let backend = Arc::new(TracingMemoryBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
+        arco_catalog::Tier1Writer::new(storage.clone())
+            .initialize()
+            .await?;
+        seed_principal(&storage, MEMBER).await;
+        let catalog = publish(&storage, CatalogDomain::Catalog, 1).await?;
+        let executions = publish(&storage, CatalogDomain::Executions, 1).await?;
+        backend.inject_failure("tenant=test-tenant/workspace=test-workspace/ledger/");
+        let router = Server::with_storage_backend(test_config(), backend).test_router();
+        let (status, body) = mint(&router, MEMBER, "catalog", &catalog).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            serde_json::from_slice::<ApiErrorResponse>(&body)?.code,
+            "TABLE_AUTHORIZATION_UNAVAILABLE"
+        );
+        assert_eq!(
+            mint(&router, MEMBER, "executions", &executions).await?.0,
+            StatusCode::OK
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metastore_admin_cannot_mint_another_workspaces_path() -> Result<()> {
+        let (router, inner, signer) = dummy_router_with_storage();
+        seed_browser_admin(&inner).await?;
+        let here = ScopedStorage::new(inner.clone(), "test-tenant", "test-workspace")?;
+        let other = ScopedStorage::new(inner, "test-tenant", "other-workspace")?;
+        arco_catalog::Tier1Writer::new(here).initialize().await?;
+        arco_catalog::Tier1Writer::new(other.clone())
+            .initialize()
+            .await?;
+        let path = publish(&other, CatalogDomain::Catalog, 2).await?;
+        assert_eq!(
+            mint(&router, BROWSER_ADMIN, "catalog", &path).await?.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(signer.signed_url_calls(), 0);
+        Ok(())
+    }
 }
 
 // ============================================================================

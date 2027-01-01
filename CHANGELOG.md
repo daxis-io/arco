@@ -155,8 +155,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   Governed discovery (`/extensions/tables`) keeps its existing predicate in this
   slice.
   Clients that relied on authentication alone must receive grants, or metastore
-  `MANAGE`, before they can read or change tables. Lineage and browser routes are
-  not changed by this entry.
+  `MANAGE`, before they can read or change tables.
+- **Browser snapshot URLs:** Workspace members who rely on membership or
+  table grants alone can no longer mint URLs for `catalog`, `lineage` or
+  `search`. Administrators must grant metastore `SELECT` to principals who
+  need these workspace-wide snapshots. Metastore `MANAGE` satisfies this
+  check under the current compiler, but ADR-045 section 10.4 will require
+  explicit `SELECT` even for administrators. Access to `executions` is unchanged.
 - **Table authorization on the transaction routes:** `ApplyCatalogDdl` and the
   catalog participants of `CommitRootTransaction`, over HTTP and gRPC, now apply
   the same rule as the native table routes. Registering a table needs

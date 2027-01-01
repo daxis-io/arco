@@ -515,10 +515,22 @@ pub struct TaskCompletedRequest {
 pub struct TaskCompletedResponse {
     /// Whether the completion callback was acknowledged.
     pub acknowledged: bool,
-    /// Worker outcome acknowledged by the callback. For retryable failures, the
-    /// durable orchestration projection may move the task into retry state even
+    /// Worker outcome acknowledged by the callback. It says that the report was
+    /// accepted, not what the task came to: see `taskState`. For retryable failures,
+    /// the durable orchestration projection may move the task into retry state even
     /// though this field remains `FAILED`.
     pub final_state: String,
+    /// State of the task after everything this callback published: `SUCCEEDED`,
+    /// `FAILED`, `CANCELLED`, `SKIPPED` or `RETRY_WAIT`. It is `FAILED` when a
+    /// required output was rejected, whatever outcome the worker reported. Absent
+    /// when the state could not be read or does not show how this attempt ended, and
+    /// on worker-pull hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_state: Option<String>,
+    /// Visibility of this attempt's output. Present only with `taskState`, when the
+    /// task records one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_visibility_state: Option<TaskOutputVisibilityState>,
     /// Server timestamp.
     pub server_time: DateTime<Utc>,
 }

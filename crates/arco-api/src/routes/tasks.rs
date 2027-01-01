@@ -49,8 +49,8 @@ use arco_flow::metrics::{labels as metrics_labels, names as metrics_names};
 use arco_flow::orchestration::callbacks::{
     AuthorizedTaskOutput, BoundPublication, CallbackContext, CallbackError, CallbackReceipt,
     CallbackResult, CallbackStorageError, PreparedTaskOutput, ScopedStoragePublicationVerifier,
-    TaskInputError, TaskState as CallbackTaskState, TaskStateLookup, TaskTokenValidator,
-    authorize_task_input_read, authorize_task_output_upload, handle_heartbeat,
+    SelectedTask, TaskInputError, TaskState as CallbackTaskState, TaskStateLookup,
+    TaskTokenValidator, authorize_task_input_read, authorize_task_output_upload, handle_heartbeat,
     handle_task_completed, handle_task_started, prepare_task_output, read_task_input,
     resolve_task_input, store_task_output,
 };
@@ -447,6 +447,26 @@ impl TaskStateLookup for ParquetTaskStateLookup {
             .map_or(BoundPublication::Unbound, |bound| {
                 BoundPublication::Bound(Box::new(bound))
             }))
+    }
+
+    async fn selected_task(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<SelectedTask>, CallbackStorageError> {
+        let Some(storage) = self.storage.clone() else {
+            return Ok(None);
+        };
+        let current = Self::load(storage, self.run_id_scope.clone(), false)
+            .await
+            .map_err(|error| {
+                callback_storage_error(error, |error| {
+                    format!("failed to reload orchestration state: {error:?}")
+                })
+            })?;
+        Ok(current.get_task_row(task_id)?.map(|row| SelectedTask {
+            state: callback_task_state_from_row(&current.state, &row),
+            output_visibility: row.output_visibility_state,
+        }))
     }
 }
 

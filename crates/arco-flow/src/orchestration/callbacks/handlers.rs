@@ -278,6 +278,18 @@ pub trait TaskStateLookup: Send + Sync {
         async { Ok(BoundPublication::Untracked) }
     }
 
+    /// Reads the task from current authoritative state, after everything this
+    /// request published. A lookup backed by a snapshot must reload.
+    ///
+    /// The completion answer reports this state. `None`, the default, means that
+    /// the store has no such task or no selected projection to read.
+    fn selected_task(
+        &self,
+        _task_id: &str,
+    ) -> impl Future<Output = Result<Option<SelectedTask>, CallbackStorageError>> + Send {
+        async { Ok(None) }
+    }
+
     /// The latest event ID the projection has folded for the task's row and
     /// its run's row.
     ///
@@ -321,6 +333,30 @@ pub enum BoundPublication {
     Unbound,
     /// The immutable claim bound to the current attempt.
     Bound(Box<PublicationDescriptor>),
+}
+
+/// The task as current authoritative state reports it.
+#[derive(Debug, Clone)]
+pub struct SelectedTask {
+    /// Current task state.
+    pub state: TaskState,
+    /// Visibility of the current attempt's output, if it has one.
+    pub output_visibility: Option<OutputVisibilityState>,
+}
+
+impl SelectedTask {
+    /// Whether the task is still at this attempt and shows how it ended,
+    /// including the verdict on its output if there was one.
+    fn shows_end_of(&self, (attempt, attempt_id): (u32, &str), judged: bool) -> bool {
+        let ended = self.state.is_terminal() || self.state.state == "RETRY_WAIT";
+        let awaits_verdict = matches!(
+            self.output_visibility,
+            None | Some(OutputVisibilityState::Pending)
+        );
+        (self.state.attempt, self.state.attempt_id.as_str()) == (attempt, attempt_id)
+            && ended
+            && !(judged && awaits_verdict)
+    }
 }
 
 /// Trait for validating task tokens.
@@ -1003,10 +1039,31 @@ async fn reconcile_publication<
     if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut event, &after).await {
         return finish_callback("task_completed", callback_write_failure(error));
     }
-    completed_response(WorkerOutcome::Succeeded)
+    let identity = (state.attempt, state.attempt_id.as_str());
+    completed_response(lookup, task_id, identity, WorkerOutcome::Succeeded, true).await
 }
 
-fn completed_response(outcome: WorkerOutcome) -> CallbackResult<TaskCompletedResponse> {
+/// Answers an accepted completion.
+///
+/// `finalState` acknowledges the outcome that the worker reported, as the
+/// published contract says. `taskState` is what the attempt came to, read after
+/// everything this request published: a rejected required output fails the task.
+///
+/// The completion is already accepted, so a failed read does not change the
+/// status; the answer then has no `taskState`. `judged` tells that this request
+/// published a verdict on the output, which the selected state must then show.
+async fn completed_response<L: TaskStateLookup>(
+    lookup: &L,
+    task_id: &str,
+    identity: (u32, &str),
+    outcome: WorkerOutcome,
+    judged: bool,
+) -> CallbackResult<TaskCompletedResponse> {
+    let selected = lookup.selected_task(task_id).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "completion accepted, but the task could not be read back");
+        None
+    });
+    let recorded = selected.filter(|selected| selected.shows_end_of(identity, judged));
     let final_state = match outcome {
         WorkerOutcome::Succeeded => "SUCCEEDED",
         WorkerOutcome::Failed => "FAILED",
@@ -1017,6 +1074,15 @@ fn completed_response(outcome: WorkerOutcome) -> CallbackResult<TaskCompletedRes
         CallbackResult::Ok(TaskCompletedResponse {
             acknowledged: true,
             final_state: final_state.to_owned(),
+            output_visibility_state: recorded
+                .as_ref()
+                .and_then(|selected| selected.output_visibility)
+                .map(|visibility| match visibility {
+                    OutputVisibilityState::Pending => TaskOutputVisibilityState::Pending,
+                    OutputVisibilityState::Visible => TaskOutputVisibilityState::Visible,
+                    OutputVisibilityState::Failed => TaskOutputVisibilityState::Failed,
+                }),
+            task_state: recorded.map(|selected| selected.state.state),
             server_time: Utc::now(),
         }),
     )
@@ -1242,7 +1308,9 @@ where
             }
         };
         match receipt {
-            CallbackReceipt::Applied => return completed_response(worker_outcome),
+            CallbackReceipt::Applied => {
+                return completed_response(lookup, task_id, identity, worker_outcome, false).await;
+            }
             CallbackReceipt::ConflictingPublication => return bound_claim_conflict(),
             CallbackReceipt::Untracked | CallbackReceipt::PublicationOnly
                 if state.state == "SUCCEEDED"
@@ -1277,6 +1345,7 @@ where
         return result;
     }
 
+    let judged = outcome == TaskOutcome::Succeeded && publication.is_some();
     if outcome == TaskOutcome::Succeeded
         && let Some(publication) = publication
     {
@@ -1311,7 +1380,7 @@ where
         }
     }
 
-    completed_response(worker_outcome)
+    completed_response(lookup, task_id, identity, worker_outcome, judged).await
 }
 
 #[cfg(test)]
@@ -1603,6 +1672,8 @@ mod tests {
         /// Binding current state reports after a handler's write; `None`
         /// models a store that does not track bindings.
         current: HashMap<String, BoundPublication>,
+        /// What a read after the last write returns.
+        selected: Result<Option<SelectedTask>, String>,
         lease_expiry_supported: bool,
         causal_floor: Option<String>,
     }
@@ -1613,6 +1684,7 @@ mod tests {
                 tasks: HashMap::new(),
                 publications: HashMap::new(),
                 current: HashMap::new(),
+                selected: Ok(None),
                 lease_expiry_supported: false,
                 causal_floor: None,
             }
@@ -1657,6 +1729,13 @@ mod tests {
                 .get(task_id)
                 .cloned()
                 .unwrap_or(BoundPublication::Untracked))
+        }
+
+        async fn selected_task(
+            &self,
+            _task_id: &str,
+        ) -> Result<Option<SelectedTask>, CallbackStorageError> {
+            self.selected.clone().map_err(Into::into)
         }
 
         async fn causal_floor(&self, _task_id: &str) -> Result<Option<String>, String> {
@@ -2778,6 +2857,83 @@ mod tests {
                 )
             });
         (result.status_code(), verified_and_bound)
+    }
+
+    /// The report below is accepted and its output is verified. The answer then
+    /// has the task's state only if the selected state shows how the attempt ended.
+    #[tokio::test]
+    async fn completion_answer_never_invents_a_task_state() {
+        use OutputVisibilityState::{Failed, Pending, Visible};
+        let selected = |state: &str, attempt: u32, attempt_id: &str, output_visibility| {
+            let mut state = upload_task_state(state);
+            state.attempt = attempt;
+            state.attempt_id = attempt_id.to_string();
+            Ok(Some(SelectedTask {
+                state,
+                output_visibility,
+            }))
+        };
+        let cases = [
+            ("unreadable", Err("store down".to_string()), None),
+            ("no row", Ok(None), None),
+            (
+                "completion not folded",
+                selected("RUNNING", 1, "att-1", None),
+                None,
+            ),
+            (
+                "verdict not folded",
+                selected("SUCCEEDED", 1, "att-1", Some(Pending)),
+                None,
+            ),
+            (
+                "another attempt with the same number",
+                selected("SUCCEEDED", 1, "att-other", Some(Visible)),
+                None,
+            ),
+            (
+                "a later attempt",
+                selected("SUCCEEDED", 2, "att-2", Some(Visible)),
+                None,
+            ),
+            (
+                "accepted",
+                selected("SUCCEEDED", 1, "att-1", Some(Visible)),
+                Some(("SUCCEEDED", TaskOutputVisibilityState::Visible)),
+            ),
+            (
+                "rejected",
+                selected("FAILED", 1, "att-1", Some(Failed)),
+                Some(("FAILED", TaskOutputVisibilityState::Failed)),
+            ),
+        ];
+        for (name, selected, recorded) in cases {
+            let ctx = CallbackContext::new(
+                Arc::new(MockLedger::default()),
+                Arc::new(MockTokenValidator::allow_all()),
+                "tenant-1",
+                "workspace-1",
+            )
+            .with_publication_verifier(Arc::new(MockPublicationVerifier::default()));
+            let mut lookup = MockTaskLookup::new();
+            lookup.add_task("task-1", upload_task_state("RUNNING"));
+            lookup.selected = selected;
+            let request = publication_request(publication_descriptor());
+            let result = handle_task_completed(&ctx, "task-1", "token", request, &lookup).await;
+            let CallbackResult::Ok(response) = result else {
+                panic!("{name}: the accepted completion stays a 200, got {result:?}");
+            };
+            assert!(response.acknowledged, "{name}");
+            assert_eq!(response.final_state, "SUCCEEDED", "{name}");
+            assert_eq!(
+                response
+                    .task_state
+                    .as_deref()
+                    .zip(response.output_visibility_state),
+                recorded,
+                "{name}"
+            );
+        }
     }
 
     /// A fresh output can bind only where the upload route permits it.

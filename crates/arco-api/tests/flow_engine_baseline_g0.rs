@@ -83,7 +83,9 @@ use arco_flow::orchestration::controllers::{
 use arco_flow::orchestration::dispatcher_service::{
     self, DispatcherServiceConfig, DispatcherServiceState,
 };
-use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
+use arco_flow::orchestration::events::{
+    OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, TaskDef, TriggerInfo,
+};
 use arco_flow::orchestration::flow_service::{
     append_events_and_compact, orchestration_ledger_freshness,
 };
@@ -780,9 +782,12 @@ impl Harness {
         assert_eq!(status, StatusCode::OK, "started callback: {body}");
     }
 
-    async fn execute(&self, envelope: &WorkerDispatchEnvelope, behavior: Behavior) {
+    async fn execute(
+        &self,
+        envelope: &WorkerDispatchEnvelope,
+        behavior: Behavior,
+    ) -> (TaskCompletedRequest, Value) {
         self.start(envelope).await;
-        let auth = [("Authorization", format!("Bearer {}", envelope.task_token))];
         // The worker executes the entry point its payload names, under the
         // definition identity its payload names, and records both.
         let (manifest_id, entrypoint) = payload_identity(&envelope.payload);
@@ -849,15 +854,7 @@ impl Harness {
             cancelled_during_phase: None,
             partial_progress: None,
         };
-        let (status, body) = self
-            .request(
-                Method::POST,
-                &format!("/api/v1/tasks/{}/completed", envelope.task_id),
-                Some(serde_json::to_value(completed).expect("completed json")),
-                &auth,
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "completed callback: {body}");
+        let answer = self.complete(envelope, &completed).await;
         self.queue
             .state
             .lock()
@@ -868,6 +865,55 @@ impl Harness {
                 task_key: envelope.task_key.clone(),
                 succeeded: outcome == WorkerOutcome::Succeeded,
             });
+        (completed, answer)
+    }
+
+    /// Sends one completion report and returns the accepted answer.
+    async fn complete(
+        &self,
+        envelope: &WorkerDispatchEnvelope,
+        completed: &TaskCompletedRequest,
+    ) -> Value {
+        let (status, body) = self.report(envelope, completed).await;
+        assert_eq!(status, StatusCode::OK, "completed callback: {body}");
+        body
+    }
+
+    /// Sends one completion report.
+    async fn report(
+        &self,
+        envelope: &WorkerDispatchEnvelope,
+        completed: &TaskCompletedRequest,
+    ) -> (StatusCode, Value) {
+        self.request(
+            Method::POST,
+            &format!("/api/v1/tasks/{}/completed", envelope.task_id),
+            Some(serde_json::to_value(completed).expect("completed json")),
+            &[("Authorization", format!("Bearer {}", envelope.task_token))],
+        )
+        .await
+    }
+
+    /// Starts a run of the representative workflow and returns the envelope
+    /// that the worker received for `task_key`.
+    async fn dispatched(&self, run_key: &str, task_key: &str) -> WorkerDispatchEnvelope {
+        self.deploy(Definition::A, false).await;
+        self.trigger_region_run("east", run_key).await;
+        self.dispatch_pass()
+            .await
+            .into_iter()
+            .find(|envelope| envelope.task_key == task_key)
+            .expect("the task was dispatched")
+    }
+
+    /// The task's state and output visibility, read from a fresh fold.
+    async fn recorded(
+        &self,
+        envelope: &WorkerDispatchEnvelope,
+    ) -> (TaskState, Option<OutputVisibilityState>) {
+        let fold = self.fold().await;
+        let row = &fold.tasks[&(envelope.run_id.clone(), envelope.task_key.clone())];
+        (row.state, row.output_visibility_state)
     }
 
     /// Writes this attempt's Parquet output into the workspace scope and
@@ -2136,6 +2182,179 @@ async fn g0_e_missing_upstream_publication_holds_downstream() {
         api_task(&run, JOINED)["state"],
         run["state"]
     );
+}
+
+// ============================================================================
+// Completion answer
+// ============================================================================
+
+/// `finalState` acknowledges the report. `taskState` must not repeat the success
+/// that the worker reported when a rejected required output failed the task.
+/// A repeat of the report is refused, and names the same state.
+#[tokio::test]
+async fn rejected_required_output_is_answered_with_the_failed_task_state() {
+    let h = Harness::new();
+    let envelope = h.dispatched("answer-required-rejected", SRC_A).await;
+    let (report, answer) = h
+        .execute(&envelope, Behavior::SucceedWithForgedPublication)
+        .await;
+
+    let run = h.api_run(&envelope.run_id).await;
+    let task = api_task(&run, SRC_A);
+    assert_eq!(task["state"], "FAILED", "{task}");
+    assert_eq!(answer["taskState"], task["state"], "{answer}");
+    assert_eq!(answer["outputVisibilityState"], "FAILED", "{answer}");
+    assert_eq!(answer["finalState"], "SUCCEEDED", "{answer}");
+    assert_eq!(answer["acknowledged"], true, "{answer}");
+
+    let (status, repeat) = h.report(&envelope, &report).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{repeat}");
+    assert_eq!(repeat["error"], "task_already_terminal", "{repeat}");
+    assert_eq!(repeat["state"], answer["taskState"], "{repeat}");
+}
+
+#[tokio::test]
+async fn rejected_optional_output_is_answered_as_succeeded_with_failed_visibility() {
+    let h = Harness::new();
+    let new_event = |data| OrchestrationEvent::new(TENANT, WORKSPACE, data);
+    append_events_and_compact(
+        &LedgerWriter::new(h.storage.clone()),
+        None,
+        vec![
+            new_event(OrchestrationEventData::RunTriggered {
+                run_id: "optional".into(),
+                plan_id: "optional-plan".into(),
+                trigger: TriggerInfo::Manual {
+                    user_id: "flow-g0-operator".into(),
+                },
+                root_assets: vec![],
+                run_key: None,
+                labels: HashMap::new(),
+                code_version: None,
+            }),
+            new_event(OrchestrationEventData::PlanCreated {
+                run_id: "optional".into(),
+                plan_id: "optional-plan".into(),
+                tasks: vec![TaskDef {
+                    key: "report".into(),
+                    depends_on: vec![],
+                    asset_key: None,
+                    partition_key: None,
+                    max_attempts: 1,
+                    heartbeat_timeout_sec: 300,
+                    requires_visible_output: false,
+                }],
+            }),
+        ],
+    )
+    .await
+    .expect("append a plan with an optional output");
+    let envelope = h.dispatch_pass().await.remove(0);
+    let (report, answer) = h
+        .execute(&envelope, Behavior::SucceedWithForgedPublication)
+        .await;
+    for answer in [answer, h.complete(&envelope, &report).await] {
+        assert_eq!(
+            h.recorded(&envelope).await,
+            (TaskState::Succeeded, Some(OutputVisibilityState::Failed))
+        );
+        assert_eq!(answer["taskState"], "SUCCEEDED", "{answer}");
+        assert_eq!(answer["outputVisibilityState"], "FAILED", "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn accepted_output_and_its_duplicate_report_are_answered_as_visible() {
+    let h = Harness::new();
+    let envelope = h.dispatched("answer-accepted", SRC_A).await;
+    let (report, answer) = h.execute(&envelope, Behavior::Succeed).await;
+    for answer in [answer, h.complete(&envelope, &report).await] {
+        assert_eq!(
+            h.recorded(&envelope).await,
+            (TaskState::Succeeded, Some(OutputVisibilityState::Visible))
+        );
+        assert_eq!(answer["taskState"], "SUCCEEDED", "{answer}");
+        assert_eq!(answer["outputVisibilityState"], "VISIBLE", "{answer}");
+    }
+}
+
+/// A publication that arrives after the computation takes another path
+/// through the handler.
+#[tokio::test]
+async fn late_rejected_publication_is_answered_with_the_failed_task_state() {
+    let h = Harness::new();
+    let envelope = h.dispatched("answer-late-rejected", SRC_A).await;
+    let (mut report, answer) = h
+        .execute(&envelope, Behavior::SucceedWithoutPublication)
+        .await;
+    assert_eq!(answer["taskState"], "SUCCEEDED", "{answer}");
+    assert_eq!(answer["outputVisibilityState"], "PENDING", "{answer}");
+
+    let claim = report.output.as_mut().expect("reported output");
+    let path = claim.output_path.clone().expect("output path");
+    let meta = h
+        .storage
+        .head_raw(&path)
+        .await
+        .expect("stat task output")
+        .expect("task output exists");
+    claim.publication = Some(PublicationDescriptor::parquet_v1(
+        &path,
+        &meta.version,
+        "ab".repeat(32),
+        meta.size,
+    ));
+    let answer = h.complete(&envelope, &report).await;
+    assert_eq!(
+        h.recorded(&envelope).await,
+        (TaskState::Failed, Some(OutputVisibilityState::Failed))
+    );
+    assert_eq!(answer["taskState"], "FAILED", "{answer}");
+    assert_eq!(answer["outputVisibilityState"], "FAILED", "{answer}");
+}
+
+/// The attempt failed, and the task waits for the next one.
+#[tokio::test]
+async fn failure_with_retries_left_is_answered_as_waiting_for_a_retry() {
+    let h = Harness::new();
+    let envelope = h.dispatched("answer-retry", SRC_A).await;
+    let (report, answer) = h.execute(&envelope, Behavior::FailRetryable).await;
+    for answer in [answer, h.complete(&envelope, &report).await] {
+        assert_eq!(h.recorded(&envelope).await, (TaskState::RetryWait, None));
+        assert_eq!(answer["finalState"], "FAILED", "{answer}");
+        assert_eq!(answer["taskState"], "RETRY_WAIT", "{answer}");
+        assert!(answer.get("outputVisibilityState").is_none(), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn cancelled_task_is_answered_as_cancelled() {
+    let h = Harness::new();
+    let envelope = h.dispatched("answer-cancelled", SRC_A).await;
+    h.start(&envelope).await;
+    let (status, body) = h
+        .request(
+            Method::POST,
+            &format!(
+                "/api/v1/workspaces/{WORKSPACE}/runs/{}/cancel",
+                envelope.run_id
+            ),
+            Some(json!({"reason": "test"})),
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: TaskCompletedRequest = serde_json::from_value(json!({
+        "attempt": envelope.attempt, "attemptId": envelope.attempt_id,
+        "workerId": "g0-worker", "outcome": "CANCELLED",
+    }))
+    .expect("cancelled report");
+    for _ in 0..2 {
+        let answer = h.complete(&envelope, &report).await;
+        assert_eq!(h.recorded(&envelope).await, (TaskState::Cancelled, None));
+        assert_eq!(answer["taskState"], "CANCELLED", "{answer}");
+        assert!(answer.get("outputVisibilityState").is_none(), "{answer}");
+    }
 }
 
 // ============================================================================

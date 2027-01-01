@@ -10184,12 +10184,30 @@
           },
           "finalState": {
             "type": "string",
-            "description": "Worker outcome acknowledged by the callback. For retryable failures, the\ndurable orchestration projection may move the task into retry state even\nthough this field remains `FAILED`."
+            "description": "Worker outcome acknowledged by the callback. It says that the report was\naccepted, not what the task came to: see `taskState`. For retryable failures,\nthe durable orchestration projection may move the task into retry state even\nthough this field remains `FAILED`."
+          },
+          "outputVisibilityState": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TaskOutputVisibilityState",
+                "description": "Visibility of this attempt's output. Present only with `taskState`, when the\ntask records one."
+              }
+            ]
           },
           "serverTime": {
             "type": "string",
             "format": "date-time",
             "description": "Server timestamp."
+          },
+          "taskState": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "State of the task after everything this callback published: `SUCCEEDED`,\n`FAILED`, `CANCELLED`, `SKIPPED` or `RETRY_WAIT`. It is `FAILED` when a\nrequired output was rejected, whatever outcome the worker reported. Absent\nwhen the state could not be read or does not show how this attempt ended, and\non worker-pull hosts."
           }
         }
       },

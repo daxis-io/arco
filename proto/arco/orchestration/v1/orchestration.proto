@@ -381,8 +381,14 @@ message WorkerTaskCompletedRequest {
 // Response body for task-completed callbacks.
 message WorkerTaskCompletedResponse {
   bool acknowledged = 1;
+  // Worker outcome acknowledged by the callback.
   string final_state = 2;
   google.protobuf.Timestamp server_time = 3;
+  // Visibility of this attempt's output, when the task records one.
+  optional WorkerOutputVisibilityState output_visibility_state = 4;
+  // State of the task after everything the callback published, when it shows
+  // how this attempt ended. A rejected required output makes it FAILED.
+  optional string task_state = 5;
 }
 
 // Error payload returned by callback endpoints.

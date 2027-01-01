@@ -281,6 +281,8 @@ Content-Type: application/json
 {
   "acknowledged": true,
   "finalState": "SUCCEEDED",
+  "taskState": "SUCCEEDED",
+  "outputVisibilityState": "VISIBLE",
   "serverTime": "2025-01-15T10:30:01Z"
 }
 ```

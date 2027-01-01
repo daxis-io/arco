@@ -364,10 +364,31 @@ acceptance, even if their request was created under an earlier deployment.
 
 ## Callback Responses
 
+A 200 from the completion callback means that the report was accepted. It does
+not mean that the task succeeded.
+
 `TaskCompletedResponse.finalState` acknowledges the worker-reported outcome for
 the completed attempt. For retryable failures it remains `FAILED`; the durable
 projection in `system.orchestration.tasks` may subsequently move the task to
-retry-wait or redispatched state for the next attempt.
+retry-wait or redispatched state for the next attempt. It also remains
+`SUCCEEDED` when a required output then fails verification.
+
+`TaskCompletedResponse.taskState` is the state of the task, read after everything
+the callback published: `SUCCEEDED`, `FAILED`, `CANCELLED`, `SKIPPED` or
+`RETRY_WAIT`. A rejected required output makes it `FAILED`. Workers that act on
+the result of the task must read this field, not `finalState`.
+`TaskCompletedResponse.outputVisibilityState` is the visibility of the attempt's
+output (`PENDING`, `VISIBLE` or `FAILED`), if the task records one. An optional
+output that fails verification leaves the task `SUCCEEDED` with visibility
+`FAILED`.
+
+Both fields are absent if the state could not be read, does not show how the
+attempt ended, or the task is already at a later attempt. Worker-pull hosts do
+not send them. Read the run in those cases.
+
+A repeat of an accepted report gets the same answer, except after a required
+output was rejected: the repeat is refused with 409 `task_already_terminal`, and
+its `state` is `FAILED`.
 
 ## Local Development Parity
 

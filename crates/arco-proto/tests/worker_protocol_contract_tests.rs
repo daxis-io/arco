@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 
 use arco_proto::arco::orchestration::v1::{
     WorkerCallbackError, WorkerDispatchEnvelope, WorkerHeartbeatRequest, WorkerHeartbeatResponse,
-    WorkerOutcome, WorkerTaskCompletedRequest, WorkerTaskCompletedResponse, WorkerTaskError,
-    WorkerTaskInputBinding, WorkerTaskInputs, WorkerTaskMetrics, WorkerTaskOutput,
-    WorkerTaskStartedRequest, WorkerTaskStartedResponse,
+    WorkerOutcome, WorkerOutputVisibilityState, WorkerTaskCompletedRequest,
+    WorkerTaskCompletedResponse, WorkerTaskError, WorkerTaskInputBinding, WorkerTaskInputs,
+    WorkerTaskMetrics, WorkerTaskOutput, WorkerTaskStartedRequest, WorkerTaskStartedResponse,
 };
 use prost::Message;
 use prost_types::{Struct, Timestamp, Value, value};
@@ -204,10 +204,17 @@ fn completed_and_error_messages_roundtrip_wire_format() {
         acknowledged: true,
         final_state: "FAILED".to_string(),
         server_time: timestamp(1_767_225_611),
+        output_visibility_state: Some(WorkerOutputVisibilityState::Failed as i32),
+        task_state: Some("RETRY_WAIT".to_string()),
     };
     let decoded = WorkerTaskCompletedResponse::decode(response.encode_to_vec().as_slice())
         .expect("completed response");
     assert_eq!(decoded.final_state, "FAILED");
+    assert_eq!(decoded.task_state(), "RETRY_WAIT");
+    assert_eq!(
+        decoded.output_visibility_state(),
+        WorkerOutputVisibilityState::Failed
+    );
 
     let error = WorkerCallbackError {
         error: "attempt_id_mismatch".to_string(),

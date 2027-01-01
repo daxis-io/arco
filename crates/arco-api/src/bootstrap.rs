@@ -10,9 +10,10 @@ use arco_api::indexed_permissions::PermissionPublisher;
 use arco_catalog::authz::decision::IdentityBinding;
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::ledger::bootstrap::{BootstrapSpec, NamedIdentityCut, OrphanRecovery};
-use arco_catalog::table_location::overlapping_tables;
+use arco_catalog::table_location::{irregular_location, overlapping_tables};
 use arco_catalog::{
-    CatalogAuthority, CatalogAuthorityBindings, CatalogAuthorityKind, StateScope, Tier1Compactor,
+    CatalogAuthority, CatalogAuthorityBindings, CatalogAuthorityKind, StateScope, Table,
+    Tier1Compactor,
 };
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use serde::Deserialize;
@@ -309,8 +310,9 @@ pub async fn grant_first_administrator(args: impl Iterator<Item = String>) -> Re
     Ok(ExitCode::SUCCESS)
 }
 
-/// Prints the tables of a workspace that share files. The catalog refuses to
-/// register such a table now, and leaves the ones from before as they are.
+/// Prints the tables of a workspace that share files, and those whose location
+/// is not in the plain form. The catalog refuses to register such a table now,
+/// and leaves the ones from before as they are.
 pub async fn list_overlapping_tables(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     let args = args.collect::<Vec<_>>();
     let [tenant, workspace] = args.as_slice() else {
@@ -345,8 +347,32 @@ async fn overlap_report(
         )?,
     };
     let (_, tables) = authority.tables_at_current_cut().await?;
-    let pairs = overlapping_tables(&tenant, &workspace, &tables);
-    Ok(serde_json::json!({ "tables": tables.len(), "overlapping": pairs }))
+    let describe = |table: &Table| {
+        serde_json::json!({
+            "id": table.id,
+            "schema_id": table.namespace_id,
+            "name": table.name,
+            "location": table.location,
+        })
+    };
+    let overlapping: Vec<_> = overlapping_tables(&tenant, &workspace, &tables)?
+        .into_iter()
+        .map(|(one, other)| [describe(one), describe(other)])
+        .collect();
+    let irregular: Vec<_> = tables
+        .iter()
+        .filter_map(|table| {
+            let reason = irregular_location(&tenant, &workspace, table)?;
+            let mut row = describe(table);
+            row["reason"] = reason.into();
+            Some(row)
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "tables": tables.len(),
+        "overlapping": overlapping,
+        "irregular": irregular,
+    }))
 }
 
 #[cfg(test)]
@@ -405,7 +431,10 @@ mod tests {
         let report = overlap_report(storage.clone(), &bindings)
             .await
             .expect("report");
-        assert_eq!(report, serde_json::json!({"tables": 2, "overlapping": []}));
+        assert_eq!(
+            report,
+            serde_json::json!({"tables": 2, "overlapping": [], "irregular": []})
+        );
 
         let schema = CatalogReader::new(storage.clone())
             .list_schemas("lake")
@@ -420,7 +449,7 @@ mod tests {
                 namespace_id: schema.id,
                 name: "earlier".into(),
                 description: None,
-                location: Some("s3://lake/orders/2025".into()),
+                location: Some("s3://lake/orders/%32025".into()),
                 format: Some("parquet".into()),
                 created_at: 1,
                 updated_at: 1,
@@ -456,11 +485,19 @@ mod tests {
 
         let report = overlap_report(storage, &bindings).await.expect("report");
         assert_eq!(report["tables"], 3);
-        let pair = report["overlapping"][0].to_string();
         assert_eq!(report["overlapping"].as_array().map(Vec::len), Some(1));
+        let pair = report["overlapping"][0].as_array().expect("pair");
+        let named = |id: &str, name: &str, location: &str| {
+            pair.iter().any(|table| {
+                table["id"] == id && table["name"] == name && table["location"] == location
+            })
+        };
+        assert!(named(&ids[0], "orders", "s3://lake/orders"), "{report}");
         assert!(
-            pair.contains("earlier") && pair.contains(&ids[0]),
+            named("earlier", "earlier", "s3://lake/orders/%32025"),
             "{report}"
         );
+        assert_eq!(report["irregular"].as_array().map(Vec::len), Some(1));
+        assert_eq!(report["irregular"][0]["id"], "earlier");
     }
 }

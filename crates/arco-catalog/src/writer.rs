@@ -87,6 +87,10 @@ const DEFAULT_LOCK_TTL: Duration = Duration::from_secs(30);
 /// Default maximum lock acquisition retries.
 const DEFAULT_LOCK_MAX_RETRIES: u32 = 10;
 
+/// The answer to a change that would move a table.
+pub(crate) const LOCATION_IS_FIXED: &str =
+    "a table's location is fixed when it is registered; register a new table instead";
+
 fn normalize_new_table_format(raw: Option<&str>) -> Result<String> {
     match raw {
         Some(value) => TableFormat::normalize(value).map_err(CatalogError::from),
@@ -5848,7 +5852,31 @@ impl CatalogWriter {
             self.storage.tenant_id(),
             Some(self.storage.workspace_id()),
             table,
-            state.tables.iter().cloned().map(Table::try_from),
+            &state.tables,
+        )
+    }
+
+    /// Refuses a patch that moves a table. Grants follow the table's ID, so an
+    /// owner that could move a table could read another one through it.
+    fn require_same_location(table: &TableRecord, patch: &TablePatch) -> Result<()> {
+        let moved = patch.location.as_ref().is_some_and(|location| {
+            location.as_deref().map(str::trim) != table.location.as_deref().map(str::trim)
+        });
+        if moved {
+            return Err(CatalogError::Validation {
+                message: LOCATION_IS_FIXED.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// [`Self::require_separate_files`] for a change of a stored table.
+    fn require_unshared_files(&self, table: TableRecord, state: &CatalogState) -> Result<()> {
+        crate::table_location::require_unshared_files(
+            self.storage.tenant_id(),
+            Some(self.storage.workspace_id()),
+            &Table::try_from(table)?,
+            &state.tables,
         )
     }
 
@@ -6661,6 +6689,10 @@ impl CatalogWriter {
         };
 
         let now = Utc::now().timestamp_millis();
+        if let Err(err) = Self::require_same_location(&table_rec, &patch) {
+            guard.release().await?;
+            return Err(err);
+        }
         let before = (table_rec.location.clone(), table_rec.format.clone());
         table_rec.updated_at = now;
 
@@ -6689,8 +6721,7 @@ impl CatalogWriter {
             )?;
         }
         if (&table_rec.location, &table_rec.format) != (&before.0, &before.1)
-            && let Err(err) =
-                self.require_separate_files(&Table::try_from(table_rec.clone())?, &state)
+            && let Err(err) = self.require_unshared_files(table_rec.clone(), &state)
         {
             guard.release().await?;
             return Err(err);
@@ -6843,6 +6874,10 @@ impl CatalogWriter {
         };
 
         let now = Utc::now().timestamp_millis();
+        if let Err(err) = Self::require_same_location(&table_rec, &patch) {
+            guard.release().await?;
+            return Err(err);
+        }
         let before = (table_rec.location.clone(), table_rec.format.clone());
         table_rec.updated_at = now;
 
@@ -6871,8 +6906,7 @@ impl CatalogWriter {
             )?;
         }
         if (&table_rec.location, &table_rec.format) != (&before.0, &before.1)
-            && let Err(err) =
-                self.require_separate_files(&Table::try_from(table_rec.clone())?, &state)
+            && let Err(err) = self.require_unshared_files(table_rec.clone(), &state)
         {
             guard.release().await?;
             return Err(err);
@@ -7106,6 +7140,10 @@ impl CatalogWriter {
         };
 
         let now = Utc::now().timestamp_millis();
+        if let Err(err) = Self::require_same_location(&table_rec, &patch) {
+            guard.release().await?;
+            return Err(err);
+        }
         let before = (table_rec.location.clone(), table_rec.format.clone());
         // Keep the timestamp monotonic when another host's clock is ahead.
         table_rec.updated_at = now.max(table_rec.updated_at);
@@ -7134,8 +7172,7 @@ impl CatalogWriter {
             )?;
         }
         if (&table_rec.location, &table_rec.format) != (&before.0, &before.1)
-            && let Err(err) =
-                self.require_separate_files(&Table::try_from(table_rec.clone())?, &state)
+            && let Err(err) = self.require_unshared_files(table_rec.clone(), &state)
         {
             guard.release().await?;
             return Err(err);
@@ -10725,15 +10762,13 @@ mod tests {
             .tables_at_current_cut()
             .await
             .expect("tables");
-        assert_eq!(
-            crate::table_location::overlapping_tables(
-                writer.storage.tenant_id(),
-                writer.storage.workspace_id(),
-                &tables
-            )
-            .len(),
-            1
-        );
+        let pairs = crate::table_location::overlapping_tables(
+            writer.storage.tenant_id(),
+            writer.storage.workspace_id(),
+            &tables,
+        )
+        .expect("pairs");
+        assert_eq!(pairs.len(), 1);
 
         // A third one is refused, and the two stay changeable.
         let refused = register(request("third", "s3://lake/raw/orders", "parquet")).await;
@@ -10769,6 +10804,108 @@ mod tests {
             .expect("drop");
     }
 
+    /// Prints what the comparison with every table costs a registration. Run it
+    /// with `--ignored --nocapture`, and with optimization for real numbers.
+    #[tokio::test]
+    #[ignore = "a measurement"]
+    #[allow(clippy::print_stdout)]
+    async fn registration_cost_with_many_tables() {
+        for count in [1_000_u32, 10_000] {
+            let writer = setup();
+            writer.initialize().await.expect("initialize");
+            writer
+                .create_namespace("sales", None, WriteOptions::default())
+                .await
+                .expect("create namespace");
+            let register = |name: String| {
+                writer.register_table_in_schema(
+                    "default",
+                    "sales",
+                    RegisterTableInSchemaRequest {
+                        location: Some(format!("s3://lake/warehouse/sales/{name}")),
+                        name,
+                        description: None,
+                        format: Some("iceberg".to_string()),
+                        table_type: None,
+                        properties: Some(BTreeMap::from([
+                            ("owner".to_string(), "sales".to_string()),
+                            ("write.format.default".to_string(), "parquet".to_string()),
+                        ])),
+                        columns: vec![],
+                    },
+                    WriteOptions::default(),
+                )
+            };
+            let first = register("first".to_string()).await.expect("first");
+            let guard = writer
+                .tier1
+                .acquire_lock(writer.lock_ttl, writer.lock_max_retries)
+                .await
+                .expect("lock");
+            let mut request = None;
+            for index in 1..count {
+                let table = Table {
+                    id: Uuid::now_v7().to_string(),
+                    name: format!("table{index}"),
+                    location: Some(format!("s3://lake/warehouse/sales/table{index}")),
+                    ..first.clone()
+                };
+                let event = CatalogDdlEvent::TableRegistered {
+                    table: TableRecord::try_from(&table).expect("record"),
+                    columns: vec![],
+                };
+                let event_id = writer
+                    .tier1
+                    .append_ledger_event(&guard, CatalogDomain::Catalog, &event, "seed")
+                    .await
+                    .expect("append");
+                let next = writer.single_event_sync_compact_request(
+                    CatalogDomain::Catalog,
+                    &event_id,
+                    guard.fencing_token().sequence(),
+                    None,
+                );
+                let all = request.get_or_insert_with(|| SyncCompactRequest {
+                    event_paths: Vec::new(),
+                    ..next.clone()
+                });
+                all.event_paths.extend(next.event_paths);
+            }
+            writer
+                .sync_compactor()
+                .expect("compactor")
+                .sync_compact(request.expect("events"))
+                .await
+                .expect("compact");
+            guard.release().await.expect("release");
+
+            let manifest = writer.tier1.read_manifest().await.expect("manifest");
+            let started = std::time::Instant::now();
+            let state =
+                tier1_state::load_catalog_state(&writer.storage, &manifest.catalog.snapshot_path)
+                    .await
+                    .expect("state");
+            let load = started.elapsed();
+            assert_eq!(state.tables.len(), count as usize);
+            let new = Table {
+                id: Uuid::now_v7().to_string(),
+                location: Some("s3://lake/warehouse/sales/new".to_string()),
+                ..first
+            };
+            let started = std::time::Instant::now();
+            for _ in 0..20 {
+                writer.require_separate_files(&new, &state).expect("apart");
+            }
+            let check = started.elapsed() / 20;
+            let started = std::time::Instant::now();
+            register("new".to_string()).await.expect("new");
+            println!(
+                "COST tables={count} load={load:?} check={check:?} registration={:?}",
+                started.elapsed()
+            );
+        }
+    }
+
     /// A new format can change which files a location means.
     #[tokio::test]
     async fn a_table_update_cannot_reach_another_tables_files() {
@@ -10797,15 +10934,21 @@ mod tests {
                 .await
                 .expect("register");
         }
-        for patch in [
-            TablePatch {
-                format: Some(Some("delta".to_string())),
-                ..Default::default()
-            },
-            TablePatch {
-                location: Some(Some("raw/orders/part".to_string())),
-                ..Default::default()
-            },
+        let to = |location: &str| TablePatch {
+            location: Some(Some(location.to_string())),
+            ..Default::default()
+        };
+        for (patch, expected) in [
+            (
+                TablePatch {
+                    format: Some(Some("delta".to_string())),
+                    ..Default::default()
+                },
+                409,
+            ),
+            // A table does not move, not even to a free location.
+            (to("raw/orders/part"), 400),
+            (to("raw/free"), 400),
         ] {
             let refused = [
                 writer
@@ -10833,18 +10976,19 @@ mod tests {
                     .err(),
             ];
             for error in refused {
-                assert!(
-                    matches!(
-                        error,
-                        Some(CatalogError::RequestFailed {
-                            http_status: 409,
-                            ..
-                        })
-                    ),
-                    "{error:?}"
-                );
+                let status = error.as_ref().and_then(CatalogError::http_status_code);
+                assert_eq!(status, Some(expected), "{error:?}");
             }
         }
+        writer
+            .update_table(
+                "sales",
+                "other",
+                to("s3://elsewhere/raw/orders"),
+                WriteOptions::default(),
+            )
+            .await
+            .expect("the same location");
     }
 
     #[tokio::test]

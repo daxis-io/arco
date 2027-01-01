@@ -52,7 +52,7 @@ pub async fn publish_storage_governance_projection(storage: &ScopedStorage) -> R
 
 /// [`publish_storage_governance_projection`] for a ledger whose entries the
 /// caller may publish on an indexed metastore.
-pub(super) async fn publish_governance_of(ledger: &MetastoreLedger) -> Result<()> {
+pub(in crate::metastore) async fn publish_governance_of(ledger: &MetastoreLedger) -> Result<()> {
     ledger.require_publication().await?;
     publish_projection_of(ledger, &ProjectionRegistry::default())
         .await
@@ -631,24 +631,30 @@ pub async fn validate_governed_location_if_configured(
     validate_governed_location_against(&published, workspace_id, location, None)
 }
 
-/// Table property keys whose value is a storage location.
+/// Whether the value of a table property is a storage location.
 ///
-/// Each of these redirects data or metadata writes away from the advertised
-/// table location, so under storage governance they are validated exactly like
-/// the advertised location. This is the single source of truth shared by every
-/// table-creation, registration, and commit surface; adding a key here extends
-/// enforcement everywhere at once.
-pub const LOCATION_BEARING_TABLE_PROPERTIES: [&str; 3] = [
-    "write.data.path",
-    "write.metadata.path",
-    "write.object-storage.path",
-];
+/// Iceberg sends files away from the table location with properties of the form
+/// `write.<what>.path`: `write.data.path`, `write.metadata.path`,
+/// `write.files.path`, and the older `write.object-storage.path` and
+/// `write.folder-storage.path`, which engines still read or reject. The rule
+/// covers the form and not a list of names, so a later property of that form
+/// counts as well. Keys with more parts configure a column, which can have the
+/// name `path`.
+///
+/// Every table-creation, registration, and commit surface shares this rule.
+/// `write.location-provider.impl` names a class in the engine and not a path.
+#[must_use]
+pub fn is_location_bearing_property(key: &str) -> bool {
+    key.strip_prefix("write.")
+        .and_then(|rest| rest.strip_suffix(".path"))
+        .is_some_and(|what| !what.is_empty() && !what.contains('.'))
+}
 
 /// Validates the location-bearing entries of a table property map against
 /// published storage governance (#358).
 ///
 /// Behaves exactly like [`validate_governed_location_if_configured`] for each
-/// [`LOCATION_BEARING_TABLE_PROPERTIES`] key present in `properties`, naming
+/// location-bearing key ([`is_location_bearing_property`]) in `properties`, naming
 /// the offending property in the rejection. Property maps with none of those
 /// keys never load governance state and pass through unchanged.
 ///
@@ -667,7 +673,7 @@ where
 {
     let targeted = properties
         .into_iter()
-        .filter(|(key, _)| LOCATION_BEARING_TABLE_PROPERTIES.contains(key))
+        .filter(|(key, _)| is_location_bearing_property(key))
         .collect::<Vec<_>>();
     if targeted.is_empty() {
         return Ok(());

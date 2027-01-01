@@ -21,7 +21,7 @@ use serde::Deserialize;
 use tracing::instrument;
 
 use arco_catalog::authz::object_access::{CallerView, CatalogAccess};
-use arco_catalog::table_location::require_unclaimed_path;
+use arco_catalog::table_location::ClaimedFiles;
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{RegisterTableInSchemaRequest, TableExpectation};
 use arco_core::TableFormat;
@@ -37,7 +37,7 @@ use crate::commit::{CommitError, CommitService};
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
 use crate::governance::{
-    LOCATION_BEARING_TABLE_PROPERTIES, validate_client_supplied_location,
+    is_location_bearing_property, validate_client_supplied_location,
     validate_location_bearing_table_properties,
 };
 use crate::idempotency::canonical_request_hash;
@@ -1213,7 +1213,9 @@ async fn register_table(
         .tables_at_current_cut()
         .await
         .map_err(IcebergError::from)?;
-    require_unclaimed_path(&storage, &req.metadata_location, &tables, replaced)
+    let claimed = ClaimedFiles::new(&storage, &tables, replaced).map_err(IcebergError::from)?;
+    claimed
+        .require_unclaimed(&req.metadata_location)
         .map_err(IcebergError::from)?;
 
     let metadata_path = resolve_metadata_path(&req.metadata_location, &ctx.tenant, &ctx.workspace)?;
@@ -1254,11 +1256,15 @@ async fn register_table(
     // The registration checks this again on the state that it commits on. An
     // overwrite drops the old table first, so refuse it while that one exists.
     for path in std::iter::once(&metadata.location).chain(
-        LOCATION_BEARING_TABLE_PROPERTIES
+        metadata
+            .properties
             .iter()
-            .filter_map(|key| metadata.properties.get(*key)),
+            .filter(|(key, _)| is_location_bearing_property(key))
+            .map(|(_, path)| path),
     ) {
-        require_unclaimed_path(&storage, path, &tables, replaced).map_err(IcebergError::from)?;
+        claimed
+            .require_unclaimed(path)
+            .map_err(IcebergError::from)?;
     }
 
     let catalog = authority::write(&state, &ctx).await?;

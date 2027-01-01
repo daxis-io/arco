@@ -5,21 +5,28 @@
 //! may create a catalog, and no route can make one. This is the offline
 //! operation that does. Storage credentials authorize it, and no route calls it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arco_core::ControlPlaneScope;
+use arco_core::audit::DecisionAuditOutcome;
 use chrono::Utc;
 use ulid::Ulid;
 
 use super::{MetastoreLedger, protocol};
+use crate::authz::compiler::compile_scope_permissions;
 use crate::authz::object_access::METASTORE_OBJECT_TYPE;
+use crate::authz::privileges::Privilege;
 use crate::error::{CatalogError, Result};
 use crate::metastore::events::{
     GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind, PrincipalRecord,
 };
+use crate::metastore::publish::{
+    load_published_storage_governance_if_configured, publish_governance_of,
+};
 use crate::metastore::replay::MetastoreState;
 
 const MANAGE: &str = "MANAGE";
+const AUDIT_REASON: &str = "first_administrator";
 
 fn refusal(message: &str) -> CatalogError {
     CatalogError::PreconditionFailed {
@@ -27,42 +34,100 @@ fn refusal(message: &str) -> CatalogError {
     }
 }
 
-/// The active principals that administer `metastore_id`.
-fn administrators<'a>(
-    state: &'a MetastoreState,
-    metastore_id: &'a str,
-) -> impl Iterator<Item = &'a str> {
-    state
-        .grants
-        .values()
-        .filter(move |grant| {
-            grant.lifecycle_state == LifecycleState::Active
-                && grant.object_type == METASTORE_OBJECT_TYPE
-                && grant.object_id == metastore_id
-                && grant.privilege == MANAGE
+/// The principals that the server lets administer the metastore of `scope`, by
+/// a grant or as its owner.
+fn administrators(scope: &ControlPlaneScope, state: &MetastoreState) -> Result<BTreeSet<String>> {
+    let watermark = state.ledger_watermark.as_deref().unwrap_or_default();
+    Ok(compile_scope_permissions(scope, state, watermark)?
+        .rows()
+        .iter()
+        .filter(|row| {
+            row.object_id == scope.metastore_id()
+                && row.object_type.eq_ignore_ascii_case(METASTORE_OBJECT_TYPE)
+                && row.privilege.legacy_implies(Privilege::Manage)
         })
-        .map(|grant| grant.principal_id.as_str())
-        .filter(|id| {
-            state
-                .principals
-                .get(*id)
-                .is_some_and(|principal| principal.lifecycle_state == LifecycleState::Active)
-        })
+        .map(|row| row.principal_id.clone())
+        .collect())
+}
+
+/// What the command has to do for a principal.
+enum Decision {
+    /// It is an administrator already.
+    Keep,
+    /// Append these to the ledger.
+    Append(Vec<MetastoreMutation>),
+}
+
+fn decide(
+    scope: &ControlPlaneScope,
+    state: &MetastoreState,
+    principal: &str,
+    operator: &str,
+) -> Result<Decision> {
+    let administrators = administrators(scope, state)?;
+    if administrators.contains(principal) {
+        return Ok(Decision::Keep);
+    }
+    if !administrators.is_empty() {
+        return Err(refusal("metastore_already_has_an_administrator"));
+    }
+    let now = Utc::now().timestamp_millis();
+    let mut mutations = Vec::with_capacity(2);
+    match state.principals.get(principal) {
+        Some(existing) if existing.lifecycle_state != LifecycleState::Active => {
+            return Err(refusal("principal_is_not_active"));
+        }
+        // The server ignores every grant to one.
+        Some(existing) if existing.principal_kind == PrincipalKind::ExternalSubject => {
+            return Err(refusal("principal_is_an_external_subject"));
+        }
+        Some(_) => {}
+        None => mutations.push(MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+            principal_id: principal.into(),
+            name: principal.into(),
+            principal_kind: PrincipalKind::User,
+            owner: operator.into(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: now,
+            properties: BTreeMap::new(),
+        })),
+    }
+    mutations.push(MetastoreMutation::GrantUpserted(GrantRecord {
+        grant_id: format!("first-administrator-{}", Ulid::new()),
+        object_id: scope.metastore_id().into(),
+        object_type: METASTORE_OBJECT_TYPE.into(),
+        principal_id: principal.into(),
+        privilege: MANAGE.into(),
+        owner: operator.into(),
+        lifecycle_state: LifecycleState::Active,
+        updated_at_ms: now,
+        properties: BTreeMap::new(),
+        identity_cut: None,
+    }));
+    Ok(Decision::Append(mutations))
 }
 
 impl MetastoreLedger {
     /// Makes `principal` the first administrator of this workspace's metastore:
     /// registers it if needed and grants it `MANAGE` on the metastore.
     ///
-    /// Returns whether it changed anything. Repeating it for the same principal
-    /// changes nothing, and finishes a run that stopped after registering the
-    /// principal. It never adds a second administrator or replaces one.
+    /// Returns whether it changed the ledger. Repeating it for the same principal
+    /// changes nothing there, and finishes a run that stopped after registering
+    /// the principal or before publishing. It never adds a second administrator
+    /// or replaces one.
+    ///
+    /// The storage-governance projection of a workspace that has one is
+    /// published again, because the server refuses one behind the ledger. Each
+    /// decision is recorded in the durable audit before it has an effect; if
+    /// that fails, nothing changes. An attempt without an outcome was
+    /// interrupted: run the command again.
     ///
     /// # Errors
     ///
     /// Refuses an invalid label, a scope whose ledger protocol is active, an
     /// indexed metastore, a metastore with another administrator, and a
-    /// principal that is not active. A concurrent ledger write is a conflict.
+    /// principal that is not active or is an external subject. A concurrent
+    /// ledger write is a conflict.
     pub async fn grant_first_administrator(&self, principal: &str, operator: &str) -> Result<bool> {
         for label in [principal, operator] {
             if label.is_empty()
@@ -87,46 +152,33 @@ impl MetastoreLedger {
         )
         .map_err(CatalogError::from)?;
         let (state, mut sequence) = self.governance_mutation_view().await?;
-        let mut administrators = administrators(&state, scope.metastore_id()).peekable();
-        if administrators.peek().is_some() {
-            return if administrators.any(|id| id == principal) {
-                Ok(false)
-            } else {
-                Err(refusal("metastore_already_has_an_administrator"))
-            };
-        }
-
-        let now = Utc::now().timestamp_millis();
-        let mut mutations = Vec::with_capacity(2);
-        match state.principals.get(principal) {
-            Some(existing) if existing.lifecycle_state != LifecycleState::Active => {
-                return Err(refusal("principal_is_not_active"));
+        let decision = decide(&scope, &state, principal, operator);
+        let reason = match &decision {
+            Ok(_) => AUDIT_REASON,
+            Err(CatalogError::PreconditionFailed { message }) => message.as_str(),
+            Err(_) => "permissions_unavailable",
+        };
+        let attempt = self
+            .start_audit(
+                &Ulid::new().to_string(),
+                operator,
+                reason,
+                &format!("grant_first_administrator:{principal}"),
+                state.ledger_watermark.as_deref(),
+            )
+            .await?;
+        let mutations = match decision {
+            Ok(Decision::Keep) => Vec::new(),
+            Ok(Decision::Append(mutations)) => mutations,
+            Err(error) => {
+                self.finish_audit(&attempt, DecisionAuditOutcome::Failed)
+                    .await?;
+                return Err(error);
             }
-            Some(_) => {}
-            None => mutations.push(MetastoreMutation::PrincipalUpserted(PrincipalRecord {
-                principal_id: principal.into(),
-                name: principal.into(),
-                principal_kind: PrincipalKind::User,
-                owner: operator.into(),
-                lifecycle_state: LifecycleState::Active,
-                updated_at_ms: now,
-                properties: BTreeMap::new(),
-            })),
-        }
-        mutations.push(MetastoreMutation::GrantUpserted(GrantRecord {
-            grant_id: format!("first-administrator-{}", Ulid::new()),
-            object_id: scope.metastore_id().into(),
-            object_type: METASTORE_OBJECT_TYPE.into(),
-            principal_id: principal.into(),
-            privilege: MANAGE.into(),
-            owner: operator.into(),
-            lifecycle_state: LifecycleState::Active,
-            updated_at_ms: now,
-            properties: BTreeMap::new(),
-            identity_cut: None,
-        }));
-        // Both events are planned on the state read above. Another writer that
-        // takes either sequence makes the append fail.
+        };
+        let changed = !mutations.is_empty();
+        // The events are planned on the state read above. Another writer that
+        // takes one of their sequences makes the append fail.
         for mutation in mutations {
             self.append_event(&MetastoreEvent::new_scoped(
                 &scope,
@@ -137,6 +189,16 @@ impl MetastoreLedger {
             .await?;
             sequence += 1;
         }
-        Ok(true)
+        // This is an error when the projection is behind the ledger.
+        if load_published_storage_governance_if_configured(&self.storage)
+            .await
+            .is_err()
+        {
+            publish_governance_of(self).await?;
+            load_published_storage_governance_if_configured(&self.storage).await?;
+        }
+        self.finish_audit(&attempt, DecisionAuditOutcome::Committed)
+            .await?;
+        Ok(changed)
     }
 }

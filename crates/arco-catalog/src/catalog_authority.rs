@@ -40,8 +40,8 @@ use crate::state_store::{
 use crate::tier1_snapshot;
 use crate::write_options::{DecisionSink, WriteOptions};
 use crate::writer::{
-    Catalog, CatalogPatch, CatalogWriter, Column, ColumnDefinition, RegisterTableInSchemaRequest,
-    Schema, SchemaPatch, Table, TablePatch,
+    Catalog, CatalogPatch, CatalogWriter, Column, ColumnDefinition, LOCATION_IS_FIXED,
+    RegisterTableInSchemaRequest, Schema, SchemaPatch, Table, TablePatch,
 };
 use crate::{CatalogReader, SyncCompactor};
 
@@ -5822,12 +5822,16 @@ async fn update_table(
     let (_, schema_record) = resolve_schema(txn, &catalog_record.id, schema).await?;
     let (_, mut record) = resolve_table_expecting(txn, &schema_record.id, name, expect).await?;
     ensure_record_writable(&record, owners_allowed)?;
-    let before = (record.location.clone(), record.format.clone());
+    let format = record.format.clone();
     if let Some(description) = patch.description {
         record.description = description;
     }
-    if let Some(location) = patch.location {
-        record.location = location;
+    if let Some(location) = patch.location
+        && location != record.location
+    {
+        return Err(CatalogError::Validation {
+            message: LOCATION_IS_FIXED.to_string(),
+        });
     }
     if let Some(format) = patch.format {
         record.format = format
@@ -5836,8 +5840,15 @@ async fn update_table(
             .transpose()
             .map_err(CatalogError::from)?;
     }
-    if (&record.location, &record.format) != (&before.0, &before.1) {
-        require_separate_files(txn, &record).await?;
+    if record.format != format {
+        let tables = workspace_tables(txn).await?;
+        let scope = txn.scope();
+        crate::table_location::require_unshared_files(
+            scope.tenant_id(),
+            scope.workspace_id(),
+            &Table::from(record.clone()),
+            &tables,
+        )?;
     }
     record.updated_at = occurred_at_ms;
     txn.put(
@@ -6041,14 +6052,32 @@ async fn assert_name_available(
 /// The commit compares the authority head, so a table registered meanwhile
 /// makes it start again.
 async fn require_separate_files(txn: &mut ControlMvpTxn, record: &TableRecordV1) -> Result<()> {
-    let tables = txn_scan_decoded::<TableRecordV1>(txn, &object_prefix(TABLE_KIND)).await?;
+    let tables = workspace_tables(txn).await?;
     let scope = txn.scope();
     crate::table_location::require_separate_files(
         scope.tenant_id(),
         scope.workspace_id(),
         &Table::from(record.clone()),
-        tables.into_iter().map(|(_, other)| Ok(Table::from(other))),
+        &tables,
     )
+}
+
+/// The tables to compare a location with. There is no index of locations, so
+/// this reads all of them, and any change to a table makes the commit retry.
+async fn workspace_tables(txn: &mut ControlMvpTxn) -> Result<Vec<Table>> {
+    match txn_scan_decoded::<TableRecordV1>(txn, &object_prefix(TABLE_KIND)).await {
+        Ok(rows) => Ok(rows.into_iter().map(|(_, row)| Table::from(row)).collect()),
+        // A bounded authority reads at most 16 blocks in a transaction.
+        Err(CatalogError::MaintenanceBackpressure { .. }) => {
+            Err(CatalogError::MaintenanceBackpressure {
+                message: "the workspace has too many tables for this authority format: a new \
+                          location or format is compared with every table, and the format cannot \
+                          read them in one transaction; nothing was changed"
+                    .into(),
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn txn_scan_decoded<T: AuthorityRecord>(
@@ -8945,21 +8974,109 @@ mod adr045_writer_tests {
             )
             .await
             .unwrap();
-        for patch in [
-            TablePatch {
-                format: Some(Some("delta".to_string())),
-                ..TablePatch::default()
-            },
-            TablePatch {
-                location: Some(Some("raw/0".to_string())),
-                ..TablePatch::default()
-            },
-        ] {
-            let error = first
-                .update_table_in_schema("sales", "raw", "apart", patch, WriteOptions::default())
-                .await
-                .unwrap_err();
-            assert!(overlap(&error), "{error:?}");
+        let update = |patch| {
+            first.update_table_in_schema("sales", "raw", "apart", patch, WriteOptions::default())
+        };
+        let format = TablePatch {
+            format: Some(Some("delta".to_string())),
+            ..TablePatch::default()
+        };
+        let error = update(format).await.unwrap_err();
+        assert!(overlap(&error), "{error:?}");
+        let to = |location: &str| TablePatch {
+            location: Some(Some(location.to_string())),
+            ..TablePatch::default()
+        };
+        // A table does not move, not even to a free location.
+        for location in ["raw/0", "s3://elsewhere/free"] {
+            let error = update(to(location)).await.unwrap_err();
+            assert!(
+                matches!(&error, CatalogError::Validation { message } if message == LOCATION_IS_FIXED),
+                "{error:?}"
+            );
+        }
+        update(to("s3://elsewhere/raw/0")).await.unwrap();
+    }
+
+    /// The bounded format cannot read every table of a large workspace in one
+    /// transaction. A registration says so instead of naming an internal limit.
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn a_bounded_authority_says_when_it_has_too_many_tables() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let scope = StateScope::new("tenant", "workspace", "catalog");
+        let store = ControlMvpStateStore::new_synthetic_bounded(storage.clone(), scope).unwrap();
+        let rows = (0..17 * 256).map(|index| {
+            let id = format!("table-{index:08}");
+            let record = TableRecordV1 {
+                version: RECORD_VERSION,
+                id: id.clone(),
+                schema_id: "schema".to_string(),
+                name: id.clone(),
+                description: None,
+                location: Some(format!("s3://lake/{id}")),
+                format: Some("parquet".to_string()),
+                table_type: None,
+                properties: None,
+                created_at: 0,
+                updated_at: 0,
+                owner_principal_id: None,
+            };
+            crate::state_store::SyntheticKvEntry {
+                key: object_key(TABLE_KIND, &id),
+                generation: 1,
+                value: Some(encode_json(&record, "table object").unwrap().to_vec()),
+            }
+        });
+        store
+            .install_synthetic_genesis("many-tables", 1, 17 * 256, rows, 0, std::iter::empty())
+            .await
+            .unwrap();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        let error = workspace_tables(&mut txn).await.unwrap_err();
+        assert!(
+            matches!(&error, CatalogError::MaintenanceBackpressure { message }
+                if message.contains("too many tables")),
+            "{error:?}"
+        );
+    }
+
+    /// Every stored format is one that [`crate::table_location`] knows.
+    #[tokio::test]
+    async fn other_file_formats_are_not_stored() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let control = authority(&storage);
+        control
+            .create_catalog("sales", None, WriteOptions::default())
+            .await
+            .unwrap();
+        control
+            .create_schema("sales", "raw", None, WriteOptions::default())
+            .await
+            .unwrap();
+        for format in ["csv", "json", "avro", "orc", "text"] {
+            let refused = control
+                .register_table_in_schema(
+                    "sales",
+                    "raw",
+                    RegisterTableInSchemaRequest {
+                        location: Some(format!("s3://lake/{format}")),
+                        format: Some(format.to_string()),
+                        ..table_request(format)
+                    },
+                    WriteOptions::default(),
+                )
+                .await;
+            assert!(
+                matches!(&refused, Err(CatalogError::Validation { message })
+                    if message.contains("unknown table format")),
+                "{refused:?}"
+            );
         }
     }
 

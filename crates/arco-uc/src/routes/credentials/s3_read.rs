@@ -3,7 +3,7 @@ use arco_catalog::catalog_authority::{CatalogAuthority, CatalogTableReadCut};
 use arco_catalog::credential_vending::{CredentialOperation, MAX_CREDENTIAL_TTL_SECS};
 use arco_catalog::managed_delta::{PLACEMENT_PROPERTY, resolve_analytical_storage};
 use arco_catalog::metastore::events::LifecycleState;
-use arco_catalog::metastore::publish::LOCATION_BEARING_TABLE_PROPERTIES;
+use arco_catalog::metastore::publish::is_location_bearing_property;
 use arco_catalog::storage_governance::PathAuthorityKind;
 use arco_catalog::storage_governance::path_normalization::GovernedPath;
 use arco_core::audit::DecisionAuditOutcome;
@@ -297,9 +297,9 @@ fn overlapping_locations(
     let location = table.location.as_deref();
     if location.is_some_and(overlaps)
         || table.properties.as_ref().is_some_and(|properties| {
-            LOCATION_BEARING_TABLE_PROPERTIES
+            properties
                 .iter()
-                .any(|key| properties.get(*key).is_some_and(|path| overlaps(path)))
+                .any(|(key, path)| is_location_bearing_property(key) && overlaps(path))
         })
     {
         return true;

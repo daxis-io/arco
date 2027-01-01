@@ -9,7 +9,7 @@
 //! preserved unchanged.
 //!
 //! The same rule covers the location-bearing table properties
-//! ([`LOCATION_BEARING_TABLE_PROPERTIES`]): a property such as
+//! ([`is_location_bearing_property`]): a property such as
 //! `write.data.path` redirects data files to an arbitrary location, so under
 //! governance it is validated exactly like the advertised table location.
 
@@ -25,14 +25,10 @@ use arco_core::ScopedStorage;
 
 use crate::error::{IcebergError, IcebergResult};
 
-/// Iceberg table properties that carry storage locations and are therefore
-/// validated against storage governance exactly like the advertised table
-/// location when governance is enabled for the scope.
-///
-/// Re-exported from the catalog so every enforcement surface (Iceberg REST,
-/// UC, native API) shares one key list; a key added there is enforced here
-/// without a second edit.
-pub use arco_catalog::metastore::publish::LOCATION_BEARING_TABLE_PROPERTIES;
+/// The rule for table properties that carry storage locations. Re-exported from
+/// the catalog so every enforcement surface (Iceberg REST, UC, native API)
+/// shares it.
+pub use arco_catalog::metastore::publish::is_location_bearing_property;
 
 /// Validates a client-supplied table location against published storage
 /// governance.
@@ -71,8 +67,8 @@ pub async fn validate_client_supplied_location(
 /// Validates the known location-bearing table properties against published
 /// storage governance.
 ///
-/// When governance is enabled for the scope, each of
-/// [`LOCATION_BEARING_TABLE_PROPERTIES`] present in `properties` must resolve
+/// When governance is enabled for the scope, each location-bearing property
+/// ([`is_location_bearing_property`]) in `properties` must resolve
 /// to a governed path authority bound to the request workspace, exactly like
 /// the advertised table location; violations are denied with a typed 400
 /// naming the offending property. When governance is not configured, the
@@ -88,9 +84,10 @@ pub async fn validate_location_bearing_table_properties<H: BuildHasher + Sync>(
     workspace: &str,
     properties: &HashMap<String, String, H>,
 ) -> IcebergResult<()> {
-    let targeted: Vec<(&str, &str)> = LOCATION_BEARING_TABLE_PROPERTIES
+    let targeted: Vec<(&str, &str)> = properties
         .iter()
-        .filter_map(|key| properties.get(*key).map(|value| (*key, value.as_str())))
+        .filter(|(key, _)| is_location_bearing_property(key))
+        .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     if targeted.is_empty() {
         return Ok(());
@@ -187,15 +184,15 @@ impl TableLocationGovernance {
         current: &HashMap<String, String, H>,
         new: &HashMap<String, String, H>,
     ) -> IcebergResult<()> {
-        for key in LOCATION_BEARING_TABLE_PROPERTIES {
-            let Some(path) = new.get(key) else { continue };
-            if current.get(key) != Some(path)
+        for (key, path) in new {
+            if is_location_bearing_property(key)
+                && current.get(key) != Some(path)
                 && !is_inside_location(&self.storage, table_location, path)
             {
                 return Err(IcebergError::BadRequest {
                     message: format!(
                         "Table property '{key}' can only be changed to a path inside the table's \
-                         own location"
+                         own location, which has to start with that location as it is"
                     ),
                     error_type: "BadRequestException",
                 });

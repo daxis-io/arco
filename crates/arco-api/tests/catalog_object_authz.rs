@@ -1618,6 +1618,81 @@ async fn an_iceberg_commit_cannot_write_into_another_table() -> Result<()> {
     Ok(())
 }
 
+/// Paths that only some reader takes for a path inside the table, and the
+/// older names of the path properties.
+#[tokio::test]
+async fn an_iceberg_commit_cannot_redirect_by_another_reading() -> Result<()> {
+    let scope = format!("tenant={TENANT}/workspace={WORKSPACE}");
+    let mut wrong = Vec::new();
+    for (location, key, path) in [
+        (
+            Some(format!("{ROOT_URL}/raw/a")),
+            "write.data.path",
+            format!("{ROOT_URL}/victim/{scope}/raw/a"),
+        ),
+        (
+            None,
+            "write.data.path",
+            "s3://corp/warehouse/sales/fresh".to_string(),
+        ),
+        (
+            Some(at("raw/a")),
+            "write.data.path",
+            format!("{ROOT_URL}/raw/a"),
+        ),
+        (None, "write.folder-storage.path", at("data/private/part")),
+        (None, "write.files.path", at("data/private/part")),
+    ] {
+        let fixture = Fixture::new().await?;
+        let mut body = iceberg_table("fresh");
+        if let Some(location) = &location {
+            body["location"] = json!(location);
+        }
+        let create = Change::Json("POST", format!("{ICE}/namespaces/sales/tables"), Some(body));
+        let created = fixture.send(&create, None, Some(ADMIN)).await?;
+        ensure!(created.status == StatusCode::OK, "{}", created.text());
+        let id = table_id(&fixture.storage, "default", "sales", "fresh")
+            .await?
+            .context("fresh")?;
+        // `MODIFY` is enough to commit.
+        seed_securable(&fixture.storage, "TABLE", &id).await?;
+        for (privilege, object) in [
+            ("USE_CATALOG", ("CATALOG", "default")),
+            ("USE_SCHEMA", ("SCHEMA", "default.sales")),
+            ("SELECT", ("TABLE", id.as_str())),
+            ("MODIFY", ("TABLE", id.as_str())),
+        ] {
+            grant(&fixture.storage, OTHER, privilege, object).await?;
+        }
+        let commit = |updates: Value| {
+            Change::Json(
+                "POST",
+                format!("{ICE}/namespaces/sales/tables/fresh"),
+                Some(json!({"requirements": [], "updates": [
+                    {"action": "set-properties", "updates": updates}
+                ]})),
+            )
+        };
+        let harmless = fixture
+            .send(&commit(json!({"owner": "x"})), None, Some(OTHER))
+            .await?;
+        ensure!(harmless.status == StatusCode::OK, "{}", harmless.text());
+        let reply = fixture
+            .send(&commit(json!({key: path})), None, Some(OTHER))
+            .await?;
+        println!(
+            "MATRIX | iceberg commit | {key}={path} for a table at {} | {}",
+            location.as_deref().unwrap_or("its default location"),
+            reply.status.as_u16()
+        );
+        if reply.status != StatusCode::BAD_REQUEST {
+            wrong.push(format!("{location:?} {key} {path}: {}", reply.status));
+        }
+    }
+    assert_none(&wrong);
+    Ok(())
+}
+
 /// The whole path: register over another table's file, then read it through
 /// the table-read extension.
 #[tokio::test]

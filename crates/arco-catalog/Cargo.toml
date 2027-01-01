@@ -42,6 +42,9 @@ format-marker-admin = []
 arco-indexed-state = { path = "../arco-indexed-state", optional = true }
 arco-core = { path = "../arco-core", default-features = false, features = ["sync-compaction"] }
 
+# Unicode normalization of table locations
+icu_normalizer = { workspace = true }
+
 # Async runtime
 tokio = { workspace = true }
 futures = { workspace = true }

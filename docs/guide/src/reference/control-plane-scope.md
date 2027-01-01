@@ -88,8 +88,9 @@ rows.
 A table keeps the location it was registered with. An update that names a
 `location` gets `400` from a caller who may update the table, and stores
 nothing. Grants follow the table ID and not its files, so an owner who could move
-a table could read another table through it. A registered location must be
-governed, as on the native routes.
+a table could read another table through it. The catalog writers refuse the move
+as well. A registered location must be governed, as on the native routes, and in
+[one plain form](./catalog-authorization-operations.md#the-form-of-a-location).
 
 For the same reason no table can be registered over the files of another one.
 The writer compares the location, and the paths in the table's properties, with

@@ -348,7 +348,8 @@ fn require_plain(raw: &str) -> Result<()> {
         Some("file") => rest
             .strip_prefix('/')
             .ok_or_else(|| refused("on a file system must be file:///folder"))?,
-        Some("s3" | "s3a" | "s3n" | "gs" | "gcs" | "hdfs") => {
+        // `memory` is the in-process store of Iceberg clients, for tests.
+        Some("s3" | "s3a" | "s3n" | "gs" | "gcs" | "hdfs" | "memory") => {
             let (bucket, path) = rest.split_once('/').unwrap_or((rest, ""));
             require_name(bucket)?;
             path
@@ -1126,6 +1127,7 @@ mod tests {
             "gs://my_bucket.example/raw",
             "abfss://files@account.dfs.core.windows.net/raw",
             "file:///raw/orders",
+            "memory://localhost/raw/orders",
             "raw/orders",
             "tenant=acme/workspace=prod/raw/orders",
         ] {

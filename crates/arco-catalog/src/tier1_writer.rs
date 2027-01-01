@@ -3910,7 +3910,7 @@ mod tests {
                 "reviewed",
                 "events",
                 TablePatch {
-                    location: Some(Some("s3://catalog/intervening".to_string())),
+                    format: Some(Some("iceberg".to_string())),
                     ..TablePatch::default()
                 },
                 WriteOptions::default(),
@@ -3960,7 +3960,7 @@ mod tests {
                 "reviewed",
                 "events",
                 TablePatch {
-                    location: Some(Some("s3://catalog/intervening".to_string())),
+                    format: Some(Some("iceberg".to_string())),
                     ..TablePatch::default()
                 },
                 WriteOptions::default(),

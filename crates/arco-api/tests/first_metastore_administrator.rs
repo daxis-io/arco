@@ -15,11 +15,15 @@ use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::publish::{
     load_published_storage_governance, publish_storage_governance_projection,
 };
-use arco_core::storage::{MemoryBackend, StorageBackend};
+use arco_core::storage::{
+    MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+};
 use arco_core::{ControlPlaneScope, ScopedStorage};
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use bytes::Bytes;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
@@ -152,14 +156,17 @@ async fn an_interrupted_run_is_finished_by_the_next() -> Result<()> {
     Ok(())
 }
 
-async fn seed_principal_of_kind(storage: &ScopedStorage, id: &str, kind: PrincipalKind) {
-    let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+async fn seed_principal_of_kind(
+    storage: &ScopedStorage,
+    id: &str,
+    kind: PrincipalKind,
+) -> Result<()> {
+    let ledger = MetastoreLedger::new(storage.clone())?;
     let sequence = ledger
         .latest_watermark()
-        .await
-        .expect("watermark")
+        .await?
         .map_or(1, |head| head.sequence + 1);
-    let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).expect("scope");
+    let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE)?;
     let event = MetastoreEvent::new_scoped(
         &scope,
         format!("principal_{sequence}"),
@@ -174,7 +181,8 @@ async fn seed_principal_of_kind(storage: &ScopedStorage, id: &str, kind: Princip
             properties: std::collections::BTreeMap::new(),
         }),
     );
-    ledger.append_event(&event).await.expect("principal");
+    ledger.append_event(&event).await?;
+    Ok(())
 }
 
 async fn may_create_a_catalog(backend: &Arc<dyn StorageBackend>, user: &str) -> Result<bool> {
@@ -227,7 +235,7 @@ async fn an_administrator_is_who_the_server_takes_for_one() -> Result<()> {
 async fn an_external_subject_is_not_an_administrator() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let storage = storage(&backend)?;
-    seed_principal_of_kind(&storage, "partner", PrincipalKind::ExternalSubject).await;
+    seed_principal_of_kind(&storage, "partner", PrincipalKind::ExternalSubject).await?;
     let ledger = MetastoreLedger::new(storage.clone())?;
     let refused = ledger
         .grant_first_administrator("partner", "operator")
@@ -253,7 +261,7 @@ async fn an_external_subject_is_not_an_administrator() -> Result<()> {
 async fn governed_workspaces_stay_available() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let storage = storage(&backend)?;
-    seed_principal_of_kind(&storage, "other", PrincipalKind::User).await;
+    seed_principal_of_kind(&storage, "other", PrincipalKind::User).await?;
     publish_storage_governance_projection(&storage).await?;
     load_published_storage_governance(&storage).await?;
     let ledger = MetastoreLedger::new(storage.clone())?;
@@ -264,7 +272,7 @@ async fn governed_workspaces_stay_available() -> Result<()> {
     );
     load_published_storage_governance(&storage).await?;
 
-    seed_principal_of_kind(&storage, "late", PrincipalKind::User).await;
+    seed_principal_of_kind(&storage, "late", PrincipalKind::User).await?;
     assert!(load_published_storage_governance(&storage).await.is_err());
     assert!(
         !ledger
@@ -345,6 +353,67 @@ async fn every_decision_is_recorded() -> Result<()> {
         )
     });
     assert_eq!(seen, expected);
+    Ok(())
+}
+
+/// Storage that takes every write except those of the decision audit.
+struct NoAudit(Arc<dyn StorageBackend>);
+
+#[async_trait]
+impl StorageBackend for NoAudit {
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.0.get(path).await
+    }
+
+    async fn get_range(&self, path: &str, range: std::ops::Range<u64>) -> arco_core::Result<Bytes> {
+        self.0.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        if path.contains("/decision-audit/") {
+            return Err(arco_core::Error::storage("audit refused"));
+        }
+        self.0.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.0.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.0.list(prefix).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.0.head(path).await
+    }
+
+    async fn signed_url(
+        &self,
+        path: &str,
+        expiry: std::time::Duration,
+    ) -> arco_core::Result<String> {
+        self.0.signed_url(path, expiry).await
+    }
+}
+
+#[tokio::test]
+async fn nothing_changes_without_the_audit() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let no_audit: Arc<dyn StorageBackend> = Arc::new(NoAudit(Arc::clone(&backend)));
+    let refused = MetastoreLedger::new(storage(&no_audit)?)?
+        .grant_first_administrator("alice", "operator")
+        .await;
+    assert!(
+        matches!(refused, Err(CatalogError::AuditUnavailable)),
+        "{refused:?}"
+    );
+    assert!(backend.list("").await?.is_empty());
     Ok(())
 }
 

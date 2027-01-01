@@ -83,17 +83,13 @@ use arco_catalog::authz::formats::{
     FormatAccess, load_format_marker, load_legacy_format_gate, load_required_format_gate,
 };
 use arco_catalog::error::{CatalogError, Result};
-use arco_catalog::identity::memberships::IdentitySnapshot;
-use arco_catalog::metastore::events::{LifecycleState, MetastoreEvent, PrincipalRecord};
+use arco_catalog::metastore::events::{MetastoreEvent, PrincipalRecord};
 use arco_catalog::metastore::ledger::permission_checkpoint::PermissionPin;
 use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
 use arco_catalog::metastore::replay::MetastoreState;
 use arco_core::storage::StorageBackend;
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use tokio::sync::watch;
-
-/// Securable object type of the metastore root.
-const METASTORE_OBJECT_TYPE: &str = "METASTORE";
 
 /// An immutable workspace marker check for one indexed request.
 ///
@@ -872,10 +868,11 @@ fn compile_enforcing_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arco_catalog::authz::object_access::METASTORE_OBJECT_TYPE;
     use arco_catalog::authz::privileges::Privilege;
     use arco_catalog::metastore::events::{
-        CatalogObjectRecord, GrantIdentityCut, GrantRecord, MetastoreMutation, PrincipalKind,
-        PrincipalRecord,
+        CatalogObjectRecord, GrantIdentityCut, GrantRecord, LifecycleState, MetastoreMutation,
+        PrincipalKind, PrincipalRecord,
     };
     use arco_catalog::metastore::ledger::bootstrap::BOOTSTRAP_RECEIPT_PATH;
     use arco_core::storage::{MemoryBackend, WritePrecondition};

@@ -18,9 +18,22 @@ It reads `ARCO_STORAGE_BUCKET` and uses the same offline storage role. It
 registers the principal if needed and grants it `MANAGE` on the metastore. The
 principal ID is the value of the token claim that the server uses as the user
 (`ARCO_JWT_USER_CLAIM`). That principal can then create the first catalog and
-schema on any route. Repeating the command changes nothing and finishes an
-interrupted run. It refuses a workspace that already has an active
-administrator, has an indexed metastore, or has the ledger-slot protocol active.
+schema on any route.
+
+The command uses the server's own rule for who is an administrator: an active
+principal that holds `MANAGE` on the metastore or owns it. It refuses a
+workspace that already has one, has an indexed metastore, or has the ledger-slot
+protocol active. It also refuses a principal that is not active or is an
+external subject, because the server ignores grants to those.
+
+If the workspace has published storage governance, the command publishes it
+again. The server answers `503` while that projection is behind the ledger.
+Repeating the command for the same principal grants nothing new and finishes an
+interrupted run.
+
+Each run that gets as far as a decision writes an attempt and its outcome to the
+durable audit, with `OPERATOR` as the principal. If the attempt cannot be
+written, nothing changes. An attempt without an outcome was interrupted.
 
 ## Tables that share files
 
@@ -33,9 +46,45 @@ arco-api list-overlapping-tables TENANT WORKSPACE
 ```
 
 It reads `ARCO_STORAGE_BUCKET` and the server's catalog authority settings, and
-changes nothing. The output has the number of tables and the ID pairs that
-overlap. For each pair, compare who may read the two tables, then drop or
-re-register one of them. Dropping a table leaves its files in place.
+changes nothing. The output is JSON:
+
+- `tables`: the number of tables.
+- `overlapping`: pairs of tables that share files, each with its `id`,
+  `schema_id`, `name` and `location`. For each pair, compare who may read the
+  two tables, then drop or re-register one of them. Dropping a table leaves its
+  files in place.
+- `irregular`: tables whose location or path property would be refused now,
+  with the `reason`. They keep working. To move one to the plain form, drop it
+  and register it again.
+
+### The form of a location
+
+A new location is `scheme://bucket/folder` or a path in the workspace. The
+schemes are `s3`, `s3a`, `s3n`, `gs`, `gcs`, `abfs`, `abfss`, `wasb`, `wasbs`,
+`hdfs` and `file`, and `memory` for tests. Escape only what a path cannot hold as it is, such as `%20`
+for a space.
+
+An Iceberg commit can change a `write.*.path` property only to the table's
+stored location or to that exact text followed by `/` and a folder. For example,
+a table at `s3://lake/raw/a` can use `s3://lake/raw/a/files`, but not
+`s3a://lake/raw/a/files`.
+
+### Cost
+
+There is no index of locations. A registration, and a change of a table's
+format, reads every table of the workspace:
+
+- The legacy catalog does this while it holds the catalog lock, which expires
+  after 30 seconds. On a development machine with storage in memory, the
+  comparison took 1.3 ms with 1,000 tables and 13 ms with 10,000. The whole
+  registration took 18 ms and 145 ms. Real storage adds its own latency.
+- The versioned catalog reads the tables in the transaction. A concurrent change
+  of any table in the workspace makes the registration retry.
+- The bounded format, which no server uses yet, can read 16 blocks in one
+  transaction. Above that it refuses the registration and says that the
+  workspace has too many tables.
+
+An index of claimed paths is planned with the indexed catalog.
 
 ## After it is active
 

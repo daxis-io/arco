@@ -327,6 +327,26 @@ pub async fn list_overlapping_tables(args: impl Iterator<Item = String>) -> Resu
     Ok(ExitCode::SUCCESS)
 }
 
+#[derive(serde::Serialize)]
+struct TableRow<'a> {
+    id: &'a str,
+    schema_id: &'a str,
+    name: &'a str,
+    location: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+fn table_row(table: &Table, reason: Option<String>) -> TableRow<'_> {
+    TableRow {
+        id: &table.id,
+        schema_id: &table.namespace_id,
+        name: &table.name,
+        location: table.location.as_deref(),
+        reason,
+    }
+}
+
 async fn overlap_report(
     storage: ScopedStorage,
     bindings: &CatalogAuthorityBindings,
@@ -347,25 +367,15 @@ async fn overlap_report(
         )?,
     };
     let (_, tables) = authority.tables_at_current_cut().await?;
-    let describe = |table: &Table| {
-        serde_json::json!({
-            "id": table.id,
-            "schema_id": table.namespace_id,
-            "name": table.name,
-            "location": table.location,
-        })
-    };
     let overlapping: Vec<_> = overlapping_tables(&tenant, &workspace, &tables)?
         .into_iter()
-        .map(|(one, other)| [describe(one), describe(other)])
+        .map(|(one, other)| [table_row(one, None), table_row(other, None)])
         .collect();
     let irregular: Vec<_> = tables
         .iter()
         .filter_map(|table| {
             let reason = irregular_location(&tenant, &workspace, table)?;
-            let mut row = describe(table);
-            row["reason"] = reason.into();
-            Some(row)
+            Some(table_row(table, Some(reason)))
         })
         .collect();
     Ok(serde_json::json!({
@@ -394,6 +404,7 @@ mod tests {
     /// A table that an earlier release registered over another one is reported,
     /// and a table with its own files is not.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn tables_that_share_files_are_listed() {
         let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "analytics")
             .expect("storage");

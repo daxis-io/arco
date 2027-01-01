@@ -205,21 +205,32 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Two tables cannot share files:** creating or registering a table whose
   location equals, contains or is inside the location of another table is
   refused with `409`, on every route, and so is an update that would have the
-  same effect through a new format. Spellings of one path count as the same.
-  For Delta and Iceberg the bucket does not count, because their services read
-  the path inside the workspace. A location with dot segments, one in another
-  workspace's prefix, and the root of the storage are refused with `400`. An
-  Iceberg commit can change `write.data.path` and the other path properties
-  only to a path inside the table's location; declare a separate path when the
-  table is created. Tables that already overlap keep working, and
+  same effect through a new format. For Delta and Iceberg the bucket does not
+  count, because their services read the path inside the workspace. Tables that
+  already overlap keep working, and
   `arco-api list-overlapping-tables TENANT WORKSPACE` lists them. **Upgrade
   note:** after an Iceberg table is renamed, a new table with its old name
   needs an explicit location, because the default one is still in use.
+- **A new table location has one plain form:** `scheme://bucket/folder` or a
+  path in the workspace. Unnecessary or invalid escapes, control characters,
+  users, ports, queries, fragments, empty or dot segments, text that is not in
+  Unicode form C, HTTP addresses, unknown schemes, the root of a bucket and
+  another workspace's prefix are refused with `400`. Stored tables with such a
+  location keep working and still count as owners of their files.
+- **Iceberg path properties stay inside the table:** a commit can change a
+  `write.*.path` property only to the table's location as it is stored, or to
+  that text followed by a folder. Another spelling of the same folder is
+  refused. The rule now includes `write.object-storage.path`,
+  `write.folder-storage.path` and `write.files.path`. Declare a separate path
+  when the table is created.
 - **First administrator:** `arco-api grant-first-admin TENANT WORKSPACE OPERATOR
   --principal ID` makes the first metastore administrator of a workspace whose
-  ledger protocol is not active. **Upgrade note:** run it, or make sure that an
-  administrator exists, before upgrading. Without one every catalog change is
-  refused. Drain older replicas, which do not enforce these rules.
+  ledger protocol is not active. It uses the server's own rule for who is an
+  administrator, republishes storage governance where that is configured, and
+  records success and refusal in the durable audit. **Upgrade note:** run it,
+  or make sure that an administrator exists, before upgrading. Without one
+  every catalog change is refused. Drain older replicas, which do not enforce
+  these rules.
 - **Breaking Rust API:** `BackfillController::reconcile` now takes
   `LedgerFreshness`, and `BackfillController::with_defaults` no longer accepts
   a compaction-lag argument. Update callers to supply the ledger-cut witness.

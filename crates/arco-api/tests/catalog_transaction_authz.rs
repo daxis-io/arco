@@ -23,6 +23,8 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use arco_catalog::CatalogReader;
+use arco_catalog::metastore::projections::ProjectionRegistry;
+use arco_catalog::metastore::publish::publish_current_metastore_projection;
 use arco_core::ScopedStorage;
 use arco_core::catalog_paths::{CatalogDomain, CatalogPaths};
 use arco_core::control_plane_transactions::{
@@ -1070,6 +1072,62 @@ async fn an_unreadable_ledger_does_not_tell_what_a_root_key_was_used_for() -> Re
         }
     }
     assert_eq!(store_cut(&fixture.backend).await?, before);
+    Ok(())
+}
+
+/// A location that lost its governance does not turn a failed read of the
+/// committed attempt into a refused location. Only a caller who may register
+/// the table is told.
+#[tokio::test]
+async fn a_committed_registration_reports_a_failed_read() -> Result<()> {
+    for surface in SURFACES {
+        let fixture = Fixture::new().await?;
+        let register_at = |name: &str| {
+            let mut request = catalog_request("", "", name);
+            if let Some(catalog_ddl_operation::Op::RegisterTable(register)) =
+                request.ddl.as_mut().and_then(|ddl| ddl.op.as_mut())
+            {
+                register.location = Some(format!("data/{name}"));
+            }
+            request
+        };
+        let created = register_at("created");
+        let first = send(&fixture.router, surface, &created, "created", Some(ADMIN)).await?;
+        first.assert_ok("registration");
+        // An empty projection governs no location.
+        publish_current_metastore_projection(&fixture.storage, &ProjectionRegistry::default())
+            .await?;
+        let retry = send(&fixture.router, surface, &created, "created", Some(ADMIN)).await?;
+        retry.assert_ok("retry");
+        assert_eq!(retry.body, first.body);
+
+        let claim = ControlPlaneTxPaths::idempotency(
+            ControlPlaneTxDomain::Catalog,
+            &catalog_key(surface, "created"),
+        );
+        *fixture.faults.unreadable.lock().expect("unreadable") = Some(claim);
+        let before = store_cut(&fixture.backend).await?;
+        for (request, key, user, status) in [
+            (
+                &created,
+                "created",
+                ADMIN,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (&created, "created", "stranger", StatusCode::FORBIDDEN),
+            (&created, "unused", ADMIN, StatusCode::BAD_REQUEST),
+            (
+                &register_at("other"),
+                "unused",
+                ADMIN,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let reply = send(&fixture.router, surface, request, key, Some(user)).await?;
+            assert_eq!(reply.status, status, "{surface:?} {key} as {user}");
+        }
+        assert_eq!(store_cut(&fixture.backend).await?, before);
+    }
     Ok(())
 }
 

@@ -30,9 +30,8 @@ use crate::error::ApiError;
 use crate::routes::catalog_authz;
 
 use super::{
-    CatalogMutation, ControlPlaneTransactionService, ExistingClaimDisposition,
-    IdempotencyClaimPolicy, ResolvedRequestMetadata, RootMutation, TxRecordLifecycle,
-    VersionedValue, admit_bound_claim, tx_kind_family,
+    CatalogMutation, ControlPlaneTransactionService, ResolvedRequestMetadata, RootMutation,
+    TxRecordLifecycle, VersionedValue, admit_bound_claim, tx_kind_family,
 };
 
 /// Why the evidence of an earlier attempt gives no answer.
@@ -288,7 +287,7 @@ impl ControlPlaneTransactionService<'_> {
         let location_checked = current.is_ok();
         if location_checked
             && let Err(refusal) = self.require_locations(&command).await
-            && !self.is_committed_registration(&command, &keys).await
+            && !self.is_committed_registration(&command, &keys).await?
         {
             return Err(refusal);
         }
@@ -341,6 +340,9 @@ impl ControlPlaneTransactionService<'_> {
     /// `keys`, so that claiming the key only returns the recorded outcome. Such a
     /// retry records no location, whatever governs it now. An update that names a
     /// location is never answered this way: no update may name one.
+    ///
+    /// Only for a caller who may make the change: a failed read is an error, which
+    /// says that the answer is not known.
     async fn is_committed_registration(
         &self,
         command: &CatalogMutation,
@@ -350,16 +352,16 @@ impl ControlPlaneTransactionService<'_> {
             &ResolvedRequestMetadata,
             &str,
         )],
-    ) -> bool {
+    ) -> Result<bool, ApiError> {
         if !matches!(command, CatalogMutation::RegisterTable { .. }) {
-            return false;
+            return Ok(false);
         }
         for (domain, kind, meta, request_hash) in keys {
             let path = ControlPlaneTxPaths::idempotency(*domain, &meta.idempotency_key);
-            let Ok(Some(claim)) = self.load_claim(&path, true).await else {
+            let claim = self.evidence::<ControlPlaneIdempotencyRecord>(&path).await;
+            let Some(claim) = self.understood(claim)? else {
                 continue;
             };
-            let claim = claim.value;
             if claim.kind != *kind || claim.request_hash != *request_hash {
                 continue;
             }
@@ -369,23 +371,23 @@ impl ControlPlaneTransactionService<'_> {
                 tx_kind_family(*kind),
                 request_hash,
             ))
-            .await;
-            if bindings
-                .is_ok_and(|bindings| admit_bound_claim(&claim, bindings.request.as_ref()).is_ok())
-                && matches!(
-                    self.classify_existing_idempotency(
-                        *domain,
-                        &claim,
-                        IdempotencyClaimPolicy::LegacyReplaceRetryable,
-                    )
-                    .await,
-                    Ok(ExistingClaimDisposition::Visible)
-                )
-            {
-                return true;
+            .await
+            .map_err(ApiError::from)?;
+            if admit_bound_claim(&claim, bindings.request.as_ref()).is_err() {
+                continue;
+            }
+            // As when the key is claimed: a stored result, or a visible record.
+            let visible = claim.tx_record.is_some() || {
+                let path = ControlPlaneTxPaths::record(*domain, &claim.tx_id);
+                let record = self.evidence::<TxRecordLifecycle>(&path).await;
+                self.understood(record)?
+                    .is_some_and(|record| record.status == ControlPlaneTxStatus::Visible)
+            };
+            if visible {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     /// Refuses a table location that this service may not record. It runs after

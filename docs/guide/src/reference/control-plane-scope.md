@@ -91,6 +91,13 @@ nothing. Grants follow the table ID and not its files, so an owner who could mov
 a table could read another table through it. A registered location must be
 governed, as on the native routes.
 
+For the same reason no table can be registered over the files of another one.
+The writer compares the location, and the paths in the table's properties, with
+every table of the state that it commits on, so of two concurrent requests only
+one passes. The refusal is `409` on every route and does not name the other
+table. [Tables that share files](./catalog-authorization-operations.md#tables-that-share-files)
+covers the ones from before.
+
 A refusal is `403`
 (`PERMISSION_DENIED` on gRPC) and stores nothing, including no idempotency
 claim. A root checks all of its catalog operations before any participant runs.

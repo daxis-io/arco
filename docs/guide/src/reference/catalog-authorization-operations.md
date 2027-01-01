@@ -22,6 +22,21 @@ schema on any route. Repeating the command changes nothing and finishes an
 interrupted run. It refuses a workspace that already has an active
 administrator, has an indexed metastore, or has the ledger-slot protocol active.
 
+## Tables that share files
+
+Table grants follow the table ID, so two tables over the same files would let
+the readers of one read the other. The catalog refuses to register such a
+table. Tables registered by an earlier release keep working. To list them:
+
+```sh
+arco-api list-overlapping-tables TENANT WORKSPACE
+```
+
+It reads `ARCO_STORAGE_BUCKET` and the server's catalog authority settings, and
+changes nothing. The output has the number of tables and the ID pairs that
+overlap. For each pair, compare who may read the two tables, then drop or
+re-register one of them. Dropping a table leaves its files in place.
+
 ## After it is active
 
 The ledger-slot protocol must already be active. Bootstrap does not activate

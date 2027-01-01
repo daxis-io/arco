@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arco_catalog::SyncCompactor;
 use arco_catalog::metastore::events::{
     CatalogObjectRecord, ExternalLocationRecord, GrantRecord, LifecycleState, MetastoreEvent,
     MetastoreMutation, PrincipalKind, PrincipalRecord, StorageCredentialRecord,
@@ -15,9 +16,9 @@ use arco_catalog::metastore::events::{
 };
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::publish::publish_storage_governance_projection;
-use arco_catalog::{
-    CatalogReader, CatalogWriter, RegisterTableInSchemaRequest, Tier1Compactor, WriteOptions,
-};
+use arco_catalog::parquet_util::TableRecord;
+use arco_catalog::tier1_events::CatalogDdlEvent;
+use arco_catalog::{CatalogReader, CatalogWriter, Tier1Compactor, Tier1Writer, WriteOptions};
 use arco_core::audit::{
     AuditAction, AuditEmitter, DecisionAuditKind, DecisionAuditOutcome, DecisionAuditScope,
     DurableAuditSink, TestAuditSink,
@@ -25,7 +26,10 @@ use arco_core::audit::{
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
-use arco_core::{ControlPlaneScope, Result as CoreResult, ScopedStorage};
+use arco_core::sync_compact::SyncCompactRequest;
+use arco_core::{
+    CatalogDomain, CatalogPaths, ControlPlaneScope, Result as CoreResult, ScopedStorage,
+};
 use arco_uc::context::UnityCatalogRequestContext;
 use arco_uc::s3_table_read::{
     S3TableReadBinding, S3TableReadIssueError, S3TableReadIssueRequest, S3TableReadIssuer,
@@ -40,6 +44,7 @@ use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 const DIRECTORY: &str = "s3://example-bucket/warehouse/orders/";
 const ROLE: &str = "arn:aws:iam::111122223333:role/arco/orders-reader";
@@ -144,7 +149,7 @@ impl Fixture {
             .create_schema("analytics", "sales", None, WriteOptions::default())
             .await
             .unwrap();
-        let table_id = register(&writer, "orders", location, table_type).await;
+        let table_id = seed_table(&storage, "orders", location, "delta", table_type, None).await;
         let fixture = Self {
             storage,
             writer,
@@ -296,25 +301,65 @@ impl Fixture {
     }
 }
 
-async fn register(writer: &CatalogWriter, name: &str, url: &str, table_type: &str) -> String {
-    writer
-        .register_table_in_schema(
-            "analytics",
-            "sales",
-            RegisterTableInSchemaRequest {
-                name: name.into(),
-                description: None,
-                location: Some(url.into()),
-                format: Some("delta".into()),
-                table_type: Some(table_type.into()),
-                properties: None,
-                columns: vec![],
-            },
-            WriteOptions::default(),
-        )
+/// Stores a table row as a release that accepted overlapping locations did.
+/// The catalog refuses such a registration now, and these tests cover the
+/// credentials for the rows that exist.
+async fn seed_table(
+    storage: &ScopedStorage,
+    name: &str,
+    location: &str,
+    format: &str,
+    table_type: &str,
+    properties: Option<BTreeMap<String, String>>,
+) -> String {
+    let namespace = CatalogReader::new(storage.clone())
+        .list_schemas("analytics")
         .await
         .unwrap()
-        .id
+        .into_iter()
+        .find(|schema| schema.name == "sales")
+        .unwrap();
+    let id = Uuid::now_v7().to_string();
+    let event = CatalogDdlEvent::TableRegistered {
+        table: TableRecord {
+            id: id.clone(),
+            namespace_id: namespace.id,
+            name: name.into(),
+            description: None,
+            location: Some(location.into()),
+            format: Some(format.into()),
+            created_at: 1,
+            updated_at: 1,
+            table_type: Some(table_type.into()),
+            properties_json: properties.map(|map| serde_json::to_string(&map).unwrap()),
+            owner_principal_id: None,
+        },
+        columns: vec![],
+    };
+    let tier1 = Tier1Writer::new(storage.clone());
+    let guard = tier1
+        .acquire_lock(Duration::from_secs(30), 5)
+        .await
+        .unwrap();
+    let event_id = tier1
+        .append_ledger_event(&guard, CatalogDomain::Catalog, &event, "earlier-release")
+        .await
+        .unwrap();
+    let request = SyncCompactRequest {
+        domain: CatalogDomain::Catalog.as_str().to_string(),
+        event_paths: vec![CatalogPaths::ledger_event(
+            CatalogDomain::Catalog,
+            &event_id.to_string(),
+        )],
+        fencing_token: guard.fencing_token().sequence(),
+        lock_path: Some(storage.lock(CatalogDomain::Catalog)),
+        request_id: None,
+    };
+    SyncCompactor::sync_compact(&Tier1Compactor::new(storage.clone()), request)
+        .await
+        .unwrap();
+    guard.release().await.unwrap();
+    id
 }
 
 async fn register_parquet(
@@ -323,26 +368,17 @@ async fn register_parquet(
     location: &str,
     properties: Option<BTreeMap<String, String>>,
 ) {
-    let table = fixture
-        .writer
-        .register_table_in_schema(
-            "analytics",
-            "sales",
-            RegisterTableInSchemaRequest {
-                name: name.into(),
-                description: None,
-                location: Some(location.into()),
-                format: Some("parquet".into()),
-                table_type: Some("EXTERNAL".into()),
-                properties,
-                columns: vec![],
-            },
-            WriteOptions::default(),
-        )
-        .await
-        .unwrap();
+    let id = seed_table(
+        &fixture.storage,
+        name,
+        location,
+        "parquet",
+        "EXTERNAL",
+        properties,
+    )
+    .await;
     let current = CatalogReader::new(fixture.storage.clone())
-        .get_table_by_id(&table.id)
+        .get_table_by_id(&id)
         .await
         .unwrap()
         .unwrap();
@@ -392,11 +428,13 @@ async fn read_returns_uc_wire_session_and_fresh_renewal() {
         true,
     )
     .await;
-    register(
-        &fixture.writer,
+    seed_table(
+        &fixture.storage,
         "archive",
         "s3://example-bucket/warehouse/orders-backup/",
+        "delta",
         "EXTERNAL",
+        None,
     )
     .await;
     let issuer = Issuer::new(Reply::Valid, false);
@@ -612,11 +650,13 @@ async fn legacy_responses_and_stale_or_shared_bindings_skip_aws() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    register(
-        &fixture.writer,
+    seed_table(
+        &fixture.storage,
         "shared",
         "s3://example-bucket/warehouse/orders/day=1",
+        "delta",
         "EXTERNAL",
+        None,
     )
     .await;
     let (status, _, _) = request(
@@ -724,7 +764,15 @@ async fn discards_provider_session_after_concurrent_grant_binding_or_catalog_cha
                     .await;
             }
             _ => {
-                register(&fixture.writer, "shared", DIRECTORY, "EXTERNAL").await;
+                seed_table(
+                    &fixture.storage,
+                    "shared",
+                    DIRECTORY,
+                    "delta",
+                    "EXTERNAL",
+                    None,
+                )
+                .await;
             }
         }
         fixture.publish().await;
@@ -1007,7 +1055,7 @@ async fn rejects_registered_s3_uri_and_http_aliases_before_minting() {
         "https://example-bucket.s3.dualstack.us-east-2.amazonaws.com/warehouse/orders/",
         "s3a://example-bucket/warehouse/orders/day=1",
     ] {
-        register(&fixture.writer, "shared", path, "EXTERNAL").await;
+        seed_table(&fixture.storage, "shared", path, "delta", "EXTERNAL", None).await;
         let (status, _, body) = request(
             router.clone(),
             fixture.binding.table_id,
@@ -1161,7 +1209,15 @@ async fn dropped_uuid_cannot_vend_with_or_without_a_replacement() {
             .await
             .unwrap();
         if let Some(location) = replacement {
-            let id = register(&fixture.writer, "orders", location, "EXTERNAL").await;
+            let id = seed_table(
+                &fixture.storage,
+                "orders",
+                location,
+                "delta",
+                "EXTERNAL",
+                None,
+            )
+            .await;
             assert_ne!(id, fixture.binding.table_id.to_string());
         }
         fixture.publish().await;

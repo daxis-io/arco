@@ -708,6 +708,7 @@ mod signed_url_security {
         config.rate_limit.url_minting_requests_per_minute = 100;
         config.rate_limit.burst_size = 8;
         let (router, inner, _signer) = dummy_router_with_config(config);
+        seed_browser_admin(&inner).await?;
 
         let create_ns = CreateNamespaceRequest {
             name: "weighted_limit_test_ns".to_string(),

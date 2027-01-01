@@ -34,11 +34,12 @@ const LEGACY_WORKSPACE: &str = "legacy-workspace";
 /// Administers the pilot scope's metastore, so table DDL and reads authorize.
 const PILOT_ADMIN: &str = "user_pilot_admin";
 
-/// Seeds the pilot administrator. The legacy workspace stays unseeded, so its
-/// unbound-root assertions see no new state.
+/// Seeds the pilot administrator of both workspaces.
 async fn seed_pilot_admin(backend: Arc<dyn StorageBackend>) -> Result<()> {
-    let storage = ScopedStorage::new(backend, TENANT, WORKSPACE)?;
-    arco_test_utils::seed_metastore_admin(&storage, PILOT_ADMIN).await;
+    for workspace in [WORKSPACE, LEGACY_WORKSPACE] {
+        let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, workspace)?;
+        arco_test_utils::seed_metastore_admin(&storage, PILOT_ADMIN).await;
+    }
     Ok(())
 }
 

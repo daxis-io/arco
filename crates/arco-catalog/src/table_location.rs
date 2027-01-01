@@ -12,8 +12,9 @@
 //! same way, so two locations count as the same when any of them would reach
 //! the same files:
 //!
-//! - the scheme is ignored (`s3`, `s3a` and `s3n` name the same store), and so
-//!   is letter case, because a local file store can ignore it;
+//! - the schemes and HTTP addresses of one object store are the same (`s3`,
+//!   `s3a` and `https://bucket.s3.amazonaws.com`), and letter case is ignored,
+//!   because a local file store can ignore it;
 //! - percent-encoding is decoded until nothing changes, and empty and dot
 //!   segments are removed;
 //! - Delta and Iceberg services drop the bucket and read the rest of the path
@@ -43,7 +44,7 @@ const OVERLAP: &str = "table location overlaps the location of another table";
 enum Place {
     /// Below the workspace's own storage prefix.
     Workspace(Vec<String>),
-    /// Below the root of a named bucket or container.
+    /// Below the root of a bucket or container, named by provider and bucket.
     Bucket(String, Vec<String>),
 }
 
@@ -66,7 +67,9 @@ impl Place {
 
 /// A location split into its bucket, if it names one, and canonical segments.
 struct Parsed {
-    bucket: Option<String>,
+    /// The bucket and the path in it. The path has fewer segments than
+    /// `segments` when a URL names the bucket in its path.
+    bucket: Option<(String, Vec<String>)>,
     segments: Vec<String>,
     /// The raw text has dot segments or control characters.
     irregular: bool,
@@ -77,11 +80,12 @@ fn parse(raw: &str) -> Parsed {
     let mut irregular = trimmed.contains(char::is_control);
     let text: String = trimmed.chars().filter(|ch| !ch.is_control()).collect();
     let (bucket, path) = match text.split_once("://") {
-        Some((_, rest)) => {
+        Some((scheme, rest)) => {
             // A URL client stops the path at a query or fragment.
             let rest = rest.split(['?', '#']).next().unwrap_or_default();
             let (bucket, path) = rest.split_once('/').unwrap_or((rest, ""));
-            (Some(bucket.to_lowercase()), path)
+            let authority = decode(bucket).to_lowercase();
+            (Some((scheme.trim().to_lowercase(), authority)), path)
         }
         None => (None, text.as_str()),
     };
@@ -98,9 +102,62 @@ fn parse(raw: &str) -> Parsed {
         }
     }
     Parsed {
-        bucket,
+        bucket: bucket.map(|(scheme, authority)| bucket_of(&scheme, &authority, &segments)),
         segments,
         irregular,
+    }
+}
+
+/// The provider-qualified bucket of a URL and the path in that bucket. All
+/// arguments are in lower case.
+fn bucket_of(scheme: &str, authority: &str, path: &[String]) -> (String, Vec<String>) {
+    let whole = |name: String| (name, path.to_vec());
+    // The first path segment names the bucket in path-style addresses.
+    let in_path = |provider: &str| {
+        path.split_first().map_or_else(
+            || (provider.to_string(), Vec::new()),
+            |(bucket, key)| (format!("{provider}{bucket}"), key.to_vec()),
+        )
+    };
+    match scheme {
+        "s3" | "s3a" | "s3n" => whole(format!("s3:{authority}")),
+        "gs" | "gcs" => whole(format!("gs:{authority}")),
+        "abfs" | "abfss" | "wasb" | "wasbs" => {
+            let (container, host) = authority.split_once('@').unwrap_or((authority, ""));
+            let account = host.split('.').next().unwrap_or_default();
+            whole(format!("az:{account}/{container}"))
+        }
+        "http" | "https" => {
+            let host = authority.rsplit('@').next().unwrap_or_default();
+            let host = host.split(':').next().unwrap_or_default();
+            if let Some(host) = host
+                .strip_suffix(".amazonaws.com")
+                .or_else(|| host.strip_suffix(".amazonaws.com.cn"))
+            {
+                if host == "s3" || host.starts_with("s3.") || host.starts_with("s3-") {
+                    return in_path("s3:");
+                }
+                if let Some(end) = host.rfind(".s3").filter(|end| {
+                    matches!(host.get(end + 3..), Some(rest) if rest.is_empty() || rest.starts_with(['.', '-']))
+                }) {
+                    return whole(format!("s3:{}", host.get(..end).unwrap_or_default()));
+                }
+            }
+            if host == "storage.googleapis.com" {
+                return in_path("gs:");
+            }
+            if let Some(bucket) = host.strip_suffix(".storage.googleapis.com") {
+                return whole(format!("gs:{bucket}"));
+            }
+            if let Some(account) = host
+                .strip_suffix(".blob.core.windows.net")
+                .or_else(|| host.strip_suffix(".dfs.core.windows.net"))
+            {
+                return in_path(&format!("az:{account}/"));
+            }
+            whole(format!("http:{host}"))
+        }
+        _ => whole(format!("{scheme}:{authority}")),
     }
 }
 
@@ -175,8 +232,8 @@ impl Scope {
         if bucket.is_none() || bucket_ignored {
             places.push(Place::Workspace(segments.clone()));
         }
-        if let Some(bucket) = bucket {
-            places.push(Place::Bucket(bucket, segments));
+        if let Some((bucket, key)) = bucket {
+            places.push(Place::Bucket(bucket, key));
         }
         places
     }
@@ -332,7 +389,7 @@ pub fn is_inside_location(storage: &ScopedStorage, location: &str, path: &str) -
         return false;
     }
     let same_bucket = match (&own.bucket, &path.bucket) {
-        (Some(own), Some(path)) => own == path,
+        (Some((own, _)), Some((path, _))) => own == path,
         _ => true,
     };
     let own = scope.places(own, true);
@@ -415,6 +472,10 @@ mod tests {
             "s3://lake/raw/orders?version=1",
             "s3://lake/raw",
             "s3://lake/raw/orders/part/0.parquet",
+            "https://lake.s3.us-east-2.amazonaws.com/raw/orders",
+            "https://lake.s3.dualstack.us-east-2.amazonaws.com/raw/orders",
+            "https://%6Cake.s3.amazonaws.com:443/raw/orders",
+            "https://s3.us-east-2.amazonaws.com/lake/raw/orders/part",
         ] {
             let result = register(&table("b", Some(same), "parquet"), &existing);
             assert_eq!(status(result), Some(409), "{same}");
@@ -424,6 +485,9 @@ mod tests {
             "s3://lake/raw/order",
             "s3://lake/raw/orders.old/part",
             "s3://other/raw/orders",
+            "gs://lake/raw/orders",
+            "https://lake.example.com/raw/orders",
+            "https://s3.us-east-2.amazonaws.com/other/raw/orders",
             "raw/orders",
         ] {
             register(&table("b", Some(apart), "parquet"), &existing).expect(apart);
@@ -451,6 +515,28 @@ mod tests {
                 &[],
             );
             assert_eq!(status(result), Some(400), "{outside} as a property");
+        }
+    }
+
+    #[test]
+    fn other_stores_have_url_spellings_too() {
+        for (uri, url) in [
+            ("gs://lake/raw", "https://storage.googleapis.com/lake/raw"),
+            ("gs://lake/raw", "https://lake.storage.googleapis.com/raw"),
+            (
+                "abfss://files@account.dfs.core.windows.net/raw",
+                "https://account.blob.core.windows.net/files/raw",
+            ),
+            (
+                "abfss://files@account.dfs.core.windows.net/raw",
+                "wasbs://files@account.blob.core.windows.net/raw",
+            ),
+        ] {
+            let result = register(
+                &table("b", Some(url), "parquet"),
+                &[table("a", Some(uri), "parquet")],
+            );
+            assert_eq!(status(result), Some(409), "{uri} {url}");
         }
     }
 

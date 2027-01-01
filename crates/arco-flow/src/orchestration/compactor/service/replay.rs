@@ -394,8 +394,9 @@ impl MicroCompactor {
             return Ok(restored(head, observed.unwrap_or_default().into(), 0));
         }
         if destination.is_none() {
-            // A verified, fenced cut can restore a lost head even if its permanent reservation survived.
-            bootstrap::reserve(&self.storage).await?;
+            // A verified, fenced cut can restore a lost head even if its permanent reservation survived,
+            // unless that reservation makes the scope protected.
+            bootstrap::reserve_for_restore(&self.storage).await?;
         }
         for (path, data) in objects {
             put_immutable(&self.storage, &path, data).await?;

@@ -14,6 +14,7 @@ pub mod fold;
 pub mod manifest;
 pub mod parquet_util;
 pub(super) mod pointer;
+mod protection;
 pub mod reconciler;
 pub mod service;
 

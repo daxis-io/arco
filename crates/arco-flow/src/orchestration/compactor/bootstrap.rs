@@ -2,6 +2,7 @@
 //! pending pointer by version match, but can never recreate a missing pointer.
 use super::MicroCompactor;
 use super::pointer::PENDING;
+use super::protection::{ORDINARY_RESERVATION, require_ordinary_reservation};
 use crate::error::{Error, MissingPointerReason, Result};
 use crate::orchestration::compactor::parse_manifest_id;
 use crate::paths::orchestration_manifest_pointer_path;
@@ -82,12 +83,27 @@ fn retained_keys(mut keys: Vec<String>) -> Error {
     }
 }
 
-pub(super) async fn reserve(storage: &ScopedStorage) -> Result<bool> {
+/// Reserves a scope whose pointer is missing, before a restore writes to it.
+///
+/// A reservation that survived decides the scope, and so does one that another
+/// writer creates at the same moment.
+///
+/// # Errors
+///
+/// Refuses a scope whose reservation is not the ordinary one.
+pub(super) async fn reserve_for_restore(storage: &ScopedStorage) -> Result<()> {
+    if reserve(storage).await? {
+        return Ok(());
+    }
+    require_ordinary_reservation(storage, &storage.get_raw(RESERVATION).await?)
+}
+
+async fn reserve(storage: &ScopedStorage) -> Result<bool> {
     Ok(matches!(
         storage
             .put_raw(
                 RESERVATION,
-                Bytes::from_static(b"v1"),
+                Bytes::from_static(ORDINARY_RESERVATION),
                 WritePrecondition::DoesNotExist
             )
             .await?,

@@ -1423,6 +1423,7 @@ mod tests {
             publication_witness: None,
             replay: None,
             worker_pull: None,
+            protected_origin_id: None,
         };
 
         storage

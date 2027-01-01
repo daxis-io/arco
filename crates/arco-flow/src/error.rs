@@ -7,6 +7,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) const CLAIMED_MANIFEST_POINTER: &str =
     "legacy Flow operation cannot use a claimed orchestration pointer";
+/// Starts every refusal of a protected workspace's stored forms.
+pub(crate) const PROTECTED_WORKSPACE: &str =
+    "this build does not support protected orchestration workspaces";
 pub(crate) const INVALID_POINTER_ENVELOPE_PREFIX: &str = "invalid orchestration pointer envelope: ";
 
 /// Response code of a compactor conflict caused by [`Error::ConcurrentPublish`].
@@ -262,17 +265,21 @@ impl Error {
         }
     }
 
-    /// Reports a pointer envelope that cannot authorize legacy effects.
+    /// Reports a pointer envelope, or a protected workspace, that cannot authorize legacy effects.
     #[must_use]
     pub fn refuses_legacy_pointer_effects(&self) -> bool {
         match self {
             Self::Core(arco_core::Error::PreconditionFailed { message }) => {
-                message == CLAIMED_MANIFEST_POINTER
+                message == CLAIMED_MANIFEST_POINTER || message.starts_with(PROTECTED_WORKSPACE)
             }
             Self::Core(arco_core::Error::UnsupportedOperation {
                 operation: "get_bounded_with_meta",
             }) => true,
-            Self::Serialization { message } => message.starts_with(INVALID_POINTER_ENVELOPE_PREFIX),
+            Self::Serialization { message } => {
+                message.starts_with(INVALID_POINTER_ENVELOPE_PREFIX)
+                    // A manifest reader puts its own words in front.
+                    || message.contains(PROTECTED_WORKSPACE)
+            }
             _ => false,
         }
     }

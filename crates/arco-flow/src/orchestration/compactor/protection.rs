@@ -1,0 +1,254 @@
+//! Stored formats of a protected push workspace, which this build refuses.
+//!
+//! A protected workspace is decided once, by a create-only reservation with
+//! other content than an ordinary one. Its pending pointer, every selected
+//! pointer and every manifest repeat the reservation's origin ID. The pointer
+//! also holds a history ID, which changes when a lost pointer is restored.
+//!
+//! This module only recognises the formats. Protection is not implemented yet,
+//! so [`refuse_pointer`], [`require_ordinary_reservation`] and the manifest
+//! field refuse a valid protected form as firmly as a damaged one. No product
+//! code builds one.
+//!
+//! Every form is canonical JSON with no unknown fields. Its version is checked
+//! first, because nothing else in an unknown version has a meaning.
+
+#[cfg(test)]
+mod tests;
+
+use arco_core::ScopedStorage;
+use arco_core::canonical_json::to_canonical_bytes;
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use ulid::Ulid;
+
+use super::manifest::{OrchestrationManifestPointer, parse_manifest_id};
+use crate::error::{Error, PROTECTED_WORKSPACE, Result};
+use crate::paths::orchestration_manifest_snapshot_path;
+
+/// Content of the reservation of an ordinary workspace.
+pub(super) const ORDINARY_RESERVATION: &[u8] = b"v1";
+
+const RESERVATION_VERSION: u64 = 2;
+const POINTER_VERSION: u64 = 1;
+const PROTECTED_MODE: &str = "protected";
+const PENDING_V1: &str = "pending-v1";
+const PENDING_V2: &str = "pending-v2";
+const PENDING_PREFIX: &str = "pending-v";
+
+/// Why stored bytes are not a protected form that this build knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(super) enum FormatError {
+    #[error("its format version is unknown")]
+    UnknownVersion,
+    #[error("it is damaged: {0}")]
+    Damaged(&'static str),
+    #[error("it belongs to another workspace")]
+    Foreign,
+}
+
+/// The reservation that makes a scope protected for ever.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProtectedReservation {
+    format_version: u64,
+    mode: String,
+    origin_id: Ulid,
+    tenant_id: String,
+    workspace_id: String,
+}
+
+/// The pointer of a protected workspace before its first publication.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProtectedPending {
+    bootstrap: String,
+    origin_id: Ulid,
+    history_id: Ulid,
+}
+
+/// The pointer of a protected workspace with a selected manifest.
+///
+/// The ordinary pointer is nested. Builds that do not know this form require
+/// `manifest_path` at the top level, so they fail instead of following it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProtectedPointer {
+    protected_pointer_version: u64,
+    origin_id: Ulid,
+    history_id: Ulid,
+    pointer: OrchestrationManifestPointer,
+}
+
+impl ProtectedReservation {
+    pub(super) fn decode(
+        bytes: &[u8],
+        tenant_id: &str,
+        workspace_id: &str,
+    ) -> std::result::Result<Self, FormatError> {
+        let value = json(bytes)?;
+        require_version(value.get("format_version"), RESERVATION_VERSION)?;
+        let reservation: Self = canonical(bytes)?;
+        if reservation.mode != PROTECTED_MODE {
+            return Err(FormatError::Damaged("its mode is unknown"));
+        }
+        require_id(reservation.origin_id)?;
+        if reservation.tenant_id != tenant_id || reservation.workspace_id != workspace_id {
+            return Err(FormatError::Foreign);
+        }
+        Ok(reservation)
+    }
+}
+
+impl ProtectedPending {
+    pub(super) fn decode(bytes: &[u8]) -> std::result::Result<Self, FormatError> {
+        match json(bytes)?.get("bootstrap").and_then(Value::as_str) {
+            Some(PENDING_V2) => {}
+            Some(PENDING_V1) => {
+                return Err(FormatError::Damaged("an ordinary pending pointer has IDs"));
+            }
+            Some(version) if version.starts_with(PENDING_PREFIX) => {
+                return Err(FormatError::UnknownVersion);
+            }
+            _ => return Err(FormatError::Damaged("it has no format version")),
+        }
+        let pending: Self = canonical(bytes)?;
+        require_id(pending.origin_id)?;
+        require_id(pending.history_id)?;
+        Ok(pending)
+    }
+}
+
+impl ProtectedPointer {
+    pub(super) fn decode(bytes: &[u8]) -> std::result::Result<Self, FormatError> {
+        let value = json(bytes)?;
+        require_version(value.get("protected_pointer_version"), POINTER_VERSION)?;
+        let protected: Self = canonical(bytes)?;
+        require_id(protected.origin_id)?;
+        require_id(protected.history_id)?;
+        let pointer = &protected.pointer;
+        if parse_manifest_id(&pointer.manifest_id).is_err()
+            || pointer.manifest_path != orchestration_manifest_snapshot_path(&pointer.manifest_id)
+        {
+            return Err(FormatError::Damaged("its manifest path is not canonical"));
+        }
+        if !pointer.parent_pointer_hash.as_deref().is_none_or(is_sha256) {
+            return Err(FormatError::Damaged("its parent hash is not a SHA-256"));
+        }
+        Ok(protected)
+    }
+}
+
+/// Refuses a logical pointer that has any sign of a protected form.
+///
+/// `value` is the parsed form of `bytes`. An ordinary pointer, and anything
+/// that only the ordinary decoder can judge, passes.
+pub(super) fn refuse_pointer(value: &Value, bytes: &[u8]) -> Result<()> {
+    let has_ids = value.get("origin_id").is_some() || value.get("history_id").is_some();
+    let bootstrap = value.get("bootstrap").and_then(Value::as_str);
+    let decoded = if value.get("protected_pointer_version").is_some() {
+        ProtectedPointer::decode(bytes).map(drop)
+    } else if bootstrap.is_some_and(|version| {
+        version.starts_with(PENDING_PREFIX) && (has_ids || version != PENDING_V1)
+    }) {
+        ProtectedPending::decode(bytes).map(drop)
+    } else if has_ids {
+        Err(FormatError::Damaged("it has no format version"))
+    } else {
+        return Ok(());
+    };
+    Err(refusal("pointer", decoded))
+}
+
+/// Requires that the reservation of this scope is the ordinary one.
+///
+/// # Errors
+///
+/// Refuses a protected reservation and any content that this build does not
+/// know. Nobody can replace a reservation, so retrying is useless.
+pub(super) fn require_ordinary_reservation(storage: &ScopedStorage, bytes: &[u8]) -> Result<()> {
+    if bytes == ORDINARY_RESERVATION {
+        return Ok(());
+    }
+    let decoded = ProtectedReservation::decode(bytes, storage.tenant_id(), storage.workspace_id());
+    Err(refusal("reservation", decoded.map(drop)))
+}
+
+/// Refuses a manifest that names a protected origin.
+///
+/// This sits in the deserializer, so no reader of a manifest can miss it.
+pub(super) fn refuse_manifest_origin<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Ulid>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let origin = Value::deserialize(deserializer)?;
+    let decoded = origin
+        .as_str()
+        .and_then(|text| {
+            Ulid::from_string(text)
+                .ok()
+                .filter(|id| id.to_string() == text)
+        })
+        .ok_or(FormatError::Damaged("an ID is not a ULID"))
+        .and_then(require_id);
+    Err(D::Error::custom(refusal_message("manifest", decoded)))
+}
+
+fn refusal(what: &str, decoded: std::result::Result<(), FormatError>) -> Error {
+    arco_core::Error::PreconditionFailed {
+        message: refusal_message(what, decoded),
+    }
+    .into()
+}
+
+fn refusal_message(what: &str, decoded: std::result::Result<(), FormatError>) -> String {
+    match decoded {
+        Ok(()) => format!("{PROTECTED_WORKSPACE}: refused its {what}"),
+        Err(error) => format!("{PROTECTED_WORKSPACE}: refused its {what}, {error}"),
+    }
+}
+
+fn json(bytes: &[u8]) -> std::result::Result<Value, FormatError> {
+    serde_json::from_slice(bytes).map_err(|_| FormatError::Damaged("it is not JSON"))
+}
+
+fn require_version(version: Option<&Value>, expected: u64) -> std::result::Result<(), FormatError> {
+    match version.and_then(Value::as_u64) {
+        Some(version) if version == expected => Ok(()),
+        Some(_) => Err(FormatError::UnknownVersion),
+        None => Err(FormatError::Damaged("it has no format version")),
+    }
+}
+
+/// Parses `bytes` and requires that they are what this build would write.
+///
+/// This also catches what parsing tolerates: unknown fields of the nested
+/// pointer, defaults, repeated keys, and IDs in another spelling.
+fn canonical<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, FormatError> {
+    let form: T = serde_json::from_slice(bytes)
+        .map_err(|_| FormatError::Damaged("its fields do not match its format version"))?;
+    if to_canonical_bytes(&form).is_ok_and(|canonical| canonical == bytes) {
+        Ok(form)
+    } else {
+        Err(FormatError::Damaged("it is not in the written form"))
+    }
+}
+
+fn require_id(id: Ulid) -> std::result::Result<(), FormatError> {
+    if id.is_nil() {
+        return Err(FormatError::Damaged("an ID is empty"));
+    }
+    Ok(())
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}

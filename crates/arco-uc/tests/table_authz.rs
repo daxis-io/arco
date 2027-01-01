@@ -994,7 +994,7 @@ async fn absent_table_delete_needs_schema_manage_not_a_not_found_oracle() {
     let app = production_app(&backend);
 
     grant_usage(&storage, "alice").await;
-    let (status, _) = send(
+    let (status, body) = send(
         &app,
         "DELETE",
         &table_path("absent"),
@@ -1008,6 +1008,17 @@ async fn absent_table_delete_needs_schema_manage_not_a_not_found_oracle() {
         StatusCode::FORBIDDEN,
         "without schema MANAGE an absent table is a denial, not a not-found"
     );
+
+    let existing = send(
+        &app,
+        "DELETE",
+        &table_path("orders"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!((status, body), existing);
 
     grant(&storage, "analytics.sales", "SCHEMA", "alice", "MANAGE").await;
     let (status, _) = send(

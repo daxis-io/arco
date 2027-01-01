@@ -213,8 +213,10 @@ async fn call(
     )
 }
 
-/// Grants `principal` `MODIFY` on the table in the permission ledger.
+/// Grants `principal` `MODIFY` on the table, and usage of its schema, in the
+/// permission ledger.
 async fn grant_modify(storage: &ScopedStorage, table_id: &str, principal: &str) {
+    arco_test_utils::seed_schema_usage(storage, "default", "sales", principal).await;
     let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).expect("scope");
     let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
     let sequence = ledger
@@ -455,15 +457,9 @@ impl Fixture {
             .expect("write pending");
     }
 
-    /// After the drop, an anonymous request is the table's 404: today's
-    /// `MODIFY` check runs first and discloses nothing.
-    async fn assert_anonymous_refused_after_drop(&self, key: &str) {
-        let (status, body) = self.commit(None, key).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    }
-
     /// An anonymous request has no `MODIFY`, so today's check refuses it
-    /// before the binding check runs, without disclosing the commit.
+    /// before the binding check runs, without disclosing the commit or whether
+    /// the table still exists.
     async fn assert_anonymous_refused(&self, key: &str) {
         let before = self.entry(key).await;
         let (status, body) = self.commit(None, key).await;
@@ -756,7 +752,7 @@ async fn an_interrupted_completion_leaves_the_outcome_unavailable_after_the_drop
     let (status, body) = fixture.commit(Some("bob"), &key).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "CONFLICT");
-    fixture.assert_anonymous_refused_after_drop(&key).await;
+    fixture.assert_anonymous_refused(&key).await;
 }
 
 /// Review round 2, blocker 4: once the table and its placement are gone, a
@@ -776,7 +772,7 @@ async fn a_completed_commit_replays_status_only_after_its_table_is_gone() {
     assert_eq!(replayed, json!({"version": 0, "status": "committed"}));
     let (status, body) = fixture.commit(Some("bob"), &key).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    fixture.assert_anonymous_refused_after_drop(&key).await;
+    fixture.assert_anonymous_refused(&key).await;
 }
 
 /// Review round 3, blocker 1: a refused commit (a stale read version) leaves

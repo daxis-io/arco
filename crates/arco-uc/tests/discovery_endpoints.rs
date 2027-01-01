@@ -33,6 +33,8 @@ use uuid::Uuid;
 #[path = "support/delta_commit.rs"]
 mod delta_commit;
 
+const GONE_TABLE: &str = "018f8c4b-a1de-7d57-b0d8-d98f1ef2443a";
+
 struct SeededRouter {
     app: axum::Router,
     storage: ScopedStorage,
@@ -116,6 +118,8 @@ async fn seeded_router() -> SeededRouter {
                 permission_row(&table.id, "TABLE", Privilege::Manage),
                 permission_row(&table.id, "TABLE", Privilege::Select),
                 permission_row(&table.id, "TABLE", Privilege::Modify),
+                // A holder of a grant on a table that is gone gets not-found.
+                permission_row(GONE_TABLE, "TABLE", Privilege::Select),
             ],
         ));
     SeededRouter {
@@ -441,30 +445,32 @@ async fn test_delta_commit_invalid_table_id_is_bad_request() {
 
 #[tokio::test]
 async fn test_delta_get_commits_unknown_table_returns_not_found() {
-    let seeded = seeded_router().await;
-    let app = seeded.app;
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/delta/preview/commits")
-                .header("content-type", "application/json")
-                .header("X-Tenant-Id", "tenant1")
-                .header("X-Workspace-Id", "workspace1")
-                .body(Body::from(
-                    json!({
-                        "table_id": "018f8c4b-a1de-7d57-b0d8-d98f1ef2443a",
-                        "table_uri": "gs://bucket/path",
-                        "start_version": 0
-                    })
-                    .to_string(),
-                ))
-                .expect("request"),
-        )
-        .await
-        .expect("response");
-
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let app = seeded_router().await.app;
+    let request = || {
+        Request::builder()
+            .method("GET")
+            .uri("/delta/preview/commits")
+            .header("content-type", "application/json")
+            .header("X-Tenant-Id", "tenant1")
+            .header("X-Workspace-Id", "workspace1")
+            .body(Body::from(
+                json!({
+                    "table_id": GONE_TABLE,
+                    "table_uri": "gs://bucket/path",
+                    "start_version": 0
+                })
+                .to_string(),
+            ))
+            .expect("request")
+    };
+    // Only a holder of a grant on the table learns that it is gone.
+    for (request, expected) in [
+        (authenticated(request()), StatusCode::NOT_FOUND),
+        (request(), StatusCode::FORBIDDEN),
+    ] {
+        let response = app.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), expected);
+    }
 }
 
 #[tokio::test]

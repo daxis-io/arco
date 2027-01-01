@@ -12,27 +12,33 @@ use uuid::Uuid;
 
 const PRINCIPAL: &str = "user_delta_preview";
 
+/// A router whose principal may use the schema `prod.analytics` and holds
+/// `privileges` on each of `table_ids`.
 pub fn router_with_table_privileges(
     storage: &ScopedStorage,
     table_ids: &[&str],
     privileges: &[Privilege],
 ) -> Router {
-    let mut rows = Vec::new();
+    let row = |object_id: &str, object_type: &str, privilege| CompiledPermissionRow {
+        principal_id: PRINCIPAL.to_string(),
+        object_id: object_id.to_string(),
+        object_type: object_type.to_string(),
+        privilege,
+        source: "grant".to_string(),
+        source_grant_id: Some(format!("grant-{object_id}-{privilege}")),
+        source_principal_id: PRINCIPAL.to_string(),
+        source_object_id: object_id.to_string(),
+        inheritance_path: object_id.to_string(),
+        grant_option: false,
+        group_snapshot_version: "test-groups".to_string(),
+    };
+    let mut rows = vec![
+        row("prod", "CATALOG", Privilege::UseCatalog),
+        row("prod.analytics", "SCHEMA", Privilege::UseSchema),
+    ];
     for table_id in table_ids {
         for privilege in privileges {
-            rows.push(CompiledPermissionRow {
-                principal_id: PRINCIPAL.to_string(),
-                object_id: (*table_id).to_string(),
-                object_type: "TABLE".to_string(),
-                privilege: *privilege,
-                source: "grant".to_string(),
-                source_grant_id: Some(format!("grant-{table_id}-{privilege}")),
-                source_principal_id: PRINCIPAL.to_string(),
-                source_object_id: (*table_id).to_string(),
-                inheritance_path: (*table_id).to_string(),
-                grant_option: false,
-                group_snapshot_version: "test-groups".to_string(),
-            });
+            rows.push(row(table_id, "TABLE", *privilege));
         }
     }
 

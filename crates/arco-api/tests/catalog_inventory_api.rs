@@ -26,6 +26,11 @@ async fn enrolled_catalog_refuses_total_prefix_loss() -> Result<()> {
     let owner =
         || CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone());
     owner()?.provision().await?;
+    arco_test_utils::seed_metastore_admin(
+        &arco_core::ScopedStorage::new(data.clone(), "test-tenant", "test-workspace")?,
+        support::ADMIN_PRINCIPAL,
+    )
+    .await;
     let router = arco_api::server::ServerBuilder::new()
         .debug(true)
         .storage_backend(owner()?.open().await?)

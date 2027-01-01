@@ -259,12 +259,13 @@ async fn in_flight_grpc_call_completes_after_shutdown_while_new_connections_are_
     storage.gate_all_reads();
     let call = tokio::spawn(async move {
         let mut request = tonic::Request::new(GetCatalogTransactionRequest {
-            tx_id: "lifecycle-grpc-drain".to_string(),
+            tx_id: ulid::Ulid::new().to_string(),
         });
         for (key, value) in [
             ("x-tenant-id", "tenant-lifecycle"),
             ("x-workspace-id", "workspace-lifecycle"),
             ("x-request-id", "req-lifecycle-grpc-drain"),
+            ("x-user-id", "lifecycle-reader"),
         ] {
             request
                 .metadata_mut()

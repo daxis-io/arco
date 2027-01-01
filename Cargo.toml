@@ -86,6 +86,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 
+# Unicode normalization
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+
 # Error handling
 thiserror = "2"
 anyhow = "1"

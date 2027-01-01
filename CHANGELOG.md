@@ -148,15 +148,133 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Table authorization on native and Unity Catalog routes (ADR-045):** table
   reads, listings and table DDL are now enforced against the
   scope's compiled grants on both surfaces through one shared rule
-  (`arco_uc::catalog_access`). A principal without the required grants gets
+  (`arco_catalog::authz::object_access`). A principal without the required grants gets
   `403` for DDL and `404` for a hidden table, which is the same answer as a
   missing one. Table DDL and reads now also require `USE_CATALOG` and
   `USE_SCHEMA`. A missing or stale permission view fails closed with `503`.
   Governed discovery (`/extensions/tables`) keeps its existing predicate in this
   slice.
   Clients that relied on authentication alone must receive grants, or metastore
-  `MANAGE`, before they can read or change tables. Catalog, schema, lineage and
-  browser routes are not changed by this entry.
+  `MANAGE`, before they can read or change tables. Lineage and browser routes are
+  not changed by this entry.
+- **Table authorization on the transaction routes:** `ApplyCatalogDdl` and the
+  catalog participants of `CommitRootTransaction`, over HTTP and gRPC, now apply
+  the same rule as the native table routes. Registering a table needs
+  `CREATE_TABLE` on its schema, and updating or dropping one needs `MANAGE` on
+  the table, each with `USE_CATALOG` and `USE_SCHEMA`; metastore `MANAGE`
+  satisfies them. The check runs before an idempotency key is claimed or an
+  earlier outcome is returned, and a root checks every catalog operation before
+  any participant runs. A retry is checked on the table its earlier attempt was
+  for. A caller without the authority that a used key records gets the `403` of an
+  unused key, or `409` as for any used key if they may make the change that they
+  send. Neither tells them about the earlier transaction. A refusal is `403` (`PERMISSION_DENIED` on
+  gRPC), and a catalog operation without a principal is refused. An update or
+  drop binds the table ID it was authorized on, and gets `412`
+  (`FAILED_PRECONDITION`) if the name refers to another table at commit.
+  All transaction lookups require a canonical ULID. An empty ID now returns
+  `404` instead of `400`, and a record that cannot be decoded returns `404`
+  instead of `500`. `GetCatalogTransaction` and `GetRootTransaction` return
+  `404` (`NOT_FOUND`) without a principal or the required grants. For catalog
+  attempts, roots with a catalog operation, and root attempts without a
+  receipt, callers without metastore `MANAGE` receive `404` if the claim is
+  missing, lacks a recorded scope or has been replaced by a retry. This
+  includes aborted orchestration-only roots whose claims were replaced and
+  unfinished roots with legacy claims.
+  An unavailable permission view returns `503` (`UNAVAILABLE`) for valid IDs
+  with a principal, including missing transactions. Native and transaction
+  update and drop denials and Unity Catalog table delete denials preserve the
+  authorization reason without naming the required privilege or object type.
+  Creating a catalog or schema and renaming a table need the grants listed in
+  the next entry. A `control/v1` scope keeps
+  its existing `503`, which a root with a catalog operation now returns before it
+  claims its key. Durable transaction handles, which no route exposes, refuse
+  catalog operations until they have a permission model and a caller.
+  **Upgrade note:** the rule is enforced completely only once every older server
+  replica is drained. After a rollback, older binaries can read the new records
+  but do not enforce these grants or preserve `catalogScope`.
+  An update or drop that an older version claimed, and whose table its recorded
+  event does not identify, can be retried on that key only by a metastore
+  administrator. Other callers use a new key.
+- **Catalog and schema authorization on every route:** creating, updating,
+  renaming and dropping catalogs and schemas is now enforced on the native,
+  transaction, Unity Catalog and Iceberg REST routes, with the rule that the
+  table routes use. Creating a catalog needs `CREATE_CATALOG` on the metastore;
+  creating a schema needs `USE_CATALOG` and `CREATE_SCHEMA` on its catalog;
+  changing or dropping either, also with `force`, needs `MANAGE` on it.
+  Renaming a table needs `MANAGE` on the table and `CREATE_TABLE` on its schema.
+  Setting a catalog or schema `storage_root` also needs metastore `MANAGE`.
+  Renaming a catalog or schema also needs the right to create the new name,
+  because grants stay on a name: revoke them when a name is given up.
+  Metastore `MANAGE` satisfies every rule, and today only it can create a
+  catalog, because compiled permissions do not read `CREATE_CATALOG` and
+  `CREATE_SCHEMA` grants yet: such a grant is accepted and has no effect. The
+  creator of an object gets no `MANAGE` on it unless a metastore ledger record
+  names them as owner. Unity Catalog catalog and schema reads show
+  `properties` and `storage_root` only to a caller with `MANAGE` on the object.
+- **Schemas with a dot in a name:** schema `b.c` of catalog `a` and schema `c` of
+  catalog `a.b` shared one object ID, so a grant on one applied to the other.
+  **Upgrade note:** grants on a schema whose own name or catalog name has a dot
+  stop working. Record them again under the
+  [new ID](docs/guide/src/reference/catalog-privilege-matrix.md#principles).
+  Other IDs do not change.
+- **Delta commits need usage grants:** staging and committing through
+  `/api/v1/delta`, allocating and probing managed Delta storage, and the Unity
+  Catalog Delta preview routes use the same rule as other table routes.
+  **Upgrade note:** before upgrading, grant `USE_CATALOG` and `USE_SCHEMA` to
+  every principal that has only `MODIFY`, `SELECT` or `CREATE_TABLE` there,
+  including the principals of worker-pull runs. A metastore administrator is now
+  allowed. A caller without the grants gets `403` also for a table that does not
+  exist or has another format.
+- **Retries of Iceberg registration and of drops:** a failed registration rolls
+  back only the table it registered, a keyed retry returns that table, and
+  `overwrite` no longer replaces a table of another format. A key that the
+  registration would refuse drops nothing. `overwrite` is still two commits, a
+  drop and a registration: if the server stops or the registration is refused
+  between them, the old catalog entry is gone. Its files stay and can be
+  registered again with a new key. On `control/v1`
+  scopes a keyed drop through the Unity Catalog and Iceberg routes, and a keyed
+  Unity Catalog delete of a catalog or schema, succeeds again after a lost reply.
+- **Iceberg REST authorization:** these routes checked only the workspace. They
+  now apply the same grants. Listing and `HEAD` show visible tables, loading a
+  table or its credentials needs `SELECT` or `MODIFY`, and a commit needs
+  `MODIFY` on every table in it. A registration that overwrites also needs
+  `MANAGE` on the table it replaces. **Breaking Rust API:** an `IcebergState`
+  refuses catalog requests until `with_object_authorizer` is called.
+- **Table locations are fixed at registration:** `UpdateTable` with a `location`
+  is refused with `400` on the transaction routes, and `RegisterTable` there now
+  validates its location against governed storage as the native routes do.
+  Table grants follow the table ID, so a movable location let the owner of one
+  table read the files of another.
+- **Two tables cannot share files:** creating or registering a table whose
+  location equals, contains or is inside the location of another table is
+  refused with `409`, on every route, and so is an update that would have the
+  same effect through a new format. For Delta and Iceberg the bucket does not
+  count, because their services read the path inside the workspace. Tables that
+  already overlap keep working, and
+  `arco-api list-overlapping-tables TENANT WORKSPACE` lists them. **Upgrade
+  note:** after an Iceberg table is renamed, a new table with its old name
+  needs an explicit location, because the default one is still in use.
+- **A new table location has one plain form:** `scheme://bucket/folder` or a
+  path in the workspace. Unnecessary or invalid escapes, control characters,
+  users, ports, queries, fragments, empty or dot segments, text that is not in
+  Unicode form C, HTTP addresses, unknown schemes, the root of a bucket and
+  another workspace's prefix are refused with `400`. Stored tables with such a
+  location keep working and still count as owners of their files.
+- **Iceberg path properties stay inside the table:** a commit can change a
+  `write.*.path` property only to the table's location as it is stored, or to
+  that text followed by a folder. Another spelling of the same folder is
+  refused. The rule now includes `write.object-storage.path`,
+  `write.folder-storage.path` and `write.files.path`. Declare a separate path
+  when the table is created. File paths inside Iceberg metadata are not checked:
+  isolating data files still needs storage credentials limited to one table.
+- **First administrator:** `arco-api grant-first-admin TENANT WORKSPACE OPERATOR
+  --principal ID` makes the first metastore administrator of a workspace whose
+  ledger protocol is not active. It uses the server's own rule for who is an
+  administrator, republishes storage governance where that is configured, and
+  records success and refusal in the durable audit. **Upgrade note:** run it,
+  or make sure that an administrator exists, before upgrading. Without one
+  every catalog change is refused. Drain older replicas, which do not enforce
+  these rules.
 - **Breaking Rust API:** `BackfillController::reconcile` now takes
   `LedgerFreshness`, and `BackfillController::with_defaults` no longer accepts
   a compaction-lag argument. Update callers to supply the ledger-cut witness.

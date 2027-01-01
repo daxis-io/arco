@@ -220,6 +220,16 @@ impl StagedMutation {
         }
     }
 
+    fn holds_catalog(&self) -> bool {
+        match self {
+            Self::Catalog { .. } => true,
+            Self::Orchestration { .. } => false,
+            Self::Root { mutations } => mutations
+                .iter()
+                .any(|mutation| matches!(mutation, StagedRootMutation::Catalog { .. })),
+        }
+    }
+
     fn orchestration_events(&self) -> Option<&[OrchestrationEvent]> {
         match self {
             Self::Catalog { .. } => None,
@@ -543,14 +553,6 @@ enum StagedTextPatch {
 }
 
 impl StagedTextPatch {
-    fn from_nested(value: Option<Option<String>>) -> Self {
-        match value {
-            None => Self::Unchanged,
-            Some(None) => Self::Clear,
-            Some(Some(value)) => Self::Set(value),
-        }
-    }
-
     fn to_nested(&self) -> Option<Option<String>> {
         match self {
             Self::Unchanged => None,
@@ -569,92 +571,7 @@ struct StagedColumnDefinition {
     description: Option<String>,
 }
 
-impl From<&ColumnDefinition> for StagedColumnDefinition {
-    fn from(column: &ColumnDefinition) -> Self {
-        Self {
-            name: column.name.clone(),
-            data_type: column.data_type.clone(),
-            is_nullable: column.is_nullable,
-            ordinal: column.ordinal,
-            description: column.description.clone(),
-        }
-    }
-}
-
 impl StagedCatalogMutation {
-    fn from_runtime(mutation: &CatalogMutation) -> Self {
-        match mutation {
-            CatalogMutation::CreateCatalog {
-                catalog,
-                description,
-            } => Self::CreateCatalog {
-                catalog: catalog.clone(),
-                description: description.clone(),
-            },
-            CatalogMutation::CreateSchema {
-                catalog,
-                schema,
-                description,
-            } => Self::CreateSchema {
-                catalog: catalog.clone(),
-                schema: schema.clone(),
-                description: description.clone(),
-            },
-            CatalogMutation::RegisterTable {
-                catalog,
-                schema,
-                table,
-                description,
-                location,
-                format,
-                columns,
-            } => Self::RegisterTable {
-                catalog: catalog.clone(),
-                schema: schema.clone(),
-                table: table.clone(),
-                description: description.clone(),
-                location: location.clone(),
-                format: format.clone(),
-                columns: columns.iter().map(StagedColumnDefinition::from).collect(),
-            },
-            CatalogMutation::UpdateTable {
-                catalog,
-                schema,
-                table,
-                description,
-                location,
-                format,
-            } => Self::UpdateTable {
-                catalog: catalog.clone(),
-                schema: schema.clone(),
-                table: table.clone(),
-                description: StagedTextPatch::from_nested(description.clone()),
-                location: StagedTextPatch::from_nested(location.clone()),
-                format: StagedTextPatch::from_nested(format.clone()),
-            },
-            CatalogMutation::DropTable {
-                catalog,
-                schema,
-                table,
-            } => Self::DropTable {
-                catalog: catalog.clone(),
-                schema: schema.clone(),
-                table: table.clone(),
-            },
-            CatalogMutation::RenameTable {
-                catalog,
-                schema,
-                table,
-                new_table,
-            } => Self::RenameTable {
-                catalog: catalog.clone(),
-                schema: schema.clone(),
-                table: table.clone(),
-                new_table: new_table.clone(),
-            },
-        }
-    }
-
     fn to_runtime(&self) -> CatalogMutation {
         match self {
             Self::CreateCatalog {
@@ -996,6 +913,10 @@ struct ParsedHandleOwnedIdentity {
     handle_id: String,
     ordinal: u64,
     child_domain: Option<ControlPlaneTxDomain>,
+}
+
+pub(super) fn is_handle_identity(value: &str) -> bool {
+    parse_handle_owned_identity(value).is_some()
 }
 
 fn parse_handle_owned_identity(value: &str) -> Option<ParsedHandleOwnedIdentity> {
@@ -1443,6 +1364,10 @@ async fn reserve_legacy_handle_identity(
     ))
 }
 
+fn unsupported_catalog_operation() -> ApiError {
+    ApiError::not_acceptable("unsupported catalog mutation in durable handle")
+}
+
 fn sha256(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
@@ -1577,32 +1502,15 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
             })
     }
 
-    /// Stages one supported catalog DDL operation at an explicit ordinal.
+    /// Refuses a catalog DDL operation. Handles have no permission model for one.
     pub(super) async fn stage_catalog(
         &self,
         handle_id: &str,
         review_token: &str,
-        ordinal: u64,
-        operation: CatalogDdlOperation,
-        now: DateTime<Utc>,
+        _operation: CatalogDdlOperation,
     ) -> Result<ControlPlaneHandleRecord, ApiError> {
-        self.authorize_stage_request(handle_id, review_token)
-            .await?;
-        operation
-            .validate_contract()
-            .map_err(|_| ApiError::bad_request("catalog handle mutation is invalid"))?;
-        let mutation = CatalogMutation::from_proto(&operation)
-            .map_err(|_| ApiError::bad_request("catalog handle mutation is invalid"))?;
-        self.stage_mutation(
-            handle_id,
-            review_token,
-            ordinal,
-            StagedMutation::Catalog {
-                operation: StagedCatalogMutation::from_runtime(&mutation),
-            },
-            now,
-        )
-        .await
+        self.load_handle_for_change(handle_id, review_token).await?;
+        Err(unsupported_catalog_operation())
     }
 
     /// Stages one supported orchestration batch at an explicit ordinal.
@@ -1662,11 +1570,7 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
                     ApiError::bad_request("root handle mutation is invalid")
                 }
             })? {
-                RootMutation::Catalog(operation) => {
-                    staged.push(StagedRootMutation::Catalog {
-                        operation: StagedCatalogMutation::from_runtime(&operation),
-                    });
-                }
+                RootMutation::Catalog(_) => return Err(unsupported_catalog_operation()),
                 RootMutation::Orchestration(batch) => {
                     staged.push(StagedRootMutation::Orchestration {
                         events: batch.events(&metadata).map_err(|_| {
@@ -1699,10 +1603,7 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         mutation: StagedMutation,
         now: DateTime<Utc>,
     ) -> Result<ControlPlaneHandleRecord, ApiError> {
-        let stored = self.load_handle(handle_id).await?.ok_or_else(|| {
-            ApiError::not_found(format!("transaction handle not found: {handle_id}"))
-        })?;
-        self.verify_review_token(&stored.record, review_token)?;
+        let stored = self.load_handle_for_change(handle_id, review_token).await?;
         if stored.record.status != ControlPlaneHandleStatus::Open {
             return Err(ApiError::conflict(format!(
                 "transaction handle is terminal or frozen in {:?}",
@@ -1886,8 +1787,9 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         handle_id: &str,
         review_token: &str,
     ) -> Result<(), ApiError> {
-        let stored = self.load_handle_required(handle_id).await?;
-        self.verify_review_token(&stored.record, review_token)
+        self.load_handle_for_change(handle_id, review_token)
+            .await
+            .map(|_| ())
     }
 
     fn build_participants(
@@ -1967,10 +1869,7 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         review_token: &str,
         now: DateTime<Utc>,
     ) -> Result<ControlPlaneHandleRecord, ApiError> {
-        let mut stored = self.load_handle(handle_id).await?.ok_or_else(|| {
-            ApiError::not_found(format!("transaction handle not found: {handle_id}"))
-        })?;
-        self.verify_review_token(&stored.record, review_token)?;
+        let mut stored = self.load_handle_for_change(handle_id, review_token).await?;
         if now < stored.record.updated_at {
             return Err(ApiError::bad_request(
                 "handle prepare time precedes the current revision",
@@ -2066,8 +1965,7 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         review_token: &str,
         now: DateTime<Utc>,
     ) -> Result<ControlPlaneHandleRecord, ApiError> {
-        let stored = self.load_handle_required(handle_id).await?;
-        self.verify_review_token(&stored.record, review_token)?;
+        let stored = self.load_handle_for_change(handle_id, review_token).await?;
         if now >= stored.record.expires_at
             && matches!(
                 stored.record.status,
@@ -2103,8 +2001,7 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         review_token: &str,
         now: DateTime<Utc>,
     ) -> Result<ControlPlaneHandleRecord, ApiError> {
-        let stored = self.load_handle_required(handle_id).await?;
-        self.verify_review_token(&stored.record, review_token)?;
+        let stored = self.load_handle_for_change(handle_id, review_token).await?;
         if stored.record.status == ControlPlaneHandleStatus::Expired {
             return Ok(stored.record);
         }
@@ -2290,6 +2187,59 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         Ok(())
     }
 
+    /// Loads a handle for any lifecycle step, once the review token matches. A
+    /// stored handle that holds a catalog operation is refused here, before the
+    /// step writes anything or reads a low-level claim.
+    async fn load_handle_for_change(
+        &self,
+        handle_id: &str,
+        review_token: &str,
+    ) -> Result<VersionedHandle, ApiError> {
+        let stored = self.load_handle_required(handle_id).await?;
+        self.verify_review_token(&stored.record, review_token)?;
+        for reference in &stored.record.mutation_refs {
+            let catalog = match reference.kind {
+                ControlPlaneTxKind::CatalogDdl => true,
+                ControlPlaneTxKind::RootCommit => self.root_holds_catalog(reference).await?,
+                ControlPlaneTxKind::OrchestrationBatch => false,
+            };
+            if catalog {
+                return Err(unsupported_catalog_operation());
+            }
+        }
+        Ok(stored)
+    }
+
+    /// Whether a staged root nests a catalog operation. Every step that uses a
+    /// staged root loads it through [`Self::load_all_staged`], which reports one
+    /// that is missing or cannot be decoded.
+    async fn root_holds_catalog(
+        &self,
+        reference: &ControlPlaneHandleMutationRef,
+    ) -> Result<bool, ApiError> {
+        let storage = &self.transaction_service.storage;
+        let bytes = match storage.get_raw(&reference.path).await {
+            Ok(bytes) => bytes,
+            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(ApiError::from(error)),
+        };
+        Ok(
+            serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|staged| {
+                staged
+                    .pointer("/mutation/mutations")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|mutations| {
+                        mutations.iter().any(|mutation| {
+                            mutation.get("domain").and_then(serde_json::Value::as_str)
+                                == Some("catalog")
+                        })
+                    })
+            }),
+        )
+    }
+
     async fn load_handle_required(&self, handle_id: &str) -> Result<VersionedHandle, ApiError> {
         self.load_handle(handle_id).await?.ok_or_else(|| {
             ApiError::not_found(format!("transaction handle not found: {handle_id}"))
@@ -2347,6 +2297,9 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
                             "referenced handle mutation has no durable handle intent",
                         )
                     })?;
+            if mutation.mutation.holds_catalog() {
+                return Err(unsupported_catalog_operation());
+            }
             staged.push(mutation);
         }
         Ok(staged)
@@ -2438,8 +2391,7 @@ impl ControlPlaneTransactionHandleService<'_> {
         review_token: &str,
         now: DateTime<Utc>,
     ) -> Result<ControlPlaneHandleRecord, ApiError> {
-        let mut stored = self.load_handle_required(handle_id).await?;
-        self.verify_review_token(&stored.record, review_token)?;
+        let mut stored = self.load_handle_for_change(handle_id, review_token).await?;
         if now < stored.record.updated_at {
             return Err(ApiError::bad_request(
                 "handle commit time precedes the current revision",
@@ -2526,8 +2478,7 @@ impl ControlPlaneTransactionHandleService<'_> {
         review_token: &str,
         now: DateTime<Utc>,
     ) -> Result<ControlPlaneHandleRecord, ApiError> {
-        let stored = self.load_handle_required(handle_id).await?;
-        self.verify_review_token(&stored.record, review_token)?;
+        let stored = self.load_handle_for_change(handle_id, review_token).await?;
         if now < stored.record.updated_at {
             return Err(ApiError::bad_request(
                 "handle recovery time precedes the current revision",
@@ -2958,26 +2909,7 @@ impl ControlPlaneTransactionHandleService<'_> {
     ) -> Result<LowLevelEvidence, ApiError> {
         let metadata = self.handle_metadata(&participant.request_id, &participant.idempotency_key);
         match &staged.mutation {
-            StagedMutation::Catalog { operation } => {
-                let outcome = self
-                    .transaction_service
-                    .execute_catalog_mutation_for_handle(
-                        &metadata,
-                        operation.to_runtime(),
-                        participant.tx_id.as_deref(),
-                    )
-                    .await?;
-                let receipt_path = self
-                    .existing_receipt_path(CatalogPaths::commit(
-                        CatalogDomain::Catalog,
-                        &outcome.receipt.commit_id,
-                    ))
-                    .await?;
-                Ok(LowLevelEvidence::visible(
-                    outcome.receipt.tx_id,
-                    receipt_path,
-                ))
-            }
+            StagedMutation::Catalog { .. } => Err(unsupported_catalog_operation()),
             StagedMutation::Orchestration { events } => {
                 let envelopes = events
                     .iter()

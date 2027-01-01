@@ -1,12 +1,13 @@
-//! Publishes the initial metadata and pointer of a newly created table.
+//! Publishes the initial metadata and pointer of a newly created or registered
+//! table.
 //!
 //! The catalog entry, the metadata file and the pointer are separate writes, so
 //! a create can stop between them and its retry can run while it is still
 //! going. The rules that keep both safe (#902):
 //!
 //! - Every write is conditional, so nothing that exists is overwritten.
-//! - The key is bound to the whole create body when the catalog entry is
-//!   registered, so a replay always asks for the same table.
+//! - The key is bound to the whole create body, or to the registered file, when
+//!   the catalog entry is registered, so a replay always asks for the same table.
 //! - A replay finishes the writes that are missing and removes nothing.
 //! - Only the request that created the catalog entry rolls it back, by table
 //!   ID. When its key is recorded, a failed write is left for the retry, which

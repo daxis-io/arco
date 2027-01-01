@@ -71,7 +71,9 @@ async fn test_iceberg_state_with_credentials() {
     let storage = Arc::new(MemoryBackend::new());
     let provider = Arc::new(MockGcsCredentialProvider::new("test-token"));
 
-    let state = IcebergState::new(storage).with_credentials(provider);
+    let state = IcebergState::new(storage)
+        .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
+        .with_credentials(provider);
 
     assert!(state.credentials_enabled());
 }

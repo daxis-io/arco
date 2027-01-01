@@ -20,9 +20,22 @@ states otherwise.
 - Owner semantics, grant option, inherited grants, and group revision have
   focused generic compiler tests. Admin override behavior must be tested before
   any domain is marked `Implemented`.
-- `CREATE_CATALOG` and `CREATE_SCHEMA` exist only in the ADR-045 model library.
-  Today's compiled permissions ignore grants that name them, and no route
-  requires them yet.
+- The routes require `CREATE_CATALOG` and `CREATE_SCHEMA`, but today's compiled
+  permissions ignore grants that name them. Until they are read, metastore
+  `MANAGE` is what allows creating a catalog, and `MANAGE` on the catalog or the
+  metastore is what allows creating a schema. No HTTP route issues these grants.
+  The metastore ledger and the bootstrap's starter grants accept them, without
+  an error and without an effect.
+- Creating an object gives its creator no `MANAGE` on it. They get it when a
+  metastore ledger record names them as owner, or through a grant.
+- Today's grants on a catalog or schema name it, not a stable ID. They do not
+  follow a rename or end with a drop: they stay on the old name and apply to
+  whatever gets that name later. Revoke them when a name is given up. Because a
+  new name may already carry grants, a rename needs the right to create it.
+- The object ID of a schema is `catalog.schema`. When either name holds a dot,
+  each name is escaped (`~` as `~0`, `.` as `~1`) and `~~` joins them: schema
+  `b.c` of catalog `a` is `a~~b~1c`. A grant recorded as `a.b.c` matches no
+  schema.
 
 ## Securable Hierarchy
 
@@ -50,15 +63,19 @@ access.
 
 | Object | Operation | Required Privilege | Status |
 |---|---|---|---|
-| Catalog | create catalog | metastore admin or catalog create | Implemented for catalog DDL path; grant enforcement planned |
-| Catalog | read/list | browse or ownership/inherited read | Partial: generic compiled grants support inheritance; route enforcement planned |
-| Catalog | update/delete | owner or manage | Partial: owner/manage compiler semantics exist; route enforcement planned |
-| Table | update/drop | `USE_CATALOG`, `USE_SCHEMA`, and `MANAGE` on the table; an absent table needs `MANAGE` on its schema | Enforced on native update/drop and UC delete, before any durable effect. The commit applies only to the authorized table ID, and refuses a table replaced since. A keyed native `control/v1` replay is authorized on the table its receipt recorded; a drop receipt from before the scope's format marker records none and needs `MANAGE` on the schema |
-| Schema | create schema | catalog owner or schema create on parent catalog | Implemented for DDL path; grant enforcement planned |
-| Schema | read/list/update/delete | owner or inherited manage/read | Partial: generic compiled grants support inheritance; route enforcement planned |
+| Catalog | create catalog | metastore admin or catalog create | Enforced on the native, transaction and UC routes |
+| Catalog | read/list | browse or ownership/inherited read | Partial: names are listed to every principal of the workspace; UC shows `properties` and `storage_root` only with `MANAGE` |
+| Catalog | update/delete | owner or manage; a `storage_root` also needs metastore `MANAGE`, and a rename to another name needs the right to create a catalog | Enforced on the UC routes, the only ones with these operations |
+| Table | update/drop | `USE_CATALOG`, `USE_SCHEMA`, and `MANAGE` on the table; an absent table needs `MANAGE` on its schema | Enforced on native update/drop and UC delete, before any durable effect. The commit applies only to the authorized table ID, and refuses a table replaced since. A keyed `control/v1` replay, on the native, UC and Iceberg routes, is authorized on the table its receipt recorded; a drop receipt from before the scope's format marker records none and needs `MANAGE` on the schema |
+| Schema | create schema | catalog owner or schema create on parent catalog | Enforced on the native, transaction, UC and Iceberg routes |
+| Schema | update/delete | `USE_CATALOG` and `MANAGE` on the schema; a `storage_root` also needs metastore `MANAGE`, and a rename to another name needs the right to create a schema in the catalog | Enforced on the native, UC and Iceberg routes |
+| Schema | read/list | owner or inherited read | Partial: as for catalogs |
+| Table | rename | the table update grants, and `CREATE_TABLE` on the schema | Enforced on the transaction and Iceberg routes, bound to the authorized table ID |
+| Table | change location | none | Refused: a location is fixed at registration |
+| Table | register over another table's files | none | Refused for every principal, whatever it holds |
 | Table | create table | `USE_CATALOG` and `USE_SCHEMA` on the parent, plus `CREATE_TABLE` on the schema (metastore admin satisfies) | Enforced on native `/namespaces/{ns}/tables`, native `/catalogs/{c}/schemas/{s}/tables` and UC `POST /tables`, before any durable effect |
 | Table | read metadata, point read and listing | Visible when `BROWSE` on the metastore or catalog, or `USE_CATALOG` and `USE_SCHEMA` plus `SELECT`, `MODIFY` or `MANAGE` on the table (ADR-045 section 10.1). A hidden table answers the same `404` as a missing one. | Enforced on native and UC table point reads and listings. Governed discovery keeps its existing `BROWSE` or `SELECT` predicate in this slice. |
-| Table | write data/commit | modify or owner plus storage authorization | Planned |
+| Table | write data/commit | `USE_CATALOG`, `USE_SCHEMA` and `MODIFY` on the table | Enforced on Iceberg commits and on Delta stage, commit and preview backfill, before the answer depends on the table. For a table ID that no longer exists `MODIFY` on it is enough to be told so; storage authorization planned |
 | View | create/read/update/delete | table-like privileges on parent schema and referenced objects | Planned |
 | Volume | create/read/write/delete | volume create/read/write/manage plus storage authorization | Planned |
 | Storage credential | create/update/delete | metastore admin or credential manage | Partial for Arco-native `/storage-credentials` create/list/get metadata adapter; native privilege contract, provider secret integration, update/delete, and system-table exposure remain planned |

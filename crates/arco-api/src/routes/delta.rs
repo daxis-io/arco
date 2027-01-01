@@ -18,7 +18,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use arco_catalog::CatalogAuthority;
-use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest, DecisionOutcome};
+use arco_catalog::authz::object_access::CatalogAccess;
 use arco_catalog::authz::ownership::request_replay_bindings;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::delta_replay_index::{
@@ -35,7 +35,7 @@ use arco_uc::is_event_stream_table;
 use crate::context::RequestContext;
 use crate::error::{ApiError, ApiErrorBody};
 use crate::redaction::redact_diagnostic;
-use crate::routes::catalog_authority;
+use crate::routes::{catalog_authority, catalog_authz};
 use crate::server::AppState;
 
 const MAX_DELTA_STAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -264,12 +264,12 @@ pub(crate) async fn stage_commit_payload(
         Uuid::parse_str(&table_id).map_err(|_| ApiError::bad_request("table_id must be a UUID"))?;
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
-    reject_event_stream_target(&state, &ctx, &storage, table_id).await?;
     let authority = catalog_authority::resolve_read(&state, &ctx).await?;
+    require_delta_modify(&state, &ctx, &authority, table_id).await?;
+    reject_event_stream_target(&state, &ctx, &storage, table_id).await?;
     let table = resolve_delta_table(&authority, table_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("table not found: {table_id}")))?;
-    require_delta_modify(&state, &ctx, table_id).await?;
 
     let coordinator = bind_delta_table(&state, &ctx, storage, &table, table_id)
         .await?
@@ -354,6 +354,8 @@ pub(crate) async fn commit_staged(
 
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
+    let authority = catalog_authority::resolve_read(&state, &ctx).await?;
+    require_delta_modify(&state, &ctx, &authority, table_id).await?;
     reject_event_stream_target(&state, &ctx, &storage, table_id).await?;
     let request_digest = canonical_request_hash(&serde_json::json!({
         "read_version": req.read_version,
@@ -368,7 +370,6 @@ pub(crate) async fn commit_staged(
         idempotency_key: idempotency_key.clone(),
     };
 
-    let authority = catalog_authority::resolve_read(&state, &ctx).await?;
     let replay = DeltaReplayBinding {
         storage: storage.clone(),
         table_id: table_id.to_string(),
@@ -382,7 +383,6 @@ pub(crate) async fn commit_staged(
         .await?,
     };
     let committed = if let Some(table) = resolve_delta_table(&authority, table_id).await? {
-        require_delta_modify(&state, &ctx, table_id).await?;
         // Validate everything cheap before anything durable: placement
         // resolution and the request's key and staged path. A malformed
         // request never leaves a reservation behind.
@@ -433,9 +433,6 @@ pub(crate) async fn commit_staged(
         }
     } else {
         let not_found = || ApiError::not_found(format!("table not found: {table_id}"));
-        require_delta_modify(&state, &ctx, table_id)
-            .await
-            .map_err(|_| not_found())?;
         // The table is gone: the replay index answers from catalog scope
         // storage alone (ADR-045 section 7.2).
         match replay.answer_from_index().await? {
@@ -719,66 +716,33 @@ fn replay_conflict() -> ApiError {
     ApiError::conflict("Idempotency-Key already used with different request body")
 }
 
+/// Authorizes a commit to the table with `table_id` before anything else about
+/// the table decides the answer. See [`CatalogAccess::table_by_id`].
 async fn require_delta_modify(
     state: &AppState,
     ctx: &RequestContext,
+    authority: &CatalogAuthority,
     table_id: Uuid,
 ) -> Result<(), ApiError> {
-    require_catalog_privilege(
-        state,
-        ctx,
-        &table_id.to_string(),
-        "TABLE",
-        Privilege::Modify,
-        "delta_modify_required",
-    )
-    .await
+    let required = || ApiError::forbidden("delta_modify_required");
+    catalog_authz::require_principal(ctx, "commit_table_denied").map_err(|_| required())?;
+    let table_id = table_id.to_string();
+    let parents = authority.table_parents(&table_id).await?;
+    let parents = parents.as_ref().map(|(c, s)| (c.as_str(), s.as_str()));
+    let access = CatalogAccess::table_by_id(parents, &table_id, Privilege::Modify);
+    catalog_authz::require(state, ctx, &access, "commit_table_denied")
+        .await
+        .map_err(|_| required())
 }
 
 async fn require_managed_delta_create_table(
     state: &AppState,
     ctx: &RequestContext,
 ) -> Result<(), ApiError> {
-    let schema_id = format!("{}.{}", managed_delta::CATALOG, managed_delta::SCHEMA);
-    require_catalog_privilege(
-        state,
-        ctx,
-        &schema_id,
-        "SCHEMA",
-        Privilege::CreateTable,
-        "managed_delta_create_table_required",
-    )
-    .await
-}
-
-async fn require_catalog_privilege(
-    state: &AppState,
-    ctx: &RequestContext,
-    object_id: &str,
-    object_type: &str,
-    privilege: Privilege,
-    reason: &str,
-) -> Result<(), ApiError> {
-    let denied = || ApiError::forbidden(reason);
-    let principal = ctx.user_id.as_deref().ok_or_else(denied)?;
-    let permissions = state
-        .catalog_permissions
-        .compiled_permissions(&ctx.tenant, &ctx.workspace)
+    let access = CatalogAccess::create_table(managed_delta::CATALOG, managed_delta::SCHEMA);
+    catalog_authz::require(state, ctx, &access, "create_table_denied")
         .await
-        .map_err(|error| {
-            tracing::warn!(
-                internal_error = %error,
-                request_id = %ctx.request_id,
-                "Delta write permissions unavailable"
-            );
-            denied()
-        })?;
-    let request = AuthzRequest::new(principal, object_id, object_type, privilege)
-        .with_request_id(&ctx.request_id);
-    if AuthzDecision::evaluate(&request, &permissions).outcome == DecisionOutcome::Deny {
-        return Err(denied());
-    }
-    Ok(())
+        .map_err(|_| ApiError::forbidden("managed_delta_create_table_required"))
 }
 
 async fn reject_event_stream_target(
@@ -888,13 +852,18 @@ pub(crate) async fn resolve_native_delta_table(
             .await
             .map_err(|_| ApiError::from_status_and_message(503, "scope_not_ready"))?;
     }
-    reject_event_stream_target(state, ctx, &storage, table_id).await?;
     let authority = match access {
         DeltaPublicationAccess::ResumeSelected => {
             catalog_authority::resolve_delta_resume(state, ctx).await?
         }
         DeltaPublicationAccess::Authorize => catalog_authority::resolve_read(state, ctx).await?,
     };
+    // The selected Flow intent already carries the authority for this append.
+    // Root governance and placement are resolved on every owner invocation.
+    if matches!(access, DeltaPublicationAccess::Authorize) {
+        require_delta_modify(state, ctx, &authority, table_id).await?;
+    }
+    reject_event_stream_target(state, ctx, &storage, table_id).await?;
     let table = resolve_delta_table(&authority, table_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("table not found: {table_id}")))?;
@@ -908,11 +877,6 @@ pub(crate) async fn resolve_native_delta_table(
         ));
     }
 
-    // The selected Flow intent already carries MODIFY authority for this append.
-    // Root governance and placement are resolved on every owner invocation.
-    if matches!(access, DeltaPublicationAccess::Authorize) {
-        require_delta_modify(state, ctx, table_id).await?;
-    }
     // Worker-pull publication writes Delta receipts, and its coordinator can
     // recover a native client commit left in flight: after the scope's marker
     // those receipts record the request fingerprint, under the permit from

@@ -75,6 +75,7 @@ dependencies = [
  "flatbuffers",
  "futures",
  "hex",
+ "icu_normalizer",
  "metrics",
  "parquet",
  "proptest",

@@ -60,7 +60,8 @@ mod tests {
 
     fn app() -> Router {
         let storage = Arc::new(MemoryBackend::new());
-        let state = IcebergState::new(storage);
+        let state = IcebergState::new(storage)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess));
         Router::new()
             .route("/v1/config", axum::routing::get(get_config))
             .with_state(state)
@@ -158,7 +159,9 @@ mod tests {
     #[tokio::test]
     async fn test_get_config_includes_credentials_when_enabled() {
         let storage = Arc::new(MemoryBackend::new());
-        let state = IcebergState::new(storage).with_credentials(Arc::new(DummyProvider));
+        let state = IcebergState::new(storage)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
+            .with_credentials(Arc::new(DummyProvider));
         let app = Router::new()
             .route("/v1/config", axum::routing::get(get_config))
             .with_state(state);

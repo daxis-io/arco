@@ -172,6 +172,7 @@ async fn router_with_grant(
         );
         ledger.append_event(&event).await?;
     }
+    arco_test_utils::seed_schema_usage(&catalog, "turntable", "verification", "owner").await;
     publish_current_metastore_projection(&catalog, &ProjectionRegistry::default()).await?;
     Ok(Router::new()
         .nest("/api/v1", routes())

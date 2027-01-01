@@ -79,7 +79,8 @@ mod tests {
     #[test]
     fn test_router_creation() {
         let storage = Arc::new(MemoryBackend::new());
-        let state = IcebergState::new(storage);
+        let state = IcebergState::new(storage)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess));
         let _router = iceberg_router(state);
     }
 
@@ -91,7 +92,8 @@ mod tests {
             concurrency_limit: Some(100),
             ..Default::default()
         };
-        let state = IcebergState::with_config(storage, config);
+        let state = IcebergState::with_config(storage, config)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess));
         let _router = iceberg_router(state);
     }
 }

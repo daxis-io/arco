@@ -1352,6 +1352,7 @@ impl Harness {
             ..Default::default()
         };
         let state = IcebergState::with_config(Arc::clone(&backend), config)
+            .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(Tier1CompactorFactory));
         Self {
             backend,

@@ -139,7 +139,9 @@ async fn setup_state_with_table(sink: Arc<TestAuditSink>) -> (IcebergState, uuid
         .expect("put metadata");
 
     let emitter = AuditEmitter::with_test_sink(sink);
-    let state = IcebergState::new(storage).with_audit_emitter(emitter);
+    let state = IcebergState::new(storage)
+        .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
+        .with_audit_emitter(emitter);
 
     (state, table_uuid)
 }
@@ -212,6 +214,7 @@ async fn setup_state_with_table_write_enabled(
         ..Default::default()
     };
     let state = IcebergState::with_config(storage, config)
+        .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
         .with_compactor_factory(Arc::new(Tier1CompactorFactory))
         .with_audit_emitter(emitter);
 

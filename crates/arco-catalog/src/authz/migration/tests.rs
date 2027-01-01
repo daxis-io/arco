@@ -2392,6 +2392,118 @@ async fn tenant_identity_grants_require_exact_retained_admission_but_use_current
     drift.assert_read_only();
 }
 
+/// `a~~b~1c` is the ID of schema `b.c` in catalog `a`, and also a possible name
+/// of a namespace from before catalogs had IDs. A grant on it does not say which
+/// one it meant, so the plan leaves it to an operator, whatever exists when.
+#[tokio::test]
+async fn a_grant_on_an_escaped_schema_id_is_left_for_manual_mapping() {
+    const LITERAL: &str = "a~~b~1c";
+    const OTHER: &str = "01952b8d-0000-7000-8000-000000000015";
+    const DOTTED: &str = "01952b8d-0000-7000-8000-000000000016";
+    let catalog = |id: &str, name: &str| CatalogRecord {
+        id: id.into(),
+        name: name.into(),
+        description: None,
+        created_at: OLD,
+        updated_at: OLD,
+        properties_json: None,
+        storage_root: None,
+        owner_principal_id: None,
+    };
+    let namespace = |id: &str, parent: Option<&str>, name: &str| NamespaceRecord {
+        id: id.into(),
+        catalog_id: parent.map(Into::into),
+        name: name.into(),
+        description: None,
+        created_at: OLD,
+        updated_at: OLD,
+        properties_json: None,
+        storage_root: None,
+        owner_principal_id: None,
+    };
+    let catalogs = || vec![catalog(CAT, "default"), catalog(OTHER, "a")];
+    // The namespace `name` has the ID SCHEMA and holds table X.
+    let state = |name: Option<(Option<&str>, &str)>, dotted: bool| CatalogState {
+        catalogs: catalogs(),
+        namespaces: name
+            .map(|(parent, name)| namespace(SCHEMA, parent, name))
+            .into_iter()
+            .chain(dotted.then(|| namespace(DOTTED, Some(OTHER), "b.c")))
+            .collect(),
+        tables: name.map(|_| table(X, "orders")).into_iter().collect(),
+        ..CatalogState::empty()
+    };
+    let orders = format!("{LITERAL}.orders");
+    let qualified = format!("default.{LITERAL}");
+    let cases = [
+        // The namespace alone at admission, and the schema later.
+        (LITERAL, Type::Schema, Some(LITERAL), false, None),
+        (orders.as_str(), Type::Table, Some(LITERAL), false, None),
+        // Both, and the schema alone, at admission.
+        (LITERAL, Type::Schema, Some(LITERAL), true, None),
+        (LITERAL, Type::Schema, None, true, None),
+        // Not an ID that Arco makes, but close enough to ask.
+        ("x~~y", Type::Schema, Some("x~~y"), false, None),
+        // A name with its catalog, and one without the separator, say what they mean.
+        (&qualified, Type::Schema, Some(LITERAL), false, Some(SCHEMA)),
+        ("x~y", Type::Schema, Some("x~y"), false, Some(SCHEMA)),
+        ("x~y.orders", Type::Table, Some("x~y"), false, Some(X)),
+    ];
+    for (target, kind, name, dotted, expected) in cases {
+        let what = format!("{target} with {name:?} and dotted={dotted}");
+        let mut fixture = Fixture::default();
+        fixture
+            .legacy_state(1, OLD, &state(name.map(|name| (None, name)), dotted))
+            .await;
+        fixture
+            .legacy_state(2, REUSE, &state(name.map(|name| (Some(CAT), name)), true))
+            .await;
+        fixture.principal("p", PrincipalKind::User, true).await;
+        let row = grant("g", target, kind, "MANAGE", ADMISSION);
+        fixture.grant("admit", row.clone(), ADMISSION).await;
+
+        let report = fixture.report(options()).await;
+        let mapped: Vec<_> = report
+            .plan
+            .history_derived_mappings
+            .iter()
+            .map(|mapping| mapping.target.id.as_str())
+            .collect();
+        assert_eq!(mapped, Vec::from_iter(expected), "{what}");
+        let asked = finding(&report, "ambiguous_historical_name", Some("g"));
+        assert_eq!(
+            asked,
+            expected.is_none(),
+            "{what}: {:?}",
+            report.plan.blockers
+        );
+        if expected.is_none() {
+            let impact = serde_json::to_value(&report.plan.impact).unwrap();
+            let baseline = &impact["legacy_baseline_by_grant_id"]["g"]["kind"];
+            // The namespace has a catalog by now, so only the schema has this name.
+            let modeled = if target == LITERAL {
+                "ambiguous"
+            } else {
+                "missing"
+            };
+            assert_eq!(baseline, modeled, "{what}");
+            // The operator can name either schema.
+            let chosen = if kind == Type::Table { X } else { DOTTED };
+            let approvals = Some(approval(&row, "admit", chosen, "ws"));
+            let report = fixture
+                .report(PlanOptions {
+                    approvals,
+                    ..options()
+                })
+                .await;
+            let [mapping] = report.plan.operator_approved_mappings.as_slice() else {
+                panic!("{what}: expected the approved mapping")
+            };
+            assert_eq!(mapping.target.id, chosen, "{what}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn ambiguous_legacy_baseline_is_reported_even_when_retained_mapping_is_proven() {
     const Z: &str = "01952b8d-0000-7000-8000-000000000014";

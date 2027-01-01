@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+use crate::catalog_access::CatalogAccess;
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogErrorResponse, UnityCatalogResult};
 use crate::routes::{common, preview};
@@ -119,6 +120,24 @@ fn catalog_info(catalog: arco_catalog::writer::Catalog) -> CatalogInfo {
     }
 }
 
+const fn has_details(catalog: &arco_catalog::writer::Catalog) -> bool {
+    catalog.properties.is_some() || catalog.storage_root.is_some()
+}
+
+/// The catalog as this caller may read it.
+fn visible_catalog_info(
+    view: &common::DetailView,
+    catalog: arco_catalog::writer::Catalog,
+) -> CatalogInfo {
+    let shown = view.shows(&CatalogAccess::manage_catalog(&catalog.name));
+    let mut info = catalog_info(catalog);
+    if !shown {
+        info.properties = None;
+        info.storage_root = None;
+    }
+    info
+}
+
 fn validate_storage_root(value: Option<String>) -> UnityCatalogResult<Option<String>> {
     value
         .map(|storage_root| preview::require_non_empty_string(Some(storage_root), "storage_root"))
@@ -215,10 +234,13 @@ pub(crate) async fn get_catalogs(
                     .await
                     .map_err(common::map_catalog_error)?;
                 let next = page.next_page_token().map(str::to_string);
+                let catalogs = page.into_items();
+                let needed = catalogs.iter().any(has_details);
+                let view = common::DetailView::resolve(&state, &ctx, needed).await?;
                 (
-                    page.into_items()
+                    catalogs
                         .into_iter()
-                        .map(catalog_info)
+                        .map(|catalog| visible_catalog_info(&view, catalog))
                         .collect::<Vec<_>>(),
                     next,
                 )
@@ -278,6 +300,13 @@ pub(crate) async fn post_catalogs(
         "unity catalog create catalog on authoritative catalog state"
     );
 
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &CatalogAccess::create_catalog().with_storage_root(storage_root.is_some()),
+        "create_catalog_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     let catalog = authority
         .create_catalog_with_metadata(
@@ -343,7 +372,8 @@ pub(crate) async fn get_catalog(
         .ok_or_else(|| UnityCatalogError::NotFound {
             message: format!("catalog not found: {name}"),
         })?;
-    Ok(Json(catalog_info(catalog)))
+    let view = common::DetailView::resolve(&state, &ctx, has_details(&catalog)).await?;
+    Ok(Json(visible_catalog_info(&view, catalog)))
 }
 
 /// Updates a catalog.
@@ -388,6 +418,18 @@ pub(crate) async fn update_catalog(
         "unity catalog update catalog on authoritative catalog state"
     );
 
+    let access = if new_name.as_ref().is_some_and(|new| *new != name) {
+        CatalogAccess::rename_catalog(&name)
+    } else {
+        CatalogAccess::manage_catalog(&name)
+    };
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &access.with_storage_root(storage_root.is_some()),
+        "update_catalog_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     let catalog = authority
         .patch_catalog(
@@ -443,19 +485,16 @@ pub(crate) async fn delete_catalog(
         "unity catalog delete catalog from authoritative catalog state"
     );
 
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &CatalogAccess::manage_catalog(&name),
+        "delete_catalog_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
-    if !force {
-        let schemas = authority
-            .list_schemas(&name)
-            .await
-            .map_err(common::map_catalog_error)?;
-        if !schemas.is_empty() {
-            return Err(UnityCatalogError::Conflict {
-                message: format!("catalog is not empty: {name}"),
-            });
-        }
-    }
-
+    // The commit itself refuses a catalog with children. A check here would answer
+    // a retry, whose first attempt removed the catalog, before its receipt does.
     authority
         .delete_catalog(&name, force, common::writer_options(&state, &ctx))
         .await

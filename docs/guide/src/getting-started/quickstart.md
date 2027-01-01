@@ -4,8 +4,7 @@ Run Arco's Iceberg REST catalog on your machine and query a table with
 PyIceberg in three commands.
 
 > **LOCAL ONLY.** This stack is for trying Arco on one machine. It is not a
-> production deployment, and Arco has no object authorization yet: any token
-> it accepts can read and write every table in its workspace. See
+> production deployment, and its one user administers the whole catalog. See
 > [What the quickstart is not](#what-the-quickstart-is-not).
 
 ## Run it
@@ -38,6 +37,7 @@ its data and keys, run `docker compose --profile '*' down --volumes`.
 | `s3` | S3-compatible object store: the pinned MinIO fork from the repository's emulator CI. It is not published to the host. |
 | `s3-init` | Creates the `arco-quickstart` bucket, then exits. |
 | `arco-secrets` | Generates the token signing key and the task-token key on first start, then exits. |
+| `arco-admin` | Makes `quickstart-user` the first catalog administrator with `arco-api grant-first-admin`, then exits. |
 | `arco-api` | The Arco API with the Iceberg REST catalog and its write flags on, at `http://127.0.0.1:8181/iceberg`. It runs as a non-root user on a read-only root filesystem. |
 | `arco-token` | Mints a one-hour token for the engines before each engine run (profiles `pyiceberg`, `spark`, `trino`). |
 | `pyiceberg`, `spark`, `trino` | Query engines, each under its own Compose profile. |
@@ -99,24 +99,27 @@ touches Arco's code or the quickstart; see
 - **Not for production.** One process, plaintext HTTP, a key generated on
   your machine, and a local S3 emulator with fixed, public credentials. For a
   deployment, see [Deploying Arco](../operations/deploying.md).
-- **No object authorization yet.** Arco checks the token's signature,
-  issuer, audience and expiry, and takes the tenant and workspace from it.
-  Within that workspace, every principal can create, read, write and drop
-  every namespace and table. Per-object grants arrive with ADR-045.
+- **One administrator.** Arco authorizes every catalog change and table read
+  against stored grants. The quickstart grants `MANAGE` on the whole metastore
+  to `quickstart-user` and nothing to anyone else.
 - **Explicit table locations.** Arco gives new Iceberg tables a
   storage-relative default location that engines cannot write to, so the
   examples pass an `s3://` location inside the workspace prefix. Staged
   creates are unsupported, which rules out Trino `CREATE TABLE` and
   `CREATE TABLE AS SELECT` in any engine.
 
-## Planned: metastore bootstrap
+## The first administrator
 
-ADR-045 adds object authorization and an offline `arco-api
-bootstrap-metastore` command that seeds the first administrator. The
-quickstart is laid out for it. Every setup step is a one-shot service that
-`arco-api` waits for, so the bootstrap becomes one more init service in
-`compose.yaml`, run from the same image with `arco-api`'s storage settings.
-The engine steps stay the same.
+A new deployment has no grants, so every catalog change is refused until an
+operator names the first administrator. The `arco-admin` service runs the
+offline command that does this, with `arco-api`'s storage settings:
+
+```bash
+arco-api grant-first-admin local quickstart quickstart-compose --principal quickstart-user
+```
+
+See [Offline metastore bootstrap](../reference/catalog-authorization-operations.md)
+for when to use it and when to use `bootstrap-metastore`.
 
 ## Run a Flow DAG locally
 

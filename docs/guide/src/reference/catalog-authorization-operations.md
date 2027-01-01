@@ -6,6 +6,97 @@ endpoint. Use the separate bootstrap storage role for the named root in the
 [storage access contract](./storage-access-contract.md). `OPERATOR` is an audit
 label, not an authentication credential.
 
+## Before the ledger-slot protocol is active
+
+No released command activates that protocol yet, so on a workspace today use:
+
+```sh
+arco-api grant-first-admin TENANT WORKSPACE OPERATOR --principal PRINCIPAL_ID
+```
+
+It reads `ARCO_STORAGE_BUCKET` and uses the same offline storage role. It
+registers the principal if needed and grants it `MANAGE` on the metastore. The
+principal ID is the value of the token claim that the server uses as the user
+(`ARCO_JWT_USER_CLAIM`). That principal can then create the first catalog and
+schema on any route.
+
+The command uses the server's own rule for who is an administrator: an active
+principal that holds `MANAGE` on the metastore or owns it. It refuses a
+workspace that already has one, has an indexed metastore, or has the ledger-slot
+protocol active. It also refuses a principal that is not active or is an
+external subject, because the server ignores grants to those.
+
+If the workspace has published storage governance, the command publishes it
+again. The server answers `503` while that projection is behind the ledger.
+Repeating the command for the same principal grants nothing new and finishes an
+interrupted run.
+
+Each run that gets as far as a decision writes an attempt and its outcome to the
+durable audit, with `OPERATOR` as the principal. If the attempt cannot be
+written, nothing changes. An attempt without an outcome was interrupted, or
+stopped on an error after which the ledger may have changed. Repeat the command.
+
+## Tables that share files
+
+Table grants follow the table ID, so two tables over the same files would let
+the readers of one read the other. The catalog refuses to register such a
+table. Tables registered by an earlier release keep working. To list them:
+
+```sh
+arco-api list-overlapping-tables TENANT WORKSPACE
+```
+
+It reads `ARCO_STORAGE_BUCKET` and the server's catalog authority settings, and
+changes nothing. The output is JSON:
+
+- `tables`: the number of tables.
+- `overlapping`: pairs of tables that share files, each with its `id`,
+  `schema_id`, `name` and `location`. For each pair, compare who may read the
+  two tables, then drop or re-register one of them. Dropping a table leaves its
+  files in place.
+- `irregular`: tables whose location or path property would be refused now,
+  with the `reason`. They keep working. To move one to the plain form, drop it
+  and register it again.
+
+### The form of a location
+
+A new location is `scheme://bucket/folder` or a path in the workspace. The
+schemes are `s3`, `s3a`, `s3n`, `gs`, `gcs`, `abfs`, `abfss`, `wasb`, `wasbs`,
+`hdfs` and `file`, and `memory` for tests. Escape only what a path cannot hold
+as it is, such as `%20` for a space. A name cannot contain `?` or `#`, or have a
+space at either end, escaped or not.
+
+An Iceberg commit can change a `write.*.path` property only to the table's
+stored location or to that exact text followed by `/` and a folder. For example,
+a table at `s3://lake/raw/a` can use `s3://lake/raw/a/files`, but not
+`s3a://lake/raw/a/files`.
+
+### What this does not cover
+
+These rules cover the location of a table and its path properties. The catalog
+does not check the file paths inside Iceberg metadata, such as manifest lists.
+The isolation of data files depends on storage credentials that are limited to
+one table.
+
+### Cost
+
+There is no index of locations. A registration, and a change of a table's
+format, reads every table of the workspace:
+
+- The legacy catalog does this while it holds the catalog lock, which expires
+  after 30 seconds. On a development machine with storage in memory, the
+  comparison took 1.4 ms with 1,000 tables and 14 ms with 10,000. The whole
+  registration took 18 ms and 145 ms. Real storage adds its own latency.
+- The versioned catalog reads the tables in the transaction. A concurrent change
+  of any table in the workspace makes the registration retry.
+- The bounded format, which no server uses yet, can read 16 blocks in one
+  transaction. Above that it refuses the registration and says that the
+  workspace has too many tables.
+
+An index of claimed paths is planned with the indexed catalog.
+
+## After it is active
+
 The ledger-slot protocol must already be active. Bootstrap does not activate
 or retire it. Every run must name the identity configuration that the
 administrators sign in with: the token issuer and the claim that holds the
@@ -40,7 +131,9 @@ Probes receive no admin grants. A starter grant names one declared principal,
 the stable ID of an active native catalog or schema, and one of
 `USE_CATALOG`, `CREATE_SCHEMA`, `USE_SCHEMA`, or `CREATE_TABLE`, on the
 corresponding securable type. It does not imply parent usage or create
-catalog objects. Do not put credentials or tokens in the file.
+catalog objects. Today's routes look catalog and schema grants up by name and
+do not read `CREATE_SCHEMA`, so a starter grant is recorded but has no effect on
+them. Do not put credentials or tokens in the file.
 
 ```json
 {
@@ -384,6 +477,18 @@ timestamp edge requires no snapshot rows. If the required rows are available
 and chronology cannot close the window, the row reports the chronology
 reason. Control/v1 timestamp regression takes precedence for every
 time-based mapping. An older gap can leave a recent catalog address provable.
+
+A grant on a schema with a dot in its name or its catalog's always needs an exact
+approval. Its [object ID](./catalog-privilege-matrix.md#principles), such as
+`a~~b~1c`, can also be the name of a namespace from before catalogs had IDs, and
+no history tells which one the grant meant. The planner reports
+`ambiguous_historical_name` for every schema grant whose ID contains `~~` and no
+dot, and for every table grant whose name starts with such a schema.
+
+An exact approval supplies the destination and clears that reason, but not
+`legacy_baseline_target_ambiguous`. If the name matches one schema or table
+today, the report keeps that blocker and exits 2 with the approval in place. A
+table grant that names a catalog with `~~` in its name is treated the same way.
 
 A direct address must name a live ID and be unambiguous at effective
 admission. Catalogs, schemas and tables use the retained catalog window.

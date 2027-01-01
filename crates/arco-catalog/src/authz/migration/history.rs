@@ -8,6 +8,7 @@ use bytes::Bytes;
 use serde::Serialize;
 
 use super::{CatalogAuthorityKind, Object, ObjectRef, Type, invalid};
+use crate::authz::object_access::schema_object_id;
 use crate::catalog_authority::migration_catalog_rows;
 use crate::error::{CatalogError, Result};
 use crate::manifest::{
@@ -557,6 +558,9 @@ impl History {
         lower: i64,
         upper: i64,
     ) -> std::result::Result<(ObjectRef, Vec<Revision>), Failure> {
+        if reads_as_escaped_id(kind, name) {
+            return Err(Failure::AmbiguousName);
+        }
         let (resolution, evidence) =
             self.prove_window(lower, upper, |objects| matching_names(objects, kind, name))?;
         match resolution.as_slice() {
@@ -673,6 +677,26 @@ impl History {
     }
 }
 
+/// Whether a grant on `name` can mean two schemas: the one whose escaped ID it
+/// is (see [`schema_object_id`]), or a namespace of that name without a catalog.
+///
+/// Which one exists at some time does not tell what the grant meant, so no
+/// history proves a mapping. This looks only for the separator and not for a
+/// valid escape: a name that merely contains it also goes to an operator.
+pub(super) fn reads_as_escaped_id(kind: Type, name: &str) -> bool {
+    match kind {
+        Type::Schema => !name.contains('.') && name.contains("~~"),
+        // A table name that starts with such a schema.
+        Type::Table => name
+            .split_once('.')
+            .is_some_and(|(schema, _)| schema.contains("~~")),
+        _ => false,
+    }
+}
+
+// Every object that `name` can mean. A caller that picks one must first exclude
+// `reads_as_escaped_id`.
+//
 // Parent IDs participate in the match, even if a reparent preserves the
 // rendered name. We never synthesize a schema or a parent record.
 pub(super) fn matching_names(
@@ -698,6 +722,24 @@ pub(super) fn matching_names(
         }) else {
             continue;
         };
+        // A schema with a dot in its name or its catalog's is granted on by its
+        // escaped ID alone.
+        if kind == Type::Schema {
+            let catalog = schema
+                .parent
+                .as_ref()
+                .map(|id| ObjectRef::new(Type::Catalog, id));
+            let catalog_name = catalog.as_ref().map_or(Some("default"), |catalog| {
+                objects.get(catalog).map(|row| row.name.as_str())
+            });
+            if let Some(catalog_name) = catalog_name
+                && (catalog_name.contains('.') || schema.name.contains('.'))
+                && name == schema_object_id(catalog_name, &schema.name)
+            {
+                matches.push((key.clone(), catalog.into_iter().collect()));
+                continue;
+            }
+        }
         if schema.name.contains('.') || tail.is_some_and(|table| table.contains('.')) {
             continue;
         }
@@ -739,6 +781,42 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_schema_with_a_dot_is_found_only_by_its_escaped_id() {
+        let row = |kind, id: &str, name: &str, parent: Option<&str>| {
+            let object = Object {
+                name: name.into(),
+                parent: parent.map(Into::into),
+                owner: None,
+            };
+            (ObjectRef::new(kind, id), object)
+        };
+        let objects = Objects::from([
+            row(Type::Catalog, "c1", "a", None),
+            row(Type::Catalog, "c2", "a.b", None),
+            row(Type::Schema, "s1", "b.c", Some("c1")),
+            row(Type::Schema, "s2", "c", Some("c2")),
+            row(Type::Schema, "s3", "x.y", None),
+            row(Type::Schema, "s4", "plain", Some("c1")),
+        ]);
+        for (name, expected) in [
+            ("a~~b~1c", Some(("s1", Some("c1")))),
+            ("a~1b~~c", Some(("s2", Some("c2")))),
+            ("default~~x~1y", Some(("s3", None))),
+            ("a.plain", Some(("s4", Some("c1")))),
+            ("a~~plain", None),
+            ("a.b.c", None),
+            ("default.x.y", None),
+        ] {
+            let found = matching_names(&objects, Type::Schema, name);
+            let found: Vec<_> = found
+                .iter()
+                .map(|(key, parents)| (key.id.as_str(), parents.first().map(|p| p.id.as_str())))
+                .collect();
+            assert_eq!(found, Vec::from_iter(expected), "{name}");
+        }
+    }
 
     #[test]
     fn control_prefix_does_not_attest_to_time_after_a_rejected_edge() {

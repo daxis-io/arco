@@ -12,7 +12,8 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn test_config_endpoint_includes_request_id_and_fields() {
     let storage = Arc::new(MemoryBackend::new());
-    let state = IcebergState::new(storage);
+    let state = IcebergState::new(storage)
+        .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess));
     let app = iceberg_router(state);
 
     let response = app

@@ -49,7 +49,9 @@ const OTHER: &str = "user_other";
 const KEY: &str = "018f2a6e-0000-7000-8000-000000000001";
 const OTHER_KEY: &str = "018f2a6e-0000-7000-8000-000000000002";
 const ORDERS: &str = "/api/v1/namespaces/sales/tables/orders";
+const UC: &str = "/api/2.1/unity-catalog";
 const UC_ORDERS: &str = "/api/2.1/unity-catalog/tables/default.sales.orders";
+const ICEBERG_ORDERS: &str = "/iceberg/v1/arco/namespaces/sales/tables/orders";
 
 /// Which durable catalog authority the deployed router and the direct
 /// authority calls resolve to.
@@ -202,6 +204,9 @@ fn server(storage: &ScopedStorage, kind: Backend) -> Server {
         ..Config::default()
     };
     config.unity_catalog.enabled = true;
+    config.iceberg.enabled = true;
+    config.iceberg.allow_write = true;
+    config.iceberg.allow_table_crud = true;
     if kind == Backend::ControlV1 {
         config.catalog_control_v1_root = Some(ControlV1CatalogRootConfig {
             tenant_id: storage.tenant_id().to_string(),
@@ -498,9 +503,15 @@ async fn assert_both_refused(
             "{what} {operation}: {result:?}"
         );
     }
-    if let TableExpectation::Existing(id) = expect {
+    if matches!(expect, TableExpectation::Existing(_)) {
         let result = authority
-            .drop_table_by_id("default", "sales", "orders", id, WriteOptions::default())
+            .drop_table_expecting(
+                "default",
+                "sales",
+                "orders",
+                expect.clone(),
+                WriteOptions::default(),
+            )
             .await;
         assert!(
             matches!(&result, Err(CatalogError::PreconditionFailed { .. })),
@@ -589,11 +600,11 @@ async fn a_matching_identity_commits_and_a_matching_absence_is_not_found() {
             .await
             .expect("matching drop");
         authority
-            .drop_table_by_id(
+            .drop_table_expecting(
                 "default",
                 "sales",
                 "returns",
-                &returns,
+                TableExpectation::Existing(returns),
                 WriteOptions::default(),
             )
             .await
@@ -856,10 +867,135 @@ async fn uc_delete_with_a_used_key_keeps_the_replacement_and_its_pointer() {
         let pointer = put_pointer(&storage, &replacement).await;
         let before = setup_cut(&storage, Backend::ControlV1).await;
         let (status, body) = delete().await;
-        assert_eq!(status, StatusCode::CONFLICT, "marker={marker}: {body}");
-        assert_unchanged(&storage, &before, "a refused UC delete").await;
+        assert_eq!(status, StatusCode::OK, "marker={marker}: {body}");
+        assert_unchanged(&storage, &before, "a replayed UC delete").await;
         assert!(exists(&storage, &pointer).await);
         assert_eq!(id_of(&authority, "orders").await, Some(replacement));
+    }
+}
+
+/// UC and Iceberg decide a keyed retry of a drop on the table that the first
+/// attempt dropped, as the native route does.
+#[tokio::test]
+async fn uc_and_iceberg_drop_retries_are_authorized_on_the_table_they_dropped() {
+    for (uri, success) in [
+        (UC_ORDERS, StatusCode::OK),
+        (ICEBERG_ORDERS, StatusCode::NO_CONTENT),
+    ] {
+        let storage = seed_scope().await;
+        publish_marker(&storage).await;
+        let app = router(&storage, Backend::ControlV1);
+        create_sales(&app, &storage).await;
+        let authority = authority(&storage, Backend::ControlV1).await;
+        let orders = replace_orders(&authority, "iceberg").await;
+        seed_securable(&storage, &orders, "TABLE").await;
+        for user in [READER, OTHER] {
+            grant_usage(&storage, user).await;
+            grant(&storage, &orders, "TABLE", user, "MANAGE").await;
+        }
+        let drop =
+            |user: &'static str| send(&app, &storage, "DELETE", uri, Some(user), None, Some(KEY));
+        let (status, body) = drop(READER).await;
+        assert_eq!(status, success, "{uri}: {body}");
+
+        // The first attempt may have stopped before it removed the pointer.
+        let pointer = put_pointer(&storage, &orders).await;
+        let (status, body) = drop(READER).await;
+        assert_eq!(status, success, "{uri} retry: {body}");
+        assert!(!exists(&storage, &pointer).await, "{uri}");
+
+        let replacement = authority
+            .register_native_table(
+                "sales",
+                request("orders", "iceberg"),
+                WriteOptions::default(),
+            )
+            .await
+            .expect("replacement")
+            .id;
+        put_pointer(&storage, &replacement).await;
+        let before = setup_cut(&storage, Backend::ControlV1).await;
+        let (status, body) = drop(READER).await;
+        assert_eq!(status, success, "{uri} retry over a replacement: {body}");
+        // The receipt is the other caller's, so it answers as if there were none.
+        let (status, body) = drop(OTHER).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri} other caller: {body}");
+        assert_unchanged(&storage, &before, uri).await;
+
+        revoke(&storage, &orders, "TABLE", READER, "MANAGE").await;
+        let before = setup_cut(&storage, Backend::ControlV1).await;
+        let (status, body) = drop(READER).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri} revoked: {body}");
+        assert_unchanged(&storage, &before, uri).await;
+    }
+}
+
+/// A UC delete without `force` checks for children in its commit, so a keyed
+/// retry finds its receipt instead of a missing object.
+#[tokio::test]
+async fn uc_catalog_and_schema_delete_retries_return_the_first_outcome() {
+    let storage = seed_scope().await;
+    publish_marker(&storage).await;
+    let app = router(&storage, Backend::ControlV1);
+    create_sales(&app, &storage).await;
+    for (uri, body) in [
+        ("/catalogs", json!({ "name": "lake" })),
+        (
+            "/schemas",
+            json!({ "name": "bronze", "catalog_name": "lake" }),
+        ),
+    ] {
+        let uri = format!("{UC}{uri}");
+        let (status, reply) =
+            send(&app, &storage, "POST", &uri, Some(ADMIN), Some(body), None).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    for (object, object_type) in [
+        ("lake", "CATALOG"),
+        ("lake.bronze", "SCHEMA"),
+        ("default.sales", "SCHEMA"),
+    ] {
+        if object != "default.sales" {
+            seed_securable(&storage, object, object_type).await;
+        }
+        grant(&storage, object, object_type, READER, "MANAGE").await;
+    }
+    grant(&storage, "default", "CATALOG", READER, "USE_CATALOG").await;
+
+    for (path, key) in [("catalogs/lake", KEY), ("schemas/default.sales", OTHER_KEY)] {
+        let uri = format!("{UC}/{path}");
+        let (status, body) = send(
+            &app,
+            &storage,
+            "DELETE",
+            &uri,
+            Some(READER),
+            None,
+            Some(key),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path} has children: {body}");
+    }
+    for (path, object, object_type, key) in [
+        ("schemas/lake.bronze", "lake.bronze", "SCHEMA", KEY),
+        ("catalogs/lake", "lake", "CATALOG", OTHER_KEY),
+    ] {
+        let uri = format!("{UC}/{path}");
+        let delete =
+            |user: &'static str| send(&app, &storage, "DELETE", &uri, Some(user), None, Some(key));
+        let (status, body) = delete(READER).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        let before = setup_cut(&storage, Backend::ControlV1).await;
+        let (status, body) = delete(READER).await;
+        assert_eq!(status, StatusCode::OK, "{path} retry: {body}");
+        let (status, body) = delete(OTHER).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} other caller: {body}");
+        assert_unchanged(&storage, &before, path).await;
+        if object_type == "CATALOG" {
+            revoke(&storage, object, object_type, READER, "MANAGE").await;
+            let (status, body) = delete(READER).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path} revoked: {body}");
+        }
     }
 }
 

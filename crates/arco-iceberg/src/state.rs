@@ -5,11 +5,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use arco_catalog::authz::compiler::{CompiledPermissionRow, CompiledPermissionSet};
+use arco_catalog::authz::object_access::{CallerView, CatalogAccess, METASTORE_OBJECT_TYPE};
+use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::{CatalogAuthorityBindings, SyncCompactor};
 use arco_core::ScopedStorage;
 use arco_core::audit::AuditEmitter;
 use arco_core::storage::StorageBackend;
 
+use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
 use crate::types::{AccessDelegation, StorageCredential, TableIdent};
 
@@ -101,6 +105,94 @@ impl IcebergConfig {
     }
 }
 
+/// Decides which catalog objects the authenticated principal may use.
+///
+/// The hosting server supplies it, so these routes share the server's grants
+/// and rules. Without one every catalog request is refused.
+#[async_trait]
+pub trait ObjectAuthorizer: Send + Sync + 'static {
+    /// Requires `access` for a change, before it has any effect. `operation`
+    /// labels the refusal.
+    async fn require(
+        &self,
+        ctx: &IcebergRequestContext,
+        access: &CatalogAccess,
+        operation: &'static str,
+    ) -> IcebergResult<()>;
+
+    /// The view that table reads and listings are filtered by. It is resolved
+    /// before any table is looked up.
+    async fn read_view(&self, ctx: &IcebergRequestContext) -> IcebergResult<CallerView>;
+}
+
+/// The authorizer of a state that was given none.
+struct RefuseAll;
+
+fn authorization_not_configured() -> IcebergError {
+    IcebergError::Forbidden {
+        message: "authorization_not_configured".to_string(),
+    }
+}
+
+#[async_trait]
+impl ObjectAuthorizer for RefuseAll {
+    async fn require(
+        &self,
+        _ctx: &IcebergRequestContext,
+        _access: &CatalogAccess,
+        _operation: &'static str,
+    ) -> IcebergResult<()> {
+        Err(authorization_not_configured())
+    }
+
+    async fn read_view(&self, _ctx: &IcebergRequestContext) -> IcebergResult<CallerView> {
+        Err(authorization_not_configured())
+    }
+}
+
+/// Allows every request.
+///
+/// Only for an embedder that authorizes requests before they reach the router,
+/// and for tests of other behavior. The Arco API server never uses it.
+pub struct UnrestrictedAccess;
+
+#[async_trait]
+impl ObjectAuthorizer for UnrestrictedAccess {
+    async fn require(
+        &self,
+        _ctx: &IcebergRequestContext,
+        _access: &CatalogAccess,
+        _operation: &'static str,
+    ) -> IcebergResult<()> {
+        Ok(())
+    }
+
+    async fn read_view(&self, ctx: &IcebergRequestContext) -> IcebergResult<CallerView> {
+        const EMBEDDER: &str = "embedder";
+        let metastore = "metastore";
+        let row = CompiledPermissionRow {
+            principal_id: EMBEDDER.to_string(),
+            object_id: metastore.to_string(),
+            object_type: METASTORE_OBJECT_TYPE.to_string(),
+            privilege: Privilege::Manage,
+            source: EMBEDDER.to_string(),
+            source_grant_id: None,
+            source_principal_id: EMBEDDER.to_string(),
+            source_object_id: metastore.to_string(),
+            inheritance_path: metastore.to_string(),
+            grant_option: false,
+            group_snapshot_version: EMBEDDER.to_string(),
+        };
+        let permissions = CompiledPermissionSet::new(EMBEDDER, EMBEDDER, true, vec![row]);
+        Ok(CallerView::new(
+            Arc::new(permissions),
+            EMBEDDER,
+            metastore,
+            &ctx.request_id,
+        ))
+    }
+}
+
 /// Shared state for Iceberg REST handlers.
 #[derive(Clone)]
 pub struct IcebergState {
@@ -113,6 +205,7 @@ pub struct IcebergState {
     pub credential_provider: Option<Arc<dyn CredentialProvider>>,
     /// Optional factory for creating per-tenant compactors.
     pub compactor_factory: Option<Arc<dyn SyncCompactorFactory>>,
+    pub(crate) object_authorizer: Arc<dyn ObjectAuthorizer>,
     /// Optional audit emitter for security event logging.
     pub audit_emitter: Option<AuditEmitter>,
     /// Optional decision sink for the best-effort shadow records of catalog
@@ -133,6 +226,7 @@ impl IcebergState {
             config: IcebergConfig::default(),
             credential_provider: None,
             compactor_factory: None,
+            object_authorizer: Arc::new(RefuseAll),
             audit_emitter: None,
             decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
@@ -148,6 +242,7 @@ impl IcebergState {
             config,
             credential_provider: None,
             compactor_factory: None,
+            object_authorizer: Arc::new(RefuseAll),
             audit_emitter: None,
             decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
@@ -172,6 +267,14 @@ impl IcebergState {
     #[must_use]
     pub fn with_compactor_factory(mut self, factory: Arc<dyn SyncCompactorFactory>) -> Self {
         self.compactor_factory = Some(factory);
+        self
+    }
+
+    /// Sets who decides catalog access. Until this is called every catalog
+    /// request is refused.
+    #[must_use]
+    pub fn with_object_authorizer(mut self, authorizer: Arc<dyn ObjectAuthorizer>) -> Self {
+        self.object_authorizer = authorizer;
         self
     }
 

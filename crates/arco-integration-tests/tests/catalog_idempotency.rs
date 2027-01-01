@@ -33,18 +33,29 @@ struct TableResponse {
     name: String,
 }
 
-fn make_test_state() -> Arc<AppState> {
+/// Creates every object in this file.
+const WRITER: &str = "user_writer";
+
+async fn make_test_state() -> Arc<AppState> {
     let config = Config {
         debug: true,
         posture: Posture::Dev,
         ..Config::default()
     };
-    Arc::new(AppState::with_memory_storage(config))
+    let state = Arc::new(AppState::with_memory_storage(config));
+    let storage = arco_core::ScopedStorage::new(
+        state.storage_backend().expect("backend"),
+        "acme",
+        "analytics",
+    )
+    .expect("scoped storage");
+    arco_test_utils::seed_metastore_admin(&storage, WRITER).await;
+    state
 }
 
 #[tokio::test]
 async fn create_catalog_is_idempotent_with_idempotency_key() {
-    let state = make_test_state();
+    let state = make_test_state().await;
     let app = routes::api_v1_routes().with_state(Arc::clone(&state));
 
     let tenant = "acme";
@@ -61,6 +72,7 @@ async fn create_catalog_is_idempotent_with_idempotency_key() {
         .method("POST")
         .uri("/catalogs")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", WRITER)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .header("Idempotency-Key", idempotency_key.clone())
@@ -78,6 +90,7 @@ async fn create_catalog_is_idempotent_with_idempotency_key() {
         .method("POST")
         .uri("/catalogs")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", WRITER)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .header("Idempotency-Key", idempotency_key)
@@ -95,7 +108,7 @@ async fn create_catalog_is_idempotent_with_idempotency_key() {
 
 #[tokio::test]
 async fn create_schema_is_idempotent_with_idempotency_key() {
-    let state = make_test_state();
+    let state = make_test_state().await;
     let app = routes::api_v1_routes().with_state(Arc::clone(&state));
 
     let tenant = "acme";
@@ -105,6 +118,7 @@ async fn create_schema_is_idempotent_with_idempotency_key() {
         .method("POST")
         .uri("/catalogs")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", WRITER)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .body(Body::from(
@@ -125,6 +139,7 @@ async fn create_schema_is_idempotent_with_idempotency_key() {
         .method("POST")
         .uri("/catalogs/analytics/schemas")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", WRITER)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .header("Idempotency-Key", idempotency_key.clone())
@@ -143,6 +158,7 @@ async fn create_schema_is_idempotent_with_idempotency_key() {
         .method("POST")
         .uri("/catalogs/analytics/schemas")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", WRITER)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .header("Idempotency-Key", idempotency_key)
@@ -161,7 +177,7 @@ async fn create_schema_is_idempotent_with_idempotency_key() {
 
 #[tokio::test]
 async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
-    let state = make_test_state();
+    let state = make_test_state().await;
     let app = routes::api_v1_routes().with_state(Arc::clone(&state));
 
     let tenant = "acme";
@@ -175,6 +191,7 @@ async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
         .method("POST")
         .uri("/catalogs")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", WRITER)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .body(Body::from(
@@ -188,6 +205,7 @@ async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
         .method("POST")
         .uri("/catalogs/analytics/schemas")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", WRITER)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .body(Body::from(

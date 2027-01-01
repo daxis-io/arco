@@ -222,11 +222,9 @@ impl Harness {
     }
 
     async fn seed(&self) -> Result<()> {
-        self.apply(
-            "seed-schema",
-            &catalog_create_default_schema_request("", "", "sales"),
-        )
-        .await?;
+        support::seed_catalog(&self.backend).await?;
+        let storage = scoped_storage(self.backend.clone());
+        support::catalog_grants::seed_schema(&storage, "sales").await?;
         for table in ["orders", "returns", "refunds"] {
             self.apply(
                 &format!("seed-{table}"),
@@ -664,6 +662,7 @@ async fn retry_publishes_a_pending_owned_create() -> Result<()> {
     let harness = Harness::new().await?;
     harness.seed().await?;
     let storage = scoped_storage(harness.backend.clone());
+    support::catalog_grants::seed_metastore_admin(&storage, "alice").await?;
     let marker = FormatCapabilityMarkerV1::new(
         storage.scope(),
         MarkerAttestation {

@@ -30,15 +30,24 @@ mod flow_workspace;
 /// through the production permission source (ADR-045 section 3.5).
 const ADMIN_PRINCIPAL: &str = "user_admin";
 
+async fn seed_test_admin(storage: &Arc<dyn arco_core::storage::StorageBackend>) {
+    seed_admin(storage, ADMIN_PRINCIPAL).await;
+}
+
+/// The same for the user that the signed test tokens name.
+async fn seed_token_admin(storage: &Arc<dyn arco_core::storage::StorageBackend>) {
+    seed_admin(storage, cross_cutting::TEST_USER_ID).await;
+}
+
 #[allow(
     clippy::expect_used,
     reason = "fixture scope for fixed test identifiers"
 )]
-async fn seed_test_admin(storage: &Arc<dyn arco_core::storage::StorageBackend>) {
+async fn seed_admin(storage: &Arc<dyn arco_core::storage::StorageBackend>, principal: &str) {
     let scoped =
         arco_core::ScopedStorage::new(Arc::clone(storage), "test-tenant", "test-workspace")
             .expect("fixture scope");
-    arco_test_utils::seed_metastore_admin(&scoped, ADMIN_PRINCIPAL).await;
+    arco_test_utils::seed_metastore_admin(&scoped, principal).await;
 }
 
 fn test_router() -> axum::Router {
@@ -125,6 +134,9 @@ async fn test_server_uses_provided_storage_backend() -> Result<()> {
         objects.is_empty(),
         "expected empty storage backend before requests"
     );
+    let shared: Arc<dyn StorageBackend> = backend.clone();
+    seed_test_admin(&shared).await;
+    let seeded = backend.list("").await?.len();
 
     let router = ServerBuilder::new()
         .debug(true)
@@ -148,7 +160,7 @@ async fn test_server_uses_provided_storage_backend() -> Result<()> {
         .list("tenant=test-tenant/workspace=test-workspace/")
         .await?;
     assert!(
-        !objects.is_empty(),
+        objects.len() > seeded,
         "expected writes to go to the provided backend"
     );
 
@@ -941,6 +953,8 @@ mod catalogs {
         use arco_core::storage::MemoryBackend;
 
         let backend = Arc::new(MemoryBackend::new());
+        // This also seeds the administrator, who creates the catalog below.
+        seed_and_publish_governance(&backend).await?;
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend.clone())
@@ -962,8 +976,6 @@ mod catalogs {
         )
         .await?;
         assert_eq!(status, StatusCode::CREATED);
-
-        seed_and_publish_governance(&backend).await?;
 
         let foreign = helpers::make_request(
             Method::POST,
@@ -1460,6 +1472,7 @@ mod delta {
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(table.format, "delta");
         arco_test_utils::seed_table_owner(&storage, &table.id, WRITER).await;
+        arco_test_utils::seed_schema_usage(&storage, "default", "sales", WRITER).await;
 
         let commit_path = format!("/api/v1/delta/tables/{}/commits", table.id);
         let (status, staged): (_, StageCommitResponse) = helpers::post_json_with_headers(
@@ -1514,10 +1527,13 @@ mod delta {
             router,
             &commit_path,
             commit_body,
-            &[("Idempotency-Key", &idempotency_key)],
+            &[
+                ("X-User-Id", "stranger"),
+                ("Idempotency-Key", &idempotency_key),
+            ],
         )
         .await?;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(status, StatusCode::FORBIDDEN);
 
         Ok(())
     }
@@ -2736,7 +2752,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
 3ZY8LYVGrqZXZTcgn2ujn8uKjXLZVD5TdQIDAQAB
 -----END RSA PUBLIC KEY-----";
 
-    const TEST_USER_ID: &str = "test-user";
+    pub const TEST_USER_ID: &str = "test-user";
 
     fn release_config(compactor_url: Option<String>) -> Config {
         Config {
@@ -3087,7 +3103,10 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
 
     #[tokio::test]
     async fn test_production_mode_accepts_bearer_jwt() -> Result<()> {
-        let router = test_router_prod();
+        let backend: Arc<dyn arco_core::storage::StorageBackend> =
+            Arc::new(arco_core::storage::MemoryBackend::new());
+        seed_token_admin(&backend).await;
+        let router = Server::with_storage_backend(release_config(None), backend).test_router();
 
         let jwt = make_test_jwt("test-tenant", "test-workspace")?;
 
@@ -3116,6 +3135,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
 
         let config = release_config(None);
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        seed_token_admin(&backend).await;
         let first =
             Server::with_storage_backend(config.clone(), Arc::clone(&backend)).test_router();
         let second = Server::with_storage_backend(config, Arc::clone(&backend)).test_router();
@@ -3172,6 +3192,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         config.iceberg.enabled = true;
         config.iceberg.allow_namespace_crud = true;
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        seed_token_admin(&backend).await;
         let router = Server::with_storage_backend(config, backend).test_router();
         let jwt = make_test_jwt("test-tenant", "test-workspace")?;
         let response = router
@@ -3204,6 +3225,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         use axum::routing::post;
 
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        seed_token_admin(&backend).await;
         let storage = ScopedStorage::new(Arc::clone(&backend), "test-tenant", "test-workspace")?;
         let compactor = Arc::new(Tier1Compactor::new(storage));
         let app = axum::Router::new().route(
@@ -3256,7 +3278,10 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
             },
             ..Config::default()
         };
-        let router = Server::new(config).test_router();
+        let backend: Arc<dyn arco_core::storage::StorageBackend> =
+            Arc::new(arco_core::storage::MemoryBackend::new());
+        seed_token_admin(&backend).await;
+        let router = Server::with_storage_backend(config, backend).test_router();
 
         let jwt = make_test_jwt_rs256("test-tenant", "test-workspace")?;
 
@@ -3289,6 +3314,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
             .uri("/api/v1/namespaces")
             .header("X-Tenant-Id", "test-tenant")
             .header("X-Workspace-Id", "test-workspace")
+            .header("X-User-Id", ADMIN_PRINCIPAL)
             .header("Idempotency-Key", "01924a7c-8d9f-7000-8000-000000000001")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body))
@@ -3439,8 +3465,12 @@ mod audit {
         let sink = Arc::new(TestAuditSink::new());
         let emitter = Arc::new(AuditEmitter::with_test_sink(sink.clone()));
 
+        let backend: Arc<dyn arco_core::storage::StorageBackend> =
+            Arc::new(arco_core::storage::MemoryBackend::new());
+        seed_test_admin(&backend).await;
         let router = ServerBuilder::new()
             .debug(true)
+            .storage_backend(backend)
             .audit_emitter(emitter)
             .build()
             .test_router();
@@ -3450,6 +3480,7 @@ mod audit {
             .uri("/api/v1/namespaces")
             .header("X-Tenant-Id", "test-tenant")
             .header("X-Workspace-Id", "test-workspace")
+            .header("X-User-Id", ADMIN_PRINCIPAL)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{"name": "audit-test-ns", "description": "test"}"#,

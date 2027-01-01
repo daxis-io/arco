@@ -237,6 +237,23 @@ pub enum CatalogDdlEvent {
     },
 }
 
+impl CatalogDdlEvent {
+    /// The ID of the existing table this event changes, if it changes one.
+    #[must_use]
+    pub fn changed_table_id(&self) -> Option<&str> {
+        match self {
+            Self::TableUpdated { table } => Some(&table.id),
+            Self::TableDropped { table_id, .. } | Self::TableRenamed { table_id, .. } => {
+                Some(table_id)
+            }
+            Self::NamespaceCreated { .. }
+            | Self::NamespaceUpdated { .. }
+            | Self::NamespaceDeleted { .. }
+            | Self::TableRegistered { .. } => None,
+        }
+    }
+}
+
 impl CatalogEventPayload for CatalogDdlEvent {
     const EVENT_TYPE: &'static str = "catalog.ddl";
     const EVENT_VERSION: u32 = 1;

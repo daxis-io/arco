@@ -133,6 +133,9 @@ impl StorageBackend for FaultyStorage {
     }
 }
 
+/// Creates the catalog and schema, and nothing else.
+const CATALOG_ADMIN: &str = "catalog-admin";
+
 struct Harness {
     router: axum::Router,
     backend: Arc<FaultyStorage>,
@@ -165,11 +168,18 @@ impl Harness {
             storage,
             audit,
         };
+        arco_test_utils::seed_metastore_admin(&harness.storage, CATALOG_ADMIN).await;
         for (uri, name) in [
             ("/api/v1/catalogs", "analytics"),
             ("/api/v1/catalogs/analytics/schemas", "sales"),
         ] {
-            let (status, _, body) = harness.post(uri, &json!({ "name": name }), &[]).await;
+            let (status, _, body) = harness
+                .post(
+                    uri,
+                    &json!({ "name": name }),
+                    &[("X-User-Id", CATALOG_ADMIN)],
+                )
+                .await;
             assert_eq!(status, StatusCode::CREATED, "{body}");
         }
         harness

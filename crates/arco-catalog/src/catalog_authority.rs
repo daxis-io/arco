@@ -2656,6 +2656,77 @@ impl KeyedTableReplay {
     }
 }
 
+/// The table that a mutation addressed by name acts on.
+///
+/// The caller authorizes [`Self::table_id`] and then calls [`Self::admit`], so
+/// a receipt that cannot be read is not reported to a caller without authority.
+#[derive(Debug)]
+pub struct MutationTarget {
+    table_id: Option<String>,
+    replayed: bool,
+    unreadable: Option<CatalogError>,
+}
+
+impl MutationTarget {
+    /// Chooses the table. `current` is what the name resolves to, read before
+    /// `probe`, the result of looking up the request's receipt.
+    ///
+    /// A receipt that admits the caller decides, also when it names no table. A
+    /// receipt that does not admit them is not disclosed here: the mutation
+    /// meets it after authorization and reports the conflict.
+    #[must_use]
+    pub fn resolve(current: Option<String>, probe: Result<Option<KeyedTableReplay>>) -> Self {
+        let (table_id, replayed, unreadable) = match probe {
+            Ok(Some(replay)) => (replay.table_id, true, None),
+            Ok(None) | Err(CatalogError::PreconditionFailed { .. }) => (current, false, None),
+            Err(error) => (current, false, Some(error)),
+        };
+        Self {
+            table_id,
+            replayed,
+            unreadable,
+        }
+    }
+
+    /// The table to authorize. Without one, the schema is authorized, which
+    /// covers any table the name resolved to.
+    #[must_use]
+    pub fn table_id(&self) -> Option<&str> {
+        self.table_id.as_deref()
+    }
+
+    /// Whether an earlier attempt with the same key already made the change.
+    #[must_use]
+    pub const fn replayed(&self) -> bool {
+        self.replayed
+    }
+
+    /// What the mutation must find, after the caller was authorized.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a receipt that could not be read.
+    pub fn admit(self) -> Result<TableExpectation> {
+        match self.unreadable {
+            Some(error) => Err(error),
+            None => Ok(self
+                .table_id
+                .map_or(TableExpectation::Absent, TableExpectation::Existing)),
+        }
+    }
+}
+
+/// What an idempotency key already records for a table registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyedRegistration {
+    /// The table that an earlier attempt registered or reserved an ID for.
+    /// `None` when that attempt failed or belongs to another caller.
+    pub table_id: Option<String>,
+    /// A registration with this key registers nothing more: it answers with the
+    /// recorded outcome or a conflict.
+    pub settled: bool,
+}
+
 /// The result of a table registration, with what the caller may undo.
 #[derive(Debug, Clone)]
 pub struct TableRegistration {
@@ -4806,43 +4877,35 @@ impl CatalogAuthority {
         }
     }
 
-    /// Drops the table with the stable ID `table_id` in a catalog and schema,
-    /// and only it: the commit checks that `table` still resolves to that ID.
+    /// Drops a table in a catalog and schema only if `table` still resolves as
+    /// `expect` admits, checked by the commit.
     ///
-    /// Success means this request, or the replay of its own receipt, dropped
-    /// exactly `table_id`, so derived state keyed by that ID may be removed. A
-    /// replayed receipt that names another table, or no table, is refused.
+    /// With [`TableExpectation::Existing`], success means that this request, or
+    /// the replay of its own receipt, dropped exactly that table, so derived
+    /// state keyed by its ID may be removed. A replayed receipt that names
+    /// another table, or no table, is refused.
     ///
     /// # Errors
     ///
     /// Returns `PreconditionFailed` when the identity changed after
     /// authorization, and the selected authority's mutation errors.
-    pub async fn drop_table_by_id(
+    pub async fn drop_table_expecting(
         &self,
         catalog: &str,
         schema: &str,
         table: &str,
-        table_id: &str,
+        expect: TableExpectation,
         opts: WriteOptions,
     ) -> Result<()> {
-        let expect = TableExpectation::Existing(table_id.to_string());
         match self {
-            // The legacy authority keeps no receipt for a drop, so success is
-            // always this request's own checked drop.
             Self::Legacy { writer, .. } => writer
                 .drop_table_in_schema_transaction_expecting(catalog, schema, table, &expect, opts)
                 .await
                 .map(|_| ()),
-            Self::ControlV1(authority) => {
-                let dropped = authority
-                    .drop_table_expecting(catalog, schema, table, expect, opts)
-                    .await?;
-                if dropped.as_deref() == Some(table_id) {
-                    Ok(())
-                } else {
-                    Err(table_identity_changed())
-                }
-            }
+            Self::ControlV1(authority) => authority
+                .drop_table_expecting(catalog, schema, table, expect, opts)
+                .await
+                .map(|_| ()),
         }
     }
 
@@ -4869,23 +4932,27 @@ impl CatalogAuthority {
         }
     }
 
-    /// Looks up the keyed replay of a native table drop. The legacy authority
-    /// keeps no receipt for a drop, so it has nothing to replay.
+    /// Looks up the keyed replay of a table drop. `format` is the format that
+    /// the drop requires, if any: it is part of the request the receipt answers.
+    /// The legacy authority keeps no receipt for a drop, so it has nothing to
+    /// replay.
     ///
     /// # Errors
     ///
     /// Returns receipt decoding and replay admission errors.
-    pub async fn keyed_native_drop_replay(
+    pub async fn keyed_drop_replay(
         &self,
-        namespace: &str,
+        catalog: &str,
+        schema: &str,
         table: &str,
+        format: Option<TableFormat>,
         opts: WriteOptions,
     ) -> Result<Option<KeyedTableReplay>> {
         match self {
             Self::Legacy { .. } => Ok(None),
             Self::ControlV1(authority) => {
                 authority
-                    .keyed_drop_replay("default", namespace, table, opts)
+                    .keyed_drop_replay(catalog, schema, table, format, opts)
                     .await
             }
         }
@@ -7137,6 +7204,7 @@ impl ControlCatalogAuthority {
     }
 
     /// Looks up the keyed replay of a drop, without writing anything.
+    /// `format` is the one the drop requires, if any.
     ///
     /// # Errors
     ///
@@ -7146,13 +7214,20 @@ impl ControlCatalogAuthority {
         catalog: &str,
         schema: &str,
         name: &str,
+        format: Option<TableFormat>,
         opts: WriteOptions,
     ) -> Result<Option<KeyedTableReplay>> {
         let command = FrozenCommand::DropTable {
             catalog: catalog.to_string(),
             schema: schema.to_string(),
             name: name.to_string(),
-            expect: TableExpectation::Unchecked,
+            // The digest covers the required format, not the table ID.
+            expect: format.map_or(TableExpectation::Unchecked, |format| {
+                TableExpectation::ExistingWithFormat {
+                    id: String::new(),
+                    format,
+                }
+            }),
         };
         self.keyed_table_replay("drop_table", &command, opts).await
     }
@@ -9228,6 +9303,44 @@ mod adr045_writer_tests {
         assert_eq!(actors, ["alice", "alice", "bob"]);
     }
 
+    #[test]
+    fn an_unreadable_receipt_waits_for_the_authorization() {
+        let current = || Some("current".to_string());
+        let unreadable = || {
+            Err(CatalogError::Serialization {
+                message: "receipt".into(),
+            })
+        };
+        let refused = || {
+            Err(CatalogError::PreconditionFailed {
+                message: "another caller".into(),
+            })
+        };
+        let replay = |table: Option<&str>| {
+            Ok(Some(KeyedTableReplay {
+                table_id: table.map(str::to_string),
+            }))
+        };
+        let existing = |id: &str| TableExpectation::Existing(id.to_string());
+        for (probe, authorize, replayed, admitted) in [
+            (Ok(None), Some("current"), false, Some(existing("current"))),
+            (refused(), Some("current"), false, Some(existing("current"))),
+            (unreadable(), Some("current"), false, None),
+            (
+                replay(Some("dropped")),
+                Some("dropped"),
+                true,
+                Some(existing("dropped")),
+            ),
+            (replay(None), None, true, Some(TableExpectation::Absent)),
+        ] {
+            let target = MutationTarget::resolve(current(), probe);
+            assert_eq!(target.table_id(), authorize);
+            assert_eq!(target.replayed(), replayed);
+            assert_eq!(target.admit().ok(), admitted);
+        }
+    }
+
     /// A drop receipt names the table it dropped only in the bound format. The
     /// format before the marker stays readable by every older binary.
     #[tokio::test]
@@ -9289,7 +9402,7 @@ mod adr045_writer_tests {
             assert_eq!(receipt["response"], response);
 
             let replay = authority
-                .keyed_drop_replay("sales", "emea", "orders", as_("alice", KEY_A))
+                .keyed_drop_replay("sales", "emea", "orders", None, as_("alice", KEY_A))
                 .await
                 .unwrap()
                 .unwrap();

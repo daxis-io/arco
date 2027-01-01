@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use arco_catalog::authz::object_access::CatalogAccess;
-use arco_catalog::{CatalogError, TableExpectation};
+use arco_catalog::{CatalogError, MutationTarget};
 use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -147,19 +147,13 @@ async fn rename_table(
             options.clone(),
         )
         .await;
-    let target = match replay {
-        Ok(Some(replay)) => replay.table_id().map(str::to_string),
-        // The rename meets the same receipt after authorization and reports
-        // the conflict.
-        Ok(None) | Err(CatalogError::PreconditionFailed { .. }) => current,
-        Err(error) => return Err(IcebergError::from(error)),
-    };
-    let access = target.as_deref().map_or_else(
+    let target = MutationTarget::resolve(current, replay);
+    let access = target.table_id().map_or_else(
         || CatalogAccess::manage_schema(NATIVE_CATALOG, &source_namespace),
         |id| CatalogAccess::rename_table(NATIVE_CATALOG, &source_namespace, id),
     );
     authority::require(&state, &ctx, &access, "rename_table_denied").await?;
-    let expect = target.map_or(TableExpectation::Absent, TableExpectation::Existing);
+    let expect = target.admit().map_err(IcebergError::from)?;
 
     let catalog = authority::write(&state, &ctx).await?;
     catalog

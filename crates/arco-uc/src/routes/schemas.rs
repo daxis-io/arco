@@ -511,18 +511,8 @@ pub(crate) async fn delete_schema(
     )
     .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
-    if !force {
-        let tables = authority
-            .list_tables(&catalog_name, &schema_name)
-            .await
-            .map_err(common::map_catalog_error)?;
-        if !tables.is_empty() {
-            return Err(UnityCatalogError::Conflict {
-                message: format!("schema is not empty: {catalog_name}.{schema_name}"),
-            });
-        }
-    }
-
+    // The commit itself refuses a schema with children. A check here would answer
+    // a retry, whose first attempt removed the schema, before its receipt does.
     authority
         .delete_schema(
             &catalog_name,

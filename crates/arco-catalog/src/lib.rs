@@ -132,7 +132,7 @@ pub use catalog_authority::{
     CATALOG_PARQUET_PROJECTION_CONSUMER_ID, CATALOG_RECEIPT_RETENTION_MS, CatalogAuthority,
     CatalogAuthorityBinding, CatalogAuthorityBindings, CatalogAuthorityKind, CatalogListPage,
     CatalogListRequest, CatalogProjectionMaterializer, CatalogProjectionNotifier,
-    ControlCatalogAuthority, KeyedRegistration, KeyedTableReplay, TableExpectation,
+    ControlCatalogAuthority, KeyedRegistration, KeyedTableReplay, MutationTarget, TableExpectation,
     TableRegistration, catalog_audit_artifact_path, catalog_audit_partition,
     catalog_restore_key_policy, catalog_restore_participant,
 };

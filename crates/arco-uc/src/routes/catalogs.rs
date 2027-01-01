@@ -493,18 +493,8 @@ pub(crate) async fn delete_catalog(
     )
     .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
-    if !force {
-        let schemas = authority
-            .list_schemas(&name)
-            .await
-            .map_err(common::map_catalog_error)?;
-        if !schemas.is_empty() {
-            return Err(UnityCatalogError::Conflict {
-                message: format!("catalog is not empty: {name}"),
-            });
-        }
-    }
-
+    // The commit itself refuses a catalog with children. A check here would answer
+    // a retry, whose first attempt removed the catalog, before its receipt does.
     authority
         .delete_catalog(&name, force, common::writer_options(&state, &ctx))
         .await

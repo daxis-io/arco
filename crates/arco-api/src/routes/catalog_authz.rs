@@ -12,7 +12,9 @@
 
 use std::sync::Arc;
 
-use arco_catalog::{CatalogAuthority, CatalogError, KeyedTableReplay, TableExpectation};
+use arco_catalog::{
+    CatalogAuthority, CatalogError, KeyedTableReplay, MutationTarget, TableExpectation,
+};
 use arco_core::ControlPlaneScope;
 use arco_iceberg::context::IcebergRequestContext;
 use arco_iceberg::error::{IcebergError, IcebergResult};
@@ -212,30 +214,13 @@ pub async fn authorize_table_mutation(
     operation: &str,
 ) -> Result<TableExpectation, ApiError> {
     let current = current_table_id(reader, schema, table).await?;
-    let target = match replay.await {
-        Ok(Some(replay)) => replay.table_id().map(str::to_string),
-        // A receipt that does not admit this request is not disclosed here.
-        // The mutation meets the same receipt after authorization and reports
-        // the conflict.
-        Ok(None) | Err(CatalogError::PreconditionFailed { .. }) => current,
-        Err(error) => return Err(ApiError::from(error)),
-    };
-    let (access, expectation) = target.map_or_else(
-        || {
-            (
-                CatalogAccess::manage_schema(NATIVE_CATALOG, schema),
-                TableExpectation::Absent,
-            )
-        },
-        |id| {
-            (
-                CatalogAccess::manage_table(NATIVE_CATALOG, schema, &id),
-                TableExpectation::Existing(id),
-            )
-        },
+    let target = MutationTarget::resolve(current, replay.await);
+    let access = target.table_id().map_or_else(
+        || CatalogAccess::manage_schema(NATIVE_CATALOG, schema),
+        |id| CatalogAccess::manage_table(NATIVE_CATALOG, schema, id),
     );
     require(state, ctx, &access, operation).await?;
-    Ok(expectation)
+    target.admit().map_err(ApiError::from)
 }
 
 /// The stable ID a native table name resolves to now, or `None` when it does

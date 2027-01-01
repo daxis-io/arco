@@ -3,7 +3,9 @@
 //! These handlers expose UC-shaped table operations over Arco's authoritative
 //! catalog ledger and manifest-published snapshot path.
 
-use arco_catalog::{CatalogError, ColumnDefinition, RegisterTableInSchemaRequest};
+use arco_catalog::{
+    CatalogError, ColumnDefinition, MutationTarget, RegisterTableInSchemaRequest, TableExpectation,
+};
 use arco_core::IcebergPaths;
 use axum::Json;
 use axum::Router;
@@ -543,27 +545,50 @@ pub(crate) async fn delete_table(
     );
 
     // Resolve the table read-only so its stable ID is authorized before any
-    // authority is opened for mutation. A table that does not resolve (absent,
-    // or already dropped by an earlier attempt) is authorized at its schema, so
-    // the not-found below is reachable only by a principal that could manage
-    // the schema.
-    let table = match common::authoritative_catalog_reader(&state, &ctx).await? {
-        Some(reader) => match reader
-            .get_table(&catalog_name, &schema_name, &table_name)
-            .await
-        {
-            Ok(table) => table,
-            Err(CatalogError::NotFound { .. }) => None,
-            Err(error) => return Err(common::map_catalog_error(error)),
-        },
-        None => None,
+    // authority is opened for mutation. A retry whose earlier attempt dropped
+    // the table is authorized on that table, through its receipt. A name without
+    // either is authorized at its schema, so the not-found below is reachable
+    // only by a principal that could manage the schema.
+    let options = common::writer_options(&state, &ctx);
+    let (current, replay) = match common::authoritative_catalog_reader(&state, &ctx).await? {
+        Some(reader) => {
+            let current = match reader
+                .get_table(&catalog_name, &schema_name, &table_name)
+                .await
+            {
+                Ok(table) => table,
+                Err(CatalogError::NotFound { .. }) => None,
+                Err(error) => return Err(common::map_catalog_error(error)),
+            };
+            let replay = reader
+                .keyed_drop_replay(
+                    &catalog_name,
+                    &schema_name,
+                    &table_name,
+                    None,
+                    options.clone(),
+                )
+                .await;
+            (current, replay)
+        }
+        None => (None, Ok(None)),
     };
-    let access = table.as_ref().map_or_else(
+    let other_format = current
+        .as_ref()
+        .is_some_and(|table| !is_iceberg_table(table.format.as_deref()));
+    let target = MutationTarget::resolve(current.map(|table| table.id), replay);
+    let access = target.table_id().map_or_else(
         || CatalogAccess::manage_schema(&catalog_name, &schema_name),
-        |table| CatalogAccess::manage_table(&catalog_name, &schema_name, &table.id),
+        |id| CatalogAccess::manage_table(&catalog_name, &schema_name, id),
     );
     common::require_catalog_access(&state, &ctx, &access, "delete_table_denied").await?;
-    let table = table.ok_or_else(|| table_not_found(&catalog_name, &schema_name, &table_name))?;
+    let replayed = target.replayed();
+    let expect = target.admit().map_err(common::map_catalog_error)?;
+    let dropped = match &expect {
+        TableExpectation::Existing(id) => Uuid::parse_str(id).ok(),
+        _ if replayed => None,
+        _ => return Err(table_not_found(&catalog_name, &schema_name, &table_name)),
+    };
 
     // The commit drops only the table that was authorized. A replacement that
     // took the name since the read is refused, and so is the replay of a
@@ -571,19 +596,12 @@ pub(crate) async fn delete_table(
     // the table this delete dropped.
     let authority = common::catalog_authority(&state, &ctx).await?;
     authority
-        .drop_table_by_id(
-            &catalog_name,
-            &schema_name,
-            &table_name,
-            &table.id,
-            common::writer_options(&state, &ctx),
-        )
+        .drop_table_expecting(&catalog_name, &schema_name, &table_name, expect, options)
         .await
         .map_err(common::map_catalog_error)?;
 
-    if is_iceberg_table(table.format.as_deref())
-        && let Ok(uuid) = Uuid::parse_str(&table.id)
-    {
+    // A receipt does not tell the format. Only an Iceberg table has a pointer.
+    if let Some(uuid) = dropped.filter(|_| replayed || !other_format) {
         let pointer_path = IcebergPaths::pointer_path(&uuid);
         let storage = common::scoped_storage(&state, &ctx)?;
         if let Err(err) = storage.delete(&pointer_path).await {

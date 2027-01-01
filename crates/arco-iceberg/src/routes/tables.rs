@@ -22,7 +22,7 @@ use tracing::instrument;
 
 use arco_catalog::authz::object_access::{CallerView, CatalogAccess};
 use arco_catalog::table_location::ClaimedFiles;
-use arco_catalog::{RegisterTableInSchemaRequest, TableExpectation};
+use arco_catalog::{MutationTarget, RegisterTableInSchemaRequest, TableExpectation};
 use arco_core::TableFormat;
 
 use crate::audit::{
@@ -931,33 +931,47 @@ async fn drop_table(
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
 
+    let mut options = authority::write_options(&state, &ctx);
+    if let Some(ref key) = ctx.idempotency_key {
+        options = options.with_idempotency_key(key);
+    }
+
+    // The name is resolved before the receipt is looked up, so a name that a
+    // concurrent attempt with this key already dropped has a receipt to find.
     let catalog = authority::read_for_write(&state, &ctx).await?;
-    let table = catalog
+    let current = catalog
         .get_native_table(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()));
-    let access = table.as_ref().map_or_else(
+        .filter(|table| is_iceberg_table(table.format.as_deref()))
+        .map(|table| table.id);
+    let replay = catalog
+        .keyed_drop_replay(
+            NATIVE_CATALOG,
+            &namespace_name,
+            &path.table,
+            Some(TableFormat::Iceberg),
+            options.clone(),
+        )
+        .await;
+    let target = MutationTarget::resolve(current, replay);
+    let access = target.table_id().map_or_else(
         || CatalogAccess::manage_schema(NATIVE_CATALOG, &namespace_name),
-        |table| CatalogAccess::manage_table(NATIVE_CATALOG, &namespace_name, &table.id),
+        |id| CatalogAccess::manage_table(NATIVE_CATALOG, &namespace_name, id),
     );
     authority::require(&state, &ctx, &access, "drop_table_denied").await?;
-    let table = table.ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
+    // A receipt that names no table does not say that it was an Iceberg one.
+    let TableExpectation::Existing(table_id) = target.admit().map_err(IcebergError::from)? else {
+        return Err(IcebergError::table_not_found(&namespace_name, &path.table));
+    };
 
     #[cfg(test)]
     tests::pause_after_drop_lookup().await;
 
     let catalog = authority::write(&state, &ctx).await?;
-
-    let mut options = authority::write_options(&state, &ctx);
-
-    if let Some(ref key) = ctx.idempotency_key {
-        options = options.with_idempotency_key(key);
-    }
-
-    let table_uuid = uuid::Uuid::parse_str(&table.id).ok();
+    let table_uuid = uuid::Uuid::parse_str(&table_id).ok();
     let expect = TableExpectation::ExistingWithFormat {
-        id: table.id,
+        id: table_id,
         format: TableFormat::Iceberg,
     };
     catalog
@@ -3648,9 +3662,10 @@ mod tests {
             );
         }
         if matches!(change, DropFixtureChange::KeyedReplay) {
+            // A retry finds the receipt and leaves the replacement alone.
             assert_eq!(
                 drop_orders(router.clone(), ctx.as_ref()).await.status(),
-                StatusCode::CONFLICT
+                StatusCode::NO_CONTENT
             );
         }
         let current = catalog

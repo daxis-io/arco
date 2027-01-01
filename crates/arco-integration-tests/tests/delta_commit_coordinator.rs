@@ -473,6 +473,9 @@ async fn delta_commit_stage_rejects_non_delta_table() {
     )
     .await;
     assert_eq!(created.format, "iceberg");
+    // Only a caller who may commit to the table learns its format.
+    let storage = ScopedStorage::new(state.storage_backend().unwrap(), tenant, workspace).unwrap();
+    arco_test_utils::seed_table_owner(&storage, &created.id, DELTA_WRITER).await;
     let table_id = Uuid::parse_str(&created.id).unwrap();
 
     let stage_req = Request::builder()

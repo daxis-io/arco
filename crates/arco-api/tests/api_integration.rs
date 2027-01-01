@@ -1472,6 +1472,7 @@ mod delta {
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(table.format, "delta");
         arco_test_utils::seed_table_owner(&storage, &table.id, WRITER).await;
+        arco_test_utils::seed_schema_usage(&storage, "default", "sales", WRITER).await;
 
         let commit_path = format!("/api/v1/delta/tables/{}/commits", table.id);
         let (status, staged): (_, StageCommitResponse) = helpers::post_json_with_headers(
@@ -1526,10 +1527,13 @@ mod delta {
             router,
             &commit_path,
             commit_body,
-            &[("Idempotency-Key", &idempotency_key)],
+            &[
+                ("X-User-Id", "stranger"),
+                ("Idempotency-Key", &idempotency_key),
+            ],
         )
         .await?;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(status, StatusCode::FORBIDDEN);
 
         Ok(())
     }

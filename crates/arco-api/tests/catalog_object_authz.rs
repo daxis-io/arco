@@ -1887,3 +1887,113 @@ async fn a_rename_needs_the_right_to_create_the_new_name() -> Result<()> {
     assert_none(&wrong);
     Ok(())
 }
+
+/// The Delta routes name a table by ID. They follow the same rules as every
+/// other commit, and a caller who may not commit learns neither whether the
+/// table exists nor its format.
+#[tokio::test]
+async fn delta_commits_follow_the_catalog_rules() -> Result<()> {
+    type Route<'a> = (&'a str, Box<dyn Fn(&str) -> Change + 'a>);
+
+    let fixture = Fixture::new().await?;
+    let storage = &fixture.storage;
+    let orders = table_id(storage, "default", "sales", "orders")
+        .await?
+        .context("orders")?;
+    let parquet = register(
+        storage,
+        "default",
+        "sales",
+        "files",
+        Some(at("data/files.parquet")),
+    )
+    .await?;
+    seed_principal(storage, CREATOR).await?;
+    grant(storage, CREATOR, "MODIFY", ("TABLE", &orders)).await?;
+    let absent = uuid::Uuid::now_v7().to_string();
+
+    let stage = |table: &str| {
+        Change::Json(
+            "POST",
+            format!("/api/v1/delta/tables/{table}/commits/stage"),
+            Some(json!({"payload": "{\"commitInfo\":{}}\n"})),
+        )
+    };
+    let commit = |table: &str| {
+        Change::Json(
+            "POST",
+            format!("/api/v1/delta/tables/{table}/commits"),
+            Some(json!({
+                "read_version": -1,
+                "staged_path": format!("delta/staging/{table}/x.json"),
+                "staged_version": "1"
+            })),
+        )
+    };
+    let preview = |method: &'static str| {
+        move |table: &str| {
+            Change::Json(
+                method,
+                format!("{UC}/delta/preview/commits"),
+                Some(json!({
+                    "table_id": table, "table_uri": "s3://lake/x", "start_version": 0,
+                    "latest_backfilled_version": 0
+                })),
+            )
+        }
+    };
+    let routes: [Route<'_>; 4] = [
+        ("stage", Box::new(stage)),
+        ("commit", Box::new(commit)),
+        ("preview list", Box::new(preview("GET"))),
+        ("preview backfill", Box::new(preview("POST"))),
+    ];
+    let key = uuid::Uuid::now_v7().to_string();
+    let mut wrong = Vec::new();
+    for (what, route) in &routes {
+        let mut answers = BTreeSet::new();
+        for table in [&orders, &parquet, &absent] {
+            let reply = fixture.send(&route(table), Some(&key), Some(OTHER)).await?;
+            let body = reply.json();
+            let message = body["message"]
+                .as_str()
+                .or_else(|| body["error"]["message"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            answers.insert((reply.status, message));
+        }
+        if answers.len() != 1
+            || !answers
+                .iter()
+                .all(|(status, _)| *status == StatusCode::FORBIDDEN)
+        {
+            wrong.push(format!("{what} without a grant: {answers:?}"));
+        }
+        // The administrator gets past the decision, and then the answer of
+        // the table: these requests name no staged file and no table location.
+        let reply = fixture
+            .send(&route(&orders), Some(&key), Some(ADMIN))
+            .await?;
+        if reply.status == StatusCode::FORBIDDEN {
+            wrong.push(format!("{what} by an administrator: {}", reply.text()));
+        }
+        let missing = fixture
+            .send(&route(&absent), Some(&key), Some(ADMIN))
+            .await?;
+        if missing.status != StatusCode::NOT_FOUND {
+            wrong.push(format!("{what} of a missing table: {}", missing.text()));
+        }
+    }
+    let reply = fixture.send(&stage(&orders), None, Some(CREATOR)).await?;
+    if reply.status != StatusCode::FORBIDDEN {
+        wrong.push(format!("MODIFY without usage: {}", reply.status));
+    }
+    grant(storage, CREATOR, "USE_CATALOG", ("CATALOG", "default")).await?;
+    grant(storage, CREATOR, "USE_SCHEMA", ("SCHEMA", "default.sales")).await?;
+    let reply = fixture.send(&stage(&orders), None, Some(CREATOR)).await?;
+    if reply.status != StatusCode::OK {
+        wrong.push(format!("MODIFY with usage: {}", reply.text()));
+    }
+    assert_none(&wrong);
+    Ok(())
+}

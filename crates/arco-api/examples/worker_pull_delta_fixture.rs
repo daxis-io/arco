@@ -216,6 +216,14 @@ async fn prepare_native_authorization(
             grant("native-root-manage", WORKSPACE, "METASTORE", "MANAGE"),
             object(&schema, "SCHEMA", &schema),
             grant("native-create-table", &schema, "SCHEMA", "CREATE_TABLE"),
+            grant("native-use-schema", &schema, "SCHEMA", "USE_SCHEMA"),
+            object(managed_delta::CATALOG, "CATALOG", managed_delta::CATALOG),
+            grant(
+                "native-use-catalog",
+                managed_delta::CATALOG,
+                "CATALOG",
+                "USE_CATALOG",
+            ),
         ],
     )
     .await?;
@@ -302,17 +310,22 @@ async fn seed_placement(
         )
         .await?;
     let table_id = placement.table_id.to_string();
-    let table_name = format!(
-        "{}.{}.{}",
-        managed_delta::CATALOG,
-        managed_delta::SCHEMA,
-        managed_delta::TABLE
-    );
+    let schema = format!("{}.{}", managed_delta::CATALOG, managed_delta::SCHEMA);
+    let table_name = format!("{schema}.{}", managed_delta::TABLE);
     publish(
         storage,
         5,
         [
             object(&table_id, "TABLE", &table_name),
+            object(&schema, "SCHEMA", &schema),
+            grant("native-use-schema", &schema, "SCHEMA", "USE_SCHEMA"),
+            object(managed_delta::CATALOG, "CATALOG", managed_delta::CATALOG),
+            grant(
+                "native-use-catalog",
+                managed_delta::CATALOG,
+                "CATALOG",
+                "USE_CATALOG",
+            ),
             grant("native-output-modify", &table_id, "TABLE", "MODIFY"),
         ],
     )
@@ -368,6 +381,15 @@ async fn seed_legacy_table(
         [
             principal(),
             object(&table.id, "TABLE", "analytics.native_output"),
+            object("default.analytics", "SCHEMA", "default.analytics"),
+            grant(
+                "native-use-schema",
+                "default.analytics",
+                "SCHEMA",
+                "USE_SCHEMA",
+            ),
+            object("default", "CATALOG", "default"),
+            grant("native-use-catalog", "default", "CATALOG", "USE_CATALOG"),
             grant("native-output-modify", &table.id, "TABLE", "MODIFY"),
         ],
     )

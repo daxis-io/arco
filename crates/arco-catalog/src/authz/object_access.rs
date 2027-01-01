@@ -15,7 +15,7 @@
 //! |---|---|---|
 //! | Metastore | `ControlPlaneScope::metastore_id()` | `METASTORE` |
 //! | Catalog | catalog name | `CATALOG` |
-//! | Schema | `catalog.schema` (the UC `CREATE_TABLE` guard) | `SCHEMA` |
+//! | Schema | [`schema_object_id`]: `catalog.schema`, escaped when a name has a dot | `SCHEMA` |
 //! | Table | stable table UUID (the Delta `MODIFY` and table-read `SELECT` guards) | `TABLE` |
 //!
 //! # DDL requirements
@@ -308,11 +308,30 @@ impl CatalogAccess {
     /// on the table.
     #[must_use]
     pub fn commit_table(catalog: &str, schema: &str, table_id: &str) -> Self {
-        Self::ddl(vec![
-            Self::requirement(Self::catalog(catalog), Privilege::UseCatalog),
-            Self::requirement(Self::schema(catalog, schema), Privilege::UseSchema),
-            Self::requirement(Self::table(table_id), Privilege::Modify),
-        ])
+        Self::table_by_id(Some((catalog, schema)), table_id, Privilege::Modify)
+    }
+
+    /// Use a table that the request names by ID: `USE_CATALOG`, `USE_SCHEMA`,
+    /// and `privilege` on the table.
+    ///
+    /// `parents` are the names of its catalog and schema, or `None` when no
+    /// table has the ID. Then `privilege` on the ID is required alone, so only
+    /// a holder of that grant learns that the table is gone.
+    #[must_use]
+    pub fn table_by_id(
+        parents: Option<(&str, &str)>,
+        table_id: &str,
+        privilege: Privilege,
+    ) -> Self {
+        let mut requirements = Vec::new();
+        if let Some((catalog, schema)) = parents {
+            requirements.extend([
+                Self::requirement(Self::catalog(catalog), Privilege::UseCatalog),
+                Self::requirement(Self::schema(catalog, schema), Privilege::UseSchema),
+            ]);
+        }
+        requirements.push(Self::requirement(Self::table(table_id), privilege));
+        Self::ddl(requirements)
     }
 
     /// Alter, rename or drop a schema, or change a table that does not
@@ -631,6 +650,34 @@ mod tests {
         ] {
             assert!(!allowed(&access, vec![manage_catalog()]));
         }
+    }
+
+    #[test]
+    fn an_access_without_requirements_admits_nobody() {
+        let empty = CatalogAccess {
+            requirements: Vec::new(),
+        };
+        let admin = row("alice", METASTORE_ID, "METASTORE", Privilege::Manage);
+        assert!(!allowed(&empty, vec![admin]));
+    }
+
+    #[test]
+    fn a_table_named_by_id_needs_its_usage_unless_it_is_gone() {
+        let modify = || row("alice", TABLE_ID, "TABLE", Privilege::Modify);
+        let usage = || {
+            [
+                row("alice", "main", "CATALOG", Privilege::UseCatalog),
+                row("alice", "main.sales", "SCHEMA", Privilege::UseSchema),
+            ]
+        };
+        let live = CatalogAccess::table_by_id(Some(("main", "sales")), TABLE_ID, Privilege::Modify);
+        let gone = CatalogAccess::table_by_id(None, TABLE_ID, Privilege::Modify);
+        let with_usage: Vec<_> = usage().into_iter().chain([modify()]).collect();
+        assert!(allowed(&live, with_usage));
+        assert!(!allowed(&live, vec![modify()]));
+        assert!(!allowed(&live, usage().to_vec()));
+        assert!(allowed(&gone, vec![modify()]));
+        assert!(!allowed(&gone, usage().to_vec()));
     }
 
     #[test]

@@ -157,6 +157,7 @@ async fn local_pipeline_uat_writes_delta_catalogs_and_completes_run() {
     .await;
     assert_eq!(delta_table.format, "delta");
     arco_test_utils::seed_table_owner(&app.storage, &delta_table.id, DELTA_WRITER).await;
+    arco_test_utils::seed_schema_usage(&app.storage, CATALOG, SCHEMA_NAME, DELTA_WRITER).await;
 
     let delta_data_path = format!("{DELTA_LOCATION}/{DELTA_DATA_FILE}");
     app.storage

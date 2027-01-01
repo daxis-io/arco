@@ -175,12 +175,11 @@ pub async fn seed_metastore_admin(storage: &ScopedStorage, principal: &str) {
     .await;
 }
 
-/// Registers `principal` as a table creator in `catalog.schema`: active, with
-/// `USE_CATALOG` on the catalog and `USE_SCHEMA` and `CREATE_TABLE` on the
-/// schema (ADR-045 section 3.6). The catalog and schema are registered as
+/// Registers `principal` as active, with `USE_CATALOG` on the catalog and
+/// `USE_SCHEMA` on the schema. The catalog and schema are registered as
 /// securables with a non-principal owner, so the grants compile without
 /// granting ownership.
-pub async fn seed_table_creator(
+pub async fn seed_schema_usage(
     storage: &ScopedStorage,
     catalog: &str,
     schema: &str,
@@ -192,6 +191,18 @@ pub async fn seed_table_creator(
     seed_securable_owner(storage, &schema_id, "SCHEMA", "fixture_owner").await;
     seed_grant(storage, catalog, "CATALOG", principal, "USE_CATALOG").await;
     seed_grant(storage, &schema_id, "SCHEMA", principal, "USE_SCHEMA").await;
+}
+
+/// Registers `principal` as a table creator in `catalog.schema`: the usage of
+/// [`seed_schema_usage`], and `CREATE_TABLE` on the schema (ADR-045 section 3.6).
+pub async fn seed_table_creator(
+    storage: &ScopedStorage,
+    catalog: &str,
+    schema: &str,
+    principal: &str,
+) {
+    let schema_id = arco_catalog::authz::object_access::schema_object_id(catalog, schema);
+    seed_schema_usage(storage, catalog, schema, principal).await;
     seed_grant(storage, &schema_id, "SCHEMA", principal, "CREATE_TABLE").await;
 }
 

@@ -693,6 +693,12 @@ impl CatalogReader {
         Ok(read_model.get_table_by_id(table_id))
     }
 
+    pub(crate) async fn table_parents(&self, table_id: &str) -> Result<Option<(String, String)>> {
+        let manifest = self.read_catalog_domain_manifest().await?;
+        let read_model = self.catalog_read_model(&manifest).await?;
+        read_model.table_parents(table_id)
+    }
+
     pub(crate) async fn explicit_table_catalog_id(
         &self,
         table_id: &str,

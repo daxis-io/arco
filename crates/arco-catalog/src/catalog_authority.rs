@@ -2656,6 +2656,12 @@ impl KeyedTableReplay {
     }
 }
 
+pub(crate) fn table_without_parents() -> CatalogError {
+    CatalogError::InvariantViolation {
+        message: "the schema or catalog of a table is missing".into(),
+    }
+}
+
 /// The table that a mutation addressed by name acts on.
 ///
 /// The caller authorizes [`Self::table_id`] and then calls [`Self::admit`], so
@@ -3473,6 +3479,20 @@ impl ControlCatalogAuthority {
         table_id: &str,
         namespace_id: &str,
     ) -> Result<Option<String>> {
+        Ok(self
+            .table_ancestry(table_id)
+            .await?
+            .filter(|(table, _)| table.schema_id == namespace_id)
+            .and_then(|(_, parents)| parents)
+            .map(|(schema, _)| schema.catalog_id))
+    }
+
+    /// A table with its schema and catalog, from one authority view. The parents
+    /// are `None` when a record of one is missing.
+    async fn table_ancestry(
+        &self,
+        table_id: &str,
+    ) -> Result<Option<(TableRecordV1, Option<(SchemaRecordV1, CatalogRecordV1)>)>> {
         let Some(reader) = self.store.read_current().await? else {
             return Ok(None);
         };
@@ -3485,28 +3505,26 @@ impl ControlCatalogAuthority {
                 message: "table ID differs from its key".into(),
             });
         }
-        if table.schema_id != namespace_id {
-            return Ok(None);
-        }
         let Some(schema) = reader
             .get(&object_key(SCHEMA_KIND, &table.schema_id))
             .await?
         else {
-            return Ok(None);
+            return Ok(Some((table, None)));
         };
         let schema = decode_schema(&schema)?;
         let Some(catalog) = reader
             .get(&object_key(CATALOG_KIND, &schema.catalog_id))
             .await?
         else {
-            return Ok(None);
+            return Ok(Some((table, None)));
         };
-        if schema.id != table.schema_id || decode_catalog(&catalog)?.id != schema.catalog_id {
+        let catalog = decode_catalog(&catalog)?;
+        if schema.id != table.schema_id || catalog.id != schema.catalog_id {
             return Err(CatalogError::InvariantViolation {
                 message: "table catalog ancestry differs from its keys".into(),
             });
         }
-        Ok(Some(schema.catalog_id))
+        Ok(Some((table, Some((schema, catalog)))))
     }
 
     /// Lists columns in stable ordinal order for one table ID.
@@ -3976,6 +3994,24 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { reader, .. } => reader.get_table_by_id(table_id).await,
             Self::ControlV1(authority) => authority.get_table_by_id(table_id).await,
+        }
+    }
+
+    /// The names of the catalog and schema that hold a table, from one authority
+    /// view, or `None` when no table has the ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns selected-authority read or integrity errors, also for a table
+    /// whose schema or catalog is missing.
+    pub async fn table_parents(&self, table_id: &str) -> Result<Option<(String, String)>> {
+        match self {
+            Self::Legacy { reader, .. } => reader.table_parents(table_id).await,
+            Self::ControlV1(authority) => match authority.table_ancestry(table_id).await? {
+                None => Ok(None),
+                Some((_, None)) => Err(table_without_parents()),
+                Some((_, Some((schema, catalog)))) => Ok(Some((catalog.name, schema.name))),
+            },
         }
     }
 

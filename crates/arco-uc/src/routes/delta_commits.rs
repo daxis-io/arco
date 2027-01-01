@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::catalog_access::CatalogAccess;
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogErrorResponse, UnityCatalogResult};
 use crate::routes::common;
@@ -181,7 +182,6 @@ async fn require_catalog_managed_delta_table(
     table_uri: &str,
     privilege: Privilege,
 ) -> UnityCatalogResult<DeltaTarget> {
-    reject_event_stream_target(state, ctx, storage, table_id).await?;
     if privilege == Privilege::Modify {
         // The production activation check for writes (ADR-045 section 14.3).
         common::require_format_access(
@@ -192,28 +192,28 @@ async fn require_catalog_managed_delta_table(
         .await?;
     }
     let table_id_text = table_id.to_string();
-    let reader = common::authoritative_catalog_reader(state, ctx)
-        .await?
-        .ok_or_else(|| UnityCatalogError::NotFound {
-            message: format!("table not found: {table_id_text}"),
-        })?;
+    let not_found = || UnityCatalogError::NotFound {
+        message: format!("table not found: {table_id_text}"),
+    };
+    let reader = common::authoritative_catalog_reader(state, ctx).await?;
+    let parents = match &reader {
+        Some(reader) => reader
+            .table_parents(&table_id_text)
+            .await
+            .map_err(common::map_catalog_error)?,
+        None => None,
+    };
+    let parents = parents.as_ref().map(|(c, s)| (c.as_str(), s.as_str()));
+    let access = CatalogAccess::table_by_id(parents, &table_id_text, privilege);
+    common::require_catalog_access(state, ctx, &access, "delta_preview_denied").await?;
+
+    reject_event_stream_target(state, ctx, storage, table_id).await?;
     let table = reader
+        .ok_or_else(not_found)?
         .get_table_by_id(&table_id_text)
         .await
         .map_err(common::map_catalog_error)?
-        .ok_or_else(|| UnityCatalogError::NotFound {
-            message: format!("table not found: {table_id_text}"),
-        })?;
-
-    common::require_authz(
-        state,
-        ctx,
-        &table_id_text,
-        "TABLE",
-        privilege,
-        "delta_preview_denied",
-    )
-    .await?;
+        .ok_or_else(not_found)?;
 
     let is_delta = table
         .format

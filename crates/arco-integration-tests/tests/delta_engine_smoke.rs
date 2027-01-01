@@ -444,6 +444,13 @@ async fn run_engine_flow(engine: &str) {
         .expect("created UC table");
     let uc_table_id = uc_table.id;
     seed_delta_preview_grants(&catalog_storage, &uc_table_id, &full_table_name).await;
+    arco_test_utils::seed_schema_usage(
+        &catalog_storage,
+        catalog_name,
+        schema_name,
+        SMOKE_PRINCIPAL,
+    )
+    .await;
 
     let discover = send_json(
         &router,

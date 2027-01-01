@@ -3237,6 +3237,7 @@ async fn managed_delta_fixture_with_columns(
         parquet: Bytes::new(),
         storage,
     };
+    arco_test_utils::seed_schema_usage(&fixture.storage, "default", "analytics", READER).await;
     set_fixture_modify(&fixture, LifecycleState::Active).await;
     publish_current_metastore_projection(&fixture.storage, &ProjectionRegistry::default())
         .await

@@ -914,6 +914,9 @@ async fn seed_scope(
             reader_principal(),
             object(&schema, "SCHEMA", &schema),
             grant(&schema, "SCHEMA", "CREATE_TABLE", LifecycleState::Active),
+            grant(&schema, "SCHEMA", "USE_SCHEMA", LifecycleState::Active),
+            object(CATALOG, "CATALOG", CATALOG),
+            grant(CATALOG, "CATALOG", "USE_CATALOG", LifecycleState::Active),
         ]
         .into_iter()
         .chain(root.map(|uri| managed_root(&catalog, uri, LifecycleState::Active))),

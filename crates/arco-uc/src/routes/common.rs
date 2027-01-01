@@ -431,7 +431,10 @@ pub(crate) async fn require_catalog_access(
         )
         .map_err(|denial| {
             // Which table requirement is unmet depends on name resolution.
-            if message_prefix == "delete_table_denied" {
+            if matches!(
+                message_prefix,
+                "delete_table_denied" | "delta_preview_denied"
+            ) {
                 denied(denial.mutation_reason().to_owned())
             } else {
                 denied(denial.reason())

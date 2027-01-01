@@ -4,6 +4,7 @@
 //! response types. HTTP routing and serialization is handled by the API layer.
 
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -328,6 +329,22 @@ pub enum CallbackReceipt {
     },
 }
 
+impl CallbackReceipt {
+    /// Whether the fold accepted the report and, if so, whether the lookup saw a
+    /// verdict on the attempt's output. Every path that accepts a report asks here.
+    const fn accepted(&self) -> Option<VerdictSeen> {
+        match self {
+            Self::Untracked | Self::Applied => Some(VerdictSeen(false)),
+            Self::AppliedWithVerdict => Some(VerdictSeen(true)),
+            Self::PublicationOnly | Self::ConflictingPublication | Self::Unapplied { .. } => None,
+        }
+    }
+}
+
+/// Whether the receipt of an accepted report showed a verdict on its output.
+#[derive(Debug, Clone, Copy)]
+struct VerdictSeen(bool);
+
 /// The publication binding that current authoritative state reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundPublication {
@@ -568,6 +585,8 @@ async fn inactive_lifecycle_callback<T, L: TaskStateLookup>(
 
 /// Append only after fencing the request's snapshot, then check what the fold
 /// selected. Expiry can acquire the compaction lock between the two steps.
+///
+/// Breaks with the refusal, or continues with what the receipt showed.
 async fn write_callback<T, W: OrchestrationLedgerWriter, L: TaskStateLookup>(
     handler: &str,
     writer: &W,
@@ -575,28 +594,27 @@ async fn write_callback<T, W: OrchestrationLedgerWriter, L: TaskStateLookup>(
     task_id: &str,
     identity: (u32, &str),
     event: &OrchestrationEvent,
-) -> Option<CallbackResult<T>> {
+) -> ControlFlow<CallbackResult<T>, VerdictSeen> {
     if let Err(error) = writer.write_callback_event(event).await {
-        return Some(finish_callback(handler, callback_write_failure(error)));
+        return ControlFlow::Break(finish_callback(handler, callback_write_failure(error)));
     }
-    let failure = match lookup.callback_receipt(task_id, event, true).await {
-        Ok(
-            CallbackReceipt::Applied
-            | CallbackReceipt::AppliedWithVerdict
-            | CallbackReceipt::Untracked,
-        ) => return None,
+    let receipt = lookup.callback_receipt(task_id, event, true).await;
+    if let Some(seen) = receipt.as_ref().ok().and_then(CallbackReceipt::accepted) {
+        return ControlFlow::Continue(seen);
+    }
+    let failure = match receipt {
         Ok(CallbackReceipt::Unapplied { state, expired }) => {
             lease_rejection(handler, state.as_deref(), identity, expired).unwrap_or_else(|| {
                 CallbackResult::InternalError("callback acceptance is unconfirmed".into())
             })
         }
-        Ok(CallbackReceipt::ConflictingPublication) => return Some(bound_claim_conflict()),
-        Ok(CallbackReceipt::PublicationOnly) => {
-            CallbackResult::InternalError("callback acceptance is unconfirmed".into())
+        Ok(CallbackReceipt::ConflictingPublication) => {
+            return ControlFlow::Break(bound_claim_conflict());
         }
+        Ok(_) => CallbackResult::InternalError("callback acceptance is unconfirmed".into()),
         Err(error) => CallbackResult::from_storage_error(error, CallbackResult::InternalError),
     };
-    Some(finish_callback(handler, failure))
+    ControlFlow::Break(finish_callback(handler, failure))
 }
 
 fn bound_claim_conflict<T>() -> CallbackResult<T> {
@@ -760,7 +778,7 @@ where
     {
         return result;
     }
-    if let Some(result) = write_callback(
+    if let ControlFlow::Break(result) = write_callback(
         "task_started",
         ctx.ledger.as_ref(),
         lookup,
@@ -946,7 +964,7 @@ where
     {
         return result;
     }
-    if let Some(result) = write_callback(
+    if let ControlFlow::Break(result) = write_callback(
         "heartbeat",
         ctx.ledger.as_ref(),
         lookup,
@@ -1332,7 +1350,7 @@ where
         };
         match receipt {
             CallbackReceipt::Applied | CallbackReceipt::AppliedWithVerdict => {
-                let judged = matches!(receipt, CallbackReceipt::AppliedWithVerdict);
+                let judged = receipt.accepted().is_some_and(|seen| seen.0);
                 return completed_response(lookup, task_id, identity, worker_outcome, judged).await;
             }
             CallbackReceipt::ConflictingPublication => return bound_claim_conflict(),
@@ -1356,7 +1374,7 @@ where
         }
         return finish_callback("task_completed", rejection);
     }
-    if let Some(result) = write_callback(
+    let seen = match write_callback(
         "task_completed",
         ctx.ledger.as_ref(),
         lookup,
@@ -1366,10 +1384,12 @@ where
     )
     .await
     {
-        return result;
-    }
+        ControlFlow::Continue(seen) => seen,
+        ControlFlow::Break(result) => return result,
+    };
 
-    let judged = outcome == TaskOutcome::Succeeded && publication.is_some();
+    // Another callback can have obtained a verdict for this attempt already.
+    let judged = seen.0 || (outcome == TaskOutcome::Succeeded && publication.is_some());
     if outcome == TaskOutcome::Succeeded
         && let Some(publication) = publication
     {
@@ -1700,8 +1720,9 @@ mod tests {
         selected: Result<Option<SelectedTask>, String>,
         /// That read never returns.
         selected_stalls: bool,
-        /// The report is a repeat, and its output already has a verdict.
-        repeat_with_verdict: bool,
+        /// The receipt lookup that sees a verdict on the output: the one before
+        /// the write (`false`) or the one that reloads after it (`true`).
+        verdict_seen_on_reload: Option<bool>,
         lease_expiry_supported: bool,
         causal_floor: Option<String>,
     }
@@ -1714,7 +1735,7 @@ mod tests {
                 current: HashMap::new(),
                 selected: Ok(None),
                 selected_stalls: false,
-                repeat_with_verdict: false,
+                verdict_seen_on_reload: None,
                 lease_expiry_supported: false,
                 causal_floor: None,
             }
@@ -1775,9 +1796,9 @@ mod tests {
             &self,
             _task_id: &str,
             _event: &OrchestrationEvent,
-            _reload: bool,
+            reload: bool,
         ) -> Result<CallbackReceipt, CallbackStorageError> {
-            Ok(if self.repeat_with_verdict {
+            Ok(if self.verdict_seen_on_reload == Some(reload) {
                 CallbackReceipt::AppliedWithVerdict
             } else {
                 CallbackReceipt::Untracked
@@ -2984,10 +3005,14 @@ mod tests {
         }
     }
 
-    /// The repeat publishes nothing, but its receipt already showed a verdict. A
-    /// later read without one is behind.
-    #[tokio::test]
-    async fn repeat_of_a_judged_report_ignores_a_read_without_the_verdict() {
+    /// The receipt of a report showed a verdict that this callback did not publish.
+    /// A later read without one is behind.
+    async fn answers_after_a_seen_verdict(
+        state: &str,
+        seen_on_reload: bool,
+        publication: Option<&PublicationDescriptor>,
+        appended: usize,
+    ) {
         use OutputVisibilityState::{Pending, Visible};
         for (read_back, recorded) in [
             (None, (None, None)),
@@ -3005,17 +3030,19 @@ mod tests {
                 "workspace-1",
             );
             let mut lookup = MockTaskLookup::new();
-            lookup.add_task("task-1", upload_task_state("SUCCEEDED"));
-            lookup.repeat_with_verdict = true;
+            lookup.add_task("task-1", upload_task_state(state));
+            lookup.verdict_seen_on_reload = Some(seen_on_reload);
             lookup.selected = Ok(Some(SelectedTask {
                 state: upload_task_state("SUCCEEDED"),
                 output_visibility: read_back,
             }));
-            let request = publication_request(publication_descriptor());
+            let mut request = publication_request(publication_descriptor());
+            request.output.as_mut().unwrap().publication = publication.cloned();
             let result = handle_task_completed(&ctx, "task-1", "token", request, &lookup).await;
             let CallbackResult::Ok(response) = result else {
-                panic!("{read_back:?}: an accepted repeat stays a 200, got {result:?}");
+                panic!("{read_back:?}: an accepted report stays a 200, got {result:?}");
             };
+            assert!(response.acknowledged, "{read_back:?}");
             assert_eq!(response.final_state, "SUCCEEDED", "{read_back:?}");
             assert_eq!(
                 (
@@ -3025,8 +3052,24 @@ mod tests {
                 recorded,
                 "{read_back:?}"
             );
-            assert!(ledger.events.lock().unwrap().is_empty(), "{read_back:?}");
+            assert_eq!(
+                ledger.events.lock().unwrap().len(),
+                appended,
+                "{read_back:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn repeat_of_a_judged_report_ignores_a_read_without_the_verdict() {
+        answers_after_a_seen_verdict("SUCCEEDED", false, Some(&publication_descriptor()), 0).await;
+    }
+
+    /// Another callback obtained the verdict while this one, which has no
+    /// publication, was being written. Only the reloaded receipt shows it.
+    #[tokio::test]
+    async fn verdict_seen_after_the_write_ignores_a_read_without_it() {
+        answers_after_a_seen_verdict("RUNNING", true, None, 1).await;
     }
 
     #[tokio::test(start_paused = true)]

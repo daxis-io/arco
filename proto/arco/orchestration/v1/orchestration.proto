@@ -378,7 +378,8 @@ message WorkerTaskCompletedRequest {
   google.protobuf.Struct partial_progress = 11;
 }
 
-// Response body for task-completed callbacks.
+// Response body for task-completed callbacks. Readers must ignore fields they do
+// not know: later versions can add optional ones.
 message WorkerTaskCompletedResponse {
   bool acknowledged = 1;
   // Worker outcome acknowledged by the callback.

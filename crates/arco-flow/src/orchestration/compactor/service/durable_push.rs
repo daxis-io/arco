@@ -200,6 +200,9 @@ impl MicroCompactor {
             return Err(refused("original PUT was admitted; recover the operation"));
         }
         if !record.abandoned {
+            // A workspace that this build refuses keeps its journal unchanged.
+            let observed = pointer::read(&self.storage, ReadPointer::DurableClaim).await?;
+            self.manifest_for_pointer(&observed.decoded.logical).await?;
             // Original admission and abandonment compete for this same journal version.
             record.owner = identity;
             record.abandoned = true;
@@ -556,8 +559,8 @@ impl MicroCompactor {
             ));
         }
         let bytes = put.candidate_snapshot.read(&self.storage, &path).await?;
-        let manifest: OrchestrationManifest = serde_json::from_slice(&bytes)
-            .map_err(|error| Error::serialization(error.to_string()))?;
+        let manifest =
+            super::parse_manifest(&bytes, |error| Error::serialization(error.to_string()))?;
         if manifest.manifest_id != selected.manifest_id
             || manifest.epoch != selected.epoch
             || manifest.previous_manifest_path.as_deref() != parent_path

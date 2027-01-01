@@ -6,9 +6,9 @@
 //! also holds a history ID, which changes when a lost pointer is restored.
 //!
 //! This module only recognises the formats. Protection is not implemented yet,
-//! so [`refuse_pointer`], [`require_ordinary_reservation`] and the manifest
-//! field refuse a valid protected form as firmly as a damaged one. No product
-//! code builds one.
+//! so [`refuse_pointer`], [`require_ordinary_reservation`] and
+//! [`parse_manifest`] refuse a valid protected form as firmly as a damaged one.
+//! No product code builds one.
 //!
 //! Every form is canonical JSON with no unknown fields. Its version is checked
 //! first, because nothing else in an unknown version has a meaning.
@@ -23,7 +23,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use ulid::Ulid;
 
-use super::manifest::{OrchestrationManifestPointer, parse_manifest_id};
+use super::manifest::{OrchestrationManifest, OrchestrationManifestPointer, parse_manifest_id};
 use crate::error::{Error, PROTECTED_WORKSPACE, Result};
 use crate::paths::orchestration_manifest_snapshot_path;
 
@@ -175,9 +175,33 @@ pub(super) fn require_ordinary_reservation(storage: &ScopedStorage, bytes: &[u8]
     Err(refusal("reservation", decoded.map(drop)))
 }
 
-/// Refuses a manifest that names a protected origin.
+/// Parses a stored manifest. Every product reader uses this function.
 ///
-/// This sits in the deserializer, so no reader of a manifest can miss it.
+/// # Errors
+///
+/// Returns [`Error::ProtectedWorkspace`] if the manifest has the field of a
+/// protected origin, whatever else is wrong with it. Returns what `damaged`
+/// makes of any other parser error.
+pub(in crate::orchestration) fn parse_manifest(
+    bytes: &[u8],
+    damaged: impl FnOnce(serde_json::Error) -> Error,
+) -> Result<OrchestrationManifest> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        // Only a failed parse pays for this second look.
+        let origin = serde_json::from_slice::<Value>(bytes)
+            .ok()
+            .and_then(|manifest| manifest.get("protected_origin_id").cloned());
+        match origin {
+            Some(origin) => refusal("manifest", check_manifest_origin(&origin)),
+            None => damaged(error),
+        }
+    })
+}
+
+/// Fails to deserialize a manifest that names a protected origin.
+///
+/// A reader that bypasses [`parse_manifest`] still cannot accept the manifest.
+/// It only reports it with a less precise error.
 pub(super) fn refuse_manifest_origin<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<Ulid>, D::Error>
@@ -185,7 +209,12 @@ where
     D: Deserializer<'de>,
 {
     let origin = Value::deserialize(deserializer)?;
-    let decoded = origin
+    let decoded = check_manifest_origin(&origin);
+    Err(D::Error::custom(refusal_message("manifest", decoded)))
+}
+
+fn check_manifest_origin(origin: &Value) -> std::result::Result<(), FormatError> {
+    origin
         .as_str()
         .and_then(|text| {
             Ulid::from_string(text)
@@ -193,15 +222,13 @@ where
                 .filter(|id| id.to_string() == text)
         })
         .ok_or(FormatError::Damaged("an ID is not a ULID"))
-        .and_then(require_id);
-    Err(D::Error::custom(refusal_message("manifest", decoded)))
+        .and_then(require_id)
 }
 
 fn refusal(what: &str, decoded: std::result::Result<(), FormatError>) -> Error {
-    arco_core::Error::PreconditionFailed {
+    Error::ProtectedWorkspace {
         message: refusal_message(what, decoded),
     }
-    .into()
 }
 
 fn refusal_message(what: &str, decoded: std::result::Result<(), FormatError>) -> String {

@@ -478,6 +478,10 @@ fn assert_protected_refusal<T>(result: Result<T>) {
         "{message}"
     );
     assert!(!message.contains("damaged"), "{message}");
+    assert!(
+        matches!(error, Error::ProtectedWorkspace { .. }),
+        "{error:?}"
+    );
     assert!(error.refuses_legacy_pointer_effects(), "{message}");
 }
 

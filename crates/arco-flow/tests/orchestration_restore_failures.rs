@@ -529,6 +529,10 @@ fn assert_protected_refusal(result: Result<()>, what: &str) {
     let error = result.expect_err("restored into or from a protected workspace");
     assert!(error.refuses_legacy_pointer_effects(), "{error}");
     assert!(
+        matches!(error, arco_flow::error::Error::ProtectedWorkspace { .. }),
+        "{error:?}"
+    );
+    assert!(
         error.to_string().contains(&format!(
             "this build does not support protected orchestration workspaces: refused its {what}"
         )),

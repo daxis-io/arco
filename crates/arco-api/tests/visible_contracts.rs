@@ -351,6 +351,48 @@ async fn orchestration_and_root_commit_return_canonical_missing_pointer_conflict
 }
 
 #[tokio::test]
+async fn orchestration_commit_returns_a_conflict_for_a_protected_manifest() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_catalog(&backend).await?;
+    let storage = scoped_storage(backend.clone());
+    seed_runs(&storage, &["protected-run"]).await?;
+    let pointer = storage
+        .get_raw(orchestration_manifest_pointer_path())
+        .await?;
+    let selected: serde_json::Value = serde_json::from_slice(&pointer)?;
+    let path = selected["manifest_path"]
+        .as_str()
+        .context("manifest path")?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&storage.get_raw(path).await?)?;
+    manifest["protected_origin_id"] = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+    storage
+        .put_raw(
+            path,
+            manifest.to_string().into(),
+            arco_core::WritePrecondition::None,
+        )
+        .await?;
+
+    let (status, body) = post_error_json(
+        test_router_with_backend(backend),
+        "/api/v1/transactions/commitOrchestrationBatch",
+        &orchestration_request("protected-batch", "req-protected-batch", "protected-run"),
+        "protected-batch",
+        "req-protected-batch",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], arco_flow::error::PROTECTED_WORKSPACE_CODE);
+    assert_eq!(
+        storage
+            .get_raw(orchestration_manifest_pointer_path())
+            .await?,
+        pointer
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn commit_orchestration_batch_keeps_visible_success_when_pointer_readback_fails() -> Result<()>
 {
     let pointer_path = format!(

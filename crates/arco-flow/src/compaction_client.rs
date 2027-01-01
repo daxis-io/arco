@@ -331,12 +331,15 @@ fn shared_http_client() -> Result<&'static reqwest::Client> {
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-fn is_concurrent_publish(status: reqwest::StatusCode, body: &str) -> bool {
+fn is_conflict_with_code(status: reqwest::StatusCode, body: &str, code: &str) -> bool {
     status == reqwest::StatusCode::CONFLICT
-        && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|body| {
-            body.get("code").and_then(serde_json::Value::as_str)
-                == Some(crate::error::CONCURRENT_PUBLISH_CODE)
-        })
+        && serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|body| body.get("code").and_then(serde_json::Value::as_str) == Some(code))
+}
+
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+fn is_concurrent_publish(status: reqwest::StatusCode, body: &str) -> bool {
+    is_conflict_with_code(status, body, crate::error::CONCURRENT_PUBLISH_CODE)
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
@@ -345,6 +348,9 @@ fn map_http_error(status: reqwest::StatusCode, body: &str) -> Error {
         return Error::ConcurrentPublish;
     }
     let message = extract_error_message(status, body);
+    if is_conflict_with_code(status, body, crate::error::PROTECTED_WORKSPACE_CODE) {
+        return Error::ProtectedWorkspace { message };
+    }
 
     match status.as_u16() {
         400 | 422 => Error::Core(arco_core::Error::InvalidInput(message)),
@@ -451,6 +457,24 @@ mod tests {
         assert_eq!(response.manifest_id, "manifest");
         assert_eq!(response.manifest_revision, "revision");
         server.abort();
+    }
+
+    #[test]
+    fn a_protected_workspace_keeps_its_type_and_other_conflicts_do_not_gain_it() {
+        let map = |status: u16, code: &str| {
+            let body = serde_json::json!({"code": code, "message": "protected"}).to_string();
+            map_http_error(reqwest::StatusCode::from_u16(status).unwrap(), &body)
+        };
+        let code = crate::error::PROTECTED_WORKSPACE_CODE;
+        assert!(matches!(
+            map(409, code),
+            Error::ProtectedWorkspace { message } if message == "protected"
+        ));
+        assert!(matches!(
+            map(409, "CONFLICT"),
+            Error::Core(arco_core::Error::PreconditionFailed { .. })
+        ));
+        assert!(!matches!(map(500, code), Error::ProtectedWorkspace { .. }));
     }
 
     #[tokio::test]

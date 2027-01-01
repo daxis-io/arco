@@ -527,6 +527,8 @@ struct FaultBackend {
     delayed_put: std::sync::Mutex<Option<(String, Bytes, WritePrecondition)>>,
     pointer_writes: std::sync::Mutex<Vec<(WritePrecondition, WriteResult)>>,
     projection_reads: AtomicUsize,
+    /// Reads of the pointer and of manifests, and writes of the pointer, in order.
+    authority_calls: std::sync::Mutex<Vec<&'static str>>,
     lock_acquisitions: AtomicUsize,
     hold_release: AtomicBool,
     arrived: Notify,
@@ -550,6 +552,7 @@ impl FaultBackend {
             delayed_put: std::sync::Mutex::default(),
             pointer_writes: std::sync::Mutex::default(),
             projection_reads: AtomicUsize::new(0),
+            authority_calls: std::sync::Mutex::default(),
             lock_acquisitions: AtomicUsize::new(0),
             hold_release: AtomicBool::new(false),
             arrived: Notify::new(),
@@ -582,6 +585,10 @@ impl FaultBackend {
         self.projection_reads.swap(0, Ordering::SeqCst)
     }
 
+    fn take_authority_calls(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.authority_calls.lock().unwrap())
+    }
+
     fn take_lock_acquisitions(&self) -> usize {
         self.lock_acquisitions.swap(0, Ordering::SeqCst)
     }
@@ -608,6 +615,9 @@ impl StorageBackend for FaultBackend {
             return Err(arco_core::Error::UnsupportedOperation {
                 operation: "get_bounded_with_meta",
             });
+        }
+        if Self::pointer(path) {
+            self.authority_calls.lock().unwrap().push("read pointer");
         }
         if Self::pointer(path) && self.move_fault(Fault::Read, Fault::None) {
             return Err(arco_core::Error::storage(
@@ -639,7 +649,11 @@ impl StorageBackend for FaultBackend {
                 self.later_l0_read.notify_one();
             }
         }
+        if path.contains("/state/orchestration/manifests/") {
+            self.authority_calls.lock().unwrap().push("read manifest");
+        }
         if Self::pointer(path) {
+            self.authority_calls.lock().unwrap().push("read pointer");
             if self.move_fault(Fault::Read, Fault::None) {
                 return Err(arco_core::Error::storage(
                     "fixture: selected pointer read failed",
@@ -764,6 +778,9 @@ impl StorageBackend for FaultBackend {
                     .await?,
                 WriteResult::Success { .. }
             ));
+        }
+        if Self::pointer(path) {
+            self.authority_calls.lock().unwrap().push("write pointer");
         }
         let pointer_condition = Self::pointer(path).then(|| precondition.clone());
         let result = self.inner.put(path, data, precondition).await?;

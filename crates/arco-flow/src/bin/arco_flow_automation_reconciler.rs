@@ -76,7 +76,7 @@ struct ApiError {
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
-        let message = error.missing_manifest_pointer_message();
+        let message = error.workspace_refusal_message();
         Self {
             status: if message.is_some() {
                 StatusCode::CONFLICT

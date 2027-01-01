@@ -3024,6 +3024,7 @@ fn api_error_from_flow_error(error: FlowError) -> ApiError {
         FlowError::TaskNotFound { task_id } => {
             ApiError::not_found(format!("task not found: {task_id}"))
         }
+        FlowError::ProtectedWorkspace { message } => ApiError::protected_flow_workspace(message),
         FlowError::MissingManifestPointer { .. }
         | FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
@@ -4302,6 +4303,9 @@ pub(crate) fn pilot_acceptance_error(
         PullError::RunNotFound => ApiError::not_found("run not found"),
         PullError::Conflict(message) => ApiError::conflict(*message),
         PullError::Unauthorized => ApiError::unauthorized("worker-pull acceptance is unauthorized"),
+        PullError::Authority(FlowError::ProtectedWorkspace { message }) => {
+            ApiError::protected_flow_workspace(message.clone())
+        }
         PullError::Authority(error) if error.refuses_legacy_pointer_effects() => {
             ApiError::conflict(error.to_string())
         }
@@ -4924,12 +4928,12 @@ pub(crate) async fn rerun_run(
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_workspace(&ctx, &workspace_id)?;
     if state.worker_pull_pilot().is_some() {
-        // Pilot reruns still require the legacy writer, but report pointer loss first.
+        // Pilot reruns still require the legacy writer, but report a refused workspace first.
         let storage = ctx.scoped_storage(state.storage_backend()?)?;
         if let Err(error) = MicroCompactor::new(storage)
             .load_current_manifest_only()
             .await
-            && let Some(message) = error.missing_manifest_pointer_message()
+            && let Some(message) = error.workspace_refusal_message()
         {
             return Err(ApiError::conflict(message));
         }
@@ -5685,7 +5689,7 @@ pub(crate) async fn cancel_run(
                 PullError::RunNotFound => ApiError::not_found("run not found"),
                 PullError::Conflict(message) => ApiError::conflict(message),
                 error => {
-                    if let Some(message) = error.missing_manifest_pointer_message() {
+                    if let Some(message) = error.workspace_refusal_message() {
                         return ApiError::conflict(message);
                     }
                     tracing::warn!(%error, "worker-pull cancellation needs a retry");
@@ -6530,6 +6534,7 @@ pub(crate) async fn list_sensor_evals(
 fn backfill_manifest_load_error(error: FlowError) -> ApiError {
     match error {
         error @ FlowError::MissingManifestPointer { .. } => ApiError::conflict(error.to_string()),
+        FlowError::ProtectedWorkspace { message } => ApiError::protected_flow_workspace(message),
         FlowError::Configuration { message } | FlowError::Serialization { message } => {
             ApiError::bad_request(format!("cannot use deployed manifest: {message}"))
         }

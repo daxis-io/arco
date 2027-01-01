@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::orchestration::compactor::bootstrap::reserve_for_restore;
-use crate::orchestration::compactor::manifest::OrchestrationManifest;
 use crate::orchestration::compactor::pointer::{self, LogicalPointer};
 
 // The fixtures and their digests were written by a separate script with another
@@ -77,17 +76,18 @@ fn decode_pointer(text: &str) -> Result<pointer::DecodedPointer> {
     pointer::decode(Bytes::copy_from_slice(text.as_bytes()))
 }
 
-/// Returns the message of a refusal that callers treat as a conflict.
+/// Returns the message of the typed refusal, which callers treat as a conflict.
 fn refused<T>(result: Result<T>) -> String {
     match result {
         Err(error) => {
             assert!(error.refuses_legacy_pointer_effects(), "{error}");
+            assert_eq!(error.workspace_refusal_message(), Some(error.to_string()));
             match error {
-                Error::Core(arco_core::Error::PreconditionFailed { message }) => {
+                Error::ProtectedWorkspace { message } => {
                     assert!(message.starts_with(PROTECTED_WORKSPACE), "{message}");
                     message
                 }
-                other => panic!("not a conflict: {other}"),
+                other => panic!("not the typed refusal: {other:?}"),
             }
         }
         Ok(_) => panic!("accepted a protected form"),
@@ -190,15 +190,47 @@ fn the_manifest_field_is_absent_from_ordinary_bytes_and_refused_when_present() {
             .as_object_mut()
             .unwrap()
             .insert("protected_origin_id".into(), origin);
-        let error = serde_json::from_value::<OrchestrationManifest>(stored)
-            .expect_err("a manifest with an origin");
-        let message = error.to_string();
-        assert!(message.contains(PROTECTED_WORKSPACE), "{message}");
+        let bytes = serde_json::to_vec(&stored).unwrap();
+        let message = refused(parse_manifest(&bytes, |error| panic!("untyped: {error}")));
+        assert!(message.contains("refused its manifest"), "{message}");
         assert_eq!(message.contains("damaged"), why.is_some(), "{message}");
         assert!(message.contains(why.unwrap_or_default()), "{message}");
-        // Every reader wraps the parser's text in this variant.
-        let wrapped = Error::serialization(format!("failed to parse manifest: {message}"));
-        assert!(wrapped.refuses_legacy_pointer_effects());
+        // A reader that bypasses the function cannot accept the manifest either.
+        let error = serde_json::from_value::<OrchestrationManifest>(stored.clone())
+            .expect_err("a manifest with an origin");
+        assert!(error.to_string().contains(PROTECTED_WORKSPACE), "{error}");
+        // Another fault in the same manifest does not hide the refusal.
+        stored.as_object_mut().unwrap().remove("manifest_id");
+        stored["epoch"] = json!("nine");
+        let bytes = serde_json::to_vec(&stored).unwrap();
+        refused(parse_manifest(&bytes, |error| panic!("untyped: {error}")));
+    }
+}
+
+#[test]
+fn other_manifest_parser_errors_keep_the_words_of_their_reader() {
+    let parse = |text: &str| {
+        parse_manifest(text.as_bytes(), |error| {
+            Error::serialization(format!("reader: {error}"))
+        })
+    };
+    assert_eq!(
+        parse(ORDINARY_MANIFEST).unwrap().manifest_id,
+        "00000000000000000007"
+    );
+    for text in [
+        with(ORDINARY_MANIFEST, &["epoch"], json!("nine")),
+        "[]".to_owned(),
+        "{".to_owned(),
+        String::new(),
+    ] {
+        let error = parse(&text).expect_err("a damaged manifest");
+        assert!(!error.refuses_legacy_pointer_effects(), "{error}");
+        assert_eq!(error.workspace_refusal_message(), None);
+        assert!(
+            matches!(&error, Error::Serialization { message } if message.starts_with("reader: ")),
+            "{error:?}"
+        );
     }
 }
 

@@ -47,13 +47,13 @@ use arco_core::{
 };
 
 use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
-use crate::catalog_authority::TableExpectation;
+use crate::catalog_authority::{KeyedRegistration, TableExpectation};
 use crate::error::{CatalogError, Result};
 use crate::event_writer::EventWriter;
 use crate::idempotency::{
     CatalogIdempotencyMarker, CatalogOperation, DEFAULT_STALE_TIMEOUT, IdempotencyCheck,
-    IdempotencyStore, IdempotencyStoreImpl, ObjectVersion, ReplayBindings, canonical_request_hash,
-    check_idempotency_bound,
+    IdempotencyStatus, IdempotencyStore, IdempotencyStoreImpl, ObjectVersion, ReplayBindings,
+    canonical_request_hash, check_idempotency_bound,
 };
 use crate::lock::DistributedLock;
 use crate::managed_delta::{
@@ -1968,24 +1968,18 @@ impl CatalogWriter {
                     return Err(Self::idempotency_conflict_error());
                 }
                 match current_marker.status {
-                    crate::idempotency::IdempotencyStatus::InProgress => {
-                        Err(Self::idempotency_in_progress_error())
-                    }
-                    crate::idempotency::IdempotencyStatus::Committed => {
-                        Err(CatalogError::InvariantViolation {
-                            message:
-                                "idempotency marker finalized during stale reservation recovery"
-                                    .to_string(),
-                        })
-                    }
-                    crate::idempotency::IdempotencyStatus::Failed => {
-                        Err(Self::idempotency_request_failed(
-                            current_marker.error_http_status.unwrap_or(409),
-                            current_marker.error_message.clone().unwrap_or_else(|| {
-                                "previous idempotent request failed".to_string()
-                            }),
-                        ))
-                    }
+                    IdempotencyStatus::InProgress => Err(Self::idempotency_in_progress_error()),
+                    IdempotencyStatus::Committed => Err(CatalogError::InvariantViolation {
+                        message: "idempotency marker finalized during stale reservation recovery"
+                            .to_string(),
+                    }),
+                    IdempotencyStatus::Failed => Err(Self::idempotency_request_failed(
+                        current_marker.error_http_status.unwrap_or(409),
+                        current_marker
+                            .error_message
+                            .clone()
+                            .unwrap_or_else(|| "previous idempotent request failed".to_string()),
+                    )),
                 }
             }
         }
@@ -5892,6 +5886,33 @@ impl CatalogWriter {
         opts.reject_legacy_decision()?;
         // Keep the registration state out of every caller's async stack frame.
         Box::pin(self.register_table_in_schema_impl(catalog, schema, req, opts, None)).await
+    }
+
+    /// What the idempotency key in `opts` records for a registration. Reads only.
+    pub(crate) async fn keyed_registration(
+        &self,
+        opts: &WriteOptions,
+    ) -> Result<Option<KeyedRegistration>> {
+        let operation = CatalogOperation::RegisterTableInSchema;
+        let Some(key) = &opts.idempotency_key else {
+            return Ok(None);
+        };
+        let hash = CatalogIdempotencyMarker::hash_key(key.as_str());
+        let Some((marker, _)) = self.idempotency_store().load(operation, &hash).await? else {
+            return Ok(None);
+        };
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
+        let binding = identity.request_binding(operation.as_str(), &marker.request_hash)?;
+        if !marker.admits(&marker.request_hash, binding.as_ref()) {
+            return Ok(Some(KeyedRegistration {
+                table_id: None,
+                settled: true,
+            }));
+        }
+        Ok(Some(KeyedRegistration {
+            settled: marker.status != IdempotencyStatus::InProgress,
+            table_id: marker.entity_id,
+        }))
     }
 
     /// Allocates the owner verification fixture under a governed analytical root.

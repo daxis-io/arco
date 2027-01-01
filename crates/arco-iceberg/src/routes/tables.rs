@@ -22,7 +22,6 @@ use tracing::instrument;
 
 use arco_catalog::authz::object_access::{CallerView, CatalogAccess};
 use arco_catalog::table_location::ClaimedFiles;
-use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{RegisterTableInSchemaRequest, TableExpectation};
 use arco_core::TableFormat;
 
@@ -1193,18 +1192,37 @@ async fn register_table(
         .await
         .map_err(IcebergError::from)?;
 
-    if existing.is_some() && !req.overwrite {
-        return Err(IcebergError::Conflict {
-            message: format!("Table already exists: {}.{}", namespace_name, req.name),
-            error_type: "AlreadyExistsException",
-        });
+    let mut options = authority::write_options(&state, &ctx);
+    if let Some(ref key) = ctx.idempotency_key {
+        options = options.with_idempotency_key(key);
     }
 
-    if let Some(existing) = &existing {
+    // The table that an earlier attempt of this request registered is not one
+    // to replace: the registration below answers with it.
+    let recorded = match &existing {
+        Some(_) => catalog.keyed_native_registration(&options).await,
+        None => Ok(None),
+    };
+    let replaces = existing.as_ref().is_some_and(|existing| {
+        !matches!(&recorded, Ok(Some(key)) if key.table_id.as_deref() == Some(&existing.id))
+    });
+    if let Some(existing) = existing.as_ref().filter(|_| replaces) {
+        // The Iceberg routes do not show a table of another format, so an
+        // overwrite does not drop one either.
+        if !req.overwrite || !is_iceberg_table(existing.format.as_deref()) {
+            return Err(IcebergError::Conflict {
+                message: format!("Table already exists: {}.{}", namespace_name, req.name),
+                error_type: "AlreadyExistsException",
+            });
+        }
         // An overwrite also drops the table that has the name now.
         let access = CatalogAccess::manage_table(NATIVE_CATALOG, &namespace_name, &existing.id);
         authority::require(&state, &ctx, &access, "drop_table_denied").await?;
     }
+    // With a settled key nothing new is registered, so nothing is dropped.
+    let settled = recorded
+        .map_err(IcebergError::from)?
+        .is_some_and(|key| key.settled);
 
     // The response returns this file, so it must not belong to another table.
     // Checked before the read, so the answer does not tell whether it exists.
@@ -1269,26 +1287,30 @@ async fn register_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = authority::write_options(&state, &ctx);
-
-    if let Some(ref key) = ctx.idempotency_key {
-        options = options.with_idempotency_key(key);
-    }
-
-    if let Some(existing) = existing {
+    if let Some(existing) = existing.filter(|_| replaces && !settled) {
         catalog
             .drop_native_table_expecting(
                 &namespace_name,
                 &req.name,
-                TableExpectation::Existing(existing.id),
+                TableExpectation::ExistingWithFormat {
+                    id: existing.id,
+                    format: TableFormat::Iceberg,
+                },
                 options.clone(),
             )
             .await
             .map_err(IcebergError::from)?;
     }
 
-    let table = catalog
-        .register_native_table(
+    // The catalog entry does not record the source file, so the key binds it.
+    let request_digest = canonical_request_hash(&serde_json::json!({
+        "metadata-location": &req.metadata_location,
+    }))
+    .map_err(|e| IcebergError::Internal {
+        message: format!("Failed to hash register request: {e}"),
+    })?;
+    let mut registration = catalog
+        .register_native_table_reporting(
             &namespace_name,
             RegisterTableInSchemaRequest {
                 name: req.name.clone(),
@@ -1299,100 +1321,42 @@ async fn register_table(
                 properties: Some(metadata.properties.clone().into_iter().collect()),
                 columns: vec![],
             },
-            options,
+            options.with_request_digest(request_digest),
         )
         .await
         .map_err(IcebergError::from)?;
+    if registration.replayed {
+        registration.table =
+            live_replayed_table(&catalog, &namespace_name, &registration.table).await?;
+    }
 
-    let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
-        message: format!("Invalid table UUID: {}", table.id),
-    })?;
-
-    metadata.table_uuid = crate::types::TableUuid::new(table_uuid);
-    let new_metadata_storage_path =
-        format!("{storage_relative_location}/metadata/arco-registered-{table_uuid}.metadata.json");
-    let new_metadata_location = format!(
-        "{}/metadata/arco-registered-{table_uuid}.metadata.json",
-        metadata.location
-    );
-
-    let updated_metadata_bytes =
-        serde_json::to_vec(&metadata).map_err(|e| IcebergError::Internal {
-            message: format!("Failed to serialize updated metadata: {e}"),
+    let table_uuid =
+        uuid::Uuid::parse_str(&registration.table.id).map_err(|_| IcebergError::Internal {
+            message: format!("Invalid table UUID: {}", registration.table.id),
         })?;
-
-    if let Err(e) = storage
-        .put_raw(
-            &new_metadata_storage_path,
-            bytes::Bytes::from(updated_metadata_bytes),
-            arco_core::storage::WritePrecondition::None,
-        )
-        .await
-    {
-        if let Err(rollback_err) = catalog
-            .drop_native_table(&namespace_name, &req.name, WriteOptions::default())
-            .await
-        {
-            tracing::warn!(error = %rollback_err, "Failed to rollback catalog entry after metadata write failure in register");
-        }
-        return Err(IcebergError::Internal {
-            message: format!("Failed to write metadata file: {e}"),
-        });
+    metadata.table_uuid = crate::types::TableUuid::new(table_uuid);
+    let published = TablePublication {
+        ctx: &ctx,
+        storage: &storage,
+        catalog: &catalog,
+        namespace: &namespace_name,
+        registration: &registration,
+        table_uuid,
+        metadata_path: format!(
+            "{storage_relative_location}/metadata/arco-registered-{table_uuid}.metadata.json"
+        ),
+        metadata_location: format!(
+            "{}/metadata/arco-registered-{table_uuid}.metadata.json",
+            metadata.location
+        ),
+        metadata,
     }
-
-    let pointer = IcebergTablePointer::new(table_uuid, new_metadata_location.clone());
-    let pointer_path = IcebergTablePointer::storage_path(&table_uuid);
-    let pointer_bytes = serde_json::to_vec(&pointer).map_err(|e| IcebergError::Internal {
-        message: format!("Failed to serialize pointer: {e}"),
-    })?;
-
-    let pointer_write_result = match storage
-        .put_raw(
-            &pointer_path,
-            bytes::Bytes::from(pointer_bytes),
-            arco_core::storage::WritePrecondition::DoesNotExist,
-        )
-        .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            if let Err(rollback_err) = storage.delete(&new_metadata_storage_path).await {
-                tracing::warn!(error = %rollback_err, path = %new_metadata_storage_path, "Failed to rollback metadata file after pointer write failure in register");
-            }
-            if let Err(rollback_err) = catalog
-                .drop_native_table(&namespace_name, &req.name, WriteOptions::default())
-                .await
-            {
-                tracing::warn!(error = %rollback_err, "Failed to rollback catalog entry after pointer write failure in register");
-            }
-            return Err(IcebergError::Internal {
-                message: format!("Failed to write pointer: {e}"),
-            });
-        }
-    };
-
-    if matches!(
-        pointer_write_result,
-        arco_core::storage::WriteResult::PreconditionFailed { .. }
-    ) {
-        if let Err(rollback_err) = storage.delete(&new_metadata_storage_path).await {
-            tracing::warn!(error = %rollback_err, path = %new_metadata_storage_path, "Failed to rollback metadata file after pointer conflict in register");
-        }
-        if let Err(rollback_err) = catalog
-            .drop_native_table(&namespace_name, &req.name, WriteOptions::default())
-            .await
-        {
-            tracing::warn!(error = %rollback_err, "Failed to rollback catalog entry after pointer conflict in register");
-        }
-        return Err(IcebergError::Conflict {
-            message: "Table pointer already exists".to_string(),
-            error_type: "AlreadyExistsException",
-        });
-    }
+    .publish()
+    .await?;
 
     let response = LoadTableResponse {
-        metadata_location: new_metadata_location,
-        metadata,
+        metadata_location: published.metadata_location,
+        metadata: published.metadata,
         config: HashMap::new(),
         storage_credentials: None,
     };

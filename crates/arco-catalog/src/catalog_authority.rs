@@ -944,6 +944,13 @@ enum StoredReceipt {
 }
 
 impl StoredReceipt {
+    fn request_digest(&self) -> &str {
+        match self {
+            Self::Unbound(receipt) => &receipt.request_digest,
+            Self::Bound(receipt) => &receipt.request_digest,
+        }
+    }
+
     fn decode(bytes: &[u8]) -> Result<Self> {
         #[derive(Deserialize)]
         struct VersionProbe {
@@ -4513,6 +4520,23 @@ impl CatalogAuthority {
         })
     }
 
+    /// Looks up what the idempotency key in `opts` records for a native table
+    /// registration, without writing anything. The request is not compared with
+    /// the recorded one: the registration does that.
+    ///
+    /// # Errors
+    ///
+    /// Returns record decoding and storage errors.
+    pub async fn keyed_native_registration(
+        &self,
+        opts: &WriteOptions,
+    ) -> Result<Option<KeyedRegistration>> {
+        match self {
+            Self::Legacy { writer, .. } => writer.keyed_registration(opts).await,
+            Self::ControlV1(authority) => authority.keyed_registration(opts).await,
+        }
+    }
+
     /// Updates table metadata.
     ///
     /// # Errors
@@ -7170,6 +7194,35 @@ impl ControlCatalogAuthority {
         )?;
         Ok(Some(KeyedTableReplay {
             table_id: response_table_id(&response).map(str::to_string),
+        }))
+    }
+
+    async fn keyed_registration(&self, opts: &WriteOptions) -> Result<Option<KeyedRegistration>> {
+        const FAMILY: &str = "register_table";
+        let Some(key) = &opts.idempotency_key else {
+            return Ok(None);
+        };
+        let key = receipt_key(FAMILY, &sha256_hex(key.as_str().as_bytes()));
+        let Some(bytes) = self.store.get(&key).await? else {
+            return Ok(None);
+        };
+        let receipt = StoredReceipt::decode(&bytes)?;
+        let digest = receipt.request_digest().to_string();
+        let gate = self.write_format_gate().await?;
+        let identity =
+            WriteIdentity::resolve_with(&self.authority_scope, opts.caller.as_ref(), || {
+                std::future::ready(Ok(gate))
+            })
+            .await?;
+        let binding = identity.request_binding(FAMILY, &digest)?;
+        // Only a receipt of another caller does not admit its own digest.
+        let response = receipt.replay(FAMILY, &digest, binding.as_ref()).ok();
+        Ok(Some(KeyedRegistration {
+            table_id: response
+                .as_ref()
+                .and_then(response_table_id)
+                .map(str::to_string),
+            settled: true,
         }))
     }
 

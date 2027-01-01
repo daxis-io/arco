@@ -19,11 +19,10 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::Value;
-use tracing::warn;
 use ulid::Ulid;
 
-use arco_core::ScopedStorage;
 use arco_core::storage::StorageBackend;
+use arco_core::{ControlPlaneScope, ScopedStorage};
 
 use crate::error::ApiError;
 use crate::server::AppState;
@@ -134,8 +133,8 @@ fn request_context(
     {
         return Err(ApiError::not_found("workspace not found").with_request_id(request_id));
     }
-    let tenant = normalize_scope_id(&tenant, "tenant_id", &request_id)?;
-    let workspace = normalize_scope_id(&workspace, "workspace_id", &request_id)?;
+    ControlPlaneScope::validate_workspace_ids(&tenant, &workspace)
+        .map_err(|err| ApiError::from(err).with_request_id(request_id.clone()))?;
 
     Ok(RequestContext {
         tenant,
@@ -295,50 +294,6 @@ fn extract_from_jwt(
     let groups = extract_groups_claim(obj, &state.config.jwt.groups_claim, request_id)?;
 
     Ok((tenant, workspace, Some(user_id), groups))
-}
-
-fn normalize_scope_id(raw: &str, field: &str, request_id: &str) -> Result<String, ApiError> {
-    let normalized = raw.to_ascii_lowercase();
-
-    if raw != normalized {
-        warn!(
-            field = field,
-            raw = raw,
-            normalized = normalized,
-            "normalized non-canonical scope id"
-        );
-    }
-
-    if normalized.is_empty() {
-        return Err(ApiError::bad_request(format!("{field} cannot be empty"))
-            .with_request_id(request_id.to_string()));
-    }
-
-    if normalized.contains('/') || normalized.contains('\\') {
-        return Err(
-            ApiError::bad_request(format!("{field} cannot contain path separators"))
-                .with_request_id(request_id.to_string()),
-        );
-    }
-
-    if normalized.contains('\n') || normalized.contains('\r') || normalized.contains('\0') {
-        return Err(
-            ApiError::bad_request(format!("{field} cannot contain control characters"))
-                .with_request_id(request_id.to_string()),
-        );
-    }
-
-    if !normalized
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-    {
-        return Err(ApiError::bad_request(format!(
-            "{field} contains invalid characters (allowed: a-z, 0-9, '-', '_')"
-        ))
-        .with_request_id(request_id.to_string()));
-    }
-
-    Ok(normalized)
 }
 
 /// Whether the server has exactly one token verification key that can be used.

@@ -157,6 +157,7 @@ async fn local_pipeline_uat_writes_delta_catalogs_and_completes_run() {
     .await;
     assert_eq!(delta_table.format, "delta");
     arco_test_utils::seed_table_owner(&app.storage, &delta_table.id, DELTA_WRITER).await;
+    arco_test_utils::seed_schema_usage(&app.storage, CATALOG, SCHEMA_NAME, DELTA_WRITER).await;
 
     let delta_data_path = format!("{DELTA_LOCATION}/{DELTA_DATA_FILE}");
     app.storage
@@ -280,22 +281,19 @@ impl TestApp {
 }
 
 async fn create_catalog_schema(app: &TestApp) {
-    let _: Value = post_json(
-        &app.router,
-        "/api/v1/catalogs",
-        json!({ "name": CATALOG }),
-        &[],
-        StatusCode::CREATED,
-    )
-    .await;
-    let _: Value = post_json(
-        &app.router,
-        &format!("/api/v1/catalogs/{CATALOG}/schemas"),
-        json!({ "name": SCHEMA_NAME }),
-        &[],
-        StatusCode::CREATED,
-    )
-    .await;
+    // An administrator creates these; the writer keeps only its table grants.
+    const ADMIN: &str = "catalog_admin";
+    arco_test_utils::seed_metastore_admin(&app.storage, ADMIN).await;
+    for (uri, name) in [
+        ("/api/v1/catalogs".to_string(), CATALOG),
+        (format!("/api/v1/catalogs/{CATALOG}/schemas"), SCHEMA_NAME),
+    ] {
+        let mut request = make_request(Method::POST, &uri, Some(json!({ "name": name })), &[]);
+        request
+            .headers_mut()
+            .insert("X-User-Id", ADMIN.parse().expect("header"));
+        let _: Value = send_json(&app.router, request, StatusCode::CREATED).await;
+    }
 }
 
 async fn register_table(

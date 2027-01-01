@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use arco_catalog::authz::object_access::CatalogAccess;
+use arco_catalog::{CatalogError, MutationTarget};
 use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -28,7 +30,7 @@ use crate::coordinator::{
 use crate::error::{IcebergError, IcebergResult};
 use crate::idempotency::{IdempotencyMarker, transaction_request_hash};
 use crate::pointer::{PointerStoreImpl, UpdateSource};
-use crate::routes::authority;
+use crate::routes::authority::{self, NATIVE_CATALOG};
 
 /// The operation family a multi-table transaction binding records.
 const ICEBERG_MULTI_TABLE_COMMIT_FAMILY: &str = "iceberg_multi_table_commit";
@@ -120,19 +122,46 @@ async fn rename_table(
     let separator = state.config.namespace_separator_decoded();
     let source_namespace = join_namespace(&req.source.namespace, &separator)?;
 
-    let catalog = authority::write(&state, &ctx).await?;
-
     let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
     }
 
-    catalog
-        .rename_native_table(
+    // The name is resolved before the receipt is looked up, so a name that a
+    // concurrent attempt with this key already moved has a receipt to find.
+    let reader = authority::read_for_write(&state, &ctx).await?;
+    let current = match reader
+        .get_native_table(&source_namespace, &req.source.name)
+        .await
+    {
+        Ok(table) => table.map(|table| table.id),
+        Err(CatalogError::NotFound { .. }) => None,
+        Err(error) => return Err(IcebergError::from(error)),
+    };
+    let replay = reader
+        .keyed_native_rename_replay(
             &source_namespace,
             &req.source.name,
             &req.destination.name,
+            options.clone(),
+        )
+        .await;
+    let target = MutationTarget::resolve(current, replay);
+    let access = target.table_id().map_or_else(
+        || CatalogAccess::manage_schema(NATIVE_CATALOG, &source_namespace),
+        |id| CatalogAccess::rename_table(NATIVE_CATALOG, &source_namespace, id),
+    );
+    authority::require(&state, &ctx, &access, "rename_table_denied").await?;
+    let expect = target.admit().map_err(IcebergError::from)?;
+
+    let catalog = authority::write(&state, &ctx).await?;
+    catalog
+        .rename_native_table_expecting(
+            &source_namespace,
+            &req.source.name,
+            &req.destination.name,
+            expect,
             options,
         )
         .await
@@ -256,8 +285,16 @@ async fn commit_transaction(
         .get_native_table(&namespace_name, &identifier.name)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
-        .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &identifier.name))?;
+        .filter(|table| is_iceberg_table(table.format.as_deref()));
+    authority::require_commit(
+        &state,
+        &ctx,
+        &namespace_name,
+        table.as_ref().map(|table| table.id.as_str()),
+    )
+    .await?;
+    let table =
+        table.ok_or_else(|| IcebergError::table_not_found(&namespace_name, &identifier.name))?;
 
     let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
         message: format!("Invalid table UUID: {}", table.id),
@@ -417,7 +454,15 @@ async fn handle_multi_table_commit(
             .get_native_table(&namespace_name, &identifier.name)
             .await
             .map_err(IcebergError::from)?
-            .filter(|t| is_iceberg_table(t.format.as_deref()))
+            .filter(|t| is_iceberg_table(t.format.as_deref()));
+        authority::require_commit(
+            &state,
+            &ctx,
+            &namespace_name,
+            table.as_ref().map(|table| table.id.as_str()),
+        )
+        .await?;
+        let table = table
             .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &identifier.name))?;
 
         let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
@@ -497,6 +542,7 @@ mod tests {
             ..Default::default()
         };
         IcebergState::with_config(storage, config)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(crate::state::Tier1CompactorFactory))
     }
 
@@ -619,7 +665,8 @@ mod tests {
     #[tokio::test]
     async fn test_rename_table_disabled_returns_406() {
         let storage = Arc::new(MemoryBackend::new());
-        let state = IcebergState::new(storage);
+        let state = IcebergState::new(storage)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess));
 
         let req_body = serde_json::json!({
             "source": {"namespace": ["sales"], "name": "orders"},
@@ -650,6 +697,7 @@ mod tests {
             ..Default::default()
         };
         IcebergState::with_config(storage, config)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(crate::state::Tier1CompactorFactory))
     }
 
@@ -750,7 +798,8 @@ mod tests {
     #[tokio::test]
     async fn test_commit_transaction_write_disabled_returns_400() {
         let storage = Arc::new(MemoryBackend::new());
-        let state = IcebergState::new(storage);
+        let state = IcebergState::new(storage)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess));
 
         let req_body = serde_json::json!({
             "table-changes": [

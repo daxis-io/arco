@@ -91,6 +91,7 @@ const ACCEPTED_PLAN: &str = "crates/arco-flow/src/orchestration/accepted_plan.rs
 const ANTI_ENTROPY: &str = "crates/arco-compactor/src/anti_entropy.rs";
 const API_CATALOG_AUTHORITY: &str = "crates/arco-api/src/routes/catalog_authority.rs";
 const AUTHZ_FORMATS: &str = "crates/arco-catalog/src/authz/formats.rs";
+const API_CATALOG_AUTHZ: &str = "crates/arco-api/src/routes/catalog_authz.rs";
 const API_CONFIG: &str = "crates/arco-api/src/config.rs";
 const API_DELTA_ROUTES: &str = "crates/arco-api/src/routes/delta.rs";
 const API_BOOTSTRAP: &str = "crates/arco-api/src/bootstrap.rs";
@@ -122,6 +123,9 @@ const FLOW_COMPACTOR_REPLAY: &str =
     "crates/arco-flow/src/orchestration/compactor/service/replay.rs";
 const FLOW_BOOTSTRAP: &str = "crates/arco-flow/src/orchestration/compactor/bootstrap.rs";
 const FLOW_COMPACTOR_SERVICE: &str = "crates/arco-flow/src/orchestration/compactor/service.rs";
+const FLOW_DURABLE_PUSH: &str =
+    "crates/arco-flow/src/orchestration/compactor/service/durable_push.rs";
+const FLOW_WORKER_PULL: &str = "crates/arco-flow/src/orchestration/worker_pull.rs";
 const FLOW_DISPATCHER: &str = "crates/arco-flow/src/bin/arco_flow_dispatcher.rs";
 const FLOW_LEDGER: &str = "crates/arco-flow/src/orchestration/ledger.rs";
 const FLOW_OUTPUT_UPLOAD: &str = "crates/arco-flow/src/orchestration/callbacks/output_upload.rs";
@@ -1429,9 +1433,9 @@ fn ledger_families() -> Vec<Family> {
                     "let state = ledger.replay().await?;",
                 ),
                 caller(
-                    API_DELTA_ROUTES,
-                    Item::Fn("require_catalog_privilege"),
-                    ".compiled_permissions(&ctx.tenant, &ctx.workspace)",
+                    API_CATALOG_AUTHZ,
+                    Item::Fn("require"),
+                    "arco_uc::permissions::resolve_admitted_permissions(",
                 ),
                 caller(
                     METASTORE_LEDGER,
@@ -1896,12 +1900,48 @@ fn lock_families() -> Vec<Family> {
                 caller(
                     API_ORCHESTRATION_COMPACTION,
                     Item::Fn("acquire_compaction_lease"),
-                    "let lock = DistributedLock::new(storage.backend().clone(), lock_path);",
+                    "let lock = DistributedLock::new(storage.backend().clone(), lock_path)",
                 ),
                 caller(
                     FLOW_STATE,
                     Item::Fn("cancel_run"),
-                    "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
+                    "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path)",
+                ),
+                // An acquisition that keeps no entry drops every workspace's evidence.
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("orchestration_compaction_lock"),
+                    ".with_workspace_appends(storage.tenant_id(), storage.workspace_id())",
+                ),
+                caller(
+                    API_ORCHESTRATION_COMPACTION,
+                    Item::Fn("acquire_compaction_lease"),
+                    ".with_workspace_appends(storage.tenant_id(), storage.workspace_id())",
+                ),
+                caller(
+                    API_ORCHESTRATION_COMPACTION,
+                    Item::Fn("compact_event_paths_with_result"),
+                    ".with_workspace_appends(storage.tenant_id(), storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_STATE,
+                    Item::Fn("cancel_run"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_COMPACTOR_SERVICE,
+                    Item::Fn("acquire_push_compaction_lease"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_DURABLE_PUSH,
+                    Item::Fn("acquire_durable_push_lease"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
+                ),
+                caller(
+                    FLOW_WORKER_PULL,
+                    Item::Fn("transact"),
+                    ".with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())",
                 ),
                 does(
                     Read,
@@ -1910,7 +1950,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits. The flow compactor only reads it, to validate a caller's fence. Its two capability refresh endpoints try to acquire it when they have to publish, so under these grants such a refresh fails and writes nothing",
+            note: "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits. The flow compactor only reads it, to validate a caller's fence. Its two capability refresh endpoints try to acquire it when they have to publish, so under these grants such a refresh fails and writes nothing. The record also keeps evidence of each workspace's acquisitions, which is recorded and unused; see ADR-046",
         },
         Family {
             id: "control-plane-root-lock",
@@ -4437,7 +4477,7 @@ fn gated_families() -> Vec<Family> {
             key_template: "metadata/{version}-{uuid}.metadata.json",
             samples: strings(["metadata/00000-0190f5d4-6a2b-7c3d-8e4f-0123456789ab.metadata.json"]),
             access: vec![gated(Api, &[Read, Create, Delete], ICEBERG)],
-            create: &[Cond::IfAbsent, Cond::Unconditional],
+            create: CREATE_ONLY,
             overwrite: NONE,
             unreached: None,
             shared_prefix_group: None,
@@ -4455,12 +4495,6 @@ fn gated_families() -> Vec<Family> {
                 ),
                 does(
                     Create,
-                    ICEBERG_TABLES,
-                    Item::Fn("register_table"),
-                    "arco_core::storage::WritePrecondition::None,",
-                ),
-                does(
-                    Create,
                     ICEBERG_COMMIT,
                     Item::Fn("commit_table"),
                     "WritePrecondition::DoesNotExist,",
@@ -4471,14 +4505,13 @@ fn gated_families() -> Vec<Family> {
                     Item::Fn("roll_back"),
                     "self.storage.delete(&self.metadata_path).await",
                 ),
-                does(
-                    Delete,
+                caller(
                     ICEBERG_TABLES,
                     Item::Fn("register_table"),
-                    "storage.delete(&new_metadata_storage_path).await",
+                    "let published = TablePublication {",
                 ),
             ],
-            note: "Iceberg table creation writes the first metadata file create-only and registration writes its copy without a precondition, and each removes its own file on rollback; commits create later metadata files create-only",
+            note: "Iceberg table creation and registration write the first metadata file create-only, and each removes its own file on rollback; commits create later metadata files create-only",
         },
         Family {
             id: "managed-delta-placements",

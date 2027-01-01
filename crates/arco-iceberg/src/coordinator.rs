@@ -597,6 +597,11 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         self.governance
             .validate_effective_properties(&new_metadata.properties)
             .await?;
+        self.governance.require_paths_in_table(
+            &base_metadata.location,
+            &base_metadata.properties,
+            &new_metadata.properties,
+        )?;
 
         // Build metadata location
         let new_metadata_location = build_metadata_location(

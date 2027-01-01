@@ -733,11 +733,19 @@ impl<S: StorageBackend> CommitService<S> {
             // attacker-controlled or foreign bucket. Validate the *effective*
             // property map — after updates are applied, before any metadata,
             // pointer, or catalog mutation.
-            if let Err(err) = self
+            let paths = match self
                 .governance
                 .validate_effective_properties(&new_metadata.properties)
                 .await
             {
+                Ok(()) => self.governance.require_paths_in_table(
+                    &base_metadata.location,
+                    &base_metadata.properties,
+                    &new_metadata.properties,
+                ),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = paths {
                 self.finalize_failed_marker(&idempotency_store, &marker, &marker_version, &err)
                     .await?;
                 return Err(err.into());

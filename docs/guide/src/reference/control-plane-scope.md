@@ -66,6 +66,129 @@ production and the cron cadence does not meet the 10 s p99 lag objective.
 | Planner/runtime migration | Design direction, deferred | Partial seam | Partial | N/A | Partial | Existing orchestration path remains |
 | Workspace snapshot/export/roll-forward restore | Yes | Partial deterministic machinery | Yes | No | No operator route | No production caller |
 
+## Transaction route authorization
+
+`ApplyCatalogDdl` and the catalog participants of `CommitRootTransaction`
+authorize the request principal with the same rule as the native table routes,
+over HTTP and gRPC:
+
+| Operation | Required grants |
+|---|---|
+| Register table | `USE_CATALOG`, `USE_SCHEMA` and `CREATE_TABLE` on the schema |
+| Update or drop table | `USE_CATALOG`, `USE_SCHEMA` and `MANAGE` on the table; if the name does not resolve, `USE_CATALOG` and `MANAGE` on the schema |
+| Rename table | The grants to update it, and `CREATE_TABLE` on the schema |
+| Create schema | `USE_CATALOG` and `CREATE_SCHEMA` on the catalog |
+| Create catalog | `CREATE_CATALOG` on the metastore |
+
+Metastore `MANAGE` satisfies every row, and `MANAGE` on a catalog satisfies the
+schema row. Compiled permissions do not read `CREATE_CATALOG` and
+`CREATE_SCHEMA` grants yet, so today these are the only ways to meet the last two
+rows.
+
+A table keeps the location it was registered with. An update that names a
+`location` gets `400` from a caller who may update the table, and stores
+nothing. Grants follow the table ID and not its files, so an owner who could move
+a table could read another table through it. The catalog writers refuse the move
+as well. A registered location must be governed, as on the native routes, and in
+[one plain form](./catalog-authorization-operations.md#the-form-of-a-location).
+
+For the same reason no table can be registered over the files of another one.
+The writer compares the location, and the paths in the table's properties, with
+every table of the state that it commits on, so of two concurrent requests only
+one passes. The refusal is `409` on every route and does not name the other
+table. [Tables that share files](./catalog-authorization-operations.md#tables-that-share-files)
+covers the ones from before.
+
+A refusal is `403`
+(`PERMISSION_DENIED` on gRPC) and stores nothing, including no idempotency
+claim. A root checks all of its catalog operations before any participant runs.
+An update, rename or drop applies only to the table ID it was authorized on; if the name
+refers to another table at commit, the request gets `412`
+(`FAILED_PRECONDITION`).
+
+Update and drop use the same denial message for an existing name and a
+missing name. A principal with the required catalog usage and schema
+`MANAGE` can learn that a name is missing (`404`). That principal still gets
+`403` for an existing table without the required table rights.
+
+There is one exception to a refusal storing nothing. If another request claims
+the key of a root's catalog participant after the root was authorized, the root is
+refused when it reaches that participant. It leaves its own claim, an aborted
+record and its use of the root lock. An orchestration participant listed before
+the catalog one has already run.
+
+A retry is authorized again, on the table the earlier attempt was for. A caller
+who may manage that table gets the recorded outcome, even after the name was
+dropped or reused.
+
+A used idempotency key records what its catalog operation was authorized on: the
+table and its catalog and schema, or the schema alone. A caller without that
+authority is not told about the earlier transaction, whatever state it is in:
+
+- If they may not make the requested change either, they get the same `403` as for
+  an unused key. They do not learn that the key was used. A request without a
+  principal is refused before its name or key is looked up.
+- If they may make the change, they get `409` (`ABORTED` on gRPC), as for a key
+  that they used themselves for another request. The answer does not say whose
+  key it was or what for. They need another key.
+- A root without a catalog operation gets the same `409`. A key used without a
+  catalog operation needs no catalog grant.
+
+If storage fails while the earlier transaction is read, the answer is a server
+error and not a conflict.
+
+A location that may not be recorded is refused before the key is looked up, so
+that `400` does not depend on the key. One request is exempt: the retry of a
+registration that already committed returns its recorded outcome, also when its
+location is no longer governed. An unfinished registration is checked again.
+
+A claim from an earlier version does not record this. The same update or drop is
+then authorized on the table that the claim's event names. If no table can be
+identified, for any reason, only metastore `MANAGE` covers the claim. This
+includes an attempt that stopped before it recorded an event: only a metastore
+administrator can retry it on that key, and other callers use a new key. The same
+registration needs its usual grants. A different request needs metastore `MANAGE`
+to be told of the conflict, unless the claim is for a completed root without a
+catalog operation.
+
+All three transaction lookups accept canonical ULIDs. Invalid IDs and missing
+transactions return `404` (`NOT_FOUND`). An empty ID now returns `404` instead
+of `400`, and a record that cannot be decoded returns `404` instead of `500`.
+
+`GetCatalogTransaction` and `GetRootTransaction` require a principal and check
+current grants against the matching claim's recorded scope. A missing principal
+or insufficient grants give the same `404`. For a valid ID and a principal,
+an unavailable permission view returns `503` (`UNAVAILABLE`) whether or not
+the transaction exists. A root whose receipt or matching claim establishes
+that it has no catalog operation requires no catalog grant.
+
+For catalog attempts, roots with a catalog operation, and root attempts
+without a receipt, only a caller with metastore `MANAGE` can read the attempt
+if its claim is missing, lacks a recorded scope or has been replaced by a
+retry. Other callers receive `404` even if they initiated the attempt. This
+includes orchestration-only
+roots that aborted and were replaced, and unfinished roots claimed by an
+older version without a recorded scope. A claim that cannot be decoded
+returns `404` for everyone.
+
+A storage failure while reading a claim can return `500` even though a
+missing transaction ID returns `404`.
+
+Drain all older replicas before relying on these rules. After a rollback, older
+binaries can read the new records but do not enforce these grants or preserve
+`catalogScope`.
+
+Durable transaction handles, which no route exposes, refuse catalog operations
+until they have a permission model and a caller. A stored handle that already
+holds one can be read, but not staged to, prepared, committed, recovered, aborted
+or expired.
+
+Grants are read when a request is authorized, as on the native table routes, so
+revoking one does not stop a request that already passed the check. For a root,
+this window includes lock waits and the time spent applying earlier participants.
+The catalog participant uses the original decision. Transactions on a
+`control/v1` scope are still refused with `503`.
+
 ## Current thesis
 
 The candidate proves a legacy file-native catalog and locally verified,

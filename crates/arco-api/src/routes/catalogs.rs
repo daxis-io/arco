@@ -339,6 +339,7 @@ pub(crate) async fn get_catalog_inventory(
         (status = 201, description = "Catalog created", body = CatalogResponse),
         (status = 400, description = "Bad request", body = ApiErrorBody),
         (status = 401, description = "Unauthorized", body = ApiErrorBody),
+        (status = 403, description = "Forbidden", body = ApiErrorBody),
         (status = 404, description = "Not found", body = ApiErrorBody),
         (status = 409, description = "Conflict", body = ApiErrorBody),
         (status = 500, description = "Internal error", body = ApiErrorBody),
@@ -366,6 +367,13 @@ pub(crate) async fn create_catalog(
     // durable effect, including the idempotency claim below: a scope this
     // binary cannot write is refused without leaving a claim behind.
     catalog_authority::require_format_writes(&state, &ctx).await?;
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_catalog(),
+        "create_catalog_denied",
+    )
+    .await?;
 
     if uses_control_v1(&state, &ctx) {
         let authority = catalog_authority::resolve(&state, &ctx).await?;
@@ -655,6 +663,7 @@ pub(crate) async fn get_catalog(
         (status = 201, description = "Schema created", body = SchemaResponse),
         (status = 400, description = "Bad request", body = ApiErrorBody),
         (status = 401, description = "Unauthorized", body = ApiErrorBody),
+        (status = 403, description = "Forbidden", body = ApiErrorBody),
         (status = 404, description = "Not found", body = ApiErrorBody),
         (status = 409, description = "Conflict", body = ApiErrorBody),
         (status = 500, description = "Internal error", body = ApiErrorBody),
@@ -684,6 +693,13 @@ pub(crate) async fn create_schema(
     // durable effect, including the idempotency claim below: a scope this
     // binary cannot write is refused without leaving a claim behind.
     catalog_authority::require_format_writes(&state, &ctx).await?;
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_schema(&catalog),
+        "create_schema_denied",
+    )
+    .await?;
 
     if uses_control_v1(&state, &ctx) {
         let schema_record = catalog_authority::resolve(&state, &ctx)

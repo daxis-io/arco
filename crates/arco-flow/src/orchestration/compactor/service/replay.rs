@@ -462,6 +462,7 @@ fn restored(
         pointer_version,
         visibility_status: CompactionVisibility::Visible,
         repair_pending: false,
+        published: false,
     }
 }
 

@@ -3388,8 +3388,9 @@ impl WorkspaceRestoreService {
                 RestoreParticipantInspection::Visible { evidence, .. } => evidence,
                 RestoreParticipantInspection::Ready => {
                     let selected_attempt_sha256 = journal.attempt_sha256.clone();
-                    let (winner, winner_version) = self
-                        .apply_ready_participant_coordinated(
+                    // Boxed because debug builds copy this large future into every caller's frame.
+                    let (winner, winner_version) =
+                        Box::pin(self.apply_ready_participant_coordinated(
                             request,
                             &attempt,
                             participant,
@@ -3398,7 +3399,7 @@ impl WorkspaceRestoreService {
                             version,
                             journal_index,
                             io,
-                        )
+                        ))
                         .await?;
                     let winner_has_receipt = winner
                         .participants

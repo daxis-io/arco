@@ -482,8 +482,8 @@
           ]
         },
         {
-          "file": "crates/arco-api/src/routes/delta.rs",
-          "item": "fn require_catalog_privilege",
+          "file": "crates/arco-api/src/routes/catalog_authz.rs",
+          "item": "fn require",
           "shows": [
             "caller"
           ]
@@ -1083,7 +1083,7 @@
       "root": "bucket",
       "prefix": "locks/orchestration.compaction.lock.json",
       "key_template": "locks/orchestration.compaction.lock.json",
-      "description": "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits. The flow compactor only reads it, to validate a caller's fence. Its two capability refresh endpoints try to acquire it when they have to publish, so under these grants such a refresh fails and writes nothing",
+      "description": "every orchestration append, API cancel and manifest deploy hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work. Both take a fresh lease for a fenced empty repair after an unpublished acquisition, the sweeper only while a cancelled run waits. The flow compactor only reads it, to validate a caller's fence. Its two capability refresh endpoints try to acquire it when they have to publish, so under these grants such a refresh fails and writes nothing. The record also keeps evidence of each workspace's acquisitions, which is recorded and unused; see ADR-046",
       "conditions": {
         "create": [
           "if-absent"
@@ -1222,6 +1222,34 @@
         {
           "file": "crates/arco-flow/src/orchestration/state.rs",
           "item": "fn cancel_run",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/orchestration_compaction.rs",
+          "item": "fn compact_event_paths_with_result",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/service.rs",
+          "item": "fn acquire_push_compaction_lease",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/service/durable_push.rs",
+          "item": "fn acquire_durable_push_lease",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/worker_pull.rs",
+          "item": "fn transact",
           "shows": [
             "caller"
           ]
@@ -4961,11 +4989,10 @@
       "root": "table",
       "prefix": "metadata/",
       "key_template": "metadata/{version}-{uuid}.metadata.json",
-      "description": "Iceberg table creation writes the first metadata file create-only and registration writes its copy without a precondition, and each removes its own file on rollback; commits create later metadata files create-only",
+      "description": "Iceberg table creation and registration write the first metadata file create-only, and each removes its own file on rollback; commits create later metadata files create-only",
       "conditions": {
         "create": [
-          "if-absent",
-          "unconditional"
+          "if-absent"
         ],
         "overwrite": []
       },
@@ -5000,14 +5027,6 @@
           ]
         },
         {
-          "file": "crates/arco-iceberg/src/routes/tables.rs",
-          "item": "fn register_table",
-          "shows": [
-            "create",
-            "delete"
-          ]
-        },
-        {
           "file": "crates/arco-iceberg/src/commit.rs",
           "item": "fn commit_table",
           "shows": [
@@ -5019,6 +5038,13 @@
           "item": "fn roll_back",
           "shows": [
             "delete"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/routes/tables.rs",
+          "item": "fn register_table",
+          "shows": [
+            "caller"
           ]
         }
       ]
@@ -5426,8 +5452,8 @@
           ]
         },
         {
-          "file": "crates/arco-api/src/routes/delta.rs",
-          "item": "fn require_catalog_privilege",
+          "file": "crates/arco-api/src/routes/catalog_authz.rs",
+          "item": "fn require",
           "shows": [
             "caller"
           ]

@@ -123,8 +123,9 @@ Look at `state/orchestration/manifest.pointer.json` before you count on a run or
 a deploy:
 
 - **Pending:** the object is exactly `{"bootstrap":"pending-v1"}`. The workspace
-  is provisioned and nothing has been published yet. Its first publication
-  selects the marker.
+  is provisioned and no manifest snapshot is selected yet. Legacy state may
+  exist, so do not take the workspace for empty. The next publication keeps that
+  state and selects the marker.
 - **Claimed:** the object has the fields `envelope_version`,
   `logical_pointer_base64` and `claim`. The remote compactor refuses it, so this
   rollout does not apply there.
@@ -184,7 +185,7 @@ in fixed words. The response body has the full error, which can quote stored sta
 | `worker_pull` | 409 | Worker-pull workspaces have no refresh |
 | `load_failed` | 400, 404, 409 or 500 | The selected manifest could not be loaded |
 | `lock_contended` | 500 | All ten attempts to take the lock, over about 20 seconds, found it held or lost it to another writer. The holder can have changed in between |
-| `lock_failed` | 404, 409 or 500 | Taking the lock failed for another reason. 500 is a storage error, such as a refused write. 404 means that storage did not find the bucket or object. 409 means that the lock's fencing sequence is used up, so retrying does not help |
+| `lock_failed` | 404, 409 or 500 | Taking the lock failed for another reason. 500 is a storage error, such as a refused write, or an internal lock error, such as a lock record that cannot be parsed. Check `cause` in the compactor's log. 404 means that storage did not find the bucket or object. 409 means that the lock's fencing sequence is used up, so retrying does not help |
 | `publish_unconfirmed` | 400, 404, 409 or 500 | The lock was taken and the publication returned an error. Read the selected manifest to see whether it is visible |
 | `not_visible` | 500 | The publication did not become visible |
 

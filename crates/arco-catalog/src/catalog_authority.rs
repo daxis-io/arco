@@ -40,8 +40,8 @@ use crate::state_store::{
 use crate::tier1_snapshot;
 use crate::write_options::{DecisionSink, WriteOptions};
 use crate::writer::{
-    Catalog, CatalogPatch, CatalogWriter, Column, ColumnDefinition, RegisterTableInSchemaRequest,
-    Schema, SchemaPatch, Table, TablePatch,
+    Catalog, CatalogPatch, CatalogWriter, Column, ColumnDefinition, LOCATION_IS_FIXED,
+    RegisterTableInSchemaRequest, Schema, SchemaPatch, Table, TablePatch,
 };
 use crate::{CatalogReader, SyncCompactor};
 
@@ -944,6 +944,13 @@ enum StoredReceipt {
 }
 
 impl StoredReceipt {
+    fn request_digest(&self) -> &str {
+        match self {
+            Self::Unbound(receipt) => &receipt.request_digest,
+            Self::Bound(receipt) => &receipt.request_digest,
+        }
+    }
+
     fn decode(bytes: &[u8]) -> Result<Self> {
         #[derive(Deserialize)]
         struct VersionProbe {
@@ -1258,6 +1265,7 @@ impl BoundedCatalogTestCommand {
                 schema,
                 name,
                 new_name,
+                expect: TableExpectation::Unchecked,
             },
             Self::DropTable {
                 catalog,
@@ -1410,6 +1418,8 @@ enum FrozenCommand {
         schema: String,
         name: String,
         new_name: String,
+        /// The live table precondition, which is not part of the receipt digest.
+        expect: TableExpectation,
     },
     DropTable {
         catalog: String,
@@ -2646,6 +2656,72 @@ impl KeyedTableReplay {
     }
 }
 
+pub(crate) fn table_without_parents() -> CatalogError {
+    CatalogError::InvariantViolation {
+        message: "the schema or catalog of a table is missing".into(),
+    }
+}
+
+/// The table that a mutation addressed by name acts on.
+///
+/// The caller authorizes [`Self::table_id`] and then calls [`Self::admit`], so
+/// a receipt that cannot be read is not reported to a caller without authority.
+#[derive(Debug)]
+pub struct MutationTarget {
+    table_id: Option<String>,
+    replayed: bool,
+    unreadable: Option<CatalogError>,
+}
+
+impl MutationTarget {
+    /// Chooses the table. `current` is what the name resolves to, read before
+    /// `probe`, the result of looking up the request's receipt.
+    ///
+    /// A receipt that admits the caller decides, also when it names no table. A
+    /// receipt that does not admit them is not disclosed here: the mutation
+    /// meets it after authorization and reports the conflict.
+    #[must_use]
+    pub fn resolve(current: Option<String>, probe: Result<Option<KeyedTableReplay>>) -> Self {
+        let (table_id, replayed, unreadable) = match probe {
+            Ok(Some(replay)) => (replay.table_id, true, None),
+            Ok(None) | Err(CatalogError::PreconditionFailed { .. }) => (current, false, None),
+            Err(error) => (current, false, Some(error)),
+        };
+        Self {
+            table_id,
+            replayed,
+            unreadable,
+        }
+    }
+
+    /// The table to authorize. Without one, the schema is authorized, which
+    /// covers any table the name resolved to.
+    #[must_use]
+    pub fn table_id(&self) -> Option<&str> {
+        self.table_id.as_deref()
+    }
+
+    /// Whether an earlier attempt with the same key already made the change.
+    #[must_use]
+    pub const fn replayed(&self) -> bool {
+        self.replayed
+    }
+
+    /// What the mutation must find, after the caller was authorized.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a receipt that could not be read.
+    pub fn admit(self) -> Result<TableExpectation> {
+        match self.unreadable {
+            Some(error) => Err(error),
+            None => Ok(self
+                .table_id
+                .map_or(TableExpectation::Absent, TableExpectation::Existing)),
+        }
+    }
+}
+
 /// The result of a table registration, with what the caller may undo.
 #[derive(Debug, Clone)]
 pub struct TableRegistration {
@@ -3392,6 +3468,20 @@ impl ControlCatalogAuthority {
         table_id: &str,
         namespace_id: &str,
     ) -> Result<Option<String>> {
+        Ok(self
+            .table_ancestry(table_id)
+            .await?
+            .filter(|(table, _)| table.schema_id == namespace_id)
+            .and_then(|(_, parents)| parents)
+            .map(|(schema, _)| schema.catalog_id))
+    }
+
+    /// A table with its schema and catalog, from one authority view. The parents
+    /// are `None` when a record of one is missing.
+    async fn table_ancestry(
+        &self,
+        table_id: &str,
+    ) -> Result<Option<(TableRecordV1, Option<(SchemaRecordV1, CatalogRecordV1)>)>> {
         let Some(reader) = self.store.read_current().await? else {
             return Ok(None);
         };
@@ -3404,28 +3494,26 @@ impl ControlCatalogAuthority {
                 message: "table ID differs from its key".into(),
             });
         }
-        if table.schema_id != namespace_id {
-            return Ok(None);
-        }
         let Some(schema) = reader
             .get(&object_key(SCHEMA_KIND, &table.schema_id))
             .await?
         else {
-            return Ok(None);
+            return Ok(Some((table, None)));
         };
         let schema = decode_schema(&schema)?;
         let Some(catalog) = reader
             .get(&object_key(CATALOG_KIND, &schema.catalog_id))
             .await?
         else {
-            return Ok(None);
+            return Ok(Some((table, None)));
         };
-        if schema.id != table.schema_id || decode_catalog(&catalog)?.id != schema.catalog_id {
+        let catalog = decode_catalog(&catalog)?;
+        if schema.id != table.schema_id || catalog.id != schema.catalog_id {
             return Err(CatalogError::InvariantViolation {
                 message: "table catalog ancestry differs from its keys".into(),
             });
         }
-        Ok(Some(schema.catalog_id))
+        Ok(Some((table, Some((schema, catalog)))))
     }
 
     /// Lists columns in stable ordinal order for one table ID.
@@ -3895,6 +3983,24 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { reader, .. } => reader.get_table_by_id(table_id).await,
             Self::ControlV1(authority) => authority.get_table_by_id(table_id).await,
+        }
+    }
+
+    /// The names of the catalog and schema that hold a table, from one authority
+    /// view, or `None` when no table has the ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns selected-authority read or integrity errors, also for a table
+    /// whose schema or catalog is missing.
+    pub async fn table_parents(&self, table_id: &str) -> Result<Option<(String, String)>> {
+        match self {
+            Self::Legacy { reader, .. } => reader.table_parents(table_id).await,
+            Self::ControlV1(authority) => match authority.table_ancestry(table_id).await? {
+                None => Ok(None),
+                Some((_, None)) => Err(table_without_parents()),
+                Some((_, Some((schema, catalog)))) => Ok(Some((catalog.name, schema.name))),
+            },
         }
     }
 
@@ -4510,6 +4616,48 @@ impl CatalogAuthority {
         })
     }
 
+    /// The table that an earlier native registration with the idempotency key in
+    /// `opts` registered or reserved an ID for, without writing anything. The
+    /// request is not compared with the recorded one. `None` also when that
+    /// attempt failed or belongs to another caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns record decoding and storage errors.
+    pub async fn keyed_native_registration(&self, opts: &WriteOptions) -> Result<Option<String>> {
+        match self {
+            Self::Legacy { writer, .. } => writer.keyed_registration(opts).await,
+            Self::ControlV1(authority) => authority.keyed_registration(opts).await,
+        }
+    }
+
+    /// Whether [`Self::register_native_table_reporting`] with the same arguments
+    /// would register a table as far as its idempotency key is concerned. It
+    /// writes nothing. `false` when the registration would answer with a recorded
+    /// outcome, or refuse a key that another request or a running attempt holds.
+    ///
+    /// The answer is not reserved: a request that claims the key after this call
+    /// makes the registration refuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid key, and record decoding and storage errors.
+    pub async fn native_registration_proceeds(
+        &self,
+        namespace: &str,
+        request: &RegisterTableInSchemaRequest,
+        opts: &WriteOptions,
+    ) -> Result<bool> {
+        match self {
+            Self::Legacy { writer, .. } => {
+                writer
+                    .registration_proceeds("default", namespace, request, opts)
+                    .await
+            }
+            Self::ControlV1(authority) => authority.registration_proceeds(opts).await,
+        }
+    }
+
     /// Updates table metadata.
     ///
     /// # Errors
@@ -4628,6 +4776,58 @@ impl CatalogAuthority {
         }
     }
 
+    /// Renames a table through the native API's `default` catalog only if
+    /// `table` still resolves as `expect` admits, checked by the commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the selected authority's mutation errors.
+    pub async fn rename_native_table_expecting(
+        &self,
+        namespace: &str,
+        table: &str,
+        new_name: &str,
+        expect: TableExpectation,
+        opts: WriteOptions,
+    ) -> Result<Table> {
+        match self {
+            Self::Legacy { writer, .. } => {
+                writer
+                    .rename_table_expecting(namespace, table, namespace, new_name, &expect, opts)
+                    .await
+            }
+            Self::ControlV1(authority) => {
+                authority
+                    .rename_table_expecting("default", namespace, table, new_name, expect, opts)
+                    .await
+            }
+        }
+    }
+
+    /// Looks up the keyed replay of a native table rename. The legacy authority
+    /// keeps no receipt for a rename, so it has nothing to replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns receipt decoding and replay admission errors.
+    pub async fn keyed_native_rename_replay(
+        &self,
+        namespace: &str,
+        table: &str,
+        new_name: &str,
+        opts: WriteOptions,
+    ) -> Result<Option<KeyedTableReplay>> {
+        match self {
+            Self::Legacy { .. } => Ok(None),
+            Self::ControlV1(authority) => {
+                authority
+                    .keyed_rename_replay("default", namespace, table, new_name, opts)
+                    .await
+            }
+        }
+    }
+
     /// Drops a table and all column records.
     ///
     /// # Errors
@@ -4727,43 +4927,35 @@ impl CatalogAuthority {
         }
     }
 
-    /// Drops the table with the stable ID `table_id` in a catalog and schema,
-    /// and only it: the commit checks that `table` still resolves to that ID.
+    /// Drops a table in a catalog and schema only if `table` still resolves as
+    /// `expect` admits, checked by the commit.
     ///
-    /// Success means this request, or the replay of its own receipt, dropped
-    /// exactly `table_id`, so derived state keyed by that ID may be removed. A
-    /// replayed receipt that names another table, or no table, is refused.
+    /// With [`TableExpectation::Existing`], success means that this request, or
+    /// the replay of its own receipt, dropped exactly that table, so derived
+    /// state keyed by its ID may be removed. A replayed receipt that names
+    /// another table, or no table, is refused.
     ///
     /// # Errors
     ///
     /// Returns `PreconditionFailed` when the identity changed after
     /// authorization, and the selected authority's mutation errors.
-    pub async fn drop_table_by_id(
+    pub async fn drop_table_expecting(
         &self,
         catalog: &str,
         schema: &str,
         table: &str,
-        table_id: &str,
+        expect: TableExpectation,
         opts: WriteOptions,
     ) -> Result<()> {
-        let expect = TableExpectation::Existing(table_id.to_string());
         match self {
-            // The legacy authority keeps no receipt for a drop, so success is
-            // always this request's own checked drop.
             Self::Legacy { writer, .. } => writer
                 .drop_table_in_schema_transaction_expecting(catalog, schema, table, &expect, opts)
                 .await
                 .map(|_| ()),
-            Self::ControlV1(authority) => {
-                let dropped = authority
-                    .drop_table_expecting(catalog, schema, table, expect, opts)
-                    .await?;
-                if dropped.as_deref() == Some(table_id) {
-                    Ok(())
-                } else {
-                    Err(table_identity_changed())
-                }
-            }
+            Self::ControlV1(authority) => authority
+                .drop_table_expecting(catalog, schema, table, expect, opts)
+                .await
+                .map(|_| ()),
         }
     }
 
@@ -4790,23 +4982,27 @@ impl CatalogAuthority {
         }
     }
 
-    /// Looks up the keyed replay of a native table drop. The legacy authority
-    /// keeps no receipt for a drop, so it has nothing to replay.
+    /// Looks up the keyed replay of a table drop. `format` is the format that
+    /// the drop requires, if any: it is part of the request the receipt answers.
+    /// The legacy authority keeps no receipt for a drop, so it has nothing to
+    /// replay.
     ///
     /// # Errors
     ///
     /// Returns receipt decoding and replay admission errors.
-    pub async fn keyed_native_drop_replay(
+    pub async fn keyed_drop_replay(
         &self,
-        namespace: &str,
+        catalog: &str,
+        schema: &str,
         table: &str,
+        format: Option<TableFormat>,
         opts: WriteOptions,
     ) -> Result<Option<KeyedTableReplay>> {
         match self {
             Self::Legacy { .. } => Ok(None),
             Self::ControlV1(authority) => {
                 authority
-                    .keyed_drop_replay("default", namespace, table, opts)
+                    .keyed_drop_replay(catalog, schema, table, format, opts)
                     .await
             }
         }
@@ -4916,9 +5112,9 @@ fn response_deleted(response: &MutationResponseV1) -> Result<()> {
 /// The table identity a table mutation carries into its commit, if it has one.
 fn table_expectation(command: &FrozenCommand) -> Option<&TableExpectation> {
     match command {
-        FrozenCommand::UpdateTable { expect, .. } | FrozenCommand::DropTable { expect, .. } => {
-            Some(expect)
-        }
+        FrozenCommand::UpdateTable { expect, .. }
+        | FrozenCommand::RenameTable { expect, .. }
+        | FrozenCommand::DropTable { expect, .. } => Some(expect),
         _ => None,
     }
 }
@@ -5105,6 +5301,7 @@ fn command_value(command: &FrozenCommand) -> serde_json::Value {
             schema,
             name,
             new_name,
+            expect: _,
         } => serde_json::json!({
             "type": "rename_table",
             "catalog": catalog,
@@ -5432,6 +5629,7 @@ async fn apply_command(
             schema,
             name,
             new_name,
+            expect,
         } => {
             rename_table(
                 txn,
@@ -5441,6 +5639,7 @@ async fn apply_command(
                 new_name,
                 occurred_at_ms,
                 owners_allowed,
+                expect,
             )
             .await
         }
@@ -5721,6 +5920,7 @@ async fn register_table(
         updated_at: occurred_at_ms,
         owner_principal_id: owner.map(str::to_string),
     };
+    require_separate_files(txn, &record).await?;
     txn.put(
         &object_key(TABLE_KIND, id),
         encode_json(&record, "table object")?,
@@ -5763,11 +5963,16 @@ async fn update_table(
     let (_, schema_record) = resolve_schema(txn, &catalog_record.id, schema).await?;
     let (_, mut record) = resolve_table_expecting(txn, &schema_record.id, name, expect).await?;
     ensure_record_writable(&record, owners_allowed)?;
+    let format = record.format.clone();
     if let Some(description) = patch.description {
         record.description = description;
     }
-    if let Some(location) = patch.location {
-        record.location = location;
+    if let Some(location) = patch.location
+        && location != record.location
+    {
+        return Err(CatalogError::Validation {
+            message: LOCATION_IS_FIXED.to_string(),
+        });
     }
     if let Some(format) = patch.format {
         record.format = format
@@ -5775,6 +5980,16 @@ async fn update_table(
             .map(TableFormat::normalize)
             .transpose()
             .map_err(CatalogError::from)?;
+    }
+    if record.format != format {
+        let tables = workspace_tables(txn).await?;
+        let scope = txn.scope();
+        crate::table_location::require_unshared_files(
+            scope.tenant_id(),
+            scope.workspace_id(),
+            &Table::from(record.clone()),
+            &tables,
+        )?;
     }
     record.updated_at = occurred_at_ms;
     txn.put(
@@ -5785,6 +6000,7 @@ async fn update_table(
     Ok(MutationResponseV1::Table(record))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rename_table(
     txn: &mut ControlMvpTxn,
     catalog: &str,
@@ -5793,11 +6009,13 @@ async fn rename_table(
     new_name: &str,
     occurred_at_ms: i64,
     owners_allowed: bool,
+    expect: &TableExpectation,
 ) -> Result<MutationResponseV1> {
     validate_name(new_name, "table")?;
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let (_, schema_record) = resolve_schema(txn, &catalog_record.id, schema).await?;
-    let (old_index, mut record) = resolve_table(txn, &schema_record.id, name).await?;
+    let (old_index, mut record) =
+        resolve_table_expecting(txn, &schema_record.id, name, expect).await?;
     ensure_record_writable(&record, owners_allowed)?;
     if new_name != record.name {
         let next_index = name_index_key(TABLE_KIND, Some(&schema_record.id), new_name);
@@ -5894,17 +6112,6 @@ async fn resolve_schema(
     Ok((index_key, record))
 }
 
-async fn resolve_table(
-    txn: &mut ControlMvpTxn,
-    schema_id: &str,
-    name: &str,
-) -> Result<(Vec<u8>, TableRecordV1)> {
-    let index_key = name_index_key(TABLE_KIND, Some(schema_id), name);
-    let id = require_index(txn, &index_key, "table", name).await?;
-    let record = require_record(txn, &object_key(TABLE_KIND, &id), "table", name).await?;
-    Ok((index_key, record))
-}
-
 /// Resolves a table by name and admits the resolution against `expect` under
 /// the same transaction the mutation writes in. An unresolved name is
 /// `NotFound` only when the expectation allowed the name to be absent.
@@ -5980,6 +6187,38 @@ async fn assert_name_available(
         });
     }
     txn.point_assert_absent(key).await
+}
+
+/// Applies [`crate::table_location`] to the tables this transaction commits on.
+/// The commit compares the authority head, so a table registered meanwhile
+/// makes it start again.
+async fn require_separate_files(txn: &mut ControlMvpTxn, record: &TableRecordV1) -> Result<()> {
+    let tables = workspace_tables(txn).await?;
+    let scope = txn.scope();
+    crate::table_location::require_separate_files(
+        scope.tenant_id(),
+        scope.workspace_id(),
+        &Table::from(record.clone()),
+        &tables,
+    )
+}
+
+/// The tables to compare a location with. There is no index of locations, so
+/// this reads all of them, and any change to a table makes the commit retry.
+async fn workspace_tables(txn: &mut ControlMvpTxn) -> Result<Vec<Table>> {
+    match txn_scan_decoded::<TableRecordV1>(txn, &object_prefix(TABLE_KIND)).await {
+        Ok(rows) => Ok(rows.into_iter().map(|(_, row)| Table::from(row)).collect()),
+        // A bounded authority reads at most 16 blocks in a transaction.
+        Err(CatalogError::MaintenanceBackpressure { .. }) => {
+            Err(CatalogError::MaintenanceBackpressure {
+                message: "the workspace has too many tables for this authority format: a new \
+                          location or format is compared with every table, and the format cannot \
+                          read them in one transaction; nothing was changed"
+                    .into(),
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn txn_scan_decoded<T: AuthorityRecord>(
@@ -6902,11 +7141,63 @@ impl ControlCatalogAuthority {
         new_name: &str,
         opts: WriteOptions,
     ) -> Result<Table> {
+        self.rename_table_expecting(
+            catalog,
+            schema,
+            name,
+            new_name,
+            TableExpectation::Unchecked,
+            opts,
+        )
+        .await
+    }
+
+    /// Looks up the keyed replay of a rename, without writing anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns receipt decoding and replay admission errors.
+    pub async fn keyed_rename_replay(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+        new_name: &str,
+        opts: WriteOptions,
+    ) -> Result<Option<KeyedTableReplay>> {
         let command = FrozenCommand::RenameTable {
             catalog: catalog.to_string(),
             schema: schema.to_string(),
             name: name.to_string(),
             new_name: new_name.to_string(),
+            expect: TableExpectation::Unchecked,
+        };
+        self.keyed_table_replay("rename_table", &command, opts)
+            .await
+    }
+
+    /// Renames a table only if `name` still resolves as `expect` admits,
+    /// checked in the commit's own transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PreconditionFailed` when the identity changed after
+    /// authorization, and the same errors as [`Self::rename_table`].
+    pub async fn rename_table_expecting(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+        new_name: &str,
+        expect: TableExpectation,
+        opts: WriteOptions,
+    ) -> Result<Table> {
+        let command = FrozenCommand::RenameTable {
+            catalog: catalog.to_string(),
+            schema: schema.to_string(),
+            name: name.to_string(),
+            new_name: new_name.to_string(),
+            expect,
         };
         let response = self
             .execute(freeze_mutation("rename_table", &command, opts)?)
@@ -6963,6 +7254,7 @@ impl ControlCatalogAuthority {
     }
 
     /// Looks up the keyed replay of a drop, without writing anything.
+    /// `format` is the one the drop requires, if any.
     ///
     /// # Errors
     ///
@@ -6972,13 +7264,20 @@ impl ControlCatalogAuthority {
         catalog: &str,
         schema: &str,
         name: &str,
+        format: Option<TableFormat>,
         opts: WriteOptions,
     ) -> Result<Option<KeyedTableReplay>> {
         let command = FrozenCommand::DropTable {
             catalog: catalog.to_string(),
             schema: schema.to_string(),
             name: name.to_string(),
-            expect: TableExpectation::Unchecked,
+            // The digest covers the required format, not the table ID.
+            expect: format.map_or(TableExpectation::Unchecked, |format| {
+                TableExpectation::ExistingWithFormat {
+                    id: String::new(),
+                    format,
+                }
+            }),
         };
         self.keyed_table_replay("drop_table", &command, opts).await
     }
@@ -7021,6 +7320,43 @@ impl ControlCatalogAuthority {
         Ok(Some(KeyedTableReplay {
             table_id: response_table_id(&response).map(str::to_string),
         }))
+    }
+
+    /// A receipt is written in the transaction that registers the table, so a key
+    /// without one is unused, and one with any receipt registers nothing more.
+    async fn registration_proceeds(&self, opts: &WriteOptions) -> Result<bool> {
+        let Some(key) = &opts.idempotency_key else {
+            return Ok(true);
+        };
+        validate_write_options_idempotency(opts)?;
+        let key = receipt_key("register_table", &sha256_hex(key.as_str().as_bytes()));
+        Ok(self.store.get(&key).await?.is_none())
+    }
+
+    async fn keyed_registration(&self, opts: &WriteOptions) -> Result<Option<String>> {
+        const FAMILY: &str = "register_table";
+        let Some(key) = &opts.idempotency_key else {
+            return Ok(None);
+        };
+        let key = receipt_key(FAMILY, &sha256_hex(key.as_str().as_bytes()));
+        let Some(bytes) = self.store.get(&key).await? else {
+            return Ok(None);
+        };
+        let receipt = StoredReceipt::decode(&bytes)?;
+        let digest = receipt.request_digest().to_string();
+        let gate = self.write_format_gate().await?;
+        let identity =
+            WriteIdentity::resolve_with(&self.authority_scope, opts.caller.as_ref(), || {
+                std::future::ready(Ok(gate))
+            })
+            .await?;
+        let binding = identity.request_binding(FAMILY, &digest)?;
+        // Only a receipt of another caller does not admit its own digest.
+        let response = receipt.replay(FAMILY, &digest, binding.as_ref()).ok();
+        Ok(response
+            .as_ref()
+            .and_then(response_table_id)
+            .map(str::to_string))
     }
 
     fn execute(&self, frozen: FrozenMutation) -> impl Future<Output = Result<MutationResponseV1>> {
@@ -8767,6 +9103,169 @@ mod adr045_writer_tests {
         }
     }
 
+    /// The versioned authority compares locations in the transaction that it
+    /// commits, so a concurrent registration cannot pass either.
+    #[tokio::test]
+    async fn a_table_cannot_overlap_another_one() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let first = authority(&storage);
+        let second = authority(&storage);
+        first
+            .create_catalog("sales", None, WriteOptions::default())
+            .await
+            .unwrap();
+        first
+            .create_schema("sales", "raw", None, WriteOptions::default())
+            .await
+            .unwrap();
+        let at = |name: &str, location: &str, format: &str| RegisterTableInSchemaRequest {
+            location: Some(location.to_string()),
+            format: Some(format.to_string()),
+            ..table_request(name)
+        };
+        let overlap = |error: &CatalogError| {
+            matches!(error, CatalogError::RequestFailed { http_status: 409, message }
+                if message.contains("overlaps"))
+        };
+        for round in 0..4 {
+            let (folder, part) = (format!("raw/{round}"), format!("s3://any/raw/{round}/part"));
+            let (left, right) = (format!("left{round}"), format!("right{round}"));
+            let (left, right) = tokio::join!(
+                first.register_table_in_schema(
+                    "sales",
+                    "raw",
+                    at(&left, &folder, "delta"),
+                    WriteOptions::default()
+                ),
+                second.register_table_in_schema(
+                    "sales",
+                    "raw",
+                    at(&right, &part, "iceberg"),
+                    WriteOptions::default()
+                ),
+            );
+            let errors: Vec<_> = [left.err(), right.err()].into_iter().flatten().collect();
+            assert!(
+                errors.len() == 1 && errors.iter().all(overlap),
+                "{errors:?}"
+            );
+        }
+        first
+            .register_table_in_schema(
+                "sales",
+                "raw",
+                at("apart", "s3://elsewhere/raw/0", "parquet"),
+                WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        let update = |patch| {
+            first.update_table_in_schema("sales", "raw", "apart", patch, WriteOptions::default())
+        };
+        let format = TablePatch {
+            format: Some(Some("delta".to_string())),
+            ..TablePatch::default()
+        };
+        let error = update(format).await.unwrap_err();
+        assert!(overlap(&error), "{error:?}");
+        let to = |location: &str| TablePatch {
+            location: Some(Some(location.to_string())),
+            ..TablePatch::default()
+        };
+        // A table does not move, not even to a free location.
+        for location in ["raw/0", "s3://elsewhere/free"] {
+            let error = update(to(location)).await.unwrap_err();
+            assert!(
+                matches!(&error, CatalogError::Validation { message } if message == LOCATION_IS_FIXED),
+                "{error:?}"
+            );
+        }
+        update(to("s3://elsewhere/raw/0")).await.unwrap();
+    }
+
+    /// The bounded format cannot read every table of a large workspace in one
+    /// transaction. A registration says so instead of naming an internal limit.
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn a_bounded_authority_says_when_it_has_too_many_tables() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let scope = StateScope::new("tenant", "workspace", "catalog");
+        let store = ControlMvpStateStore::new_synthetic_bounded(storage.clone(), scope).unwrap();
+        let rows = (0..17 * 256).map(|index| {
+            let id = format!("table-{index:08}");
+            let record = TableRecordV1 {
+                version: RECORD_VERSION,
+                id: id.clone(),
+                schema_id: "schema".to_string(),
+                name: id.clone(),
+                description: None,
+                location: Some(format!("s3://lake/{id}")),
+                format: Some("parquet".to_string()),
+                table_type: None,
+                properties: None,
+                created_at: 0,
+                updated_at: 0,
+                owner_principal_id: None,
+            };
+            crate::state_store::SyntheticKvEntry {
+                key: object_key(TABLE_KIND, &id),
+                generation: 1,
+                value: Some(encode_json(&record, "table object").unwrap().to_vec()),
+            }
+        });
+        store
+            .install_synthetic_genesis("many-tables", 1, 17 * 256, rows, 0, std::iter::empty())
+            .await
+            .unwrap();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        let error = workspace_tables(&mut txn).await.unwrap_err();
+        assert!(
+            matches!(&error, CatalogError::MaintenanceBackpressure { message }
+                if message.contains("too many tables")),
+            "{error:?}"
+        );
+    }
+
+    /// Every stored format is one that [`crate::table_location`] knows.
+    #[tokio::test]
+    async fn other_file_formats_are_not_stored() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let control = authority(&storage);
+        control
+            .create_catalog("sales", None, WriteOptions::default())
+            .await
+            .unwrap();
+        control
+            .create_schema("sales", "raw", None, WriteOptions::default())
+            .await
+            .unwrap();
+        for format in ["csv", "json", "avro", "orc", "text"] {
+            let refused = control
+                .register_table_in_schema(
+                    "sales",
+                    "raw",
+                    RegisterTableInSchemaRequest {
+                        location: Some(format!("s3://lake/{format}")),
+                        format: Some(format.to_string()),
+                        ..table_request(format)
+                    },
+                    WriteOptions::default(),
+                )
+                .await;
+            assert!(
+                matches!(&refused, Err(CatalogError::Validation { message })
+                    if message.contains("unknown table format")),
+                "{refused:?}"
+            );
+        }
+    }
+
     async fn values(
         authority: &ControlCatalogAuthority,
         prefix: Vec<u8>,
@@ -8862,6 +9361,44 @@ mod adr045_writer_tests {
         assert_eq!(actors, ["alice", "alice", "bob"]);
     }
 
+    #[test]
+    fn an_unreadable_receipt_waits_for_the_authorization() {
+        let current = || Some("current".to_string());
+        let unreadable = || {
+            Err(CatalogError::Serialization {
+                message: "receipt".into(),
+            })
+        };
+        let refused = || {
+            Err(CatalogError::PreconditionFailed {
+                message: "another caller".into(),
+            })
+        };
+        let replay = |table: Option<&str>| {
+            Ok(Some(KeyedTableReplay {
+                table_id: table.map(str::to_string),
+            }))
+        };
+        let existing = |id: &str| TableExpectation::Existing(id.to_string());
+        for (probe, authorize, replayed, admitted) in [
+            (Ok(None), Some("current"), false, Some(existing("current"))),
+            (refused(), Some("current"), false, Some(existing("current"))),
+            (unreadable(), Some("current"), false, None),
+            (
+                replay(Some("dropped")),
+                Some("dropped"),
+                true,
+                Some(existing("dropped")),
+            ),
+            (replay(None), None, true, Some(TableExpectation::Absent)),
+        ] {
+            let target = MutationTarget::resolve(current(), probe);
+            assert_eq!(target.table_id(), authorize);
+            assert_eq!(target.replayed(), replayed);
+            assert_eq!(target.admit().ok(), admitted);
+        }
+    }
+
     /// A drop receipt names the table it dropped only in the bound format. The
     /// format before the marker stays readable by every older binary.
     #[tokio::test]
@@ -8923,7 +9460,7 @@ mod adr045_writer_tests {
             assert_eq!(receipt["response"], response);
 
             let replay = authority
-                .keyed_drop_replay("sales", "emea", "orders", as_("alice", KEY_A))
+                .keyed_drop_replay("sales", "emea", "orders", None, as_("alice", KEY_A))
                 .await
                 .unwrap()
                 .unwrap();

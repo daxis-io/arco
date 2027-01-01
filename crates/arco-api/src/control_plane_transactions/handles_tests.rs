@@ -20,24 +20,24 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 
 use arco_core::FlowPaths;
-use arco_core::catalog_paths::{CatalogDomain, CatalogPaths};
 use arco_core::control_plane_transactions::{
-    CatalogTxReceipt, ControlPlaneHandleFailureCategory, ControlPlaneHandleRecord,
-    ControlPlaneHandleScope, ControlPlaneHandleStatus, ControlPlaneIdempotencyRecord,
-    ControlPlaneTxDomain, ControlPlaneTxKind, ControlPlaneTxPaths, ControlPlaneTxRecord,
-    ControlPlaneTxStatus, OrchestrationTxReceipt, RootTxManifest, RootTxReceipt,
+    ControlPlaneHandleFailureCategory, ControlPlaneHandleRecord, ControlPlaneHandleScope,
+    ControlPlaneHandleStatus, ControlPlaneIdempotencyRecord, ControlPlaneTxDomain,
+    ControlPlaneTxKind, ControlPlaneTxPaths, ControlPlaneTxRecord, ControlPlaneTxStatus,
+    OrchestrationTxReceipt, RootTxManifest, RootTxReceipt,
 };
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
 use arco_proto::arco::catalog::v1::{
-    CatalogDdlOperation, CatalogObjectLifecycleState, ColumnDefinition as ProtoColumnDefinition,
-    CreateCatalogOp, CreateSchemaOp, MetastoreMutation, RegisterTableOp, StorageCredential,
-    TableFormat, catalog_ddl_operation, metastore_mutation,
+    CatalogDdlOperation, CatalogObjectLifecycleState, CreateCatalogOp, MetastoreMutation,
+    StorageCredential, catalog_ddl_operation, metastore_mutation,
 };
 use arco_proto::arco::common::v1::{PartitionDimension, PartitionKey};
-use arco_proto::arco::controlplane::v1::ApplyCatalogDdlRequest;
-use arco_proto::arco::controlplane::v1::{DomainMutation, OrchestrationBatchSpec, domain_mutation};
+use arco_proto::arco::controlplane::v1::{
+    ApplyCatalogDdlRequest, CommitOrchestrationBatchRequest, DomainMutation,
+    OrchestrationBatchSpec, domain_mutation,
+};
 use arco_proto::arco::orchestration::v1::{
     OrchestrationEventEnvelope, RunCancelRequested, TaskCallbackOutput, TaskFinished, TaskOutcome,
     orchestration_event_envelope,
@@ -65,15 +65,6 @@ struct PutGate {
     entered: Arc<Notify>,
     release: Arc<Notify>,
     attempted: Option<Arc<Mutex<Option<Bytes>>>>,
-}
-
-#[derive(Debug)]
-struct HeadGate {
-    target: PutGateTarget,
-    skip: usize,
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-    observed_path: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Debug)]
@@ -107,7 +98,9 @@ struct NoListFaultBackend {
     put_after_write_failure: Mutex<Option<PutFailure>>,
     put_corruption: Mutex<Option<String>>,
     put_gate: Mutex<Option<PutGate>>,
-    head_gate: Mutex<Option<HeadGate>>,
+    /// Every path read, for tests that prove an object is not read.
+    reads: Mutex<Vec<String>>,
+    get_failure: Mutex<Option<String>>,
     list_calls: AtomicUsize,
 }
 
@@ -126,7 +119,8 @@ impl NoListFaultBackend {
             put_after_write_failure: Mutex::new(None),
             put_corruption: Mutex::new(None),
             put_gate: Mutex::new(None),
-            head_gate: Mutex::new(None),
+            reads: Mutex::new(Vec::new()),
+            get_failure: Mutex::new(None),
             list_calls: AtomicUsize::new(0),
         }
     }
@@ -209,24 +203,6 @@ impl NoListFaultBackend {
         (entered, release, attempted)
     }
 
-    fn gate_transaction_record_head_after(
-        &self,
-        domain: ControlPlaneTxDomain,
-        skip: usize,
-    ) -> (Arc<Notify>, Arc<Notify>, Arc<Mutex<Option<String>>>) {
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let observed_path = Arc::new(Mutex::new(None));
-        *self.head_gate.lock().expect("head gate mutex") = Some(HeadGate {
-            target: PutGateTarget::TransactionRecord(domain),
-            skip,
-            entered: entered.clone(),
-            release: release.clone(),
-            observed_path: observed_path.clone(),
-        });
-        (entered, release, observed_path)
-    }
-
     fn list_calls(&self) -> usize {
         self.list_calls.load(Ordering::SeqCst)
     }
@@ -235,6 +211,20 @@ impl NoListFaultBackend {
 #[async_trait]
 impl StorageBackend for NoListFaultBackend {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.reads
+            .lock()
+            .expect("read log mutex")
+            .push(path.to_string());
+        let failed = self
+            .get_failure
+            .lock()
+            .expect("get failure mutex")
+            .take_if(|suffix| path.ends_with(suffix.as_str()));
+        if failed.is_some() {
+            return Err(arco_core::Error::storage(
+                "injected handle test get failure",
+            ));
+        }
         self.inner.get(path).await
     }
 
@@ -337,25 +327,10 @@ impl StorageBackend for NoListFaultBackend {
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
-        let gate = {
-            let mut guard = self.head_gate.lock().expect("head gate mutex");
-            match guard.as_mut() {
-                Some(gate) if gate.target.matches(path) && gate.skip == 0 => guard.take(),
-                Some(gate) if gate.target.matches(path) => {
-                    gate.skip = gate.skip.saturating_sub(1);
-                    None
-                }
-                _ => None,
-            }
-        };
-        if let Some(gate) = gate {
-            *gate
-                .observed_path
-                .lock()
-                .expect("head gate observed path mutex") = Some(path.to_string());
-            gate.entered.notify_one();
-            gate.release.notified().await;
-        }
+        self.reads
+            .lock()
+            .expect("read log mutex")
+            .push(path.to_string());
         self.inner.head(path).await
     }
 
@@ -394,30 +369,6 @@ fn create_catalog(name: &str) -> CatalogDdlOperation {
     }
 }
 
-fn create_schema(catalog: &str, schema: &str) -> CatalogDdlOperation {
-    CatalogDdlOperation {
-        op: Some(catalog_ddl_operation::Op::CreateSchema(CreateSchemaOp {
-            catalog: catalog.to_string(),
-            schema: schema.to_string(),
-            description: Some("staged through a typed handle".to_string()),
-        })),
-    }
-}
-
-fn register_table(location: &str) -> CatalogDdlOperation {
-    CatalogDdlOperation {
-        op: Some(catalog_ddl_operation::Op::RegisterTable(RegisterTableOp {
-            catalog: "default".to_string(),
-            schema: "default".to_string(),
-            table: "secret_probe".to_string(),
-            description: None,
-            location: Some(location.to_string()),
-            format: Some(TableFormat::Delta as i32),
-            columns: Vec::new(),
-        })),
-    }
-}
-
 fn credential_mutation() -> DomainMutation {
     DomainMutation {
         kind: Some(domain_mutation::Kind::Metastore(MetastoreMutation {
@@ -435,9 +386,21 @@ fn credential_mutation() -> DomainMutation {
     }
 }
 
-fn catalog_domain_mutation(name: &str) -> DomainMutation {
+/// A cancellation of run `name`, staged for a durable handle.
+fn staged_batch(name: &str) -> OrchestrationBatchSpec {
+    orchestration_batch(name, &format!("{name}-event"))
+}
+
+/// [`staged_batch`] with another event source.
+fn batch_from(source: &str) -> OrchestrationBatchSpec {
+    let mut batch = staged_batch("source-probe");
+    batch.events[0].source = source.to_string();
+    batch
+}
+
+fn root_mutation(name: &str) -> DomainMutation {
     DomainMutation {
-        kind: Some(domain_mutation::Kind::Catalog(create_catalog(name))),
+        kind: Some(domain_mutation::Kind::Orchestration(staged_batch(name))),
     }
 }
 
@@ -445,6 +408,8 @@ fn orchestration_batch(run_id: &str, event_id: &str) -> OrchestrationBatchSpec {
     use std::collections::HashMap;
     use std::sync::OnceLock;
     static IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    // Later batches need later IDs, also within one millisecond.
+    static NEXT: Mutex<Option<ulid::Generator>> = Mutex::new(None);
     let current = ulid::Ulid::from_string(event_id).ok().is_some_and(|id| {
         id.to_string() == event_id
             && (i128::from(id.timestamp_ms()) - i128::from(Utc::now().timestamp_millis())).abs()
@@ -457,7 +422,14 @@ fn orchestration_batch(run_id: &str, event_id: &str) -> OrchestrationBatchSpec {
             .lock()
             .expect("fixture event IDs")
             .entry(event_id.to_string())
-            .or_insert_with(|| ulid::Ulid::new().to_string())
+            .or_insert_with(|| {
+                NEXT.lock()
+                    .expect("fixture ID generator")
+                    .get_or_insert_with(ulid::Generator::new)
+                    .generate()
+                    .expect("fixture event ID")
+                    .to_string()
+            })
             .clone()
     };
     OrchestrationBatchSpec {
@@ -625,20 +597,20 @@ impl SeededExactPredecessor {
     }
 }
 
-async fn seed_aborted_catalog_claim(
+async fn seed_aborted_claim(
     backend: Arc<dyn StorageBackend>,
     identity: &str,
-    operation: &CatalogDdlOperation,
+    operation: &OrchestrationBatchSpec,
     now: chrono::DateTime<Utc>,
 ) -> String {
     let tx_id = ulid::Ulid::new().to_string();
-    let request_hash = catalog_request_hash(operation);
+    let request_hash = batch_request_hash(operation);
     put_json(
         backend.clone(),
-        &ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, identity),
+        &ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Orchestration, identity),
         &ControlPlaneIdempotencyRecord {
             tx_id: tx_id.clone(),
-            kind: ControlPlaneTxKind::CatalogDdl,
+            kind: ControlPlaneTxKind::OrchestrationBatch,
             request_id: identity.to_string(),
             idempotency_key: identity.to_string(),
             request_hash: request_hash.clone(),
@@ -646,21 +618,22 @@ async fn seed_aborted_catalog_claim(
             visible_at: None,
             tx_record: None,
             binding: None,
+            catalog_scope: None,
         },
     )
     .await;
     put_json(
         backend,
-        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &tx_id),
+        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Orchestration, &tx_id),
         &ControlPlaneTxRecord::<serde_json::Value> {
             tx_id: tx_id.clone(),
-            kind: ControlPlaneTxKind::CatalogDdl,
+            kind: ControlPlaneTxKind::OrchestrationBatch,
             status: ControlPlaneTxStatus::Aborted,
             repair_pending: false,
             request_id: identity.to_string(),
             idempotency_key: identity.to_string(),
             request_hash,
-            lock_path: CatalogPaths::domain_lock(CatalogDomain::Catalog),
+            lock_path: "locks/orchestration.compaction.lock.json".to_string(),
             fencing_token: 0,
             prepared_at: now,
             visible_at: None,
@@ -856,14 +829,31 @@ async fn rewrite_handle(
     record
 }
 
-fn catalog_request_hash(operation: &CatalogDdlOperation) -> String {
-    super::CatalogMutation::from_proto(operation)
-        .expect("catalog mutation")
-        .request_hash()
-        .expect("catalog request hash")
+fn batch_request(batch: OrchestrationBatchSpec) -> CommitOrchestrationBatchRequest {
+    CommitOrchestrationBatchRequest {
+        events: batch.events,
+    }
 }
 
-async fn seed_visible_catalog_claim(
+/// The hash the public route computes for `batch`.
+fn batch_request_hash(batch: &OrchestrationBatchSpec) -> String {
+    let mut batch = batch.clone();
+    super::stamp_cancellation_principal(&mut batch.events, &request_context());
+    let batch = super::OrchestrationBatchMutation::from_spec(&batch).expect("orchestration batch");
+    let events = batch
+        .events(&super::ResolvedRequestMetadata {
+            tenant: TENANT.to_string(),
+            workspace: WORKSPACE.to_string(),
+            request_id: "hash".to_string(),
+            idempotency_key: "hash".to_string(),
+        })
+        .expect("runtime events");
+    batch
+        .request_hash_for_events(&events)
+        .expect("orchestration request hash")
+}
+
+async fn seed_visible_claim(
     backend: Arc<dyn StorageBackend>,
     participant: &arco_core::control_plane_transactions::ControlPlaneHandleParticipant,
     marker_request_id: &str,
@@ -874,19 +864,20 @@ async fn seed_visible_catalog_claim(
 ) -> String {
     let tx_id = ulid::Ulid::new().to_string();
     let commit_id = ulid::Ulid::new().to_string();
-    let receipt = CatalogTxReceipt {
+    let receipt = OrchestrationTxReceipt {
         tx_id: receipt_tx_id.unwrap_or(&tx_id).to_string(),
-        event_id: ulid::Ulid::new().to_string(),
         commit_id: commit_id.clone(),
         manifest_id: "00000000000000000001".to_string(),
-        snapshot_version: 1,
+        revision_ulid: ulid::Ulid::new().to_string(),
+        delta_id: ulid::Ulid::new().to_string(),
         pointer_version: "seeded-pointer-version".to_string(),
-        read_token: "catalog:seeded-manifest".to_string(),
+        events_processed: 1,
+        read_token: "orchestration:seeded-manifest".to_string(),
         visible_at: now,
     };
     let marker = ControlPlaneIdempotencyRecord {
         tx_id: tx_id.clone(),
-        kind: ControlPlaneTxKind::CatalogDdl,
+        kind: ControlPlaneTxKind::OrchestrationBatch,
         request_id: marker_request_id.to_string(),
         idempotency_key: participant.idempotency_key.clone(),
         request_hash: request_hash.to_string(),
@@ -894,16 +885,17 @@ async fn seed_visible_catalog_claim(
         visible_at: Some(now),
         tx_record: None,
         binding: None,
+        catalog_scope: None,
     };
     let record = ControlPlaneTxRecord::<serde_json::Value> {
         tx_id: tx_id.clone(),
-        kind: ControlPlaneTxKind::CatalogDdl,
+        kind: ControlPlaneTxKind::OrchestrationBatch,
         status: ControlPlaneTxStatus::Visible,
         repair_pending: false,
         request_id: record_request_id.to_string(),
         idempotency_key: participant.idempotency_key.clone(),
         request_hash: request_hash.to_string(),
-        lock_path: "locks/catalog.lock.json".to_string(),
+        lock_path: "locks/orchestration.compaction.lock.json".to_string(),
         fencing_token: 1,
         prepared_at: now,
         visible_at: Some(now),
@@ -913,7 +905,7 @@ async fn seed_visible_catalog_claim(
     put_json(
         backend.clone(),
         &ControlPlaneTxPaths::idempotency(
-            ControlPlaneTxDomain::Catalog,
+            ControlPlaneTxDomain::Orchestration,
             &participant.idempotency_key,
         ),
         &marker,
@@ -921,13 +913,13 @@ async fn seed_visible_catalog_claim(
     .await;
     put_json(
         backend.clone(),
-        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &tx_id),
+        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Orchestration, &tx_id),
         &record,
     )
     .await;
     put_json(
         backend,
-        &CatalogPaths::commit(CatalogDomain::Catalog, &commit_id),
+        &ControlPlaneTxPaths::orchestration_commit_receipt(&commit_id),
         &serde_json::json!({ "seeded": true }),
     )
     .await;
@@ -1006,11 +998,11 @@ async fn create_adopts_a_byte_identical_handle_after_an_ambiguous_write_without_
     assert_eq!(persisted, created.handle);
 
     let staged = handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("ambiguous_create"),
+            staged_batch("ambiguous_create"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -1032,24 +1024,24 @@ async fn typed_staging_is_immutable_retryable_and_prepare_freezes_participants()
         .expect("create handle");
 
     let staged = handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("analytics"),
+            staged_batch("analytics"),
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("stage typed catalog mutation");
+        .expect("stage typed mutation");
     assert_eq!(staged.mutation_refs.len(), 1);
     assert_eq!(staged.mutation_refs[0].ordinal, 1);
 
     let retry = handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("analytics"),
+            staged_batch("analytics"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -1057,11 +1049,11 @@ async fn typed_staging_is_immutable_retryable_and_prepare_freezes_participants()
     assert_eq!(retry, staged);
 
     let conflict = handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("different"),
+            staged_batch("different"),
             now + chrono::Duration::seconds(2),
         )
         .await
@@ -1090,7 +1082,7 @@ async fn typed_staging_is_immutable_retryable_and_prepare_freezes_participants()
         .expect("canonical mutation path");
     let bytes = storage.get_raw(&mutation_path).await.expect("staged bytes");
     let wire = String::from_utf8_lossy(&bytes);
-    assert!(wire.contains("catalog"));
+    assert!(wire.contains("orchestration"));
     assert!(!wire.contains(created.review_token.expose()));
 }
 
@@ -1119,11 +1111,11 @@ async fn staging_rejects_credentials_opaque_root_mutations_and_secret_bearing_lo
     assert!(credential_error.message().contains("unsupported"));
 
     let uri_error = handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            register_table("s3://access:secret@bucket/table?token=plaintext"),
+            batch_from("s3://access:secret@bucket/table?token=plaintext"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -1143,11 +1135,11 @@ async fn staging_rejects_credentials_opaque_root_mutations_and_secret_bearing_lo
         r"https:\\user:secret@bucket.example/table",
     ] {
         let error = handles
-            .stage_catalog(
+            .stage_orchestration(
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
-                register_table(location),
+                batch_from(location),
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -1155,39 +1147,27 @@ async fn staging_rejects_credentials_opaque_root_mutations_and_secret_bearing_lo
         assert!(error.message().contains("credential"));
     }
 
-    let mut batch = orchestration_batch("secret-source", &ulid::Ulid::new().to_string());
-    batch.events[0].source = "https://user:secret@events.example/source?token=plaintext".into();
-    let error = handles
+    let invalid_contract = handles
         .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            batch,
+            OrchestrationBatchSpec::default(),
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect_err("secret-bearing orchestration sources must fail before staging");
-    assert!(error.message().contains("credential"));
+        .expect_err("an invalid batch must fail before immutable staging");
+    assert_eq!(invalid_contract.code(), "BAD_REQUEST");
 
-    let invalid_contract = handles
-        .stage_catalog(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            1,
-            create_catalog(""),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect_err("invalid catalog DDL must fail before immutable staging");
-    assert!(invalid_contract.message().contains("catalog"));
-
-    let mut reflected = create_catalog("review_token_reflection");
-    let Some(catalog_ddl_operation::Op::CreateCatalog(operation)) = reflected.op.as_mut() else {
-        panic!("create catalog fixture");
+    let mut reflected = staged_batch("review_token_reflection");
+    let Some(orchestration_event_envelope::Event::RunCancelRequested(cancel)) =
+        reflected.events[0].event.as_mut()
+    else {
+        panic!("cancellation fixture");
     };
-    operation.description = Some(created.review_token.expose().to_string());
+    cancel.reason = Some(created.review_token.expose().to_string());
     let reflection_error = handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -1225,9 +1205,9 @@ async fn any_existing_low_level_claim_blocks_abort_and_expiry_terminalization() 
             .create_handle(Duration::from_secs(5), now)
             .await
             .expect("create claimed handle");
-        let operation = create_catalog(name);
+        let operation = staged_batch(name);
         handles
-            .stage_catalog(
+            .stage_orchestration(
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
@@ -1245,12 +1225,12 @@ async fn any_existing_low_level_claim_blocks_abort_and_expiry_terminalization() 
             .await
             .expect("prepare claimed handle");
         let participant = &prepared.participants[0];
-        seed_visible_catalog_claim(
+        seed_visible_claim(
             backend.clone(),
             participant,
             &participant.request_id,
             &participant.request_id,
-            &catalog_request_hash(&operation),
+            &participant.request_hash,
             None,
             now + chrono::Duration::seconds(3),
         )
@@ -1297,9 +1277,9 @@ async fn durable_handle_ownership_fences_claim_creation_racing_abort() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create fenced handle");
-    let operation = create_catalog("abort_claim_fence");
+    let operation = staged_batch("abort_claim_fence");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -1335,9 +1315,7 @@ async fn durable_handle_ownership_fences_claim_creation_racing_abort() {
         claim_context.idempotency_key = Some(participant.idempotency_key.clone());
         let result = ControlPlaneTransactionService::new(&state, claim_context)
             .expect("construct racing legacy service")
-            .apply_catalog_ddl(ApplyCatalogDdlRequest {
-                ddl: Some(operation),
-            })
+            .commit_orchestration_batch(batch_request(operation))
             .await;
         release.notify_one();
         result
@@ -1384,11 +1362,11 @@ async fn ttl_abort_and_terminal_transitions_fail_closed() {
         .expect("expire at boundary");
     assert_eq!(record.status, ControlPlaneHandleStatus::Expired);
     let stage_error = handles
-        .stage_catalog(
+        .stage_orchestration(
             &record.handle_id,
             expired.review_token.expose(),
             1,
-            create_catalog("too_late"),
+            staged_batch("too_late"),
             now + chrono::Duration::seconds(6),
         )
         .await
@@ -1438,11 +1416,11 @@ async fn ttl_abort_and_terminal_transitions_fail_closed() {
         .await
         .expect("create late-abort handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &late_abort.handle.handle_id,
             late_abort.review_token.expose(),
             1,
-            create_catalog("expires_instead_of_aborts"),
+            staged_batch("expires_instead_of_aborts"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -1470,11 +1448,11 @@ async fn ttl_abort_and_terminal_transitions_fail_closed() {
         .await
         .expect("create prepared-retry handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &prepared_retry.handle.handle_id,
             prepared_retry.review_token.expose(),
             1,
-            create_catalog("prepared_retry_expires"),
+            staged_batch("prepared_retry_expires"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -1516,9 +1494,9 @@ async fn legacy_different_request_cannot_preclaim_real_handle_identity() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
-    let reviewed = create_catalog("reviewed_catalog");
+    let reviewed = staged_batch("reviewed_batch");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -1542,9 +1520,7 @@ async fn legacy_different_request_cannot_preclaim_real_handle_identity() {
     direct_ctx.idempotency_key = Some(participant.idempotency_key.clone());
     ControlPlaneTransactionService::new(&state, direct_ctx)
         .expect("construct direct transaction service")
-        .apply_catalog_ddl(ApplyCatalogDdlRequest {
-            ddl: Some(create_catalog("different_preclaim")),
-        })
+        .commit_orchestration_batch(batch_request(staged_batch("different_preclaim")))
         .await
         .expect_err("real handle namespace rejects a different legacy request");
 
@@ -1576,9 +1552,9 @@ async fn mismatched_marker_record_and_receipt_identity_fail_closed() {
             .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create identity-corruption handle");
-        let operation = create_catalog(&format!("identity_{case}"));
+        let operation = staged_batch(&format!("identity_{case}"));
         handles
-            .stage_catalog(
+            .stage_orchestration(
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
@@ -1603,7 +1579,7 @@ async fn mismatched_marker_record_and_receipt_identity_fail_closed() {
         .await;
         let participant = &prepared.participants[0];
         let wrong = format!("wrong-{case}");
-        seed_visible_catalog_claim(
+        seed_visible_claim(
             backend.clone(),
             participant,
             if marker_wrong {
@@ -1616,7 +1592,7 @@ async fn mismatched_marker_record_and_receipt_identity_fail_closed() {
             } else {
                 &participant.request_id
             },
-            &catalog_request_hash(&operation),
+            &participant.request_hash,
             receipt_wrong.then_some("00000000000000000000000000"),
             now + chrono::Duration::seconds(3),
         )
@@ -1652,9 +1628,9 @@ async fn cached_visible_and_exact_record_results_must_match_before_adoption() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create cached-record mismatch handle");
-    let operation = create_catalog("cached_record_mismatch");
+    let operation = staged_batch("cached_record_mismatch");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -1680,25 +1656,26 @@ async fn cached_visible_and_exact_record_results_must_match_before_adoption() {
 
     let participant = &prepared.participants[0];
     let tx_id = ulid::Ulid::new().to_string();
-    let exact_receipt = CatalogTxReceipt {
+    let exact_receipt = OrchestrationTxReceipt {
         tx_id: tx_id.clone(),
-        event_id: ulid::Ulid::new().to_string(),
         commit_id: ulid::Ulid::new().to_string(),
         manifest_id: "00000000000000000001".to_string(),
-        snapshot_version: 1,
+        revision_ulid: ulid::Ulid::new().to_string(),
+        delta_id: ulid::Ulid::new().to_string(),
         pointer_version: "exact-pointer".to_string(),
-        read_token: "catalog:exact".to_string(),
+        events_processed: 1,
+        read_token: "orchestration:exact".to_string(),
         visible_at: now,
     };
     let exact_record = ControlPlaneTxRecord::<serde_json::Value> {
         tx_id: tx_id.clone(),
-        kind: ControlPlaneTxKind::CatalogDdl,
+        kind: ControlPlaneTxKind::OrchestrationBatch,
         status: ControlPlaneTxStatus::Visible,
         repair_pending: false,
         request_id: participant.request_id.clone(),
         idempotency_key: participant.idempotency_key.clone(),
         request_hash: participant.request_hash.clone(),
-        lock_path: "locks/catalog.lock.json".to_string(),
+        lock_path: "locks/orchestration.compaction.lock.json".to_string(),
         fencing_token: 1,
         prepared_at: now,
         visible_at: Some(now),
@@ -1712,7 +1689,7 @@ async fn cached_visible_and_exact_record_results_must_match_before_adoption() {
         Some(serde_json::to_value(cached_receipt).expect("cached receipt value"));
     let marker = ControlPlaneIdempotencyRecord {
         tx_id: tx_id.clone(),
-        kind: ControlPlaneTxKind::CatalogDdl,
+        kind: ControlPlaneTxKind::OrchestrationBatch,
         request_id: participant.request_id.clone(),
         idempotency_key: participant.idempotency_key.clone(),
         request_hash: participant.request_hash.clone(),
@@ -1720,17 +1697,18 @@ async fn cached_visible_and_exact_record_results_must_match_before_adoption() {
         visible_at: Some(now),
         tx_record: Some(serde_json::to_value(cached_record).expect("cached record value")),
         binding: None,
+        catalog_scope: None,
     };
     put_json(
         backend.clone(),
-        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &tx_id),
+        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Orchestration, &tx_id),
         &exact_record,
     )
     .await;
     put_json(
         backend,
         &ControlPlaneTxPaths::idempotency(
-            ControlPlaneTxDomain::Catalog,
+            ControlPlaneTxDomain::Orchestration,
             &participant.idempotency_key,
         ),
         &marker,
@@ -1766,9 +1744,9 @@ async fn cached_visible_marker_is_materialized_at_the_exact_record_before_adopti
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create cached-only handle");
-    let operation = create_catalog("cached_only_visible");
+    let operation = staged_batch("cached_only_visible");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -1792,14 +1770,14 @@ async fn cached_visible_marker_is_materialized_at_the_exact_record_before_adopti
             now + chrono::Duration::seconds(3),
         )
         .await
-        .expect("seed complete cached-only catalog authority");
+        .expect("seed complete cached-only authority");
     let participant = &seeded.participants[0];
     let tx_id = participant
         .tx_id
         .clone()
         .expect("seeded cached-only transaction ID");
     let marker_path = ControlPlaneTxPaths::idempotency(
-        ControlPlaneTxDomain::Catalog,
+        ControlPlaneTxDomain::Orchestration,
         &participant.idempotency_key,
     );
     let storage = ctx.scoped_storage(backend.clone()).expect("scoped storage");
@@ -1816,7 +1794,7 @@ async fn cached_visible_marker_is_materialized_at_the_exact_record_before_adopti
             .expect("decode seeded cached-only record");
     storage
         .delete(&ControlPlaneTxPaths::record(
-            ControlPlaneTxDomain::Catalog,
+            ControlPlaneTxDomain::Orchestration,
             &tx_id,
         ))
         .await
@@ -1843,7 +1821,7 @@ async fn cached_visible_marker_is_materialized_at_the_exact_record_before_adopti
         ctx.scoped_storage(backend)
             .expect("scoped storage")
             .get_raw(&ControlPlaneTxPaths::record(
-                ControlPlaneTxDomain::Catalog,
+                ControlPlaneTxDomain::Orchestration,
                 &tx_id,
             ))
             .await
@@ -1852,72 +1830,6 @@ async fn cached_visible_marker_is_materialized_at_the_exact_record_before_adopti
     )
     .expect("decode materialized exact record");
     assert_eq!(exact, cached);
-}
-
-#[tokio::test]
-async fn corrupt_catalog_audit_artifact_never_becomes_handle_evidence() {
-    let backend: Arc<dyn StorageBackend> = workspace_backend();
-    let (state, _) = service(backend.clone());
-    let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
-        .expect("construct handle service");
-    let now = instant(1_784_000_358);
-    let created = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create corrupt-audit handle");
-    let operation = create_catalog("corrupt_audit");
-    handles
-        .stage_catalog(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            1,
-            operation.clone(),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage corrupt-audit handle");
-    let prepared = handles
-        .prepare_handle(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(2),
-        )
-        .await
-        .expect("prepare corrupt-audit handle");
-    force_committing(
-        backend.clone(),
-        &prepared.handle_id,
-        now + chrono::Duration::seconds(3),
-    )
-    .await;
-    let participant = &prepared.participants[0];
-    seed_visible_catalog_claim(
-        backend,
-        participant,
-        &participant.request_id,
-        &participant.request_id,
-        &catalog_request_hash(&operation),
-        None,
-        now + chrono::Duration::seconds(3),
-    )
-    .await;
-
-    handles
-        .recover_handle(
-            &prepared.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(4),
-        )
-        .await
-        .expect_err("unverifiable catalog audit bytes must fail closed");
-    assert_eq!(
-        handles
-            .get_handle(&prepared.handle_id)
-            .await
-            .expect("repair-required corrupt-audit handle")
-            .status,
-        ControlPlaneHandleStatus::RepairRequired
-    );
 }
 
 #[tokio::test]
@@ -1931,9 +1843,9 @@ async fn marker_without_a_transaction_record_requires_repair_without_ambiguous_i
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-record handle");
-    let operation = create_catalog("marker_without_record");
+    let operation = staged_batch("marker_without_record");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -1960,7 +1872,7 @@ async fn marker_without_a_transaction_record_requires_repair_without_ambiguous_i
     put_json(
         backend,
         &ControlPlaneTxPaths::idempotency(
-            ControlPlaneTxDomain::Catalog,
+            ControlPlaneTxDomain::Orchestration,
             &participant.idempotency_key,
         ),
         &ControlPlaneIdempotencyRecord {
@@ -1968,11 +1880,12 @@ async fn marker_without_a_transaction_record_requires_repair_without_ambiguous_i
             kind: participant.kind,
             request_id: participant.request_id.clone(),
             idempotency_key: participant.idempotency_key.clone(),
-            request_hash: catalog_request_hash(&operation),
+            request_hash: participant.request_hash.clone(),
             created_at: now,
             visible_at: None,
             tx_record: None,
             binding: None,
+            catalog_scope: None,
         },
     )
     .await;
@@ -2006,15 +1919,15 @@ async fn forged_cached_visible_evidence_is_reinspected_before_final_visibility()
         .await
         .expect("create handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("forged_cached_visible"),
+            staged_batch("forged_cached_visible"),
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("stage catalog");
+        .expect("stage batch");
     handles
         .prepare_handle(
             &created.handle.handle_id,
@@ -2097,11 +2010,11 @@ async fn revision_capacity_is_reserved_before_low_level_execution_and_repair_ret
         .await
         .expect("create exhausted handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &exhausted.handle.handle_id,
             exhausted.review_token.expose(),
             1,
-            create_catalog("must_not_execute"),
+            staged_batch("must_not_execute"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -2127,7 +2040,7 @@ async fn revision_capacity_is_reserved_before_low_level_execution_and_repair_ret
         .await
         .expect_err("insufficient recovery revisions must fail before execution");
     let idempotency_path = ControlPlaneTxPaths::idempotency(
-        ControlPlaneTxDomain::Catalog,
+        ControlPlaneTxDomain::Orchestration,
         &prepared.participants[0].idempotency_key,
     );
     assert!(
@@ -2147,11 +2060,11 @@ async fn revision_capacity_is_reserved_before_low_level_execution_and_repair_ret
         .expect("create boundary handle");
     let boundary_token = boundary.review_token.expose().to_string();
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &boundary.handle.handle_id,
             &boundary_token,
             1,
-            create_catalog("boundary_recovery"),
+            staged_batch("boundary_recovery"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -2169,7 +2082,7 @@ async fn revision_capacity_is_reserved_before_low_level_execution_and_repair_ret
     })
     .await;
     let marker_path = ControlPlaneTxPaths::idempotency(
-        ControlPlaneTxDomain::Catalog,
+        ControlPlaneTxDomain::Orchestration,
         &boundary.participants[0].idempotency_key,
     );
     backend.fail_next_matching_put(marker_path.clone(), 0);
@@ -2231,15 +2144,15 @@ async fn commit_reuses_existing_transaction_executor_and_is_idempotent() {
         .await
         .expect("create handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("visible_catalog"),
+            staged_batch("visible_batch"),
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("stage catalog");
+        .expect("stage batch");
     handles
         .prepare_handle(
             &created.handle.handle_id,
@@ -2285,15 +2198,15 @@ async fn committing_before_low_level_claim_recovers_after_service_reconstruction
         .await
         .expect("create handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("recover_before_claim"),
+            staged_batch("recover_before_claim"),
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("stage catalog");
+        .expect("stage batch");
     handles
         .prepare_handle(
             &created.handle.handle_id,
@@ -2339,25 +2252,25 @@ async fn partial_multi_mutation_visibility_requires_recovery_and_never_replays_v
         .await
         .expect("create handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("partial_first"),
+            staged_batch("partial_first"),
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("stage first catalog");
+        .expect("stage first batch");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             2,
-            create_catalog("partial_second"),
+            staged_batch("partial_second"),
             now + chrono::Duration::seconds(2),
         )
         .await
-        .expect("stage second catalog");
+        .expect("stage second batch");
     let prepared = handles
         .prepare_handle(
             &created.handle.handle_id,
@@ -2367,7 +2280,7 @@ async fn partial_multi_mutation_visibility_requires_recovery_and_never_replays_v
         .await
         .expect("prepare handle");
     let second_idempotency_path = ControlPlaneTxPaths::idempotency(
-        ControlPlaneTxDomain::Catalog,
+        ControlPlaneTxDomain::Orchestration,
         &prepared.participants[1].idempotency_key,
     );
     backend.fail_next_matching_put(second_idempotency_path, 0);
@@ -2427,15 +2340,15 @@ async fn visible_low_level_before_handle_receipt_cas_is_adopted_by_recovery() {
         .await
         .expect("create handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("visible_before_handle_cas"),
+            staged_batch("visible_before_handle_cas"),
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("stage catalog");
+        .expect("stage batch");
     handles
         .prepare_handle(
             &created.handle.handle_id,
@@ -2486,7 +2399,7 @@ async fn visible_low_level_before_handle_receipt_cas_is_adopted_by_recovery() {
 }
 
 #[tokio::test]
-async fn root_aborted_never_proves_abortable_when_its_catalog_child_is_visible() {
+async fn root_aborted_never_proves_abortable_when_its_child_is_visible() {
     let backend = Arc::new(NoListFaultBackend::new());
     let erased: Arc<dyn StorageBackend> = backend.clone();
     let (state, _) = service(erased.clone());
@@ -2502,7 +2415,7 @@ async fn root_aborted_never_proves_abortable_when_its_catalog_child_is_visible()
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            vec![catalog_domain_mutation("root_child_visible")],
+            vec![root_mutation("root_child_visible")],
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -2516,7 +2429,7 @@ async fn root_aborted_never_proves_abortable_when_its_catalog_child_is_visible()
         .await
         .expect("prepare root handle");
     // The first root-namespace put is the prepared root record; fail the next
-    // one, which is the tx-scoped root super-manifest after the catalog child
+    // one, which is the tx-scoped root super-manifest after the child
     // is already visible.
     backend.fail_next_matching_put("transactions/root/", 1);
 
@@ -2536,10 +2449,14 @@ async fn root_aborted_never_proves_abortable_when_its_catalog_child_is_visible()
     assert_ne!(
         repair.participants[0].low_level_status,
         Some(ControlPlaneTxStatus::Aborted),
-        "root ABORTED cannot hide an already-visible catalog child"
+        "root ABORTED cannot hide an already-visible child"
     );
-    let child_key = format!("root:{}:catalog", prepared.participants[0].idempotency_key);
-    let child_path = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &child_key);
+    let child_key = format!(
+        "root:{}:orchestration",
+        prepared.participants[0].idempotency_key
+    );
+    let child_path =
+        ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Orchestration, &child_key);
     let scoped = request_context()
         .scoped_storage(erased)
         .expect("scoped storage");
@@ -2627,14 +2544,14 @@ async fn legacy_callers_cannot_claim_real_handle_owned_root_child_identities() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create root-child ownership handle");
-    let operation = create_catalog("root_child_reserved_identity");
+    let operation = staged_batch("root_child_reserved_identity");
     handles
         .stage_root(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
             vec![DomainMutation {
-                kind: Some(domain_mutation::Kind::Catalog(operation.clone())),
+                kind: Some(domain_mutation::Kind::Orchestration(operation.clone())),
             }],
             now + chrono::Duration::seconds(1),
         )
@@ -2649,15 +2566,13 @@ async fn legacy_callers_cannot_claim_real_handle_owned_root_child_identities() {
         .await
         .expect("prepare root-child ownership handle");
     let root = &prepared.participants[0];
-    let child_key = format!("root:{}:catalog", root.idempotency_key);
+    let child_key = format!("root:{}:orchestration", root.idempotency_key);
     let mut child_context = ctx.clone();
     child_context.request_id.clone_from(&root.request_id);
     child_context.idempotency_key = Some(child_key.clone());
     let error = ControlPlaneTransactionService::new(&state, child_context)
         .expect("construct legacy root-child service")
-        .apply_catalog_ddl(ApplyCatalogDdlRequest {
-            ddl: Some(operation),
-        })
+        .commit_orchestration_batch(batch_request(operation))
         .await
         .expect_err("a legacy caller cannot claim a real handle-owned root child");
     assert_eq!(error.code(), "BAD_REQUEST");
@@ -2665,129 +2580,13 @@ async fn legacy_callers_cannot_claim_real_handle_owned_root_child_identities() {
     assert!(
         scoped
             .head_raw(&ControlPlaneTxPaths::idempotency(
-                ControlPlaneTxDomain::Catalog,
+                ControlPlaneTxDomain::Orchestration,
                 &child_key,
             ))
             .await
             .expect("head root-child marker")
             .is_none()
     );
-    assert_eq!(backend.list_calls(), 0);
-}
-
-#[tokio::test]
-async fn aborted_handle_owned_root_child_is_never_replaced_during_recovery() {
-    let backend = Arc::new(NoListFaultBackend::new());
-    let erased: Arc<dyn StorageBackend> = backend.clone();
-    let (state, ctx) = service(erased.clone());
-    let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
-        .expect("construct aborted root-child service");
-    let now = instant(1_784_000_850);
-    let created = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create aborted root-child handle");
-    handles
-        .stage_root(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            1,
-            vec![catalog_domain_mutation("aborted_root_child")],
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage aborted root-child mutation");
-    let prepared = handles
-        .prepare_handle(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(2),
-        )
-        .await
-        .expect("prepare aborted root-child handle");
-    backend.fail_next_matching_put("transactions/root/", 1);
-    handles
-        .commit_handle(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(3),
-        )
-        .await
-        .expect_err("root failure after child visibility must require repair");
-
-    let root = &prepared.participants[0];
-    let child_key = format!("root:{}:catalog", root.idempotency_key);
-    let child_marker_path =
-        ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &child_key);
-    let scoped = ctx.scoped_storage(erased).expect("scoped storage");
-    let mut marker: ControlPlaneIdempotencyRecord = serde_json::from_slice(
-        scoped
-            .get_raw(&child_marker_path)
-            .await
-            .expect("read root-child marker")
-            .as_ref(),
-    )
-    .expect("decode root-child marker");
-    let original_child_tx_id = marker.tx_id.clone();
-    marker.visible_at = None;
-    marker.tx_record = None;
-    scoped
-        .put_raw(
-            &child_marker_path,
-            Bytes::from(serde_json::to_vec(&marker).expect("encode aborted child marker")),
-            WritePrecondition::None,
-        )
-        .await
-        .expect("rewrite aborted child marker");
-    let child_record_path =
-        ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &original_child_tx_id);
-    let mut child_record: ControlPlaneTxRecord<serde_json::Value> = serde_json::from_slice(
-        scoped
-            .get_raw(&child_record_path)
-            .await
-            .expect("read root-child record")
-            .as_ref(),
-    )
-    .expect("decode root-child record");
-    child_record.status = ControlPlaneTxStatus::Aborted;
-    child_record.visible_at = None;
-    child_record.result = None;
-    child_record.durable_append = None;
-    scoped
-        .put_raw(
-            &child_record_path,
-            Bytes::from(serde_json::to_vec(&child_record).expect("encode aborted child record")),
-            WritePrecondition::None,
-        )
-        .await
-        .expect("rewrite aborted child record");
-
-    handles
-        .recover_handle(
-            &prepared.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(4),
-        )
-        .await
-        .expect_err("an aborted non-root child must remain repair-required");
-    let marker_after: ControlPlaneIdempotencyRecord = serde_json::from_slice(
-        scoped
-            .get_raw(&child_marker_path)
-            .await
-            .expect("read retained root-child marker")
-            .as_ref(),
-    )
-    .expect("decode retained root-child marker");
-    assert_eq!(marker_after.tx_id, original_child_tx_id);
-    let record_after: ControlPlaneTxRecord<serde_json::Value> = serde_json::from_slice(
-        scoped
-            .get_raw(&child_record_path)
-            .await
-            .expect("read retained root-child record")
-            .as_ref(),
-    )
-    .expect("decode retained root-child record");
-    assert_eq!(record_after.status, ControlPlaneTxStatus::Aborted);
     assert_eq!(backend.list_calls(), 0);
 }
 
@@ -2929,15 +2728,12 @@ async fn visible_root_handle_requires_exact_super_manifest_and_child_authority()
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            vec![
-                catalog_domain_mutation("exact_root_authority"),
-                DomainMutation {
-                    kind: Some(domain_mutation::Kind::Orchestration(orchestration_batch(
-                        "run-exact-root-authority",
-                        "01K00000000000000000000001",
-                    ))),
-                },
-            ],
+            vec![DomainMutation {
+                kind: Some(domain_mutation::Kind::Orchestration(orchestration_batch(
+                    "run-exact-root-authority",
+                    "01K00000000000000000000001",
+                ))),
+            }],
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -2963,9 +2759,12 @@ async fn visible_root_handle_requires_exact_super_manifest_and_child_authority()
         .as_deref()
         .expect("visible root transaction ID");
     let super_manifest_path = ControlPlaneTxPaths::root_super_manifest(root_tx_id);
-    let child_key = format!("root:{}:catalog", prepared.participants[0].idempotency_key);
+    let child_key = format!(
+        "root:{}:orchestration",
+        prepared.participants[0].idempotency_key
+    );
     let child_marker_path =
-        ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &child_key);
+        ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Orchestration, &child_key);
     let scoped = ctx.scoped_storage(erased).expect("scoped storage");
     let root_record: ControlPlaneTxRecord<serde_json::Value> = serde_json::from_slice(
         scoped
@@ -3080,7 +2879,7 @@ async fn root_recovery_adopts_an_exact_manifest_after_a_lost_write_response() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            vec![catalog_domain_mutation("root_manifest_lost_response")],
+            vec![root_mutation("root_manifest_lost_response")],
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -3153,7 +2952,7 @@ async fn concurrent_root_recovery_keeps_one_immutable_receipt_for_the_frozen_tx_
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            vec![catalog_domain_mutation("root_concurrent_recovery")],
+            vec![root_mutation("root_concurrent_recovery")],
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -3279,15 +3078,15 @@ async fn existing_low_level_prepared_status_maps_to_repair_required() {
         .await
         .expect("create handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("prepared_mapping"),
+            staged_batch("prepared_mapping"),
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("stage catalog");
+        .expect("stage batch");
     let prepared = handles
         .prepare_handle(
             &created.handle.handle_id,
@@ -3307,7 +3106,7 @@ async fn existing_low_level_prepared_status_maps_to_repair_required() {
     let tx_id = ulid::Ulid::new().to_string();
     let marker = ControlPlaneIdempotencyRecord {
         tx_id: tx_id.clone(),
-        kind: ControlPlaneTxKind::CatalogDdl,
+        kind: ControlPlaneTxKind::OrchestrationBatch,
         request_id: participant.request_id.clone(),
         idempotency_key: participant.idempotency_key.clone(),
         request_hash: participant.request_hash.clone(),
@@ -3315,16 +3114,17 @@ async fn existing_low_level_prepared_status_maps_to_repair_required() {
         visible_at: None,
         tx_record: None,
         binding: None,
+        catalog_scope: None,
     };
     let low_record = ControlPlaneTxRecord::<serde_json::Value> {
         tx_id: tx_id.clone(),
-        kind: ControlPlaneTxKind::CatalogDdl,
+        kind: ControlPlaneTxKind::OrchestrationBatch,
         status: ControlPlaneTxStatus::Prepared,
         repair_pending: true,
         request_id: participant.request_id.clone(),
         idempotency_key: participant.idempotency_key.clone(),
         request_hash: marker.request_hash.clone(),
-        lock_path: "locks/catalog".to_string(),
+        lock_path: "locks/orchestration".to_string(),
         fencing_token: 0,
         prepared_at: now,
         visible_at: None,
@@ -3334,7 +3134,7 @@ async fn existing_low_level_prepared_status_maps_to_repair_required() {
     put_json(
         erased.clone(),
         &ControlPlaneTxPaths::idempotency(
-            ControlPlaneTxDomain::Catalog,
+            ControlPlaneTxDomain::Orchestration,
             &participant.idempotency_key,
         ),
         &marker,
@@ -3342,7 +3142,7 @@ async fn existing_low_level_prepared_status_maps_to_repair_required() {
     .await;
     put_json(
         erased,
-        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &tx_id),
+        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Orchestration, &tx_id),
         &low_record,
     )
     .await;
@@ -3374,7 +3174,6 @@ async fn existing_low_level_prepared_status_maps_to_repair_required() {
 #[tokio::test]
 async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
     for (domain, repair_pending) in [
-        (ControlPlaneTxDomain::Catalog, false),
         (ControlPlaneTxDomain::Orchestration, false),
         (ControlPlaneTxDomain::Root, false),
         (ControlPlaneTxDomain::Root, true),
@@ -3390,18 +3189,7 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
             .await
             .expect("create clean-prepared handle");
         match domain {
-            ControlPlaneTxDomain::Catalog => {
-                handles
-                    .stage_catalog(
-                        &created.handle.handle_id,
-                        created.review_token.expose(),
-                        1,
-                        create_catalog("clean_prepared_resume"),
-                        now + chrono::Duration::seconds(1),
-                    )
-                    .await
-                    .expect("stage clean-prepared catalog");
-            }
+            ControlPlaneTxDomain::Catalog => unreachable!(),
             ControlPlaneTxDomain::Orchestration => {
                 handles
                     .stage_orchestration(
@@ -3423,7 +3211,7 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
                         &created.handle.handle_id,
                         created.review_token.expose(),
                         1,
-                        vec![catalog_domain_mutation(if repair_pending {
+                        vec![root_mutation(if repair_pending {
                             "repair_pending_root_resume"
                         } else {
                             "clean_prepared_root_resume"
@@ -3460,6 +3248,7 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
             visible_at: None,
             tx_record: None,
             binding: None,
+            catalog_scope: None,
         };
         let record = ControlPlaneTxRecord::<serde_json::Value> {
             tx_id: tx_id.clone(),
@@ -3470,7 +3259,7 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
             idempotency_key: participant.idempotency_key.clone(),
             request_hash: participant.request_hash.clone(),
             lock_path: match domain {
-                ControlPlaneTxDomain::Catalog => CatalogPaths::domain_lock(CatalogDomain::Catalog),
+                ControlPlaneTxDomain::Catalog => unreachable!(),
                 ControlPlaneTxDomain::Orchestration => {
                     arco_flow::orchestration_compaction_lock_path().to_string()
                 }
@@ -3511,9 +3300,9 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
         assert_eq!(backend.list_calls(), 0);
 
         // Resume and root locks live inside the request scope, never at the
-        // bucket root. The catalog writer already takes a scoped lock.
+        // bucket root.
         let recovery_lock_path = match domain {
-            ControlPlaneTxDomain::Catalog => None,
+            ControlPlaneTxDomain::Catalog => unreachable!(),
             ControlPlaneTxDomain::Orchestration => Some(format!(
                 "locks/transactions/orchestration/{tx_id}.repair.lock.json"
             )),
@@ -3544,707 +3333,7 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
 }
 
 #[tokio::test]
-async fn catalog_publication_before_low_level_finalize_recovers_without_reapplying() {
-    let backend = Arc::new(NoListFaultBackend::new());
-    let erased: Arc<dyn StorageBackend> = backend.clone();
-    let (state, _) = service(erased.clone());
-    let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
-        .expect("construct catalog publication recovery service");
-    let now = instant(1_784_000_930);
-    let created = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create catalog publication recovery handle");
-    handles
-        .stage_catalog(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            1,
-            create_catalog("catalog_published_before_finalize"),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage catalog publication recovery");
-    let prepared = handles
-        .prepare_handle(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(2),
-        )
-        .await
-        .expect("prepare catalog publication recovery");
-
-    let (entered, release, attempted) = backend.gate_matching_put_after("transactions/catalog/", 0);
-    let commit = handles.commit_handle(
-        &prepared.handle_id,
-        created.review_token.expose(),
-        now + chrono::Duration::seconds(3),
-    );
-    let inject = async {
-        entered.notified().await;
-        let attempted = attempted
-            .lock()
-            .expect("prepared catalog record mutex")
-            .clone()
-            .expect("captured prepared catalog record");
-        let record: ControlPlaneTxRecord<serde_json::Value> =
-            serde_json::from_slice(attempted.as_ref()).expect("decode prepared catalog record");
-        assert_eq!(record.status, ControlPlaneTxStatus::Prepared);
-        let record_path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &record.tx_id);
-        backend.fail_next_matching_put(record_path.clone(), 0);
-        release.notify_one();
-        (record.tx_id, record_path)
-    };
-    let (result, (tx_id, record_path)) = tokio::join!(commit, inject);
-    result.expect_err("lost low-level finalize must require handle recovery");
-    backend.clear_failure();
-
-    let repair = handles
-        .get_handle(&prepared.handle_id)
-        .await
-        .expect("load catalog publication repair handle");
-    assert_eq!(repair.status, ControlPlaneHandleStatus::RepairRequired);
-    let scoped = request_context()
-        .scoped_storage(erased.clone())
-        .expect("scoped storage");
-    let exact: ControlPlaneTxRecord<serde_json::Value> = serde_json::from_slice(
-        scoped
-            .get_raw(&record_path)
-            .await
-            .expect("prepared exact record after catalog publication")
-            .as_ref(),
-    )
-    .expect("decode prepared exact record after catalog publication");
-    assert_eq!(exact.status, ControlPlaneTxStatus::Prepared);
-    let pointer_path = CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog);
-    let pointer_before = raw_object_snapshot(erased.clone(), &pointer_path)
-        .await
-        .expect("catalog pointer before exact recovery");
-
-    let visible = handles
-        .recover_handle(
-            &repair.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(4),
-        )
-        .await
-        .expect("recover catalog publication from its exact event intent");
-    assert_eq!(visible.status, ControlPlaneHandleStatus::Visible);
-    assert_eq!(
-        visible.participants[0].tx_id.as_deref(),
-        Some(tx_id.as_str())
-    );
-    assert_eq!(
-        raw_object_snapshot(erased.clone(), &pointer_path)
-            .await
-            .expect("catalog pointer after exact recovery"),
-        pointer_before,
-        "catalog recovery republished a second manifest"
-    );
-    assert_eq!(backend.list_calls(), 0);
-}
-
-#[tokio::test]
-async fn frozen_catalog_identity_rejects_a_different_prepublished_payload() {
-    let backend = Arc::new(NoListFaultBackend::new());
-    let erased: Arc<dyn StorageBackend> = backend.clone();
-    let (state, ctx) = service(erased.clone());
-    let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
-        .expect("construct catalog payload-binding service");
-    let now = instant(1_784_000_935);
-    let reviewed_operation = create_catalog("reviewed_catalog_payload");
-    let created = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create catalog payload-binding handle");
-    handles
-        .stage_catalog(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            1,
-            reviewed_operation,
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage reviewed catalog payload");
-    let prepared = handles
-        .prepare_handle(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(2),
-        )
-        .await
-        .expect("prepare reviewed catalog payload");
-    force_committing(
-        erased.clone(),
-        &prepared.handle_id,
-        now + chrono::Duration::seconds(3),
-    )
-    .await;
-
-    let participant = prepared.participants[0].clone();
-    let tx_id = ulid::Ulid::new().to_string();
-    put_json(
-        erased.clone(),
-        &ControlPlaneTxPaths::idempotency(
-            ControlPlaneTxDomain::Catalog,
-            &participant.idempotency_key,
-        ),
-        &ControlPlaneIdempotencyRecord {
-            tx_id: tx_id.clone(),
-            kind: ControlPlaneTxKind::CatalogDdl,
-            request_id: participant.request_id.clone(),
-            idempotency_key: participant.idempotency_key.clone(),
-            request_hash: participant.request_hash.clone(),
-            created_at: now,
-            visible_at: None,
-            tx_record: None,
-            binding: None,
-        },
-    )
-    .await;
-    put_json(
-        erased.clone(),
-        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &tx_id),
-        &ControlPlaneTxRecord::<serde_json::Value> {
-            tx_id: tx_id.clone(),
-            kind: ControlPlaneTxKind::CatalogDdl,
-            status: ControlPlaneTxStatus::Prepared,
-            repair_pending: false,
-            request_id: participant.request_id.clone(),
-            idempotency_key: participant.idempotency_key.clone(),
-            request_hash: participant.request_hash.clone(),
-            lock_path: CatalogPaths::domain_lock(CatalogDomain::Catalog),
-            fencing_token: 0,
-            prepared_at: now,
-            visible_at: None,
-            durable_append: None,
-            result: None,
-        },
-    )
-    .await;
-
-    let storage = ctx
-        .scoped_storage(erased.clone())
-        .expect("catalog payload-binding storage");
-    let compactor = Arc::new(arco_catalog::Tier1Compactor::new(storage.clone()));
-    let writer = arco_catalog::CatalogWriter::new(storage.clone()).with_sync_compactor(compactor);
-    writer
-        .initialize()
-        .await
-        .expect("initialize catalog writer");
-    let identity = writer
-        .authorize_frozen_catalog_transaction(
-            &tx_id,
-            &participant.request_hash,
-            &participant.request_id,
-            &participant.idempotency_key,
-        )
-        .await
-        .expect("authorize the exact frozen catalog participant");
-    writer
-        .create_catalog_transaction(
-            "unreviewed_catalog_payload",
-            Some("must not satisfy the frozen handle"),
-            arco_catalog::WriteOptions::default()
-                .with_actor("ordinary-catalog-writer")
-                .with_request_id(&participant.request_id)
-                .with_idempotency_key(&participant.idempotency_key)
-                .with_transaction_identity(identity),
-        )
-        .await
-        .expect_err("a different payload must not publish under the reviewed identity");
-    assert!(
-        storage
-            .head_raw(&format!("transactions/catalog/{tx_id}.intent.json"))
-            .await
-            .expect("head rejected catalog intent")
-            .is_none(),
-        "request binding must fail before an event intent is published"
-    );
-
-    let visible = handles
-        .recover_handle(
-            &prepared.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(4),
-        )
-        .await
-        .expect("the exact reviewed payload remains recoverable");
-    assert_eq!(visible.status, ControlPlaneHandleStatus::Visible);
-    assert_eq!(
-        visible.participants[0].tx_id.as_deref(),
-        Some(tx_id.as_str())
-    );
-    assert_eq!(backend.list_calls(), 0);
-}
-
-#[tokio::test]
-async fn frozen_catalog_authorizer_rejects_a_record_corrupted_at_its_first_exact_read() {
-    let backend = Arc::new(NoListFaultBackend::new());
-    let erased: Arc<dyn StorageBackend> = backend.clone();
-    let (state, ctx) = service(erased.clone());
-    let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
-        .expect("construct catalog authority-race service");
-    let now = instant(1_784_000_936);
-    let created = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create catalog authority-race handle");
-    handles
-        .stage_catalog(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            1,
-            create_catalog("catalog_authority_race"),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage catalog authority-race mutation");
-    handles
-        .prepare_handle(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(2),
-        )
-        .await
-        .expect("prepare catalog authority-race handle");
-
-    let (entered, release, observed_path) =
-        backend.gate_transaction_record_head_after(ControlPlaneTxDomain::Catalog, 0);
-    let commit = handles.commit_handle(
-        &created.handle.handle_id,
-        created.review_token.expose(),
-        now + chrono::Duration::seconds(3),
-    );
-    let race_backend = backend.clone();
-    let corrupt = async {
-        entered.notified().await;
-        let path = observed_path
-            .lock()
-            .expect("catalog head gate path mutex")
-            .clone()
-            .expect("catalog head gate path");
-        let mut record: ControlPlaneTxRecord<serde_json::Value> = serde_json::from_slice(
-            race_backend
-                .inner
-                .get(&path)
-                .await
-                .expect("read clean prepared record")
-                .as_ref(),
-        )
-        .expect("decode clean prepared record");
-        record.repair_pending = true;
-        race_backend
-            .inner
-            .put(
-                &path,
-                Bytes::from(serde_json::to_vec(&record).expect("encode corrupt prepared record")),
-                WritePrecondition::None,
-            )
-            .await
-            .expect("publish corrupt prepared race winner");
-        release.notify_one();
-        (path, record.tx_id)
-    };
-    let (result, (record_path, tx_id)) = tokio::join!(commit, corrupt);
-
-    result.expect_err("a non-clean prepared race winner must fail before catalog mutation");
-    let storage = ctx
-        .scoped_storage(backend.clone())
-        .expect("catalog post-race storage");
-    let preserved: ControlPlaneTxRecord<serde_json::Value> = serde_json::from_slice(
-        backend
-            .inner
-            .get(&record_path)
-            .await
-            .expect("read preserved corrupt race winner")
-            .as_ref(),
-    )
-    .expect("decode preserved corrupt race winner");
-    assert!(preserved.repair_pending);
-    assert!(
-        storage
-            .head_raw(&format!("transactions/catalog/{tx_id}.intent.json"))
-            .await
-            .expect("head forbidden catalog intent")
-            .is_none(),
-        "authority validation must fail before transaction-owned event publication"
-    );
-    assert_eq!(backend.list_calls(), 0);
-}
-
-#[tokio::test]
-async fn frozen_catalog_authorizer_rejects_claims_not_owned_by_the_exact_staged_mutation() {
-    let backend = Arc::new(NoListFaultBackend::new());
-    let erased: Arc<dyn StorageBackend> = backend.clone();
-    let (state, ctx) = service(erased.clone());
-    let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
-        .expect("construct catalog claim-set service");
-    let now = instant(1_784_000_937);
-    let created = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create catalog claim-set handle");
-    handles
-        .stage_catalog(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            1,
-            create_catalog("catalog_claim_set"),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage catalog claim-set mutation");
-    let prepared = handles
-        .prepare_handle(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(2),
-        )
-        .await
-        .expect("prepare catalog claim-set handle");
-    force_committing(
-        erased.clone(),
-        &prepared.handle_id,
-        now + chrono::Duration::seconds(3),
-    )
-    .await;
-
-    let participant = prepared.participants[0].clone();
-    let tx_id = ulid::Ulid::new().to_string();
-    put_json(
-        erased.clone(),
-        &ControlPlaneTxPaths::idempotency(
-            ControlPlaneTxDomain::Catalog,
-            &participant.idempotency_key,
-        ),
-        &ControlPlaneIdempotencyRecord {
-            tx_id: tx_id.clone(),
-            kind: ControlPlaneTxKind::CatalogDdl,
-            request_id: participant.request_id.clone(),
-            idempotency_key: participant.idempotency_key.clone(),
-            request_hash: participant.request_hash.clone(),
-            created_at: now,
-            visible_at: None,
-            tx_record: None,
-            binding: None,
-        },
-    )
-    .await;
-    put_json(
-        erased.clone(),
-        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &tx_id),
-        &ControlPlaneTxRecord::<serde_json::Value> {
-            tx_id: tx_id.clone(),
-            kind: ControlPlaneTxKind::CatalogDdl,
-            status: ControlPlaneTxStatus::Prepared,
-            repair_pending: false,
-            request_id: participant.request_id.clone(),
-            idempotency_key: participant.idempotency_key.clone(),
-            request_hash: participant.request_hash.clone(),
-            lock_path: CatalogPaths::domain_lock(CatalogDomain::Catalog),
-            fencing_token: 0,
-            prepared_at: now,
-            visible_at: None,
-            durable_append: None,
-            result: None,
-        },
-    )
-    .await;
-
-    let storage = ctx
-        .scoped_storage(erased)
-        .expect("catalog claim-set storage");
-    let authority_path = ControlPlaneTxPaths::handle_identity_authority(&prepared.handle_id, 1)
-        .expect("catalog claim-set authority path");
-    let mut authority: serde_json::Value = serde_json::from_slice(
-        storage
-            .get_raw(&authority_path)
-            .await
-            .expect("read catalog claim-set authority")
-            .as_ref(),
-    )
-    .expect("decode catalog claim-set authority");
-    authority["handle_intent"]["claim_identities"]
-        .as_array_mut()
-        .expect("catalog claim set")
-        .push(serde_json::json!({
-            "domain": "orchestration",
-            "kind": "orchestration_batch",
-            "idempotency_key": format!(
-                "root:{}:orchestration",
-                participant.idempotency_key
-            ),
-        }));
-    storage
-        .put_raw(
-            &authority_path,
-            Bytes::from(
-                arco_core::canonical_json::to_canonical_bytes(&authority)
-                    .expect("canonical divergent catalog claim set"),
-            ),
-            WritePrecondition::None,
-        )
-        .await
-        .expect("publish divergent catalog claim set");
-
-    let writer = arco_catalog::CatalogWriter::new(storage.clone());
-    writer
-        .authorize_frozen_catalog_transaction(
-            &tx_id,
-            &participant.request_hash,
-            &participant.request_id,
-            &participant.idempotency_key,
-        )
-        .await
-        .expect_err("writer must require the exact complete staged claim set");
-    assert!(
-        storage
-            .head_raw(&format!("transactions/catalog/{tx_id}.intent.json"))
-            .await
-            .expect("head forbidden claim-set intent")
-            .is_none()
-    );
-    assert_eq!(backend.list_calls(), 0);
-}
-
-#[tokio::test]
-async fn exact_visible_catalog_authority_issues_only_a_read_only_capability() {
-    let backend = Arc::new(NoListFaultBackend::new());
-    let erased: Arc<dyn StorageBackend> = backend.clone();
-    let (state, ctx) = service(erased.clone());
-    let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
-        .expect("construct exact-visible capability service");
-    let now = instant(1_784_000_938);
-    let created = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create exact-visible capability handle");
-    handles
-        .stage_catalog(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            1,
-            create_catalog("exact_visible_capability"),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage exact-visible capability mutation");
-    handles
-        .prepare_handle(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(2),
-        )
-        .await
-        .expect("prepare exact-visible capability handle");
-    let visible = handles
-        .commit_handle(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(3),
-        )
-        .await
-        .expect("seed exact-visible catalog authority");
-    let participant = &visible.participants[0];
-    let tx_id = participant
-        .tx_id
-        .as_deref()
-        .expect("exact-visible catalog transaction ID");
-    let storage = ctx
-        .scoped_storage(erased)
-        .expect("exact-visible capability storage");
-    let writer = arco_catalog::CatalogWriter::new(storage);
-    let identity = writer
-        .authorize_frozen_catalog_transaction(
-            tx_id,
-            &participant.request_hash,
-            &participant.request_id,
-            &participant.idempotency_key,
-        )
-        .await
-        .expect("validate exact-visible catalog authority");
-
-    writer
-        .create_catalog_transaction(
-            "exact_visible_capability",
-            Some("staged through a typed handle"),
-            arco_catalog::WriteOptions::default()
-                .with_actor("ordinary-catalog-writer")
-                .with_request_id(&participant.request_id)
-                .with_idempotency_key(&participant.idempotency_key)
-                .with_transaction_identity(identity),
-        )
-        .await
-        .expect_err("visible authority must never authorize another catalog mutation");
-    assert_eq!(backend.list_calls(), 0);
-}
-
-#[tokio::test]
-async fn catalog_orphan_event_reissues_after_a_later_watermark_without_listing() {
-    let backend = Arc::new(NoListFaultBackend::new());
-    let erased: Arc<dyn StorageBackend> = backend.clone();
-    let (state, ctx) = service(erased.clone());
-    let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
-        .expect("construct catalog orphan recovery service");
-    let now = instant(1_784_000_940);
-
-    let initializer = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create catalog initializer");
-    handles
-        .stage_catalog(
-            &initializer.handle.handle_id,
-            initializer.review_token.expose(),
-            1,
-            create_catalog("catalog_orphan_initializer"),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage catalog initializer");
-    handles
-        .prepare_handle(
-            &initializer.handle.handle_id,
-            initializer.review_token.expose(),
-            now + chrono::Duration::seconds(2),
-        )
-        .await
-        .expect("prepare catalog initializer");
-    handles
-        .commit_handle(
-            &initializer.handle.handle_id,
-            initializer.review_token.expose(),
-            now + chrono::Duration::seconds(3),
-        )
-        .await
-        .expect("publish catalog initializer");
-
-    let target = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create catalog orphan target");
-    handles
-        .stage_catalog(
-            &target.handle.handle_id,
-            target.review_token.expose(),
-            1,
-            create_catalog("catalog_orphan_reissued"),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage catalog orphan target");
-    let target_prepared = handles
-        .prepare_handle(
-            &target.handle.handle_id,
-            target.review_token.expose(),
-            now + chrono::Duration::seconds(2),
-        )
-        .await
-        .expect("prepare catalog orphan target");
-    let catalog_pointer = CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog);
-    backend.fail_next_matching_put(catalog_pointer, 0);
-    handles
-        .commit_handle(
-            &target_prepared.handle_id,
-            target.review_token.expose(),
-            now + chrono::Duration::seconds(3),
-        )
-        .await
-        .expect_err("catalog manifest failure must leave an exact event intent");
-    backend.clear_failure();
-    let repair = handles
-        .get_handle(&target_prepared.handle_id)
-        .await
-        .expect("load catalog orphan repair handle");
-    let target_tx_id = repair.participants[0]
-        .tx_id
-        .clone()
-        .expect("catalog orphan transaction ID");
-    let intent_path = format!("transactions/catalog/{target_tx_id}.intent.json");
-    let scoped = ctx.scoped_storage(erased.clone()).expect("scoped storage");
-    let initial_intent: serde_json::Value = serde_json::from_slice(
-        scoped
-            .get_raw(&intent_path)
-            .await
-            .expect("initial catalog event intent")
-            .as_ref(),
-    )
-    .expect("decode initial catalog event intent");
-    assert_eq!(
-        initial_intent["eventIds"]
-            .as_array()
-            .expect("initial event IDs")
-            .len(),
-        1
-    );
-
-    tokio::time::sleep(Duration::from_millis(2)).await;
-    let later = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create later catalog handle");
-    handles
-        .stage_catalog(
-            &later.handle.handle_id,
-            later.review_token.expose(),
-            1,
-            create_catalog("catalog_after_orphan"),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage later catalog mutation");
-    handles
-        .prepare_handle(
-            &later.handle.handle_id,
-            later.review_token.expose(),
-            now + chrono::Duration::seconds(2),
-        )
-        .await
-        .expect("prepare later catalog mutation");
-    handles
-        .commit_handle(
-            &later.handle.handle_id,
-            later.review_token.expose(),
-            now + chrono::Duration::seconds(3),
-        )
-        .await
-        .expect("advance catalog watermark past orphan");
-
-    let visible = handles
-        .recover_handle(
-            &repair.handle_id,
-            target.review_token.expose(),
-            now + chrono::Duration::seconds(4),
-        )
-        .await
-        .expect("reissue the orphaned reviewed event after the later watermark");
-    assert_eq!(visible.status, ControlPlaneHandleStatus::Visible);
-    assert_eq!(
-        visible.participants[0].tx_id.as_deref(),
-        Some(target_tx_id.as_str())
-    );
-    let recovered_intent: serde_json::Value = serde_json::from_slice(
-        scoped
-            .get_raw(&intent_path)
-            .await
-            .expect("recovered catalog event intent")
-            .as_ref(),
-    )
-    .expect("decode recovered catalog event intent");
-    assert_eq!(
-        recovered_intent["eventIds"]
-            .as_array()
-            .expect("recovered event IDs")
-            .len(),
-        2
-    );
-    assert_eq!(backend.list_calls(), 0);
-}
-
-#[tokio::test]
-async fn aborted_catalog_claim_never_replaces_the_frozen_transaction_id() {
+async fn aborted_claim_never_replaces_the_frozen_transaction_id() {
     let backend = Arc::new(NoListFaultBackend::new());
     let erased: Arc<dyn StorageBackend> = backend.clone();
     let (state, _) = service(erased.clone());
@@ -4256,11 +3345,11 @@ async fn aborted_catalog_claim_never_replaces_the_frozen_transaction_id() {
         .await
         .expect("create aborted-claim handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("aborted_claim"),
+            staged_batch("aborted_claim"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4291,6 +3380,7 @@ async fn aborted_catalog_claim_never_replaces_the_frozen_transaction_id() {
         visible_at: None,
         tx_record: None,
         binding: None,
+        catalog_scope: None,
     };
     let record = ControlPlaneTxRecord::<serde_json::Value> {
         tx_id: tx_id.clone(),
@@ -4300,7 +3390,7 @@ async fn aborted_catalog_claim_never_replaces_the_frozen_transaction_id() {
         request_id: participant.request_id.clone(),
         idempotency_key: participant.idempotency_key.clone(),
         request_hash: participant.request_hash.clone(),
-        lock_path: "locks/catalog.lock.json".to_string(),
+        lock_path: "locks/orchestration.compaction.lock.json".to_string(),
         fencing_token: 0,
         prepared_at: now,
         visible_at: None,
@@ -4308,13 +3398,13 @@ async fn aborted_catalog_claim_never_replaces_the_frozen_transaction_id() {
         result: None,
     };
     let marker_path = ControlPlaneTxPaths::idempotency(
-        ControlPlaneTxDomain::Catalog,
+        ControlPlaneTxDomain::Orchestration,
         &participant.idempotency_key,
     );
     put_json(erased.clone(), &marker_path, &marker).await;
     put_json(
         erased.clone(),
-        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &tx_id),
+        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Orchestration, &tx_id),
         &record,
     )
     .await;
@@ -4366,11 +3456,11 @@ async fn staged_object_orphan_and_both_preparing_crash_points_resume_exactly() {
         ControlPlaneTxPaths::handle_record(&orphaned.handle.handle_id).expect("orphan handle path");
     backend.fail_next_matching_put(orphan_handle_path, 0);
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &orphaned.handle.handle_id,
             orphaned.review_token.expose(),
             1,
-            create_catalog("orphan_retry"),
+            staged_batch("orphan_retry"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4394,11 +3484,11 @@ async fn staged_object_orphan_and_both_preparing_crash_points_resume_exactly() {
             .is_empty()
     );
     let attached = handles
-        .stage_catalog(
+        .stage_orchestration(
             &orphaned.handle.handle_id,
             orphaned.review_token.expose(),
             1,
-            create_catalog("orphan_retry"),
+            staged_batch("orphan_retry"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4410,11 +3500,11 @@ async fn staged_object_orphan_and_both_preparing_crash_points_resume_exactly() {
         .await
         .expect("create missing stage handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &missing.handle.handle_id,
             missing.review_token.expose(),
             1,
-            create_catalog("preparing_missing"),
+            staged_batch("preparing_missing"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4471,11 +3561,11 @@ async fn staged_object_orphan_and_both_preparing_crash_points_resume_exactly() {
         .await
         .expect("create prepare CAS handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &cas.handle.handle_id,
             cas.review_token.expose(),
             1,
-            create_catalog("preparing_cas"),
+            staged_batch("preparing_cas"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -4528,15 +3618,15 @@ async fn final_visible_handle_cas_loss_recovers_without_reexecuting_participant(
         .await
         .expect("create handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("final_cas_loss"),
+            staged_batch("final_cas_loss"),
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("stage catalog");
+        .expect("stage batch");
     handles
         .prepare_handle(
             &created.handle.handle_id,
@@ -5626,11 +4716,11 @@ async fn wrong_review_token_gates_every_mutating_lifecycle_operation_without_ech
     let wrong = "review_plaintext_wrong_secret";
     for error in [
         handles
-            .stage_catalog(
+            .stage_orchestration(
                 &created.handle.handle_id,
                 wrong,
                 1,
-                create_catalog("wrong_token"),
+                staged_batch("wrong_token"),
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -5739,11 +4829,11 @@ async fn malformed_review_token_cannot_match_a_forged_empty_candidate_verifier()
         ControlPlaneTxPaths::handle_mutation(&created.handle.handle_id, 1).expect("mutation path");
 
     let error = handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             "",
             1,
-            create_catalog("malformed_review_token"),
+            staged_batch("malformed_review_token"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -6018,11 +5108,11 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
         .await
         .expect("create additive handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &additive.handle.handle_id,
             additive.review_token.expose(),
             1,
-            create_catalog("additive_wire"),
+            staged_batch("additive_wire"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -6032,9 +5122,9 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
             "future_field".to_string(),
             serde_json::json!({ "safe": true }),
         );
-        wire["mutation"]["operation"]
+        wire["mutation"]["events"][0]
             .as_object_mut()
-            .expect("catalog operation object")
+            .expect("staged event object")
             .insert(
                 "future_operation_field".to_string(),
                 serde_json::json!({ "safe": true }),
@@ -6083,11 +5173,11 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
         .await
         .expect("create version handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &version.handle.handle_id,
             version.review_token.expose(),
             1,
-            create_catalog("version_wire"),
+            staged_batch("version_wire"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -6119,11 +5209,11 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
         .await
         .expect("create persisted-contract handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &invalid_contract.handle.handle_id,
             invalid_contract.review_token.expose(),
             1,
-            create_catalog("persisted_contract"),
+            staged_batch("persisted_contract"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -6133,7 +5223,7 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
         &invalid_contract.handle.handle_id,
         1,
         |wire| {
-            wire["mutation"]["operation"]["catalog"] = serde_json::json!("");
+            wire["mutation"]["events"][0]["source"] = serde_json::json!("");
         },
     )
     .await;
@@ -6151,11 +5241,11 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
         .await
         .expect("create opaque handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &opaque.handle.handle_id,
             opaque.review_token.expose(),
             1,
-            create_catalog("opaque_wire"),
+            staged_batch("opaque_wire"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -6174,99 +5264,6 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
         .await
         .expect_err("opaque staged tag must fail closed");
     assert!(opaque_error.message().contains("corrupt"));
-    assert_eq!(backend.list_calls(), 0);
-}
-
-#[tokio::test]
-async fn staged_v1_nested_additive_column_fields_remain_executable_and_recoverable() {
-    let backend = Arc::new(NoListFaultBackend::new());
-    let erased: Arc<dyn StorageBackend> = backend.clone();
-    let (state, _) = service(erased.clone());
-    let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
-        .expect("construct additive-column handle service");
-    let now = instant(1_784_001_405);
-    let created = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create additive-column handle");
-    handles
-        .stage_catalog(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            1,
-            create_schema("default", "default"),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage required default schema");
-    let mut operation = register_table("warehouse/additive-column");
-    let Some(catalog_ddl_operation::Op::RegisterTable(register)) = operation.op.as_mut() else {
-        panic!("register-table fixture");
-    };
-    register.table = "additive_column".to_string();
-    register.columns.push(ProtoColumnDefinition {
-        name: "id".to_string(),
-        data_type: "INT64".to_string(),
-        is_nullable: false,
-        ordinal: 0,
-        description: Some("stable known column".to_string()),
-    });
-    handles
-        .stage_catalog(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            2,
-            operation,
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage additive-column mutation");
-    rewrite_staged_and_rebind(erased, &created.handle.handle_id, 2, |wire| {
-        wire["mutation"]["operation"]["columns"][0]
-            .as_object_mut()
-            .expect("staged column object")
-            .insert(
-                "future_column_field".to_string(),
-                serde_json::json!({ "safe": true }),
-            );
-    })
-    .await;
-    assert_eq!(
-        handles
-            .prepare_handle(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                now + chrono::Duration::seconds(2),
-            )
-            .await
-            .expect("prepare nested additive column")
-            .status,
-        ControlPlaneHandleStatus::Prepared
-    );
-    assert_eq!(
-        handles
-            .commit_handle(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                now + chrono::Duration::seconds(3),
-            )
-            .await
-            .expect("commit nested additive column")
-            .status,
-        ControlPlaneHandleStatus::Visible
-    );
-    assert_eq!(
-        handles
-            .recover_handle(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                now + chrono::Duration::seconds(4),
-            )
-            .await
-            .expect("recover nested additive column")
-            .status,
-        ControlPlaneHandleStatus::Visible
-    );
     assert_eq!(backend.list_calls(), 0);
 }
 
@@ -6425,9 +5422,9 @@ async fn frozen_participant_with_missing_marker_never_allocates_a_replacement_id
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-marker handle");
-    let operation = create_catalog("missing_frozen_marker");
+    let operation = staged_batch("missing_frozen_marker");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -6473,7 +5470,7 @@ async fn frozen_participant_with_missing_marker_never_allocates_a_replacement_id
             request_id: participant.request_id.clone(),
             idempotency_key: participant.idempotency_key.clone(),
             request_hash: participant.request_hash.clone(),
-            lock_path: "locks/catalog.lock.json".to_string(),
+            lock_path: "locks/orchestration.compaction.lock.json".to_string(),
             fencing_token: 0,
             prepared_at: now,
             visible_at: None,
@@ -6542,7 +5539,7 @@ async fn exact_aborted_root_without_child_claim_recovers_in_place() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            vec![catalog_domain_mutation("root_aborted_before_child")],
+            vec![root_mutation("root_aborted_before_child")],
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -6573,6 +5570,7 @@ async fn exact_aborted_root_without_child_claim_recovers_in_place() {
         visible_at: None,
         tx_record: None,
         binding: None,
+        catalog_scope: None,
     };
     put_json(
         erased.clone(),
@@ -6624,16 +5622,17 @@ async fn handle_shaped_public_key_keeps_legacy_aborted_retry_behavior() {
     let (state, _) = service(erased.clone());
     let now = instant(1_784_001_530);
     let identity = format!("handle:hdl_{}:mutation:{:020}", ulid::Ulid::new(), 1);
-    let operation = create_catalog("legacy_handle_shaped_key");
-    let request_hash = catalog_request_hash(&operation);
+    let operation = staged_batch("legacy_handle_shaped_key");
+    let request_hash = batch_request_hash(&operation);
     let old_tx_id = ulid::Ulid::new().to_string();
-    let marker_path = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &identity);
+    let marker_path =
+        ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Orchestration, &identity);
     put_json(
         erased.clone(),
         &marker_path,
         &ControlPlaneIdempotencyRecord {
             tx_id: old_tx_id.clone(),
-            kind: ControlPlaneTxKind::CatalogDdl,
+            kind: ControlPlaneTxKind::OrchestrationBatch,
             request_id: identity.clone(),
             idempotency_key: identity.clone(),
             request_hash: request_hash.clone(),
@@ -6641,21 +5640,22 @@ async fn handle_shaped_public_key_keeps_legacy_aborted_retry_behavior() {
             visible_at: None,
             tx_record: None,
             binding: None,
+            catalog_scope: None,
         },
     )
     .await;
     put_json(
         erased.clone(),
-        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &old_tx_id),
+        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Orchestration, &old_tx_id),
         &ControlPlaneTxRecord::<serde_json::Value> {
             tx_id: old_tx_id.clone(),
-            kind: ControlPlaneTxKind::CatalogDdl,
+            kind: ControlPlaneTxKind::OrchestrationBatch,
             status: ControlPlaneTxStatus::Aborted,
             repair_pending: false,
             request_id: identity.clone(),
             idempotency_key: identity.clone(),
             request_hash,
-            lock_path: "locks/catalog.lock.json".to_string(),
+            lock_path: "locks/orchestration.compaction.lock.json".to_string(),
             fencing_token: 0,
             prepared_at: now,
             visible_at: None,
@@ -6669,9 +5669,7 @@ async fn handle_shaped_public_key_keeps_legacy_aborted_retry_behavior() {
     context.idempotency_key = Some(identity);
     let response = ControlPlaneTransactionService::new(&state, context)
         .expect("construct legacy public service")
-        .apply_catalog_ddl(ApplyCatalogDdlRequest {
-            ddl: Some(operation),
-        })
+        .commit_orchestration_batch(batch_request(operation))
         .await
         .expect("legacy retry replaces its aborted attempt");
     let receipt = response.receipt.expect("legacy retry receipt");
@@ -6699,7 +5697,7 @@ async fn frozen_root_handle_wrapper_never_replaces_an_aborted_claim() {
     let now = instant(1_784_001_535);
     let identity = format!("handle:hdl_{}:mutation:{:020}", ulid::Ulid::new(), 1);
     let request = arco_proto::arco::controlplane::v1::CommitRootTransactionRequest {
-        mutations: vec![catalog_domain_mutation("frozen_root_claim")],
+        mutations: vec![root_mutation("frozen_root_claim")],
     };
     let meta = super::ResolvedRequestMetadata {
         tenant: TENANT.to_string(),
@@ -6729,6 +5727,7 @@ async fn frozen_root_handle_wrapper_never_replaces_an_aborted_claim() {
             visible_at: None,
             tx_record: None,
             binding: None,
+            catalog_scope: None,
         },
     )
     .await;
@@ -6823,6 +5822,7 @@ async fn post_lock_root_visibility_must_match_the_frozen_request_hash() {
             visible_at: Some(now),
             tx_record: Some(serde_json::to_value(&record).expect("cached root record")),
             binding: None,
+            catalog_scope: None,
         },
     )
     .await;
@@ -6914,27 +5914,25 @@ async fn real_handle_does_not_reserve_an_unstaged_legacy_ordinal() {
         .await
         .expect("create exact ownership handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("owned_ordinal_one"),
+            staged_batch("owned_ordinal_one"),
             now + chrono::Duration::seconds(1),
         )
         .await
         .expect("stage only ordinal one");
 
     let identity = format!("handle:{}:mutation:{:020}", created.handle.handle_id, 2);
-    let operation = create_catalog("legacy_unstaged_ordinal");
-    let old_tx_id = seed_aborted_catalog_claim(backend, &identity, &operation, now).await;
+    let operation = staged_batch("legacy_unstaged_ordinal");
+    let old_tx_id = seed_aborted_claim(backend, &identity, &operation, now).await;
     let mut context = request_context();
     context.request_id.clone_from(&identity);
     context.idempotency_key = Some(identity);
     let response = ControlPlaneTransactionService::new(&state, context)
         .expect("construct unstaged legacy service")
-        .apply_catalog_ddl(ApplyCatalogDdlRequest {
-            ddl: Some(operation),
-        })
+        .commit_orchestration_batch(batch_request(operation))
         .await
         .expect("unstaged ordinal keeps legacy aborted-retry behavior");
     assert_ne!(
@@ -6976,9 +5974,35 @@ async fn legacy_callers_cannot_use_root_child_keys_for_unstaged_handle_domains()
         "root:handle:{}:mutation:{:020}:catalog",
         created.handle.handle_id, 1
     );
-    let operation = create_catalog("legacy_absent_root_child");
-    let old_tx_id = seed_aborted_catalog_claim(backend.clone(), &identity, &operation, now).await;
     let marker_path = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &identity);
+    let operation = create_catalog("legacy_absent_root_child");
+    let old_tx_id = ulid::Ulid::new().to_string();
+    put_json(
+        backend.clone(),
+        &marker_path,
+        &ControlPlaneIdempotencyRecord {
+            tx_id: old_tx_id.clone(),
+            kind: ControlPlaneTxKind::CatalogDdl,
+            request_id: identity.clone(),
+            idempotency_key: identity.clone(),
+            request_hash: super::CatalogMutation::from_proto(&operation)
+                .expect("catalog mutation")
+                .request_hash()
+                .expect("catalog hash"),
+            created_at: now,
+            visible_at: None,
+            tx_record: None,
+            binding: None,
+            catalog_scope: None,
+        },
+    )
+    .await;
+    put_json(
+        backend.clone(),
+        &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &old_tx_id),
+        &serde_json::json!({ "status": "ABORTED" }),
+    )
+    .await;
     let seeded_marker = raw_object_snapshot(backend.clone(), &marker_path)
         .await
         .expect("seeded aborted claim marker");
@@ -7016,11 +6040,11 @@ async fn staging_refuses_an_ordinal_already_claimed_by_legacy_execution() {
         .await
         .expect("create stage-claim handle");
     let identity = format!("handle:{}:mutation:{:020}", created.handle.handle_id, 1);
-    let operation = create_catalog("legacy_claim_before_stage");
-    seed_aborted_catalog_claim(backend, &identity, &operation, now).await;
+    let operation = staged_batch("legacy_claim_before_stage");
+    seed_aborted_claim(backend, &identity, &operation, now).await;
 
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -7054,11 +6078,11 @@ async fn persisted_handle_intent_survives_stage_crash_and_service_reconstruction
     let handle_id = created.handle.handle_id.clone();
     let review_token = created.review_token.expose().to_string();
     let handle_path = ControlPlaneTxPaths::handle_record(&handle_id).expect("handle path");
-    let operation = create_catalog("durable_intent_after_crash");
+    let operation = staged_batch("durable_intent_after_crash");
     backend.fail_next_matching_put(&handle_path, 0);
 
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &handle_id,
             &review_token,
             1,
@@ -7085,14 +6109,12 @@ async fn persisted_handle_intent_survives_stage_crash_and_service_reconstruction
     legacy_ctx.idempotency_key = Some(identity.clone());
     ControlPlaneTransactionService::new(&state, legacy_ctx)
         .expect("reconstruct legacy service after interrupted stage")
-        .apply_catalog_ddl(ApplyCatalogDdlRequest {
-            ddl: Some(operation.clone()),
-        })
+        .commit_orchestration_batch(batch_request(operation.clone()))
         .await
         .expect_err("persisted handle intent must outlive the staging service and block legacy");
 
     let staged = rebuilt_handles
-        .stage_catalog(
+        .stage_orchestration(
             &handle_id,
             &review_token,
             1,
@@ -7129,7 +6151,7 @@ async fn persisted_handle_intent_survives_stage_crash_and_service_reconstruction
         ctx.scoped_storage(erased)
             .expect("scoped storage")
             .head_raw(&ControlPlaneTxPaths::idempotency(
-                ControlPlaneTxDomain::Catalog,
+                ControlPlaneTxDomain::Orchestration,
                 &identity,
             ))
             .await
@@ -7156,10 +6178,10 @@ async fn persisted_handle_intent_never_recreates_missing_staged_bytes() {
     let handle_path = ControlPlaneTxPaths::handle_record(&handle_id).expect("handle path");
     let staged_path =
         ControlPlaneTxPaths::handle_mutation(&handle_id, 1).expect("canonical staged path");
-    let operation = create_catalog("missing_stage_after_intent");
+    let operation = staged_batch("missing_stage_after_intent");
     backend.fail_next_matching_put(&handle_path, 0);
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &handle_id,
             &review_token,
             1,
@@ -7176,7 +6198,7 @@ async fn persisted_handle_intent_never_recreates_missing_staged_bytes() {
 
     ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("reconstruct missing-crash-stage service")
-        .stage_catalog(
+        .stage_orchestration(
             &handle_id,
             &review_token,
             1,
@@ -7212,8 +6234,8 @@ async fn canonical_legacy_reservation_can_predate_the_handle_and_blocks_later_st
     assert!(
         guard_legacy_handle_identity(
             &legacy_service,
-            ControlPlaneTxDomain::Catalog,
-            ControlPlaneTxKind::OrchestrationBatch,
+            ControlPlaneTxDomain::Orchestration,
+            ControlPlaneTxKind::CatalogDdl,
             &identity,
         )
         .await
@@ -7232,8 +6254,8 @@ async fn canonical_legacy_reservation_can_predate_the_handle_and_blocks_later_st
     assert!(
         guard_legacy_handle_identity(
             &legacy_service,
-            ControlPlaneTxDomain::Catalog,
-            ControlPlaneTxKind::CatalogDdl,
+            ControlPlaneTxDomain::Orchestration,
+            ControlPlaneTxKind::OrchestrationBatch,
             &identity,
         )
         .await
@@ -7266,11 +6288,11 @@ async fn canonical_legacy_reservation_can_predate_the_handle_and_blocks_later_st
 
     ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct post-reservation handle service")
-        .stage_catalog(
+        .stage_orchestration(
             &handle_id,
             review_token,
             1,
-            create_catalog("prehandle_legacy_wins"),
+            staged_batch("prehandle_legacy_wins"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -7310,7 +6332,7 @@ async fn staging_and_legacy_claim_serialize_one_unused_handle_ordinal() {
         .expect("create stage-claim race handle");
     let handle_id = created.handle.handle_id.clone();
     let review_token = created.review_token.expose().to_string();
-    let operation = create_catalog("stage_wins_identity_race");
+    let operation = staged_batch("stage_wins_identity_race");
     let identity = format!("handle:{handle_id}:mutation:{:020}", 1);
     let handle_path = ControlPlaneTxPaths::handle_record(&handle_id).expect("handle path");
     let (entered, release) = backend.gate_next_matching_put(handle_path);
@@ -7323,7 +6345,7 @@ async fn staging_and_legacy_claim_serialize_one_unused_handle_ordinal() {
     let stage = tokio::spawn(async move {
         ControlPlaneTransactionHandleService::new(stage_state.as_ref(), stage_ctx)
             .expect("construct racing stage service")
-            .stage_catalog(
+            .stage_orchestration(
                 &stage_handle_id,
                 &stage_token,
                 1,
@@ -7341,9 +6363,7 @@ async fn staging_and_legacy_claim_serialize_one_unused_handle_ordinal() {
     let legacy = tokio::spawn(async move {
         ControlPlaneTransactionService::new(legacy_state.as_ref(), legacy_ctx)
             .expect("construct racing legacy service")
-            .apply_catalog_ddl(ApplyCatalogDdlRequest {
-                ddl: Some(operation),
-            })
+            .commit_orchestration_batch(batch_request(operation))
             .await
     });
     let authority_path = format!("transactions/handles/{handle_id}/identities/{:020}.json", 1);
@@ -7376,7 +6396,7 @@ async fn staging_and_legacy_claim_serialize_one_unused_handle_ordinal() {
         ctx.scoped_storage(erased)
             .expect("scoped storage")
             .head_raw(&ControlPlaneTxPaths::idempotency(
-                ControlPlaneTxDomain::Catalog,
+                ControlPlaneTxDomain::Orchestration,
                 &identity,
             ))
             .await
@@ -7398,9 +6418,9 @@ async fn referenced_handle_identity_with_missing_authority_fails_closed() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-authority handle");
-    let operation = create_catalog("missing_identity_authority");
+    let operation = staged_batch("missing_identity_authority");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -7420,7 +6440,7 @@ async fn referenced_handle_identity_with_missing_authority_fails_closed() {
         .expect("delete referenced identity authority");
 
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -7471,11 +6491,11 @@ async fn referenced_handle_identity_with_overlapping_authority_fails_before_prep
         .await
         .expect("create overlapping-authority handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("overlapping_identity_authority"),
+            staged_batch("overlapping_identity_authority"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -7527,7 +6547,7 @@ async fn referenced_handle_identity_with_overlapping_authority_fails_before_prep
     assert!(
         storage
             .head_raw(&ControlPlaneTxPaths::idempotency(
-                ControlPlaneTxDomain::Catalog,
+                ControlPlaneTxDomain::Orchestration,
                 &idempotency_key,
             ))
             .await
@@ -7549,9 +6569,9 @@ async fn referenced_missing_staged_identity_fails_closed_before_legacy_claim() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-stage handle");
-    let operation = create_catalog("missing_owned_stage");
+    let operation = staged_batch("missing_owned_stage");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -7574,9 +6594,7 @@ async fn referenced_missing_staged_identity_fails_closed_before_legacy_claim() {
     context.idempotency_key = Some(identity.clone());
     let error = ControlPlaneTransactionService::new(&state, context)
         .expect("construct missing-stage legacy service")
-        .apply_catalog_ddl(ApplyCatalogDdlRequest {
-            ddl: Some(operation),
-        })
+        .commit_orchestration_batch(batch_request(operation))
         .await
         .expect_err("missing referenced stage must fail as corrupt authority");
     assert!(error.message().contains("missing"));
@@ -7585,7 +6603,7 @@ async fn referenced_missing_staged_identity_fails_closed_before_legacy_claim() {
             .scoped_storage(erased)
             .expect("scoped storage")
             .head_raw(&ControlPlaneTxPaths::idempotency(
-                ControlPlaneTxDomain::Catalog,
+                ControlPlaneTxDomain::Orchestration,
                 &identity,
             ))
             .await
@@ -7607,9 +6625,9 @@ async fn referenced_corrupt_staged_identity_fails_closed_before_legacy_claim() {
         .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create corrupt-stage handle");
-    let operation = create_catalog("corrupt_owned_stage");
+    let operation = staged_batch("corrupt_owned_stage");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
@@ -7636,9 +6654,7 @@ async fn referenced_corrupt_staged_identity_fails_closed_before_legacy_claim() {
     context.idempotency_key = Some(identity.clone());
     let error = ControlPlaneTransactionService::new(&state, context)
         .expect("construct corrupt-stage legacy service")
-        .apply_catalog_ddl(ApplyCatalogDdlRequest {
-            ddl: Some(operation),
-        })
+        .commit_orchestration_batch(batch_request(operation))
         .await
         .expect_err("corrupt referenced stage must fail before claim");
     assert!(error.message().contains("corrupt"));
@@ -7647,7 +6663,7 @@ async fn referenced_corrupt_staged_identity_fails_closed_before_legacy_claim() {
             .scoped_storage(erased)
             .expect("scoped storage")
             .head_raw(&ControlPlaneTxPaths::idempotency(
-                ControlPlaneTxDomain::Catalog,
+                ControlPlaneTxDomain::Orchestration,
                 &identity,
             ))
             .await
@@ -7736,135 +6752,6 @@ async fn wrong_path_handle_record_cannot_redirect_a_lifecycle_cas() {
             .expect("read unchanged CAS target"),
         second_before
     );
-}
-
-#[tokio::test]
-async fn typed_invalid_cached_catalog_visibility_never_mutates_exact_or_marker() {
-    for predecessor in [
-        SeededExactPredecessor::Missing,
-        SeededExactPredecessor::Prepared,
-        SeededExactPredecessor::Aborted,
-        SeededExactPredecessor::ExactVisibleMarkerOnly,
-    ] {
-        let backend = Arc::new(NoListFaultBackend::new());
-        let erased: Arc<dyn StorageBackend> = backend.clone();
-        let (state, _) = service(erased.clone());
-        let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
-            .expect("construct catalog prevalidation service");
-        let now = instant(1_784_001_655);
-        let created = handles
-            .create_handle(Duration::from_mins(10), now)
-            .await
-            .expect("create catalog prevalidation handle");
-        handles
-            .stage_catalog(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                1,
-                create_catalog("typed_invalid_cached_catalog"),
-                now + chrono::Duration::seconds(1),
-            )
-            .await
-            .expect("stage catalog prevalidation mutation");
-        let prepared = handles
-            .prepare_handle(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                now + chrono::Duration::seconds(2),
-            )
-            .await
-            .expect("prepare catalog prevalidation handle");
-        force_committing(
-            erased.clone(),
-            &prepared.handle_id,
-            now + chrono::Duration::seconds(3),
-        )
-        .await;
-        let participant = &prepared.participants[0];
-        let tx_id = ulid::Ulid::new().to_string();
-        let receipt = CatalogTxReceipt {
-            tx_id: tx_id.clone(),
-            event_id: ulid::Ulid::new().to_string(),
-            commit_id: ulid::Ulid::new().to_string(),
-            manifest_id: "00000000000000000001".to_string(),
-            snapshot_version: 1,
-            pointer_version: "typed-invalid-catalog".to_string(),
-            read_token: "catalog:00000000000000000001".to_string(),
-            visible_at: now,
-        };
-        let cached = ControlPlaneTxRecord::<serde_json::Value> {
-            tx_id: tx_id.clone(),
-            kind: participant.kind,
-            status: ControlPlaneTxStatus::Visible,
-            repair_pending: false,
-            request_id: participant.request_id.clone(),
-            idempotency_key: participant.idempotency_key.clone(),
-            request_hash: participant.request_hash.clone(),
-            lock_path: CatalogPaths::domain_lock(CatalogDomain::Catalog),
-            fencing_token: 0,
-            prepared_at: now,
-            visible_at: Some(now),
-            durable_append: None,
-            result: Some(serde_json::to_value(&receipt).expect("catalog receipt value")),
-        };
-        let marker_path = ControlPlaneTxPaths::idempotency(
-            ControlPlaneTxDomain::Catalog,
-            &participant.idempotency_key,
-        );
-        let record_path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &tx_id);
-        put_json(
-            erased.clone(),
-            &marker_path,
-            &ControlPlaneIdempotencyRecord {
-                tx_id,
-                kind: participant.kind,
-                request_id: participant.request_id.clone(),
-                idempotency_key: participant.idempotency_key.clone(),
-                request_hash: participant.request_hash.clone(),
-                created_at: now,
-                visible_at: Some(now),
-                tx_record: predecessor
-                    .caches_visible_record()
-                    .then(|| serde_json::to_value(&cached).expect("cached catalog record")),
-                binding: None,
-            },
-        )
-        .await;
-        if let Some(exact) = predecessor.exact_record(&cached) {
-            put_json(erased.clone(), &record_path, &exact).await;
-        }
-        let marker_before = raw_object_snapshot(erased.clone(), &marker_path).await;
-        let exact_before = raw_object_snapshot(erased.clone(), &record_path).await;
-
-        handles
-            .recover_handle(
-                &prepared.handle_id,
-                created.review_token.expose(),
-                now + chrono::Duration::seconds(4),
-            )
-            .await
-            .expect_err("typed-invalid cached catalog authority must fail before reconciliation");
-
-        assert_eq!(
-            raw_object_snapshot(erased.clone(), &marker_path).await,
-            marker_before,
-            "catalog marker bytes and version must remain unchanged"
-        );
-        assert_eq!(
-            raw_object_snapshot(erased.clone(), &record_path).await,
-            exact_before,
-            "catalog exact record must remain byte/version-identical or absent"
-        );
-        assert_ne!(
-            handles
-                .get_handle(&prepared.handle_id)
-                .await
-                .expect("catalog handle remains readable")
-                .status,
-            ControlPlaneHandleStatus::Visible
-        );
-        assert_eq!(backend.list_calls(), 0);
-    }
 }
 
 #[tokio::test]
@@ -7960,6 +6847,7 @@ async fn typed_invalid_cached_orchestration_visibility_never_mutates_exact_or_ma
                     .caches_visible_record()
                     .then(|| serde_json::to_value(&cached).expect("cached orchestration record")),
                 binding: None,
+                catalog_scope: None,
             },
         )
         .await;
@@ -8025,7 +6913,7 @@ async fn typed_invalid_cached_root_visibility_never_mutates_exact_or_marker() {
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
-                vec![catalog_domain_mutation("typed_invalid_cached_root")],
+                vec![root_mutation("typed_invalid_cached_root")],
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -8089,6 +6977,7 @@ async fn typed_invalid_cached_root_visibility_never_mutates_exact_or_marker() {
                     .caches_visible_record()
                     .then(|| serde_json::to_value(&cached).expect("cached root record")),
                 binding: None,
+                catalog_scope: None,
             },
         )
         .await;
@@ -8127,323 +7016,6 @@ async fn typed_invalid_cached_root_visibility_never_mutates_exact_or_marker() {
         );
         assert_eq!(backend.list_calls(), 0);
     }
-}
-
-#[tokio::test]
-async fn direct_catalog_visible_authority_rejects_overflow_and_wrong_read_tokens() {
-    for (case, manifest_id, read_token) in [
-        (
-            "overflow",
-            "99999999999999999999",
-            "catalog:99999999999999999999",
-        ),
-        (
-            "read_token",
-            "00000000000000000001",
-            "catalog:wrong-manifest",
-        ),
-    ] {
-        let backend: Arc<dyn StorageBackend> = workspace_backend();
-        let (state, _) = service(backend.clone());
-        let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
-            .expect("construct direct catalog authority service");
-        let now = instant(1_784_001_660);
-        let created = handles
-            .create_handle(Duration::from_mins(10), now)
-            .await
-            .expect("create direct catalog authority handle");
-        handles
-            .stage_catalog(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                1,
-                create_catalog(&format!("direct_catalog_{case}")),
-                now + chrono::Duration::seconds(1),
-            )
-            .await
-            .expect("stage direct catalog authority mutation");
-        let prepared = handles
-            .prepare_handle(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                now + chrono::Duration::seconds(2),
-            )
-            .await
-            .expect("prepare direct catalog authority handle");
-        force_committing(
-            backend.clone(),
-            &prepared.handle_id,
-            now + chrono::Duration::seconds(3),
-        )
-        .await;
-        let participant = &prepared.participants[0];
-        let tx_id = ulid::Ulid::new().to_string();
-        let receipt = CatalogTxReceipt {
-            tx_id: tx_id.clone(),
-            event_id: ulid::Ulid::new().to_string(),
-            commit_id: ulid::Ulid::new().to_string(),
-            manifest_id: manifest_id.to_string(),
-            snapshot_version: 1,
-            pointer_version: "direct-catalog-authority".to_string(),
-            read_token: read_token.to_string(),
-            visible_at: now,
-        };
-        let record = ControlPlaneTxRecord::<serde_json::Value> {
-            tx_id: tx_id.clone(),
-            kind: participant.kind,
-            status: ControlPlaneTxStatus::Visible,
-            repair_pending: false,
-            request_id: participant.request_id.clone(),
-            idempotency_key: participant.idempotency_key.clone(),
-            request_hash: participant.request_hash.clone(),
-            lock_path: CatalogPaths::domain_lock(CatalogDomain::Catalog),
-            fencing_token: 1,
-            prepared_at: now,
-            visible_at: Some(now),
-            durable_append: None,
-            result: Some(serde_json::to_value(&receipt).expect("catalog receipt value")),
-        };
-        put_json(
-            backend.clone(),
-            &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &tx_id),
-            &record,
-        )
-        .await;
-        put_json(
-            backend,
-            &ControlPlaneTxPaths::idempotency(
-                ControlPlaneTxDomain::Catalog,
-                &participant.idempotency_key,
-            ),
-            &ControlPlaneIdempotencyRecord {
-                tx_id,
-                kind: participant.kind,
-                request_id: participant.request_id.clone(),
-                idempotency_key: participant.idempotency_key.clone(),
-                request_hash: participant.request_hash.clone(),
-                created_at: now,
-                visible_at: Some(now),
-                tx_record: Some(serde_json::to_value(record).expect("cached catalog record")),
-                binding: None,
-            },
-        )
-        .await;
-
-        handles
-            .recover_handle(
-                &prepared.handle_id,
-                created.review_token.expose(),
-                now + chrono::Duration::seconds(4),
-            )
-            .await
-            .expect_err("noncanonical direct catalog authority must fail closed");
-    }
-}
-
-#[tokio::test]
-async fn direct_catalog_visible_authority_requires_its_immutable_manifest() {
-    let backend = Arc::new(NoListFaultBackend::new());
-    let erased: Arc<dyn StorageBackend> = backend.clone();
-    let (state, ctx) = service(erased.clone());
-    let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
-        .expect("construct direct catalog manifest service");
-    let now = instant(1_784_001_665);
-    let created = handles
-        .create_handle(Duration::from_mins(10), now)
-        .await
-        .expect("create direct catalog manifest handle");
-    handles
-        .stage_catalog(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            1,
-            create_catalog("direct_catalog_manifest"),
-            now + chrono::Duration::seconds(1),
-        )
-        .await
-        .expect("stage direct catalog manifest mutation");
-    handles
-        .prepare_handle(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(2),
-        )
-        .await
-        .expect("prepare direct catalog manifest handle");
-    let visible = handles
-        .commit_handle(
-            &created.handle.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(3),
-        )
-        .await
-        .expect("commit direct catalog manifest handle");
-    let participant = &visible.participants[0];
-    let tx_id = participant
-        .tx_id
-        .as_deref()
-        .expect("direct catalog transaction ID");
-    let storage = ctx.scoped_storage(erased).expect("scoped storage");
-    let record: ControlPlaneTxRecord<CatalogTxReceipt> = serde_json::from_slice(
-        storage
-            .get_raw(&ControlPlaneTxPaths::record(
-                ControlPlaneTxDomain::Catalog,
-                tx_id,
-            ))
-            .await
-            .expect("read direct catalog exact record")
-            .as_ref(),
-    )
-    .expect("decode direct catalog exact record");
-    let receipt = record.result.expect("direct catalog receipt");
-    let manifest_path =
-        CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &receipt.manifest_id);
-    storage
-        .delete(&manifest_path)
-        .await
-        .expect("remove immutable catalog manifest");
-
-    handles
-        .commit_handle(
-            &visible.handle_id,
-            created.review_token.expose(),
-            now + chrono::Duration::seconds(4),
-        )
-        .await
-        .expect_err("missing immutable catalog manifest must invalidate terminal visibility");
-    assert_eq!(backend.list_calls(), 0);
-}
-
-#[tokio::test]
-async fn direct_catalog_visible_authority_binds_manifest_to_its_transaction_intent() {
-    let backend = Arc::new(NoListFaultBackend::new());
-    let erased: Arc<dyn StorageBackend> = backend.clone();
-    let (state, ctx) = service(erased.clone());
-    let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
-        .expect("construct catalog intent-binding service");
-    let now = instant(1_784_001_666);
-
-    let mut visible_handles = Vec::new();
-    for (ordinal, name) in [
-        "catalog_intent_binding_first",
-        "catalog_intent_binding_second",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let created = handles
-            .create_handle(Duration::from_mins(10), now)
-            .await
-            .expect("create catalog intent-binding handle");
-        handles
-            .stage_catalog(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                1,
-                create_catalog(name),
-                now + chrono::Duration::seconds(1),
-            )
-            .await
-            .expect("stage catalog intent-binding mutation");
-        handles
-            .prepare_handle(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                now + chrono::Duration::seconds(2),
-            )
-            .await
-            .expect("prepare catalog intent-binding handle");
-        let visible = handles
-            .commit_handle(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                now + chrono::Duration::seconds(
-                    i64::try_from(ordinal).expect("ordinal fits i64") + 3,
-                ),
-            )
-            .await
-            .expect("commit catalog intent-binding handle");
-        visible_handles.push((visible, created.review_token.expose().to_string()));
-    }
-
-    let storage = ctx.scoped_storage(erased).expect("scoped storage");
-    let first = &visible_handles[0].0;
-    let second = &visible_handles[1].0;
-    let first_participant = &first.participants[0];
-    let second_participant = &second.participants[0];
-    let first_tx_id = first_participant
-        .tx_id
-        .as_deref()
-        .expect("first catalog transaction ID");
-    let second_tx_id = second_participant
-        .tx_id
-        .as_deref()
-        .expect("second catalog transaction ID");
-    let first_record_path = ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, first_tx_id);
-    let second_record_path =
-        ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, second_tx_id);
-    let mut first_record: ControlPlaneTxRecord<CatalogTxReceipt> = serde_json::from_slice(
-        storage
-            .get_raw(&first_record_path)
-            .await
-            .expect("read first catalog exact record")
-            .as_ref(),
-    )
-    .expect("decode first catalog exact record");
-    let second_record: ControlPlaneTxRecord<CatalogTxReceipt> = serde_json::from_slice(
-        storage
-            .get_raw(&second_record_path)
-            .await
-            .expect("read second catalog exact record")
-            .as_ref(),
-    )
-    .expect("decode second catalog exact record");
-    let mut transplanted = second_record.result.expect("second catalog receipt");
-    transplanted.tx_id = first_tx_id.to_string();
-    first_record.fencing_token = second_record.fencing_token;
-    first_record.visible_at = Some(transplanted.visible_at);
-    first_record.result = Some(transplanted);
-    storage
-        .put_raw(
-            &first_record_path,
-            Bytes::from(serde_json::to_vec(&first_record).expect("encode transplanted exact")),
-            WritePrecondition::None,
-        )
-        .await
-        .expect("write transplanted catalog exact");
-    let first_marker_path = ControlPlaneTxPaths::idempotency(
-        ControlPlaneTxDomain::Catalog,
-        &first_participant.idempotency_key,
-    );
-    let mut first_marker: ControlPlaneIdempotencyRecord = serde_json::from_slice(
-        storage
-            .get_raw(&first_marker_path)
-            .await
-            .expect("read first catalog marker")
-            .as_ref(),
-    )
-    .expect("decode first catalog marker");
-    first_marker.visible_at = first_record.visible_at;
-    first_marker.tx_record =
-        Some(serde_json::to_value(&first_record).expect("cache transplanted exact"));
-    storage
-        .put_raw(
-            &first_marker_path,
-            Bytes::from(serde_json::to_vec(&first_marker).expect("encode transplanted marker")),
-            WritePrecondition::None,
-        )
-        .await
-        .expect("write transplanted catalog marker");
-
-    handles
-        .commit_handle(
-            &first.handle_id,
-            &visible_handles[0].1,
-            now + chrono::Duration::seconds(5),
-        )
-        .await
-        .expect_err("another transaction's valid manifest must not satisfy this frozen intent");
-    assert_eq!(backend.list_calls(), 0);
 }
 
 #[tokio::test]
@@ -8534,6 +7106,7 @@ async fn direct_orchestration_visible_authority_requires_its_audit_receipt() {
             visible_at: Some(now),
             tx_record: Some(serde_json::to_value(record).expect("cached orchestration record")),
             binding: None,
+            catalog_scope: None,
         },
     )
     .await;
@@ -8561,14 +7134,14 @@ async fn child_claim_without_root_marker_is_durably_retained_for_every_entry_poi
             .create_handle(Duration::from_secs(5), now)
             .await
             .expect("create orphan-child handle");
-        let operation = create_catalog(&format!("orphan_child_{mode}"));
+        let operation = staged_batch(&format!("orphan_child_{mode}"));
         handles
             .stage_root(
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
                 vec![DomainMutation {
-                    kind: Some(domain_mutation::Kind::Catalog(operation.clone())),
+                    kind: Some(domain_mutation::Kind::Orchestration(operation.clone())),
                 }],
                 now + chrono::Duration::seconds(1),
             )
@@ -8583,15 +7156,15 @@ async fn child_claim_without_root_marker_is_durably_retained_for_every_entry_poi
             .await
             .expect("prepare orphan-child handle");
         let root = &prepared.participants[0];
-        let child_identity = format!("root:{}:catalog", root.idempotency_key);
+        let child_identity = format!("root:{}:orchestration", root.idempotency_key);
         let child_tx_id = ulid::Ulid::new().to_string();
-        let child_hash = catalog_request_hash(&operation);
+        let child_hash = batch_request_hash(&operation);
         put_json(
             erased.clone(),
-            &ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &child_identity),
+            &ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Orchestration, &child_identity),
             &ControlPlaneIdempotencyRecord {
                 tx_id: child_tx_id.clone(),
-                kind: ControlPlaneTxKind::CatalogDdl,
+                kind: ControlPlaneTxKind::OrchestrationBatch,
                 request_id: root.request_id.clone(),
                 idempotency_key: child_identity.clone(),
                 request_hash: child_hash.clone(),
@@ -8599,21 +7172,22 @@ async fn child_claim_without_root_marker_is_durably_retained_for_every_entry_poi
                 visible_at: None,
                 tx_record: None,
                 binding: None,
+                catalog_scope: None,
             },
         )
         .await;
         put_json(
             erased,
-            &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &child_tx_id),
+            &ControlPlaneTxPaths::record(ControlPlaneTxDomain::Orchestration, &child_tx_id),
             &ControlPlaneTxRecord::<serde_json::Value> {
                 tx_id: child_tx_id,
-                kind: ControlPlaneTxKind::CatalogDdl,
+                kind: ControlPlaneTxKind::OrchestrationBatch,
                 status: ControlPlaneTxStatus::Prepared,
                 repair_pending: false,
                 request_id: root.request_id.clone(),
                 idempotency_key: child_identity,
                 request_hash: child_hash,
-                lock_path: CatalogPaths::domain_lock(CatalogDomain::Catalog),
+                lock_path: "locks/orchestration.compaction.lock.json".to_string(),
                 fencing_token: 0,
                 prepared_at: now,
                 visible_at: None,
@@ -8681,13 +7255,7 @@ async fn stage_wrappers_authenticate_before_parsing_malformed_payloads() {
 
     let errors = [
         handles
-            .stage_catalog(
-                &created.handle.handle_id,
-                &wrong,
-                1,
-                create_catalog(""),
-                now + chrono::Duration::seconds(1),
-            )
+            .stage_catalog(&created.handle.handle_id, &wrong, create_catalog(""))
             .await
             .expect_err("catalog must authenticate before contract parsing"),
         handles
@@ -8760,16 +7328,6 @@ async fn staged_locations_reject_blank_and_absolute_filesystem_paths() {
             .await
             .expect("create location validation handle");
 
-        handles
-            .stage_catalog(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                1,
-                register_table(location),
-                now + chrono::Duration::seconds(1),
-            )
-            .await
-            .expect_err("catalog absolute filesystem location must fail");
         let mut invalid_source =
             orchestration_batch("invalid-source", &ulid::Ulid::new().to_string());
         invalid_source.events[0].source = location.to_string();
@@ -8818,11 +7376,11 @@ async fn only_recovery_may_drive_a_repair_required_handle() {
         .await
         .expect("create repair mode handle");
     handles
-        .stage_catalog(
+        .stage_orchestration(
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            create_catalog("repair_mode"),
+            staged_batch("repair_mode"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -8887,11 +7445,11 @@ async fn staged_mutation_and_identity_authority_reads_require_canonical_bytes() 
         .await
         .expect("create additive canonical handle");
     additive_handles
-        .stage_catalog(
+        .stage_orchestration(
             &additive.handle.handle_id,
             additive.review_token.expose(),
             1,
-            create_catalog("canonical_additive"),
+            staged_batch("canonical_additive"),
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -8951,11 +7509,11 @@ async fn staged_mutation_and_identity_authority_reads_require_canonical_bytes() 
             .await
             .expect("create noncanonical authority handle");
         handles
-            .stage_catalog(
+            .stage_orchestration(
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
-                create_catalog(&format!("noncanonical_{target}")),
+                staged_batch(&format!("noncanonical_{target}")),
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -9015,7 +7573,7 @@ async fn staged_mutation_and_identity_authority_reads_require_canonical_bytes() 
 
 #[tokio::test]
 async fn fresh_finalize_typed_invalid_exact_winner_never_repairs_a_handle_marker() {
-    for case in ["catalog", "orchestration", "root", "root_child"] {
+    for case in ["orchestration", "root", "root_child"] {
         let backend = Arc::new(NoListFaultBackend::new());
         let erased: Arc<dyn StorageBackend> = backend.clone();
         let (state, ctx) = service(erased.clone());
@@ -9027,18 +7585,6 @@ async fn fresh_finalize_typed_invalid_exact_winner_never_repairs_a_handle_marker
             .await
             .expect("create fresh-finalize race handle");
         match case {
-            "catalog" => {
-                handles
-                    .stage_catalog(
-                        &created.handle.handle_id,
-                        created.review_token.expose(),
-                        1,
-                        create_catalog("fresh_finalize_catalog_race"),
-                        now + chrono::Duration::seconds(1),
-                    )
-                    .await
-                    .expect("stage catalog fresh-finalize race");
-            }
             "orchestration" => {
                 handles
                     .stage_orchestration(
@@ -9060,9 +7606,7 @@ async fn fresh_finalize_typed_invalid_exact_winner_never_repairs_a_handle_marker
                         &created.handle.handle_id,
                         created.review_token.expose(),
                         1,
-                        vec![catalog_domain_mutation(&format!(
-                            "fresh_finalize_{case}_race"
-                        ))],
+                        vec![root_mutation(&format!("fresh_finalize_{case}_race"))],
                         now + chrono::Duration::seconds(1),
                     )
                     .await
@@ -9080,11 +7624,6 @@ async fn fresh_finalize_typed_invalid_exact_winner_never_repairs_a_handle_marker
             .expect("prepare fresh-finalize race handle");
         let participant = &prepared.participants[0];
         let (domain, idempotency_key, skip) = match case {
-            "catalog" => (
-                ControlPlaneTxDomain::Catalog,
-                participant.idempotency_key.clone(),
-                1,
-            ),
             "orchestration" => (
                 ControlPlaneTxDomain::Orchestration,
                 participant.idempotency_key.clone(),
@@ -9096,8 +7635,8 @@ async fn fresh_finalize_typed_invalid_exact_winner_never_repairs_a_handle_marker
                 1,
             ),
             "root_child" => (
-                ControlPlaneTxDomain::Catalog,
-                format!("root:{}:catalog", participant.idempotency_key),
+                ControlPlaneTxDomain::Orchestration,
+                format!("root:{}:orchestration", participant.idempotency_key),
                 1,
             ),
             _ => unreachable!("enumerated fresh-finalize race case"),
@@ -9390,7 +7929,6 @@ async fn root_preflight_rejects_orchestration_child_without_immutable_manifest_b
 #[tokio::test]
 async fn concurrent_typed_invalid_exact_winner_never_repairs_a_handle_marker() {
     for domain in [
-        ControlPlaneTxDomain::Catalog,
         ControlPlaneTxDomain::Orchestration,
         ControlPlaneTxDomain::Root,
     ] {
@@ -9405,18 +7943,7 @@ async fn concurrent_typed_invalid_exact_winner_never_repairs_a_handle_marker() {
             .await
             .expect("create exact-winner race handle");
         match domain {
-            ControlPlaneTxDomain::Catalog => {
-                handles
-                    .stage_catalog(
-                        &created.handle.handle_id,
-                        created.review_token.expose(),
-                        1,
-                        create_catalog("exact_winner_race"),
-                        now + chrono::Duration::seconds(1),
-                    )
-                    .await
-                    .expect("stage catalog race mutation");
-            }
+            ControlPlaneTxDomain::Catalog => unreachable!(),
             ControlPlaneTxDomain::Orchestration => {
                 handles
                     .stage_orchestration(
@@ -9435,7 +7962,7 @@ async fn concurrent_typed_invalid_exact_winner_never_repairs_a_handle_marker() {
                         &created.handle.handle_id,
                         created.review_token.expose(),
                         1,
-                        vec![catalog_domain_mutation("exact_winner_root_race")],
+                        vec![root_mutation("exact_winner_root_race")],
                         now + chrono::Duration::seconds(1),
                     )
                     .await
@@ -9707,7 +8234,7 @@ async fn missing_audit_repair_pending_divergence_joins_before_typed_validation()
                             &created.handle.handle_id,
                             created.review_token.expose(),
                             1,
-                            vec![catalog_domain_mutation("joined_repair_root")],
+                            vec![root_mutation("joined_repair_root")],
                             now + chrono::Duration::seconds(1),
                         )
                         .await
@@ -9884,11 +8411,11 @@ async fn participant_evidence_cas_adopts_terminal_winners_without_redriving_them
             .await
             .expect("create participant evidence race handle");
         handles
-            .stage_catalog(
+            .stage_orchestration(
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
-                create_catalog("participant_evidence_race"),
+                staged_batch("participant_evidence_race"),
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -9910,7 +8437,7 @@ async fn participant_evidence_cas_adopts_terminal_winners_without_redriving_them
         let handle_path =
             ControlPlaneTxPaths::handle_record(&prepared.handle_id).expect("handle path");
         let marker_path = ControlPlaneTxPaths::idempotency(
-            ControlPlaneTxDomain::Catalog,
+            ControlPlaneTxDomain::Orchestration,
             &prepared.participants[0].idempotency_key,
         );
         let (entered, release) = backend.gate_next_matching_put(handle_path.clone());
@@ -10142,7 +8669,7 @@ async fn root_recovery_rejects_invalid_existing_manifest_before_claim_mutation()
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            vec![catalog_domain_mutation("invalid_existing_manifest")],
+            vec![root_mutation("invalid_existing_manifest")],
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -10188,10 +8715,11 @@ async fn root_recovery_rejects_invalid_existing_manifest_before_claim_mutation()
             fencing_token: 0,
             published_at: now + chrono::Duration::seconds(3),
             domains: BTreeMap::from([(
-                ControlPlaneTxDomain::Catalog,
+                ControlPlaneTxDomain::Orchestration,
                 arco_core::control_plane_transactions::RootTxManifestDomain {
                     manifest_id: "00000000000000000001".to_string(),
-                    manifest_path: "manifests/catalog/00000000000000000001.json".to_string(),
+                    manifest_path: "state/orchestration/manifests/00000000000000000001.json"
+                        .to_string(),
                     commit_id: ulid::Ulid::new().to_string(),
                 },
             )]),
@@ -10246,10 +8774,11 @@ async fn root_recovery_rejects_invalid_existing_manifest_before_claim_mutation()
             fencing_token: 1,
             published_at: root_record.prepared_at + chrono::Duration::seconds(1),
             domains: BTreeMap::from([(
-                ControlPlaneTxDomain::Catalog,
+                ControlPlaneTxDomain::Orchestration,
                 arco_core::control_plane_transactions::RootTxManifestDomain {
                     manifest_id: "00000000000000000999".to_string(),
-                    manifest_path: "manifests/catalog/00000000000000000999.json".to_string(),
+                    manifest_path: "state/orchestration/manifests/00000000000000000999.json"
+                        .to_string(),
                     commit_id: ulid::Ulid::new().to_string(),
                 },
             )]),
@@ -10311,7 +8840,7 @@ async fn visible_root_chronology_regression_fails_closed_without_repair() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            vec![catalog_domain_mutation("root_chronology")],
+            vec![root_mutation("root_chronology")],
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -10426,7 +8955,7 @@ async fn concurrent_typed_invalid_root_child_blocks_root_marker_repair() {
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            vec![catalog_domain_mutation("root_child_exact_race")],
+            vec![root_mutation("root_child_exact_race")],
             now + chrono::Duration::seconds(1),
         )
         .await
@@ -10467,11 +8996,11 @@ async fn concurrent_typed_invalid_root_child_blocks_root_marker_repair() {
         serde_json::from_value(valid_root.result.clone().expect("root result"))
             .expect("decode root receipt");
     let child_tx_id = root_receipt.domain_commits[0].tx_id.clone();
-    let child_key = format!("root:{}:catalog", root_participant.idempotency_key);
+    let child_key = format!("root:{}:orchestration", root_participant.idempotency_key);
     let child_marker_path =
-        ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &child_key);
+        ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Orchestration, &child_key);
     let child_record_path =
-        ControlPlaneTxPaths::record(ControlPlaneTxDomain::Catalog, &child_tx_id);
+        ControlPlaneTxPaths::record(ControlPlaneTxDomain::Orchestration, &child_tx_id);
     let valid_child: ControlPlaneTxRecord<serde_json::Value> = serde_json::from_slice(
         storage
             .get_raw(&child_record_path)
@@ -10551,4 +9080,456 @@ async fn concurrent_typed_invalid_root_child_blocks_root_marker_repair() {
         child_snapshot
     );
     assert_eq!(backend.list_calls(), 0);
+}
+
+/// Every stored object and its bytes.
+async fn stored_objects(backend: &NoListFaultBackend) -> BTreeMap<String, Bytes> {
+    let mut objects = BTreeMap::new();
+    for object in backend.inner.list("").await.expect("list stored objects") {
+        let bytes = backend.inner.get(&object.path).await.expect("read object");
+        objects.insert(object.path, bytes);
+    }
+    objects
+}
+
+fn assert_catalog_refused(
+    result: Result<ControlPlaneHandleRecord, crate::error::ApiError>,
+    what: &str,
+) {
+    let error = result.expect_err(what);
+    assert_eq!(error.code(), "NOT_ACCEPTABLE", "{what}");
+    assert_eq!(
+        error.message(),
+        "unsupported catalog mutation in durable handle",
+        "{what}"
+    );
+}
+
+#[tokio::test]
+async fn staging_refuses_catalog_operations_and_writes_nothing() {
+    let backend = Arc::new(NoListFaultBackend::new());
+    let (state, ctx) = service(backend.clone());
+    let handles = ControlPlaneTransactionHandleService::new(&state, ctx).expect("handle service");
+    let now = instant(1_784_002_000);
+    let created = handles
+        .create_handle(Duration::from_mins(10), now)
+        .await
+        .expect("create handle");
+    let (id, token) = (&created.handle.handle_id, created.review_token.expose());
+    let catalog = || DomainMutation {
+        kind: Some(domain_mutation::Kind::Catalog(create_catalog("held"))),
+    };
+    let before = stored_objects(&backend).await;
+
+    assert_catalog_refused(
+        handles
+            .stage_catalog(id, token, create_catalog("held"))
+            .await,
+        "direct",
+    );
+    for mutations in [
+        vec![catalog()],
+        vec![root_mutation("beside_catalog"), catalog()],
+        vec![catalog(), root_mutation("beside_catalog")],
+    ] {
+        let what = format!("root of {}", mutations.len());
+        assert_catalog_refused(
+            handles
+                .stage_root(id, token, 1, mutations, now + chrono::Duration::seconds(1))
+                .await,
+            &what,
+        );
+    }
+    assert_eq!(stored_objects(&backend).await, before);
+}
+
+/// Stores a handle, as an earlier version could have, that holds a catalog
+/// operation: directly, or nested in a root. Its review token is returned.
+async fn store_catalog_handle(
+    backend: &Arc<NoListFaultBackend>,
+    handles: &ControlPlaneTransactionHandleService<'_>,
+    nested: bool,
+    status: ControlPlaneHandleStatus,
+    now: chrono::DateTime<Utc>,
+) -> (ControlPlaneHandleRecord, String) {
+    let erased: Arc<dyn StorageBackend> = backend.clone();
+    let created = handles
+        .create_handle(Duration::from_mins(10), now)
+        .await
+        .expect("create handle");
+    let token = created.review_token.expose().to_string();
+    let id = created.handle.handle_id;
+    if nested {
+        handles
+            .stage_root(&id, &token, 1, vec![root_mutation("replaced")], now)
+            .await
+            .expect("stage root");
+    } else {
+        handles
+            .stage_orchestration(&id, &token, 1, staged_batch("replaced"), now)
+            .await
+            .expect("stage batch");
+    }
+    let prepared = handles
+        .prepare_handle(&id, &token, now)
+        .await
+        .expect("prepare handle");
+    let identity = prepared.participants[0].idempotency_key.clone();
+
+    let operation = create_catalog("held");
+    let staged_operation = serde_json::json!({
+        "operation": "create_catalog",
+        "catalog": "held",
+        "description": "staged through a typed handle",
+    });
+    let (kind, domain, request_hash, mutation) = if nested {
+        let mutation = DomainMutation {
+            kind: Some(domain_mutation::Kind::Catalog(operation)),
+        };
+        let meta = super::ResolvedRequestMetadata {
+            tenant: TENANT.to_string(),
+            workspace: WORKSPACE.to_string(),
+            request_id: identity.clone(),
+            idempotency_key: identity.clone(),
+        };
+        let root = super::RootMutation::from_proto(&mutation).expect("root mutation");
+        (
+            ControlPlaneTxKind::RootCommit,
+            ControlPlaneTxDomain::Root,
+            super::root_request_hash(&[root], &meta).expect("root hash"),
+            serde_json::json!({
+                "mutation_type": "root",
+                "mutations": [{ "domain": "catalog", "operation": staged_operation }],
+            }),
+        )
+    } else {
+        (
+            ControlPlaneTxKind::CatalogDdl,
+            ControlPlaneTxDomain::Catalog,
+            super::CatalogMutation::from_proto(&operation)
+                .expect("catalog mutation")
+                .request_hash()
+                .expect("catalog hash"),
+            serde_json::json!({ "mutation_type": "catalog", "operation": staged_operation }),
+        )
+    };
+
+    let storage = request_context()
+        .scoped_storage(erased.clone())
+        .expect("scoped storage");
+    let staged_path = ControlPlaneTxPaths::handle_mutation(&id, 1).expect("mutation path");
+    let mut staged: serde_json::Value =
+        serde_json::from_slice(&storage.get_raw(&staged_path).await.expect("staged"))
+            .expect("decode staged");
+    staged["kind"] = serde_json::to_value(kind).expect("kind");
+    staged["mutation"] = mutation;
+    staged
+        .as_object_mut()
+        .expect("staged object")
+        .remove("orchestration_admitted");
+    replace_staged_bytes_and_rebind(
+        erased.clone(),
+        &id,
+        1,
+        arco_core::canonical_json::to_canonical_bytes(&staged).expect("canonical staged"),
+    )
+    .await;
+
+    // The keys the operation claims, each held by a claim that must not be read.
+    let mut claims = vec![(domain, kind, identity.clone())];
+    if nested {
+        claims.push((
+            ControlPlaneTxDomain::Catalog,
+            ControlPlaneTxKind::CatalogDdl,
+            format!("root:{identity}:catalog"),
+        ));
+    }
+    for (domain, _, key) in &claims {
+        put_json(
+            erased.clone(),
+            &ControlPlaneTxPaths::idempotency(*domain, key),
+            &serde_json::json!({ "txId": 7 }),
+        )
+        .await;
+    }
+    let authority_path = format!("transactions/handles/{id}/identities/{:020}.json", 1);
+    let mut authority: serde_json::Value =
+        serde_json::from_slice(&storage.get_raw(&authority_path).await.expect("authority"))
+            .expect("decode authority");
+    claims.sort_by_key(|claim| claim.0);
+    authority["handle_intent"]["mutation_ref"]["kind"] = staged["kind"].clone();
+    authority["handle_intent"]["claim_identities"] = claims
+        .iter()
+        .map(|(domain, kind, key)| {
+            serde_json::json!({ "domain": domain, "kind": kind, "idempotency_key": key })
+        })
+        .collect();
+    storage
+        .put_raw(
+            &authority_path,
+            Bytes::from(
+                arco_core::canonical_json::to_canonical_bytes(&authority)
+                    .expect("canonical authority"),
+            ),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("rewrite authority");
+
+    let handle = rewrite_handle(erased, &id, |record| {
+        record.status = status;
+        record.mutation_refs[0].kind = kind;
+        let participant = &mut record.participants[0];
+        participant.kind = kind;
+        participant.domain = domain;
+        participant.request_hash = request_hash;
+        match status {
+            ControlPlaneHandleStatus::Open => {
+                record.participants.clear();
+                record.prepared_at = None;
+            }
+            ControlPlaneHandleStatus::Prepared => {}
+            _ => record.committing_at = Some(now),
+        }
+        if status == ControlPlaneHandleStatus::RepairRequired {
+            record.failure_category = Some(ControlPlaneHandleFailureCategory::ParticipantUncertain);
+        }
+        if status == ControlPlaneHandleStatus::Visible {
+            record.visible_at = Some(now);
+            record.participants[0].tx_id = Some(ulid::Ulid::new().to_string());
+            record.participants[0].low_level_status = Some(ControlPlaneTxStatus::Visible);
+        }
+    })
+    .await;
+    (handle, token)
+}
+
+/// No step runs, ends, repairs or returns a stored handle that holds a catalog
+/// operation, before or after it expires.
+#[tokio::test]
+async fn every_step_refuses_a_stored_catalog_operation_and_changes_nothing() {
+    let now = instant(1_784_002_100);
+    for nested in [false, true] {
+        for status in [
+            ControlPlaneHandleStatus::Open,
+            ControlPlaneHandleStatus::Prepared,
+            ControlPlaneHandleStatus::Committing,
+            ControlPlaneHandleStatus::RepairRequired,
+            ControlPlaneHandleStatus::Visible,
+        ] {
+            let backend = Arc::new(NoListFaultBackend::new());
+            let (state, ctx) = service(backend.clone());
+            let handles =
+                ControlPlaneTransactionHandleService::new(&state, ctx).expect("handle service");
+            let (handle, token) =
+                store_catalog_handle(&backend, &handles, nested, status, now).await;
+            let id = handle.handle_id.as_str();
+            let before = stored_objects(&backend).await;
+            backend.reads.lock().expect("read log mutex").clear();
+
+            for at in [
+                now + chrono::Duration::seconds(5),
+                now + chrono::Duration::minutes(11),
+            ] {
+                for step in ["stage", "prepare", "commit", "recover", "abort", "expire"] {
+                    let result = match step {
+                        "stage" => {
+                            handles
+                                .stage_orchestration(id, &token, 2, staged_batch("beside"), at)
+                                .await
+                        }
+                        "prepare" => handles.prepare_handle(id, &token, at).await,
+                        "commit" => handles.commit_handle(id, &token, at).await,
+                        "recover" => handles.recover_handle(id, &token, at).await,
+                        "abort" => handles.abort_handle(id, &token, at).await,
+                        _ => handles.expire_handle(id, &token, at).await,
+                    };
+                    let what = format!("{step} of {status:?}, nested={nested}, at {at}");
+                    assert_catalog_refused(result, &what);
+                    assert_eq!(stored_objects(&backend).await, before, "{what} wrote");
+                }
+            }
+            let reads = backend.reads.lock().expect("read log mutex");
+            assert!(
+                reads.iter().all(|path| !path.contains("/idempotency/")
+                    && !path.contains("transactions/catalog/")),
+                "a claim was read: {reads:?}"
+            );
+        }
+    }
+}
+
+/// A staged root that cannot be read is not taken for one without a catalog
+/// operation: the step fails before it writes.
+#[tokio::test]
+async fn an_unreadable_staged_root_stops_prepare_before_it_writes() {
+    let backend = Arc::new(NoListFaultBackend::new());
+    let (state, ctx) = service(backend.clone());
+    let handles = ControlPlaneTransactionHandleService::new(&state, ctx).expect("handle service");
+    let now = instant(1_784_002_200);
+    let created = handles
+        .create_handle(Duration::from_mins(10), now)
+        .await
+        .expect("create handle");
+    let (id, token) = (&created.handle.handle_id, created.review_token.expose());
+    handles
+        .stage_root(id, token, 1, vec![root_mutation("unreadable")], now)
+        .await
+        .expect("stage root");
+    let before = stored_objects(&backend).await;
+
+    let path = ControlPlaneTxPaths::handle_mutation(id, 1).expect("mutation path");
+    *backend.get_failure.lock().expect("get failure mutex") = Some(path);
+    handles
+        .prepare_handle(id, token, now)
+        .await
+        .expect_err("the staged root cannot be read");
+    assert_eq!(stored_objects(&backend).await, before);
+    handles
+        .prepare_handle(id, token, now)
+        .await
+        .expect("prepare once the root can be read");
+}
+
+#[tokio::test]
+async fn frozen_catalog_child_rejects_invalid_receipts_and_unproven_publication() {
+    use arco_core::catalog_paths::{CatalogDomain, CatalogPaths};
+    use arco_core::control_plane_transactions::CatalogTxReceipt;
+    let now = instant(1_784_002_100);
+    let backend = Arc::new(NoListFaultBackend::new());
+    let (state, mut ctx) = service(backend.clone());
+    let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone()).unwrap();
+    let (handle, _) = store_catalog_handle(
+        &backend,
+        &handles,
+        true,
+        ControlPlaneHandleStatus::Committing,
+        now,
+    )
+    .await;
+    let participant = &handle.participants[0];
+    ctx.request_id.clone_from(&participant.request_id);
+    ctx.idempotency_key = Some(participant.idempotency_key.clone());
+    let service = ControlPlaneTransactionService::new(&state, ctx).unwrap();
+    let meta = service.resolve_commit_metadata().unwrap();
+    let domain = ControlPlaneTxDomain::Catalog;
+    let child = service.root_participant_metadata(&meta, domain);
+    let command = super::CatalogMutation::from_proto(&create_catalog("held")).unwrap();
+    let id = ulid::Ulid::new().to_string();
+    let marker = ControlPlaneIdempotencyRecord {
+        tx_id: id.clone(),
+        kind: ControlPlaneTxKind::CatalogDdl,
+        request_id: child.request_id,
+        idempotency_key: child.idempotency_key,
+        request_hash: command.request_hash().unwrap(),
+        created_at: now,
+        visible_at: None,
+        tx_record: None,
+        binding: None,
+        catalog_scope: None,
+    };
+    let path = ControlPlaneTxPaths::idempotency(domain, &marker.idempotency_key);
+    service
+        .storage
+        .put_raw(
+            &path,
+            serde_json::to_vec(&marker).unwrap().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    let mutations = [super::RootMutation::Catalog(command)];
+    let manifest = "00000000000000000001";
+    let mut record = ControlPlaneTxRecord {
+        tx_id: id.clone(),
+        kind: marker.kind,
+        status: ControlPlaneTxStatus::Visible,
+        repair_pending: false,
+        request_id: marker.request_id.clone(),
+        idempotency_key: marker.idempotency_key.clone(),
+        request_hash: marker.request_hash.clone(),
+        lock_path: CatalogPaths::domain_lock(CatalogDomain::Catalog),
+        fencing_token: 1,
+        prepared_at: now,
+        visible_at: Some(now),
+        durable_append: None,
+        result: Some(CatalogTxReceipt {
+            tx_id: id.clone(),
+            event_id: ulid::Ulid::new().to_string(),
+            commit_id: ulid::Ulid::new().to_string(),
+            manifest_id: manifest.to_owned(),
+            snapshot_version: 1,
+            pointer_version: "v1".into(),
+            read_token: format!("catalog:{manifest}"),
+            visible_at: now,
+        }),
+    };
+    let exact = ControlPlaneTxPaths::record(domain, &id);
+    for (sequence, token) in [
+        ("18446744073709551616", "catalog:18446744073709551616"),
+        (manifest, "catalog:wrong"),
+    ] {
+        let receipt = record.result.as_mut().unwrap();
+        receipt.manifest_id = sequence.into();
+        receipt.read_token = token.into();
+        service
+            .storage
+            .put_raw(
+                &exact,
+                serde_json::to_vec(&record).unwrap().into(),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let error = service
+            .preflight_root_recovery_children(&meta, &mutations)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "visible catalog receipt has non-canonical authority"
+        );
+    }
+    record.result.as_mut().unwrap().read_token = format!("catalog:{manifest}");
+    service
+        .storage
+        .put_raw(
+            &exact,
+            serde_json::to_vec(&record).unwrap().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    let before = stored_objects(&backend).await;
+    let writer = service.catalog_writer().unwrap();
+    writer
+        .authorize_frozen_catalog_transaction(
+            &id,
+            &marker.request_hash,
+            &marker.request_id,
+            &marker.idempotency_key,
+        )
+        .await
+        .expect("exact visible evidence");
+    service
+        .preflight_root_recovery_children(&meta, &mutations)
+        .await
+        .expect_err("missing immutable publication evidence");
+    assert_eq!(stored_objects(&backend).await, before);
+    service
+        .storage
+        .put_raw(&exact, Bytes::from_static(b"{}"), WritePrecondition::None)
+        .await
+        .unwrap();
+    assert!(
+        writer
+            .authorize_frozen_catalog_transaction(
+                &id,
+                &marker.request_hash,
+                &marker.request_id,
+                &marker.idempotency_key
+            )
+            .await
+            .is_err()
+    );
 }

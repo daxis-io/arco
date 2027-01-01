@@ -45,10 +45,12 @@ static NEXT_REFRESH: AtomicU64 = AtomicU64::new(0);
 /// The lock is built over the unscoped backend, so one record serves every
 /// tenant and workspace in the bucket. Appenders hold it around append and
 /// compaction, the compactor fences publication on its sequence, and the
-/// freshness witness reads it.
+/// freshness witness reads it. The record also keeps, per workspace, the last
+/// acquisition that may have appended. No decision reads that.
 fn orchestration_compaction_lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
     let lock_path = orchestration_compaction_lock_path();
     DistributedLock::new(storage.backend().clone(), lock_path)
+        .with_workspace_appends(storage.tenant_id(), storage.workspace_id())
 }
 
 /// Response header in which the compactor says how a lease expiry refresh ended.
@@ -74,7 +76,8 @@ pub enum LeaseExpiryRefresh {
     /// another writer. The holder can have changed between attempts.
     LockContended,
     /// Taking the compaction lock failed for any other reason: storage refused
-    /// or failed a request, or the lock's fencing sequence is used up.
+    /// or failed a request, the lock record could not be read or written as
+    /// JSON, or its fencing sequence is used up.
     LockFailed,
     /// The lock was taken, and the publication returned an error. It may still
     /// have become visible.
@@ -244,7 +247,7 @@ pub async fn establish_fold_capability_barrier(
         }
     }
     .await;
-    if let Err(error) = guard.release().await {
+    if let Err(error) = guard.release_unappended().await {
         tracing::warn!(%error, "failed to release compaction lock after the fold-capability barrier");
     }
     result
@@ -278,7 +281,7 @@ pub async fn publish_lease_expiry_marker(
     let result = compactor
         .compact_events_fenced(vec![], guard.fencing_token().sequence(), lock_path)
         .await;
-    if let Err(error) = guard.release().await {
+    if let Err(error) = guard.release_unappended().await {
         let cause = crate::error::Error::from(error).log_safe_cause();
         tracing::warn!(
             cause,
@@ -303,6 +306,10 @@ pub async fn publish_lease_expiry_marker(
 /// is gone, and its fencing token is stale when it tries again. A caller can
 /// then read state and act on it for as long as it holds the lock.
 ///
+/// Returns whether the compaction reported that it published a manifest at exactly this
+/// fence. Only the lock record's evidence uses that. A compactor that does not report it
+/// gives `false`.
+///
 /// # Errors
 ///
 /// Returns an error if the fencing token is stale, or if the compaction fails
@@ -311,22 +318,27 @@ pub async fn fence_earlier_publishers(
     storage: &ScopedStorage,
     orch_compactor_url: Option<&str>,
     fencing_token: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let lock_path = orchestration_compaction_lock_path();
-    let visible = if let Some(url) = orch_compactor_url {
-        publish_fenced_compaction(url, &[], fencing_token, lock_path, None, &BTreeSet::new())
-            .await?
-            .visibility_status
-            == arco_core::VisibilityStatus::Visible
+    let (visible, published) = if let Some(url) = orch_compactor_url {
+        let response =
+            publish_fenced_compaction(url, &[], fencing_token, lock_path, None, &BTreeSet::new())
+                .await?;
+        (
+            response.visibility_status == arco_core::VisibilityStatus::Visible,
+            response.published,
+        )
     } else {
-        MicroCompactor::new(storage.clone())
+        let result = MicroCompactor::new(storage.clone())
             .compact_events_fenced(Vec::new(), fencing_token, lock_path)
-            .await?
-            .visibility_status
-            == CompactionVisibility::Visible
+            .await?;
+        (
+            result.visibility_status == CompactionVisibility::Visible,
+            result.published,
+        )
     };
     if visible {
-        Ok(())
+        Ok(published)
     } else {
         Err(crate::error::Error::dispatch(
             "orchestration fence did not become visible",
@@ -393,7 +405,7 @@ pub(super) async fn append_checked_events_and_compact(
     let events = match admit(&storage).await {
         Ok(events) => events,
         Err(error) => {
-            if let Err(release_error) = guard.release().await {
+            if let Err(release_error) = guard.release_unappended().await {
                 tracing::warn!(%release_error, "failed to release compaction lock after backfill admission check failed");
             }
             return Err(error);
@@ -577,7 +589,7 @@ pub(super) async fn publish_unless_hiding(
         events.extend(guarded);
     }
     if admitted.is_err() || (matches!(admitted, Ok(false)) && events.is_empty()) {
-        if let Err(error) = guard.release().await {
+        if let Err(error) = guard.release_unappended().await {
             tracing::warn!(%error, "failed to release compaction lock after declining to publish");
         }
     } else {
@@ -607,7 +619,7 @@ async fn append_with_guard(
     let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
     let required_fold_capabilities = fold_capabilities::required_by(&events);
     let lock_path = orchestration_compaction_lock_path();
-    let result = async {
+    let result: Result<bool> = async {
         ledger.append_all(events).await?;
         if let Some(url) = orch_compactor_url {
             let response = publish_fenced_compaction(
@@ -625,6 +637,7 @@ async fn append_with_guard(
                     response.visibility_status.as_str()
                 )));
             }
+            Ok(response.published)
         } else {
             let result = Box::pin(local_compactor.compact_events_fenced(
                 event_paths,
@@ -638,18 +651,23 @@ async fn append_with_guard(
                     result.visibility_status.as_str()
                 )));
             }
+            Ok(result.published)
         }
-        Ok(())
     }
     .await;
 
-    if let Err(error) = guard.release().await {
+    let released = if matches!(result, Ok(true)) {
+        guard.release_published().await
+    } else {
+        guard.release().await
+    };
+    if let Err(error) = released {
         tracing::warn!(
             error = %error,
             "failed to release orchestration compaction lock; relying on TTL cleanup"
         );
     }
-    result
+    result.map(|_| ())
 }
 
 async fn check_backfill_admissions(
@@ -1153,6 +1171,8 @@ mod tests {
     use crate::orchestration::compactor::MicroCompactor;
     use crate::orchestration::events::{OrchestrationEventData, PartitionSelector, TriggerInfo};
 
+    mod workspace_evidence;
+
     #[derive(Debug)]
     struct LockReleaseFailureBackend {
         inner: MemoryBackend,
@@ -1242,6 +1262,7 @@ mod tests {
                     pointer_version: result.pointer_version,
                     visibility_status: VisibilityStatus::Visible,
                     repair_pending: result.repair_pending,
+                    published: true,
                 })
             }
         });

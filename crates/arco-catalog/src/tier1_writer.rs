@@ -2708,6 +2708,7 @@ mod tests {
     #[derive(Debug)]
     struct ObservingBackend {
         inner: MemoryBackend,
+        lists: AtomicUsize,
         unrelated_manifest_gets: AtomicUsize,
         catalog_snapshot_gets: AtomicUsize,
         catalog_lock_active: AtomicBool,
@@ -2719,6 +2720,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 inner: MemoryBackend::new(),
+                lists: AtomicUsize::new(0),
                 unrelated_manifest_gets: AtomicUsize::new(0),
                 catalog_snapshot_gets: AtomicUsize::new(0),
                 catalog_lock_active: AtomicBool::new(false),
@@ -2811,6 +2813,7 @@ mod tests {
         }
 
         async fn list(&self, prefix: &str) -> CoreResult<Vec<ObjectMeta>> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
             self.inner.list(prefix).await
         }
 
@@ -3414,6 +3417,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn frozen_catalog_rejects_a_different_payload_before_publishing_intent() -> Result<()> {
+        let backend = Arc::new(ObservingBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "acme", "production")?;
+        let writer = CatalogWriter::new(storage.clone())
+            .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
+        writer.initialize().await?;
+        let identity = catalog_transaction_identity(CatalogTransactionRequest::CreateCatalog {
+            catalog: "reviewed".into(),
+            description: None,
+        })?;
+        let path = Tier1Writer::catalog_transaction_intent_path(&identity)?;
+        writer
+            .create_catalog_transaction("other", None, catalog_transaction_options(&identity))
+            .await
+            .expect_err("different payload");
+        assert!(storage.head_raw(&path).await?.is_none());
+        let commit = writer
+            .create_catalog_transaction("reviewed", None, catalog_transaction_options(&identity))
+            .await?;
+        let intent: CatalogTransactionEventIntent = parse_json(&storage.get_raw(&path).await?)?;
+        assert_eq!(intent.tx_id, identity.tx_id);
+        assert_eq!(intent.active_event_id, commit.event_id);
+        assert_eq!(backend.lists.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn frozen_catalog_reissues_orphan_event_after_a_later_watermark() -> Result<()> {
+        let backend = Arc::new(ObservingBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "acme", "production")?;
+        let tier1 = Tier1Writer::new(storage.clone());
+        tier1.initialize().await?;
+        let (identity, intent) = catalog_transaction_intent_fixture(&tier1).await?;
+        let path = Tier1Writer::catalog_transaction_intent_path(&identity)?;
+        storage
+            .put_raw(
+                &path,
+                serde_json::to_vec(&intent).unwrap().into(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        storage
+            .put_raw(
+                &intent.active_event_path,
+                intent.event_json.clone().into(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        let writer = CatalogWriter::new(storage.clone())
+            .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let later = writer
+            .create_catalog_transaction("later", None, WriteOptions::default())
+            .await?;
+        assert!(later.event_id > intent.active_event_id);
+        let recovered = writer
+            .recover_catalog_transaction(&identity, Some(identity.request_id.clone()))
+            .await?
+            .expect("orphan recovered");
+        let revised: CatalogTransactionEventIntent = parse_json(&storage.get_raw(&path).await?)?;
+        assert_eq!(revised.tx_id, identity.tx_id);
+        assert!(recovered.event_id > later.event_id);
+        assert_eq!(
+            revised.event_ids,
+            [intent.active_event_id, recovered.event_id]
+        );
+        assert_eq!(backend.lists.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn catalog_transaction_recovery_never_scans_manifest_history_while_locked() -> Result<()>
     {
         let backend = Arc::new(ObservingBackend::new());
@@ -3836,7 +3910,7 @@ mod tests {
                 "reviewed",
                 "events",
                 TablePatch {
-                    location: Some(Some("s3://catalog/intervening".to_string())),
+                    format: Some(Some("iceberg".to_string())),
                     ..TablePatch::default()
                 },
                 WriteOptions::default(),
@@ -3886,7 +3960,7 @@ mod tests {
                 "reviewed",
                 "events",
                 TablePatch {
-                    location: Some(Some("s3://catalog/intervening".to_string())),
+                    format: Some(Some("iceberg".to_string())),
                     ..TablePatch::default()
                 },
                 WriteOptions::default(),

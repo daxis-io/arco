@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+use crate::catalog_access::CatalogAccess;
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogErrorResponse, UnityCatalogResult};
 use crate::routes::{common, preview};
@@ -124,6 +125,25 @@ fn schema_info(catalog_name: &str, schema: arco_catalog::writer::Schema) -> Sche
     }
 }
 
+const fn has_details(schema: &arco_catalog::writer::Schema) -> bool {
+    schema.properties.is_some() || schema.storage_root.is_some()
+}
+
+/// The schema as this caller may read it.
+fn visible_schema_info(
+    view: &common::DetailView,
+    catalog_name: &str,
+    schema: arco_catalog::writer::Schema,
+) -> SchemaInfo {
+    let shown = view.shows(&CatalogAccess::manage_schema(catalog_name, &schema.name));
+    let mut info = schema_info(catalog_name, schema);
+    if !shown {
+        info.properties = None;
+        info.storage_root = None;
+    }
+    info
+}
+
 fn validate_storage_root(value: Option<String>) -> UnityCatalogResult<Option<String>> {
     value
         .map(|storage_root| preview::require_non_empty_string(Some(storage_root), "storage_root"))
@@ -226,10 +246,12 @@ pub(crate) async fn get_schemas(
         .await
         .map_err(common::map_catalog_error)?;
     let next_page_token = page.next_page_token().map(str::to_string);
-    let schemas = page
-        .into_items()
+    let schemas = page.into_items();
+    let needed = schemas.iter().any(has_details);
+    let view = common::DetailView::resolve(&state, &ctx, needed).await?;
+    let schemas = schemas
         .into_iter()
-        .map(|schema| schema_info(&catalog_name, schema))
+        .map(|schema| visible_schema_info(&view, &catalog_name, schema))
         .collect::<Vec<_>>();
     tracing::debug!(
         tenant = %ctx.tenant,
@@ -288,6 +310,13 @@ pub(crate) async fn post_schemas(
         "unity catalog create schema on authoritative catalog state"
     );
 
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &CatalogAccess::create_schema(&catalog_name).with_storage_root(storage_root.is_some()),
+        "create_schema_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     let schema = authority
         .create_schema_with_metadata(
@@ -358,7 +387,8 @@ pub(crate) async fn get_schema(
         .ok_or_else(|| UnityCatalogError::NotFound {
             message: format!("schema not found: {catalog_name}.{schema_name}"),
         })?;
-    Ok(Json(schema_info(&catalog_name, schema)))
+    let view = common::DetailView::resolve(&state, &ctx, has_details(&schema)).await?;
+    Ok(Json(visible_schema_info(&view, &catalog_name, schema)))
 }
 
 /// Updates a schema.
@@ -404,6 +434,18 @@ pub(crate) async fn update_schema(
         "unity catalog update schema on authoritative catalog state"
     );
 
+    let access = if new_name.as_ref().is_some_and(|new| *new != schema_name) {
+        CatalogAccess::rename_schema(&catalog_name, &schema_name)
+    } else {
+        CatalogAccess::manage_schema(&catalog_name, &schema_name)
+    };
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &access.with_storage_root(storage_root.is_some()),
+        "update_schema_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     let schema = authority
         .patch_schema(
@@ -461,19 +503,16 @@ pub(crate) async fn delete_schema(
         "unity catalog delete schema from authoritative catalog state"
     );
 
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &CatalogAccess::manage_schema(&catalog_name, &schema_name),
+        "delete_schema_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
-    if !force {
-        let tables = authority
-            .list_tables(&catalog_name, &schema_name)
-            .await
-            .map_err(common::map_catalog_error)?;
-        if !tables.is_empty() {
-            return Err(UnityCatalogError::Conflict {
-                message: format!("schema is not empty: {catalog_name}.{schema_name}"),
-            });
-        }
-    }
-
+    // The commit itself refuses a schema with children. A check here would answer
+    // a retry, whose first attempt removed the schema, before its receipt does.
     authority
         .delete_schema(
             &catalog_name,

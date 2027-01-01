@@ -401,8 +401,14 @@ async fn preview_routes_reject_a_catalog_location_that_disagrees_with_the_bound_
 
 #[tokio::test]
 async fn uc_delta_preview_rejects_unknown_table_before_existing_state() -> Result<(), String> {
-    let harness = make_harness();
+    let mut harness = make_harness();
     let table_id = Uuid::now_v7();
+    // Only a holder of a grant on the ID learns that no table has it.
+    harness.router = delta_preview::router_with_table_privileges(
+        &harness.storage,
+        &[&table_id.to_string()],
+        &[Privilege::Select, Privilege::Modify],
+    );
     harness
         .storage
         .put_raw(

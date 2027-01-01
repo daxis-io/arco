@@ -22,6 +22,7 @@ pub mod bootstrap;
 )]
 mod checkpoint;
 mod filler;
+mod first_admin;
 mod head;
 pub(crate) mod migration;
 pub mod permission_checkpoint;

@@ -1314,7 +1314,7 @@ impl MetastoreLedger {
         DurableAuditSink::new(self.storage.backend().clone())
     }
 
-    async fn start_audit(
+    pub(super) async fn start_audit(
         &self,
         id: &str,
         operator: &str,
@@ -1384,8 +1384,17 @@ impl MetastoreLedger {
     }
 
     async fn complete_audit(&self, attempt: &DecisionAuditRecord) -> Result<()> {
+        self.finish_audit(attempt, DecisionAuditOutcome::Committed)
+            .await
+    }
+
+    pub(super) async fn finish_audit(
+        &self,
+        attempt: &DecisionAuditRecord,
+        outcome: DecisionAuditOutcome,
+    ) -> Result<()> {
         self.audit_sink()
-            .record_outcome(attempt, DecisionAuditOutcome::Committed)
+            .record_outcome(attempt, outcome)
             .await
             .map_err(|_| CatalogError::AuditUnavailable)?;
         Ok(())

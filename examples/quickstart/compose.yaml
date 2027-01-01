@@ -1,4 +1,4 @@
-# Arco quickstart. LOCAL ONLY: not for production, and no object authorization.
+# Arco quickstart. LOCAL ONLY: not for production.
 #
 # From a clone of the repository, three commands reach a queried table:
 #
@@ -22,8 +22,8 @@
 #   arco-secrets volume on first start. No secret is in this file or the
 #   repository.
 # - arco-token mints a one-hour token for the engines each time one starts.
-# - Every valid token can read and write every table: Arco has no object
-#   authorization yet (ADR-045 adds it).
+# - arco-admin makes the token's user, quickstart-user, the administrator of
+#   the catalog. No other principal has any grant.
 # - Only arco-api is published, and only on 127.0.0.1. The S3 emulator is
 #   reachable only inside this compose network. Its credentials are fixed,
 #   public local values, like those in the repository's root
@@ -91,20 +91,46 @@ services:
       - ./auth:/quickstart/auth:ro
       - arco-secrets:/run/arco-secrets
 
-  # Each one-shot service above prepares state before arco-api starts. When
-  # ADR-045 ships its offline `bootstrap-metastore` command, the metastore
-  # bootstrap becomes one more service here, run from the arco-api image with
-  # arco-api's storage settings, and arco-api waits for it to complete.
-
-  arco-api:
-    build:
+  # Makes quickstart-user the first catalog administrator, then exits. Arco
+  # refuses every catalog change until someone has a grant. Running it again
+  # changes nothing.
+  arco-admin:
+    build: &arco-build
       context: ../..
       dockerfile: Dockerfile
       args:
         ARCO_BINARIES: arco-api
     image: arco-quickstart/arco:local
+    command:
+      - /usr/local/bin/arco-api
+      - grant-first-admin
+      - local
+      - quickstart
+      - quickstart-compose
+      - --principal
+      - quickstart-user
     depends_on:
       s3-init:
+        condition: service_completed_successfully
+    environment:
+      ARCO_STORAGE_BUCKET: s3://arco-quickstart
+      AWS_ENDPOINT: http://s3:9000
+      AWS_ALLOW_HTTP: "true"
+      AWS_ACCESS_KEY_ID: arco-quickstart
+      AWS_SECRET_ACCESS_KEY: arco-quickstart-local-only
+      AWS_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: "true"
+    healthcheck:
+      disable: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  arco-api:
+    build: *arco-build
+    image: arco-quickstart/arco:local
+    depends_on:
+      arco-admin:
         condition: service_completed_successfully
       arco-secrets:
         condition: service_completed_successfully

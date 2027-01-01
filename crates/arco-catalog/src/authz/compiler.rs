@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use arco_core::ControlPlaneScope;
+
 use crate::error::{CatalogError, Result};
 use crate::identity::memberships::IdentitySnapshot;
 use crate::metastore::events::{GrantRecord, LifecycleState, PrincipalKind, PrincipalRecord};
@@ -13,6 +15,7 @@ use crate::state_store::StateToken;
 
 use super::decision::IdentityBinding;
 use super::grants::ActiveGrant;
+use super::object_access::METASTORE_OBJECT_TYPE;
 use super::privileges::Privilege;
 use super::securable::{SecurableRef, SecurableType};
 
@@ -328,6 +331,132 @@ pub(crate) fn compile_permissions_with_active(
         true,
         rows,
     ))
+}
+
+/// Compiles the permission view for one metastore scope.
+///
+/// Securables are the scope's metastore root plus every active catalog object,
+/// external location, and managed root in the replayed state. Grants and
+/// ownership therefore resolve on exactly the object identities the UC routes
+/// authorize against (`METASTORE`, `CATALOG`/`SCHEMA`/`TABLE`,
+/// `EXTERNAL_LOCATION`, `MANAGED_ROOT`).
+///
+/// The typed metastore securable (`METASTORE`, `scope.metastore_id()`) is
+/// always synthesized. Grants match securables by type and ID, so a catalog
+/// object of another type that shares the metastore's ID is a separate
+/// securable and never suppresses the metastore root. An active `METASTORE`
+/// catalog-object record with the metastore's ID supplies the root's owner.
+///
+/// The metastore event model does not record parent linkage between securable
+/// objects, so the compiled hierarchy is flat: a grant authorizes the object it
+/// names, and inheritance from an ancestor is not synthesized. This is the
+/// fail-closed direction — a caller is never granted more than the ledger
+/// states — but it means a metastore-wide grant does not by itself imply
+/// per-catalog privileges.
+///
+/// The server and the offline first-administrator command share this function,
+/// so they agree on who administers a metastore.
+///
+/// # Errors
+///
+/// Returns an error when the securable hierarchy cannot be compiled.
+pub fn compile_scope_permissions(
+    scope: &ControlPlaneScope,
+    state: &MetastoreState,
+    ledger_watermark: &str,
+) -> Result<CompiledPermissionSet> {
+    if state.grants.values().any(|grant| {
+        grant.lifecycle_state == LifecycleState::Active && grant.identity_cut.is_some()
+    }) {
+        return Err(CatalogError::Validation {
+            message: "active grants require a tenant identity permission source".into(),
+        });
+    }
+
+    let mut securables: Vec<SecurableObject> = Vec::new();
+    let mut metastore_owner = String::new();
+
+    for object in state.catalog_objects.values() {
+        if object.lifecycle_state != LifecycleState::Active {
+            continue;
+        }
+        if object.object_id == scope.metastore_id()
+            && object
+                .object_type
+                .eq_ignore_ascii_case(METASTORE_OBJECT_TYPE)
+        {
+            metastore_owner.clone_from(&object.owner);
+            continue;
+        }
+        securables.push(SecurableObject::new(
+            object.object_id.clone(),
+            object.object_type.clone(),
+            None,
+            object.owner.clone(),
+        ));
+    }
+    for table in state.table_securables.values() {
+        if state
+            .catalog_objects
+            .get(&table.table_id)
+            .is_some_and(|object| object.object_type.eq_ignore_ascii_case("TABLE"))
+        {
+            return Err(CatalogError::Validation {
+                message: "overlapping table securable authorities require migration".into(),
+            });
+        }
+        if !table.retired {
+            securables.push(SecurableObject::new(
+                table.table_id.clone(),
+                "TABLE",
+                None,
+                "",
+            ));
+        }
+    }
+    // The metastore root is a securable even when no catalog object describes
+    // it: grants are made against `scope.metastore_id()`. Without an owner of
+    // record it contributes no owner row.
+    securables.push(SecurableObject::new(
+        scope.metastore_id().to_string(),
+        METASTORE_OBJECT_TYPE,
+        None,
+        metastore_owner,
+    ));
+    for location in state.external_locations.values() {
+        if location.lifecycle_state != LifecycleState::Active {
+            continue;
+        }
+        securables.push(SecurableObject::new(
+            location.location_id.clone(),
+            "EXTERNAL_LOCATION",
+            None,
+            location.owner.clone(),
+        ));
+    }
+    for root in state.managed_roots.values() {
+        if root.lifecycle_state != LifecycleState::Active {
+            continue;
+        }
+        securables.push(SecurableObject::new(
+            root.root_id.clone(),
+            "MANAGED_ROOT",
+            None,
+            root.owner.clone(),
+        ));
+    }
+
+    // The metastore event model carries no group-membership records, so the
+    // identity snapshot expands each principal to itself. Its version is
+    // pinned to the ledger watermark so a compiled view is never reported as
+    // fresher than the state it came from.
+    let identity = IdentitySnapshot::new(ledger_watermark.to_string(), Vec::new());
+    compile_permissions(PermissionCompileInput {
+        metastore: state,
+        identity: &identity,
+        securables: &securables,
+        ledger_watermark,
+    })
 }
 
 fn owner_row(object: &SecurableObject, group_snapshot_version: &str) -> CompiledPermissionRow {

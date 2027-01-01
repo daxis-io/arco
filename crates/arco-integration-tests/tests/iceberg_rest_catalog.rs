@@ -128,7 +128,8 @@ async fn seed_iceberg_table(state: &IcebergState, namespace: &str, table: &str) 
 #[tokio::test]
 async fn test_rest_catalog_roundtrip() {
     let storage: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
-    let state = IcebergState::new(Arc::clone(&storage));
+    let state = IcebergState::new(Arc::clone(&storage))
+        .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess));
     seed_iceberg_table(&state, "sales", "orders").await;
 
     let app = axum::Router::new().nest("/iceberg", iceberg_router(state));

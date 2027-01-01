@@ -21,7 +21,6 @@ use axum::http::{Method, StatusCode};
 use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -39,8 +38,6 @@ const INDEXED_HEAD: &str = "tenant=test-tenant/metastore=test-workspace/indexed/
 struct ObservedBackend {
     inner: tokio::sync::Mutex<MemoryBackend>,
     calls: Mutex<Calls>,
-    audit_records_written: AtomicUsize,
-    audit_written: tokio::sync::Notify,
     /// The answer to a metadata request for [`INDEXED_HEAD`] in place of the real one.
     indexed_head_error: Mutex<Option<&'static str>>,
 }
@@ -117,20 +114,7 @@ impl StorageBackend for ObservedBackend {
         condition: WritePrecondition,
     ) -> Result<WriteResult> {
         self.record("put", path);
-        let audit_records = if path.contains("/decision-audit/v1/records/") {
-            serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(&bytes)
-                .unwrap()
-                .len()
-        } else {
-            0
-        };
-        let result = self.inner.lock().await.put(path, bytes, condition).await;
-        if audit_records > 0 && matches!(&result, Ok(WriteResult::Success { .. })) {
-            self.audit_records_written
-                .fetch_add(audit_records, Ordering::Relaxed);
-            self.audit_written.notify_one();
-        }
-        result
+        self.inner.lock().await.put(path, bytes, condition).await
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
@@ -178,6 +162,11 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
             },
         )?;
         owner.provision().await?;
+        arco_test_utils::seed_metastore_admin(
+            &ScopedStorage::new(data.clone(), "test-tenant", "test-workspace")?,
+            support::ADMIN_PRINCIPAL,
+        )
+        .await;
         let backend: Arc<dyn StorageBackend> = if guarded {
             owner.open().await?
         } else {
@@ -189,7 +178,6 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
             .build()
             .test_router();
         let mut created = Vec::new();
-        let mut expected_audit_records = 0;
         for (phase, method, name) in [
             ("seed", Method::POST, Some("seed")),
             ("create", Method::POST, Some("first")),
@@ -199,7 +187,7 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
         ] {
             data.take_calls();
             registry.take_calls();
-            let request = support::helpers::make_anonymous_request(
+            let request = support::helpers::make_request(
                 method,
                 "/api/v1/namespaces",
                 name.map(|name| serde_json::json!({"name": name})),
@@ -218,17 +206,6 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
             if let Some(name) = name {
                 assert_eq!(body["name"], name);
                 created.push(body);
-                // The seed creates both the default catalog and schema. Their audit
-                // records may share a PUT or arrive in separate batches.
-                expected_audit_records += if phase == "seed" { 2 } else { 1 };
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while data.audit_records_written.load(Ordering::Relaxed)
-                        < expected_audit_records
-                    {
-                        data.audit_written.notified().await;
-                    }
-                })
-                .await?;
             } else {
                 let mut actual = body["namespaces"].as_array().unwrap().clone();
                 let mut expected = created.clone();
@@ -243,9 +220,10 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
                 continue;
             }
             let mut calls = data.take_calls();
+            // Only a create without an owner is recorded, and every create has one.
             assert_eq!(
-                calls.get(&("put".into(), "decision-audit".into())).copied(),
-                name.map(|_| 1),
+                calls.get(&("put".into(), "decision-audit".into())),
+                None,
                 "audit PUTs for {phase}"
             );
             let registry_calls = registry.take_calls();
@@ -335,6 +313,7 @@ async fn enrolled_restore_advance_fences_open_backends_and_reopens_the_older_cut
         ScopedStorage::new(backend, &allocation.tenant, &allocation.workspace)
     };
     let prefix = scope(live.clone())?.scope().prefix();
+    arco_test_utils::seed_metastore_admin(&scope(live.clone())?, support::ADMIN_PRINCIPAL).await;
     let claim_key = format!("{prefix}/{IDENTITY_CLAIM}");
     let registry_key = format!("{prefix}/{ALLOCATION_RECORD}");
     let (ready, ready_meta) = registry
@@ -488,7 +467,7 @@ async fn namespace_request(
     } else {
         (Method::GET, StatusCode::OK)
     };
-    let request = support::helpers::make_anonymous_request(
+    let request = support::helpers::make_request(
         method,
         "/api/v1/namespaces",
         name.map(|name| serde_json::json!({ "name": name })),

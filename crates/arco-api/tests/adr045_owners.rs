@@ -127,6 +127,14 @@ async fn seed_native_creator(backend: &Arc<dyn StorageBackend>, creator: &str) {
     arco_test_utils::seed_table_creator(&storage(backend), "native_cat", "raw", creator).await;
 }
 
+/// Registers administrators of the metastore, who may create any catalog and
+/// schema.
+async fn seed_admins(backend: &Arc<dyn StorageBackend>, principals: &[&str]) {
+    for principal in principals {
+        arco_test_utils::seed_metastore_admin(&storage(backend), principal).await;
+    }
+}
+
 /// Creates one object per protocol as `principal` and returns their owners:
 /// native catalog, schema and table; UC catalog and schema; Iceberg
 /// namespace and table.
@@ -279,6 +287,7 @@ async fn after_the_marker_every_protocol_records_the_creating_principal_as_owner
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     publish_marker(&backend).await;
     seed_native_creator(&backend, "alice").await;
+    seed_admins(&backend, &["alice"]).await;
     for (object, owner) in create_on_every_protocol(&backend, Some("alice")).await {
         assert_eq!(owner.as_deref(), Some("alice"), "{object}");
     }
@@ -289,13 +298,12 @@ async fn after_the_marker_every_protocol_records_the_creating_principal_as_owner
 async fn before_the_marker_no_protocol_records_an_owner() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     seed_native_creator(&backend, "alice").await;
+    seed_admins(&backend, &["alice"]).await;
     for (object, owner) in create_on_every_protocol(&backend, Some("alice")).await {
         assert_eq!(owner, None, "{object}");
     }
 }
 
-/// A dev-posture create without a principal stays unowned after the marker
-/// (its `would_deny` goes to the decision sink; see the catalog tests).
 /// A table create without an authenticated principal is refused before any
 /// durable effect, so no unowned table is created. Table DDL is authorized
 /// against the caller's grants, and an absent principal holds none.
@@ -316,12 +324,13 @@ async fn after_the_marker_a_table_create_without_a_principal_is_refused() {
 }
 
 /// Contract item 4 through the native adapter claim: a replay by a
-/// different principal is the same conflict as a reused key with another
-/// body.
+/// different administrator is the same conflict as a reused key with another
+/// body, and one without a grant is refused before the claim is read.
 #[tokio::test]
 async fn a_native_replay_by_a_different_principal_is_an_idempotency_conflict() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     publish_marker(&backend).await;
+    seed_admins(&backend, &["alice", "bob"]).await;
     let router = router(&backend);
     let key = Some("01941234-5678-7def-8abc-1234567890b1");
     let body = json!({"name": "sales"});
@@ -354,12 +363,15 @@ async fn a_native_replay_by_a_different_principal_is_an_idempotency_conflict() {
     )
     .await;
     assert_eq!(different_body, StatusCode::CONFLICT);
-    for principal in [Some("bob"), None] {
-        let (status, conflict) =
+    let (status, conflict) =
+        post(&router, "/api/v1/catalogs", Some("bob"), key, body.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], body_conflict["code"]);
+    assert_eq!(conflict["message"], body_conflict["message"]);
+    for principal in [Some("carol"), None] {
+        let (status, refused) =
             post(&router, "/api/v1/catalogs", principal, key, body.clone()).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{principal:?}: {conflict}");
-        assert_eq!(conflict["code"], body_conflict["code"]);
-        assert_eq!(conflict["message"], body_conflict["message"]);
+        assert_eq!(status, StatusCode::FORBIDDEN, "{principal:?}: {refused}");
     }
 }
 
@@ -375,6 +387,15 @@ async fn recording_owners_changes_no_allow_or_deny_decision() {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         if marker {
             publish_marker(&backend).await;
+        }
+        // An administrator creates the catalogs. alice manages them, which lets
+        // her create schemas and nothing below them.
+        seed_admins(&backend, &["root"]).await;
+        let scope = storage(&backend);
+        arco_test_utils::seed_principal(&scope, "alice").await;
+        for catalog in ["uc_cat", "native_cat"] {
+            arco_test_utils::seed_securable_owner(&scope, catalog, "CATALOG", "root").await;
+            arco_test_utils::seed_grant(&scope, catalog, "CATALOG", "alice", "MANAGE").await;
         }
         let router = router(&backend);
         let mut statuses = Vec::new();
@@ -405,12 +426,18 @@ async fn recording_owners_changes_no_allow_or_deny_decision() {
                 json!({"name": "raw"}),
             ),
         ] {
-            statuses.push(post(&router, &uri, principal, None, body).await.0);
+            let caller = if uri.ends_with("/catalogs") {
+                Some("root")
+            } else {
+                principal
+            };
+            statuses.push(post(&router, &uri, caller, None, body).await.0);
         }
         statuses
     }
 
     let baseline = statuses(false, Some("alice")).await;
+    assert_eq!(baseline[1], StatusCode::OK, "alice creates the UC schema");
     assert_eq!(
         baseline[2],
         StatusCode::FORBIDDEN,
@@ -423,60 +450,67 @@ async fn recording_owners_changes_no_allow_or_deny_decision() {
 /// Blocker 3: on a fresh scope, the native namespace create bootstraps the
 /// implicit `default` catalog for the caller. After the marker that catalog
 /// is owned by the caller, inside its single create event, with the
-/// principal as the event source; an anonymous bootstrap stays unowned.
+/// principal as the event source. An anonymous caller may not bootstrap it.
 #[tokio::test]
 async fn a_fresh_scope_bootstraps_the_default_catalog_for_its_caller() {
-    for (principal, expected) in [(Some("alice"), Some("alice")), (None, None)] {
-        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
-        publish_marker(&backend).await;
-        let router = router(&backend);
-        let (status, body) = post(
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    publish_marker(&backend).await;
+    seed_admins(&backend, &["alice"]).await;
+    let router = router(&backend);
+    let create = |principal| {
+        post(
             &router,
             "/api/v1/namespaces",
             principal,
             None,
             json!({"name": "fresh"}),
         )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let reader = CatalogReader::new(storage(&backend));
-        assert_eq!(
-            catalog_owner(&reader, "default").await.as_deref(),
-            expected,
-            "{principal:?}"
-        );
-        assert_eq!(
-            schema_owner(&reader, "default", "fresh").await.as_deref(),
-            expected,
-            "{principal:?}"
-        );
+    };
+    let (status, body) = create(None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let scope = storage(&backend);
+    assert!(
+        scope
+            .list("ledger/catalog/")
+            .await
+            .expect("list")
+            .is_empty()
+    );
 
-        let scope = storage(&backend);
-        let mut default_events = Vec::new();
-        for path in scope.list("ledger/catalog/").await.expect("list") {
-            let event: Value =
-                serde_json::from_slice(&scope.get_raw(path.as_str()).await.expect("event"))
-                    .expect("event json");
-            if event["payload"]["catalog"]["name"] == "default" {
-                default_events.push(event);
-            }
-        }
-        assert_eq!(default_events.len(), 1, "{principal:?}");
-        let event = &default_events[0];
-        assert_eq!(
-            event["payload"]["catalog"]["owner_principal_id"].as_str(),
-            expected,
-            "{principal:?}"
-        );
-        if let Some(principal) = principal {
-            assert_eq!(event["source"], principal);
+    let (status, body) = create(Some("alice")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let reader = CatalogReader::new(storage(&backend));
+    assert_eq!(
+        catalog_owner(&reader, "default").await.as_deref(),
+        Some("alice")
+    );
+    assert_eq!(
+        schema_owner(&reader, "default", "fresh").await.as_deref(),
+        Some("alice")
+    );
+
+    let mut default_events = Vec::new();
+    for path in scope.list("ledger/catalog/").await.expect("list") {
+        let event: Value =
+            serde_json::from_slice(&scope.get_raw(path.as_str()).await.expect("event"))
+                .expect("event json");
+        if event["payload"]["catalog"]["name"] == "default" {
+            default_events.push(event);
         }
     }
+    assert_eq!(default_events.len(), 1);
+    let event = &default_events[0];
+    assert_eq!(
+        event["payload"]["catalog"]["owner_principal_id"].as_str(),
+        Some("alice")
+    );
+    assert_eq!(event["source"], "alice");
 }
 
-/// Posts `body` as alice, then replays it as alice, as bob and anonymously.
-/// Alice's replay succeeds; every other replay gets the same response as a
-/// reused key with a different body.
+/// Posts `body` as alice, then replays it as alice, as bob and without a grant.
+/// Alice's replay succeeds; that of bob, who may also create the object, gets
+/// the same response as a reused key with a different body; the others are
+/// refused.
 async fn assert_replay_is_bound(router: &Router, uri: &str, key: &str, body: Value, other: Value) {
     let (status, created) = post(router, uri, Some("alice"), Some(key), body.clone()).await;
     assert!(status.is_success(), "{uri}: {status} {created}");
@@ -484,13 +518,19 @@ async fn assert_replay_is_bound(router: &Router, uri: &str, key: &str, body: Val
     assert_eq!(replay, status, "{uri}: {replayed}");
     let (different, body_conflict) = post(router, uri, Some("alice"), Some(key), other).await;
     assert!(different.is_client_error(), "{uri}: {different}");
-    for principal in [Some("bob"), None] {
-        let (status, conflict) = post(router, uri, principal, Some(key), body.clone()).await;
-        assert_eq!(status, different, "{uri} as {principal:?}: {conflict}");
+    let (status, conflict) = post(router, uri, Some("bob"), Some(key), body.clone()).await;
+    assert_eq!(status, different, "{uri}: {conflict}");
+    assert_eq!(
+        without_request_ids(&conflict),
+        without_request_ids(&body_conflict),
+        "{uri}"
+    );
+    for principal in [Some("carol"), None] {
+        let (status, refused) = post(router, uri, principal, Some(key), body.clone()).await;
         assert_eq!(
-            without_request_ids(&conflict),
-            without_request_ids(&body_conflict),
-            "{uri} as {principal:?}"
+            status,
+            StatusCode::FORBIDDEN,
+            "{uri} as {principal:?}: {refused}"
         );
     }
 }
@@ -524,6 +564,7 @@ fn without_request_ids(value: &Value) -> Value {
 async fn every_applicable_receipt_store_binds_replays_to_their_principal() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     publish_marker(&backend).await;
+    seed_admins(&backend, &["alice", "bob"]).await;
     let router = router(&backend);
     assert_replay_is_bound(
         &router,
@@ -545,6 +586,7 @@ async fn every_applicable_receipt_store_binds_replays_to_their_principal() {
     // The `control/v1` pilot root.
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     publish_marker(&backend).await;
+    seed_admins(&backend, &["alice", "bob"]).await;
     let pilot = router_with(
         &backend,
         Config {

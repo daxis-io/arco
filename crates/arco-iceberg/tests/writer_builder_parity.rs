@@ -377,13 +377,16 @@ async fn commit_route_refuses_reserved_property_without_publication() {
     let table = Published::seed(&base, as_bytes(&base), &location, None).await;
     let before = table.object_versions().await;
     assert_eq!(before.len(), 2, "base metadata and table pointer");
-    let app = iceberg_router(IcebergState::with_config(
-        Arc::clone(table.storage.backend()),
-        IcebergConfig {
-            allow_write: true,
-            ..Default::default()
-        },
-    ));
+    let app = iceberg_router(
+        IcebergState::with_config(
+            Arc::clone(table.storage.backend()),
+            IcebergConfig {
+                allow_write: true,
+                ..Default::default()
+            },
+        )
+        .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess)),
+    );
     let req = request(
         &base,
         json!([{"action": "set-properties", "updates": {"ArCo.proof": "fixture"}}]),

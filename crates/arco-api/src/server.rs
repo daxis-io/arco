@@ -205,6 +205,11 @@ impl std::fmt::Debug for AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(crate) fn set_sync_compactor(&mut self, compactor: Arc<dyn SyncCompactor>) {
+        self.sync_compactor = Some(compactor);
+    }
+
     /// Creates new application state with the given storage backend.
     #[must_use]
     pub fn new(config: Config, storage: Arc<dyn arco_core::storage::StorageBackend>) -> Self {
@@ -1308,7 +1313,10 @@ impl Server {
                 Arc::clone(&state.storage),
                 state.config.iceberg.to_iceberg_config(),
             )
-            .with_catalog_authority_bindings(state.catalog_authority_bindings());
+            .with_catalog_authority_bindings(state.catalog_authority_bindings())
+            .with_object_authorizer(Arc::new(
+                crate::routes::catalog_authz::IcebergAuthorizer(Arc::clone(state)),
+            ));
 
             if state.config.iceberg.allow_namespace_crud || state.config.iceberg.allow_table_crud {
                 if let Some(compactor) = state.sync_compactor() {
@@ -1843,7 +1851,7 @@ impl Server {
     }
 
     /// Creates the shared test router with an inline fixture for native creates
-    /// on the configured exact control root.
+    /// on the configured exact control root, and the grants that admit them.
     #[doc(hidden)]
     #[cfg(feature = "test-utils")]
     #[allow(
@@ -1853,13 +1861,14 @@ impl Server {
     pub fn test_router_with_inline_catalog_fixture(
         &self,
         fixture: Arc<dyn arco_catalog::catalog_authority::InlineCatalogFixture>,
+        permissions: Arc<dyn CompiledPermissionSource>,
     ) -> Router {
         let mut state = self
             .create_state()
             .expect("valid server fixture configuration");
-        Arc::get_mut(&mut state)
-            .expect("new fixture state is uniquely owned")
-            .inline_catalog_fixture = Some(fixture);
+        let fields = Arc::get_mut(&mut state).expect("new fixture state is uniquely owned");
+        fields.inline_catalog_fixture = Some(fixture);
+        fields.catalog_permissions = permissions;
         self.create_router(state, None)
     }
 

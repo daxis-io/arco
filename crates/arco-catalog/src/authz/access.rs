@@ -20,7 +20,7 @@
 //! creation privilege to create inside another principal's catalog.
 //!
 //! This module replaces the requirement constructors of PR #509
-//! (`crates/arco-uc/src/catalog_access.rs`), rewritten for typed chains and the
+//! ([`super::object_access`]), rewritten for typed chains and the
 //! V2 rule.
 
 use arco_core::ControlPlaneScope;

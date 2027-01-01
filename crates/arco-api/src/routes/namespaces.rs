@@ -20,11 +20,13 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use arco_catalog::CatalogAuthorityKind;
+use arco_uc::catalog_access::CatalogAccess;
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::error::ApiErrorBody;
 use crate::routes::catalog_authority;
+use crate::routes::catalog_authz::{self, NATIVE_CATALOG};
 use crate::routes::pagination::{ListPageQuery, catalog_list_request, page_by_key};
 use crate::server::AppState;
 
@@ -85,6 +87,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         (status = 201, description = "Namespace created", body = NamespaceResponse),
         (status = 400, description = "Bad request", body = ApiErrorBody),
         (status = 401, description = "Unauthorized", body = ApiErrorBody),
+        (status = 403, description = "Forbidden", body = ApiErrorBody),
         (status = 409, description = "Conflict", body = ApiErrorBody),
         (status = 500, description = "Internal error", body = ApiErrorBody),
     ),
@@ -104,6 +107,15 @@ pub(crate) async fn create_namespace(
         namespace = %req.name,
         "Creating namespace"
     );
+
+    catalog_authority::require_format_writes(&state, &ctx).await?;
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_schema(NATIVE_CATALOG),
+        "create_schema_denied",
+    )
+    .await?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
@@ -263,6 +275,7 @@ pub(crate) async fn get_namespace(
     responses(
         (status = 204, description = "Namespace deleted"),
         (status = 401, description = "Unauthorized", body = ApiErrorBody),
+        (status = 403, description = "Forbidden", body = ApiErrorBody),
         (status = 404, description = "Not found", body = ApiErrorBody),
         (status = 500, description = "Internal error", body = ApiErrorBody),
     ),
@@ -281,6 +294,15 @@ pub(crate) async fn delete_namespace(
         namespace = %name,
         "Deleting namespace"
     );
+
+    catalog_authority::require_format_writes(&state, &ctx).await?;
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::manage_schema(NATIVE_CATALOG, &name),
+        "delete_schema_denied",
+    )
+    .await?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))

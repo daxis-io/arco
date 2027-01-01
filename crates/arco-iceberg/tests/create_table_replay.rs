@@ -1,6 +1,7 @@
-//! Retries, crashes and races of the Iceberg create-table route (#902).
+//! Retries, crashes and races of the Iceberg create-table (#902) and register
+//! routes.
 //!
-//! A create writes a catalog entry, a metadata file and a pointer. These tests
+//! Both write a catalog entry, a metadata file and a pointer. These tests
 //! interrupt it at each write and check that a request never removes what
 //! another request created.
 
@@ -14,6 +15,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arco_catalog::idempotency::{CatalogIdempotencyMarker, CatalogOperation, IdempotencyStatus};
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{
     CatalogAuthority, CatalogAuthorityBinding, CatalogAuthorityBindings,
@@ -201,6 +203,7 @@ impl Fixture {
             ..Default::default()
         };
         let mut state = IcebergState::with_config(shared, config)
+            .with_object_authorizer(Arc::new(arco_iceberg::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(Tier1CompactorFactory));
         let catalog = if control_v1 {
             let bindings = Arc::new(
@@ -911,5 +914,320 @@ async fn key_recorded_before_the_body_digest_is_refused_without_damage() {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(fixture.catalog_id().await, Some(recorded.id));
         assert_eq!(fixture.table_objects().await, Vec::new());
+    }
+}
+
+const REGISTER: &str = "/v1/arco/namespaces/sales/register";
+const IMPORTED: &str = "warehouse/orders/metadata/v1.metadata.json";
+
+impl Fixture {
+    /// [`Self::new`] with the metadata file that [`Self::register`] imports.
+    async fn with_import(control_v1: bool) -> Self {
+        let fixture = Self::new(control_v1).await;
+        let metadata = json!({
+            "format-version": 2,
+            "table-uuid": "550e8400-e29b-41d4-a716-446655440000",
+            "location": "tenant=acme/workspace=analytics/warehouse/orders",
+            "last-sequence-number": 0,
+            "last-updated-ms": 1_700_000_000_000_i64,
+            "last-column-id": 1,
+            "current-schema-id": 0,
+            "schemas": [field(&orders(), "/schema")],
+            "snapshots": [],
+            "snapshot-log": [],
+            "metadata-log": [],
+            "properties": {},
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 0,
+            "refs": {},
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}]
+        });
+        fixture.import(IMPORTED, &metadata).await;
+        fixture
+    }
+
+    async fn import(&self, path: &str, metadata: &Value) {
+        self.storage
+            .put_raw(
+                path,
+                Bytes::from(metadata.to_string()),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("stage metadata");
+    }
+
+    fn register(&self, key: Option<&str>, overwrite: bool) -> PendingReply {
+        let body = json!({
+            "name": "orders", "metadata-location": IMPORTED, "overwrite": overwrite
+        });
+        self.send("POST", REGISTER, key, Some(body.to_string()))
+    }
+
+    async fn register_ok(&self, key: Option<&str>, overwrite: bool) -> Value {
+        let (status, body) = self.register(key, overwrite).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// Registers `sales.orders` in the catalog alone, as another writer does.
+    async fn orders_by_another_writer(&self, format: &str) -> String {
+        let request = RegisterTableInSchemaRequest {
+            name: "orders".to_string(),
+            description: None,
+            location: None,
+            format: Some(format.to_string()),
+            table_type: None,
+            properties: None,
+            columns: Vec::new(),
+        };
+        self.catalog
+            .register_native_table("sales", request, WriteOptions::default())
+            .await
+            .expect("other writer")
+            .id
+    }
+
+    async fn drop_by_another_writer(&self) {
+        self.catalog
+            .drop_native_table("sales", "orders", WriteOptions::default())
+            .await
+            .expect("other writer");
+    }
+}
+
+#[tokio::test]
+async fn failed_register_does_not_roll_back_a_table_that_replaced_its_own() {
+    for control_v1 in [false, true] {
+        for (path, effect, answer) in [
+            (METADATA, Effect::Fail, StatusCode::INTERNAL_SERVER_ERROR),
+            (POINTER, Effect::Fail, StatusCode::INTERNAL_SERVER_ERROR),
+            (POINTER, Effect::Occupied, StatusCode::CONFLICT),
+        ] {
+            let case = format!("control_v1={control_v1}, {path} {effect:?}");
+            let fixture = Fixture::with_import(control_v1).await;
+            fixture.backend.arm(path, Pause::Before, effect);
+            let mut slow = fixture.register(None, false);
+            fixture.run_to_pause(&mut slow).await;
+
+            fixture.drop_by_another_writer().await;
+            let newer = fixture.orders_by_another_writer("iceberg").await;
+            fixture.backend.resume.notify_one();
+            let (status, body) = slow.await;
+
+            assert_eq!(status, answer, "{case}: {body}");
+            assert_eq!(fixture.catalog_id().await, Some(newer), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unkeyed_register_that_fails_a_write_rolls_back() {
+    for control_v1 in [false, true] {
+        for path in [METADATA, POINTER] {
+            let fixture = Fixture::with_import(control_v1).await;
+            let before = fixture.table_objects().await;
+            fixture.backend.arm(path, Pause::No, Effect::Fail);
+            let (status, body) = fixture.register(None, false).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+            assert_eq!(fixture.catalog_id().await, None);
+            assert_eq!(fixture.table_objects().await, before);
+            fixture.register_ok(None, false).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn retried_register_returns_the_table_and_changes_nothing() {
+    for control_v1 in [false, true] {
+        for (overwrite, existing) in [(false, false), (true, false), (true, true)] {
+            let case = format!("control_v1={control_v1}, {overwrite}, {existing}");
+            let fixture = Fixture::with_import(control_v1).await;
+            let replaced = if existing {
+                Some(fixture.orders_by_another_writer("iceberg").await)
+            } else {
+                None
+            };
+            let first = fixture.register_ok(Some(KEY), overwrite).await;
+            assert_ne!(replaced.as_deref(), Some(table_uuid(&first)), "{case}");
+            let objects = fixture.table_objects().await;
+
+            let (status, second) = fixture.register(Some(KEY), overwrite).await;
+
+            assert_eq!(status, StatusCode::OK, "{case}: {second}");
+            assert_same_table(&second, &first);
+            assert_eq!(
+                fixture.catalog_id().await.as_deref(),
+                Some(table_uuid(&first)),
+                "{case}"
+            );
+            assert_eq!(fixture.table_objects().await, objects, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn keyed_register_that_fails_a_write_is_repaired_by_its_retry() {
+    for control_v1 in [false, true] {
+        for path in [METADATA, POINTER] {
+            for effect in [Effect::Fail, Effect::WriteThenFail] {
+                let case = format!("control_v1={control_v1}, {path} {effect:?}");
+                let fixture = Fixture::with_import(control_v1).await;
+                fixture.orders_by_another_writer("iceberg").await;
+                fixture.backend.arm(path, Pause::No, effect);
+                let (status, body) = fixture.register(Some(KEY), true).await;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+                let (status, retried) = fixture.register(Some(KEY), true).await;
+
+                assert_eq!(status, StatusCode::OK, "{case}: {retried}");
+                assert_same_table(&fixture.load_ok().await, &retried);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn retried_register_leaves_a_recreated_table_alone() {
+    for control_v1 in [false, true] {
+        for overwrite in [false, true] {
+            let fixture = Fixture::with_import(control_v1).await;
+            fixture.register_ok(Some(KEY), overwrite).await;
+            fixture.drop_by_another_writer().await;
+            let newer = fixture.orders_by_another_writer("iceberg").await;
+
+            let (status, body) = fixture.register(Some(KEY), overwrite).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(
+                fixture.catalog_id().await,
+                Some(newer),
+                "control_v1={control_v1}, {overwrite}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn register_with_a_key_of_another_request_drops_nothing() {
+    for control_v1 in [false, true] {
+        let fixture = Fixture::with_import(control_v1).await;
+        let other = json!({
+            "name": "returns", "metadata-location": IMPORTED, "overwrite": false
+        });
+        let (status, body) = fixture
+            .send("POST", REGISTER, Some(KEY), Some(other.to_string()))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Otherwise its files would already refuse the second request.
+        fixture
+            .catalog
+            .drop_native_table("sales", "returns", WriteOptions::default())
+            .await
+            .expect("drop returns");
+        let existing = fixture.orders_by_another_writer("iceberg").await;
+
+        let (status, body) = fixture.register(Some(KEY), true).await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(fixture.catalog_id().await, Some(existing), "{control_v1}");
+    }
+}
+
+/// Turns the registration marker of [`KEY`] back into a claim of an attempt
+/// that started `age` ago and has not finished.
+async fn unfinished_registration(fixture: &Fixture, age: chrono::Duration, reserved: bool) {
+    let hash = CatalogIdempotencyMarker::hash_key(KEY);
+    let path =
+        CatalogIdempotencyMarker::storage_path(CatalogOperation::RegisterTableInSchema, &hash);
+    let stored = fixture.storage.get_raw(&path).await.expect("marker");
+    let mut marker: CatalogIdempotencyMarker = serde_json::from_slice(&stored).expect("marker");
+    marker.status = IdempotencyStatus::InProgress;
+    marker.committed_at = None;
+    marker.started_at = chrono::Utc::now() - age;
+    if !reserved {
+        marker.entity_id = None;
+        marker.entity_name = None;
+    }
+    let bytes = serde_json::to_vec(&marker).expect("marker");
+    fixture
+        .storage
+        .put_raw(&path, Bytes::from(bytes), WritePrecondition::None)
+        .await
+        .expect("store marker");
+}
+
+/// Only the legacy authority has unfinished claims: `control/v1` writes its
+/// receipt in the transaction that registers the table.
+#[tokio::test]
+async fn overwrite_with_a_key_the_registration_refuses_drops_nothing() {
+    let fresh = chrono::Duration::zero();
+    let stale = chrono::Duration::hours(1);
+    for (first, age, answer) in [
+        ("returns", fresh, StatusCode::CONFLICT),
+        ("returns", stale, StatusCode::CONFLICT),
+        ("orders", fresh, StatusCode::CONFLICT),
+        ("orders", stale, StatusCode::OK),
+    ] {
+        for reserved in [false, true] {
+            let case = format!("{first}, {age}, reserved={reserved}");
+            let fixture = Fixture::with_import(false).await;
+            let body = json!({
+                "name": first, "metadata-location": IMPORTED, "overwrite": true
+            });
+            let (status, body) = fixture
+                .send("POST", REGISTER, Some(KEY), Some(body.to_string()))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            fixture
+                .catalog
+                .drop_native_table("sales", first, WriteOptions::default())
+                .await
+                .expect("drop the first table");
+            unfinished_registration(&fixture, age, reserved).await;
+            let existing = fixture.orders_by_another_writer("iceberg").await;
+
+            let (status, body) = fixture.register(Some(KEY), true).await;
+
+            assert_eq!(status, answer, "{case}: {body}");
+            let kept = fixture.catalog_id().await == Some(existing);
+            assert_eq!(kept, answer == StatusCode::CONFLICT, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn overwrite_with_an_invalid_key_drops_nothing() {
+    for control_v1 in [false, true] {
+        let fixture = Fixture::with_import(control_v1).await;
+        let existing = fixture.orders_by_another_writer("iceberg").await;
+
+        let (status, body) = fixture.register(Some("not-a-uuid"), true).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{control_v1}: {body}");
+        assert_eq!(fixture.catalog_id().await, Some(existing), "{control_v1}");
+    }
+}
+
+#[tokio::test]
+async fn overwrite_keeps_a_table_of_another_format() {
+    for control_v1 in [false, true] {
+        for key in [None, Some(KEY)] {
+            let fixture = Fixture::with_import(control_v1).await;
+            let delta = fixture.orders_by_another_writer("delta").await;
+
+            let (status, body) = fixture.register(key, true).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(field(&body, "/error/type"), "AlreadyExistsException");
+            assert_eq!(
+                fixture.catalog_id().await,
+                Some(delta),
+                "control_v1={control_v1}, {key:?}"
+            );
+        }
     }
 }

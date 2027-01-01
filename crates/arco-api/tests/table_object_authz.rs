@@ -400,7 +400,7 @@ async fn native_drop_needs_table_manage_and_a_denied_drop_keeps_the_table() {
 
     grant_usage(&storage, READER).await;
     grant(&storage, &orders, "TABLE", READER, "SELECT").await;
-    let (status, _) = send(
+    let (status, body) = send(
         &app,
         "DELETE",
         "/api/v1/namespaces/sales/tables/orders",
@@ -410,6 +410,17 @@ async fn native_drop_needs_table_manage_and_a_denied_drop_keeps_the_table() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let absent = send(
+        &app,
+        "DELETE",
+        "/api/v1/namespaces/sales/tables/absent",
+        TENANT,
+        Some(READER),
+        None,
+    )
+    .await;
+    assert_eq!((status, body), absent);
 
     let (status, _) = send(
         &app,

@@ -20,10 +20,11 @@ use std::collections::HashMap;
 use tracing::instrument;
 
 use arco_catalog::SchemaPatch;
+use arco_catalog::authz::object_access::CatalogAccess;
 
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
-use crate::routes::authority;
+use crate::routes::authority::{self, NATIVE_CATALOG};
 use crate::routes::utils::{
     catalog_list_request, ensure_prefix, join_namespace, paginate, parse_namespace,
 };
@@ -233,6 +234,13 @@ pub(crate) async fn create_namespace(
     let namespace_name = join_namespace(&req.namespace, &separator)?;
     let description = req.properties.get("comment").cloned();
 
+    authority::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_schema(NATIVE_CATALOG),
+        "create_schema_denied",
+    )
+    .await?;
     let catalog = authority::write(&state, &ctx).await?;
 
     let mut options = authority::write_options(&state, &ctx);
@@ -393,6 +401,13 @@ pub(crate) async fn delete_namespace(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
+    authority::require(
+        &state,
+        &ctx,
+        &CatalogAccess::manage_schema(NATIVE_CATALOG, &namespace_name),
+        "delete_schema_denied",
+    )
+    .await?;
     let catalog = authority::write(&state, &ctx).await?;
 
     let mut options = authority::write_options(&state, &ctx);
@@ -461,6 +476,13 @@ pub(crate) async fn update_namespace_properties(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
+    authority::require(
+        &state,
+        &ctx,
+        &CatalogAccess::manage_schema(NATIVE_CATALOG, &namespace_name),
+        "update_schema_denied",
+    )
+    .await?;
     let catalog = authority::read_for_write(&state, &ctx).await?;
 
     let ns = catalog
@@ -560,6 +582,7 @@ mod tests {
     fn build_state() -> IcebergState {
         let storage = Arc::new(MemoryBackend::new());
         IcebergState::new(storage)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
     }
 
     fn build_state_with_crud_enabled() -> IcebergState {
@@ -569,6 +592,7 @@ mod tests {
             ..Default::default()
         };
         IcebergState::with_config(storage, config)
+            .with_object_authorizer(Arc::new(crate::state::UnrestrictedAccess))
             .with_compactor_factory(Arc::new(Tier1CompactorFactory))
     }
 

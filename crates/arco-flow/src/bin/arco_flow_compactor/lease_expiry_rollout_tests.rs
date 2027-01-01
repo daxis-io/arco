@@ -193,6 +193,14 @@ impl StorageBackend for ContractBackend {
         self.inner.get(path).await
     }
 
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+        self.inner.get_bounded_with_meta(path, max_bytes).await
+    }
+
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
         self.inner.get_range(path, range).await
     }

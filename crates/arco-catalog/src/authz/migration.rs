@@ -32,7 +32,7 @@ use crate::metastore::replay::{MetastoreState, replay_events};
 use crate::state_store::StateToken;
 use crate::state_store::principal_authority::{IdentityState, PrincipalIdentityStore};
 
-use history::{Failure, History, Objects, Revision, matching_names};
+use history::{Failure, History, Objects, Revision, matching_names, reads_as_escaped_id};
 
 const PLAN_VERSION: u32 = 2;
 
@@ -1020,7 +1020,9 @@ fn legacy_baseline_target(row: &GrantRecord, objects: &Objects) -> (LegacyTarget
     let names = matching_names(objects, kind, &row.object_id);
     let target = match (objects.contains_key(&direct), names.as_slice()) {
         (true, []) => LegacyTarget::ImmutableId(direct),
-        (false, [(key, _)]) => LegacyTarget::CurrentNameModel(key.clone()),
+        (false, [(key, _)]) if !reads_as_escaped_id(kind, &row.object_id) => {
+            LegacyTarget::CurrentNameModel(key.clone())
+        }
         (true, [(key, _)]) if *key == direct => LegacyTarget::ImmutableId(direct),
         (false, []) => LegacyTarget::Missing,
         (has_id, _) => {

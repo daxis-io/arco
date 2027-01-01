@@ -879,6 +879,8 @@ mod tests {
     use crate::dispatch::EnqueueOptions;
     use crate::error::Result as FlowResult;
 
+    mod unused_evidence;
+
     use crate::orchestration::OrchestrationLedgerWriter;
     use crate::orchestration::accepted_plan::{AcceptedRunPlan, plan_path};
     use crate::orchestration::callbacks::{

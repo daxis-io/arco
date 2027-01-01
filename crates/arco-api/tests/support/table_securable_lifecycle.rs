@@ -23,6 +23,9 @@ use tokio::sync::oneshot;
 
 const ADMIN: &str = "explicit-admin";
 
+/// The file of the table `unaffected`. Two tables cannot share one.
+const UNAFFECTED_PATH: &str = "fixtures/unaffected.parquet";
+
 #[tokio::test]
 #[allow(
     clippy::too_many_lines,
@@ -76,14 +79,12 @@ async fn retirement_preserves_grants_on_other_enrolled_tables() {
     );
 
     let parquet = single_column_parquet();
-    storage
-        .put_raw(
-            OBJECT_PATH,
-            parquet.clone(),
-            WritePrecondition::DoesNotExist,
-        )
-        .await
-        .unwrap();
+    for path in [OBJECT_PATH, UNAFFECTED_PATH] {
+        storage
+            .put_raw(path, parquet.clone(), WritePrecondition::DoesNotExist)
+            .await
+            .unwrap();
+    }
     let router = production_rs256_router(backend.clone(), STORAGE_ROOT);
     let jwt = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
     let grant_uri = format!(
@@ -591,6 +592,11 @@ async fn create(
     name: &str,
     opts: WriteOptions,
 ) -> arco_catalog::Table {
+    let path = if name == "unaffected" {
+        UNAFFECTED_PATH
+    } else {
+        OBJECT_PATH
+    };
     authority
         .register_table(
             "default",
@@ -599,7 +605,7 @@ async fn create(
                 name: name.into(),
                 description: None,
                 location: Some(format!(
-                    "{STORAGE_ROOT}/tenant={TENANT}/workspace={WORKSPACE}/{OBJECT_PATH}"
+                    "{STORAGE_ROOT}/tenant={TENANT}/workspace={WORKSPACE}/{path}"
                 )),
                 format: Some("parquet".into()),
                 table_type: None,

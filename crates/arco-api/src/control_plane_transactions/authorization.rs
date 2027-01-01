@@ -675,7 +675,6 @@ impl ControlPlaneTransactionService<'_> {
     /// Requires that the principal may learn about a claim with `scope`. The
     /// refusal is the conflict of any used key. A permission view that cannot be
     /// read is `503`.
-
     async fn require_scope(
         &self,
         held: Option<&ClaimCatalogScope>,

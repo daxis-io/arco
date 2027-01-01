@@ -1148,6 +1148,8 @@ async fn transaction_locations_are_fixed_and_governed() -> Result<()> {
 /// alike, whether the key is unused or was used for something else.
 #[tokio::test]
 async fn a_committed_registration_replays_after_its_location_lost_governance() -> Result<()> {
+    type Wrap = fn(ApplyCatalogDdlRequest) -> Change;
+
     let fixture = Fixture::new().await?;
     govern_storage(&fixture.storage).await?;
     let register_at = |name: &str| {
@@ -1159,8 +1161,7 @@ async fn a_committed_registration_replays_after_its_location_lost_governance() -
         }
         request
     };
-    let routes: [(&str, fn(ApplyCatalogDdlRequest) -> Change); 2] =
-        [("first", Change::Apply), ("second", Change::Root)];
+    let routes: [(&str, Wrap); 2] = [("first", Change::Apply), ("second", Change::Root)];
     let mut committed = Vec::new();
     for (name, wrap) in routes {
         let reply = fixture

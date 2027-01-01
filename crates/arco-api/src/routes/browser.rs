@@ -256,7 +256,7 @@ async fn require_snapshot_access(
     };
     let view = TableReadView::resolve(state, ctx)
         .await
-        .inspect_err(|err| deny(err.code()))?;
+        .inspect_err(|err| deny(&err.code().to_ascii_lowercase()))?;
     if !view.allows(&CatalogAccess::select_metastore()) {
         deny(crate::audit::REASON_METASTORE_SELECT_REQUIRED);
         return Err(ApiError::not_found("Snapshot not found"));

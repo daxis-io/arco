@@ -162,6 +162,7 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   need these workspace-wide snapshots. Metastore `MANAGE` satisfies this
   check under the current compiler, but ADR-045 section 10.4 will require
   explicit `SELECT` even for administrators. Access to `executions` is unchanged.
+  This change does not affect `/api/v1/lineage/*` or `/api/v1/catalog/inventory`.
 - **Table authorization on the transaction routes:** `ApplyCatalogDdl` and the
   catalog participants of `CommitRootTransaction`, over HTTP and gRPC, now apply
   the same rule as the native table routes. Registering a table needs

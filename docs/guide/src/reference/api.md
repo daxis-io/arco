@@ -35,7 +35,8 @@ ADR-045 section 10.4, administrators will need an explicit grant too.
 The `executions` domain retains workspace-level access.
 
 For the three protected domains, a caller without the grant gets `404` before
-path validation. An unavailable or stale permission view returns `503`.
+path validation. In debug mode, a request without a principal (`X-User-Id`)
+returns `403`. An unavailable or stale permission view returns `503`.
 After authorization, a path outside the current workspace manifest allowlist
 returns `403`.
 

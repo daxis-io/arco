@@ -3107,16 +3107,23 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         seed_token_admin(&backend).await;
         let router = Server::with_storage_backend(release_config(None), backend).test_router();
 
-        for (tenant, workspace, expected) in [
-            ("test-tenant", "test-workspace", StatusCode::OK),
-            (tenant, workspace, StatusCode::BAD_REQUEST),
+        for (tenant, workspace, name, expected) in [
+            (
+                "test-tenant",
+                "test-workspace",
+                "first",
+                StatusCode::CREATED,
+            ),
+            (tenant, workspace, "second", StatusCode::BAD_REQUEST),
         ] {
             let jwt = make_test_jwt(tenant, workspace)?;
-            let request = Request::builder()
-                .uri("/api/v1/namespaces")
+            let request = Request::post("/api/v1/namespaces")
                 .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
                 .header("X-Request-Id", "scope-case")
-                .body(Body::empty())?;
+                .body(Body::from(serde_json::to_vec(
+                    &serde_json::json!({ "name": name }),
+                )?))?;
             let response = router
                 .clone()
                 .oneshot(request)
@@ -3126,11 +3133,13 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
             if expected == StatusCode::BAD_REQUEST {
                 let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
                 let error: serde_json::Value = serde_json::from_slice(&body)?;
-                assert_eq!(error["code"], "BAD_REQUEST");
-                assert_eq!(error["requestId"], "scope-case");
                 assert_eq!(
-                    error["message"],
-                    format!("{field} contains invalid characters (allowed: a-z, 0-9, '-', '_')")
+                    error,
+                    serde_json::json!({
+                        "code": "BAD_REQUEST",
+                        "requestId": "scope-case",
+                        "message": format!("{field} contains invalid characters (allowed: a-z, 0-9, '-', '_')")
+                    })
                 );
             }
         }

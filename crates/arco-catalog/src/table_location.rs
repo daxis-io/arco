@@ -3,7 +3,7 @@
 //! Grants follow a table's ID while reads follow its location, so a principal
 //! that could register a second table over the files of another one could read
 //! them with a grant on its own table. Every registration therefore calls
-//! [`require_separate_files`] on the state that it commits on: under the
+//! `require_separate_files` on the state that it commits on: under the
 //! catalog lock in the legacy writer, and inside the transaction of the
 //! versioned authority.
 //!
@@ -11,14 +11,14 @@
 //!
 //! One file can have many spellings, and readers disagree about the unusual
 //! ones. A new location therefore has to be in one plain form, which every
-//! reader takes for the same folder ([`require_plain`]). Everything else is
+//! reader takes for the same folder (`require_plain`). Everything else is
 //! refused instead of being normalized.
 //!
 //! # Stored locations
 //!
 //! A table from before that rule can have any location. It keeps working, and
 //! it claims every place that some reader could take its location for
-//! ([`readings`]), so that a new table cannot get at its files:
+//! (`readings`), so that a new table cannot get at its files:
 //!
 //! - the schemes and HTTP addresses of one object store are the same (`s3`,
 //!   `s3a` and `https://bucket.s3.amazonaws.com`), and letter case is ignored,

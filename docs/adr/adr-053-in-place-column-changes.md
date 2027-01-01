@@ -33,7 +33,7 @@ The table-format log decides whether a change happened. The catalog follows it.
 
 Writing the catalog first is rejected because it could advertise a column that no reader can find.
 
-An intent binds the authorized scope, caller, operation key, request digest, table ID, expected version, allocated column IDs and exact staged bytes. It ends in one durable outcome: settled or rejected. It is rejected only after the coordinator proves that another commit took the version, or after the writer is fenced so that it can no longer publish. Until then it stays pending.
+An intent binds the authorized scope, caller, operation key, request digest, table ID, expected version, allocated column IDs and exact staged bytes. It ends in one durable outcome: settled or rejected. Reject it only when another commit won the expected version, or when it holds no reservation and a fence stops it from getting one. Once the coordinator reserves the version for this change, recovery completes it. An uncertain or conflicting outcome stays pending for investigation.
 
 ### What others may do while a change is pending
 
@@ -41,26 +41,29 @@ A change is pending from the saved intent until it is settled or rejected.
 
 | State | Reads | Writes |
 |---|---|---|
-| Before the version is finalized | Earlier versions read as before. The new version is not visible | Another commit may win the version. The intent is then rejected |
-| Finalized but not settled | Earlier versions read as before. A read or new pin of the new version, or of the latest version, gets a retryable conflict | Refused with a retryable conflict until recovery settles the change |
+| Intent saved, version not reserved | Existing read rules. The new version does not exist | Another commit may win the version. The intent is then rejected |
+| Version reserved, not finalized | Existing read rules. The new version is not visible | The coordinator completes this change first |
+| Finalized, not settled | Existing read rules for earlier versions. A read or new pin of the new version, or of the latest version, gets a retryable conflict | Refused with a retryable conflict until recovery settles the change |
 | Settled | The new version is readable with its schema record | Normal |
 
-Refusing reads of the new version for this short time is stricter than necessary. It is simpler than defining a partly verified read, and it can be relaxed later.
+No Flow read hold can start while any intent for the table is pending.
+
+If recovery cannot verify the committed change, the table stays pending until an authorized repair. Reads of the new or latest version, writes and new Flow holds stay blocked, and Arco reports that repair is needed. Earlier versions can still be read by number. Arco never clears a pending change by timeout, and never serves an earlier version as the latest.
 
 ### Recovery
 
 | Interruption | Required result |
 |---|---|
-| After the intent | Resume with the same bytes and IDs, or prove the change lost and reject it |
-| After the log write, before finalization | The coordinator completes or rejects the version. It stays unreadable until then |
+| After the intent, before reservation | Resume with the same bytes and IDs, or prove the change lost and reject it |
+| After reservation, before finalization | The coordinator completes the commit with the original bytes. The version stays unreadable until the change settles |
 | After finalization | Check the version and digest, then write the schema record with the saved IDs |
 | After the schema record | Check the record, then apply the catalog event once |
 | After the catalog update, before the response | A retry finds the recorded result. It allocates no ID and writes no event |
 | A concurrent append wins | Reject the intent. Never attach its IDs to the append's version |
-| Dropped before publication | Fence the writer, then reject the intent |
-| Dropped after publication | Keep the schema record and receipt. Leave the catalog alone. Never touch a replacement table |
+| Drop requested before reservation | Fence the change, reject the intent, then allow the drop |
+| Drop requested after reservation | Finish the change and keep its record and receipt, then allow the drop. Never touch a replacement table |
 
-Creating a schema record and applying a catalog event are both safe to repeat. An existing record with different contents stops recovery for investigation. Drop, relocation and restore must fence and settle a pending change first. Recovery writes need their own authorization, as [ADR-045](adr-045-catalog-authorization-enforcement.md) requires.
+Creating a schema record and applying a catalog event are both safe to repeat. An existing record with different contents stops recovery for investigation. Relocation and restore follow the same rule as drop. Recovery writes need their own authorization, as [ADR-045](adr-045-catalog-authorization-enforcement.md) requires.
 
 ### Schema records
 
@@ -68,7 +71,7 @@ Each record is create-only and keyed by table ID and the Delta version of its go
 
 History needs a trusted start:
 
-- A new table gets a record for version 0 when it is created.
+- A new table gets a version 0 record when Arco itself ties the allocated IDs to the initial format fields. A schema supplied by a client without that evidence follows the rule for existing tables.
 - An existing table needs verified evidence from its original registration, or a reviewer who names each column and field pair.
 - A change is refused if the schema before it cannot be accounted for. A later change cannot repair a gap by copying the current catalog IDs forward.
 
@@ -78,7 +81,7 @@ To find the columns at version V, a reader checks the log from version 0 to V, t
 
 A format field ID alone is not proof. It shows continuity only inside one table history that Arco has checked. Each link is one of:
 
-- **Recorded:** Arco made the change or created the table, and the record names the operation.
+- **Recorded:** an Arco operation tied the ID to the field, and the record names that operation.
 - **Asserted:** a reviewer named the pair. It stays asserted in every later record. Arco never reports it as proven.
 - **Unresolved:** anything else.
 
@@ -99,7 +102,7 @@ The name check reads the full metadata history and the Parquet schema of every a
 
 ### Enabling column mapping
 
-On a protocol (1,2) table, column mapping requires a protocol upgrade. Arco treats enabling it as permanent. Each table lists the readers it must support. Arco may enable mapping only when every listed reader has passed a test for that exact build and mapping mode, and the caller confirms the change. An empty or unknown list means refuse. The bounded Delta reader and the standard browser engine both refuse mapped tables today, so this rule blocks mapping for any table that needs either one.
+Column mapping needs its own decision. On a protocol (1,2) table it requires a protocol upgrade, which Arco treats as permanent. The bounded Delta reader and the standard browser engine both refuse mapped tables today. Arco must not enable mapping on a table until every reader that table requires has passed a test for it.
 
 ### Permissions, retries and read holds
 
@@ -111,13 +114,11 @@ Starting a change and taking a Flow read hold go through the same fence, so one 
 
 | Race | Result |
 |---|---|
-| Two renames of the same column | First wins. The second gets a conflict, even for the same new name |
-| Drop and rename of the same column | First wins. The column is never recreated |
 | Two adds with the same name | First wins. The second gets a conflict and its ID is never used |
 | Two adds with different names | The second gets a conflict and may retry on the new version |
 | A schema change and a data append | The request with the old version gets a conflict |
 
-No conflict is merged automatically.
+No conflict is merged automatically. Rename and drop conflicts belong to the later decision on those operations.
 
 ## First slice
 
@@ -125,23 +126,22 @@ Append one nullable, top-level column of type `boolean`, `integer`, `long`, `str
 
 | Step | Change | Done when |
 |---|---|---|
-| 1 | Shared fixtures: version 0, a column added at version 1, new data at version 2, and a file that hides a column with the new name | Each reader's behavior is recorded. The standard browser engine returns correct rows and nulls. The bounded reader's refusal is the expected result for now |
+| 1 | Shared fixtures: version 0, a column added at version 1, and new data at version 2. A negative case where an active file already holds a column with the new name | Each reader's behavior is recorded. The standard browser engine returns correct rows, with nulls for old rows. If it does not, revisit this ADR before step 3. The bounded reader's refusal is the expected result for now |
 | 2 | Refuse `metaData` and `protocol` actions after version 0 on the native commit route | See below |
 | 3 | The bounded reader and append check accept one appended nullable column | Both pass every fixture. Rename, drop, type change, reorder and reused names are still refused |
 | 4 | A new catalog event version, with compactor support deployed before any writer | The first apply adds exactly one new ID and keeps the rest. A repeat changes nothing. A wrong table, wrong predecessor or reused ID fails |
 | 5 | Version 0 records, lookup by version, and the pending rules for readers and writers | Lookup is right before and after a change, and gaps return `unresolved` |
-| 6 | Intents, coordinator integration, fences and recovery, with no public route | A crash at every write, and every row of the recovery table, ends with one version and one ID |
+| 6 | Intents, coordinator integration, fences and recovery, with no public route | Every interruption ends in one settled change with its original ID, or a proven rejection that changed nothing |
 | 7 | A public route, off by default | Every race, permission and hold rule above is tested. It may be enabled only after steps 1 to 6 are deployed |
 
-Step 1 tests the riskiest assumption, that the execution engines handle a second `metaData` action and fill in nulls correctly. It needs no product code. If the standard browser engine returns wrong rows, revisit this ADR before step 3.
+Step 1 tests the riskiest assumption, that the execution engines handle a second `metaData` action and fill in nulls correctly. It needs no product code.
 
-Step 2 changes a public write contract, so it needs its own decision and a notice to clients. It checks the exact staged bytes of every new commit before a version is reserved, including bytes staged before the rollout. Retries of completed commits still return their original result, and commits already reserved finish under the old rule.
+Step 2 changes a public write contract, so it needs its own decision and a notice to clients. It checks the exact staged bytes of every new commit before a version is reserved, including bytes staged before the rollout. Completed commits keep their original outcome under the ADR-045 replay rules, and commits already reserved finish under the old rule.
 
 ## Consequences
 
 - A column change alters the table fingerprint. Existing snapshot pins stop matching, and Turntable bindings must be selected and reviewed again.
-- For a short time during each change, reads of the latest version return a retryable conflict.
-- Column descriptions are still matched by name. An old version can show a missing or wrong description after a later rename or name reuse. Descriptions never establish identity.
+- During each change, reads of the latest version return a conflict. This is normally brief, but a failed recovery can make the latest version unavailable until someone repairs it.
 - Work on the legacy authority is temporary. Intents and schema records must not depend on it, so that they can move to the ADR-049 format.
 
 ## Decisions needed
@@ -158,4 +158,4 @@ Step 2 changes a public write contract, so it needs its own decision and a notic
 
 ## Related work
 
-Pull request 838 limits native commits to tables Arco owns and should land before step 2. Pull request 580 changes the same Delta reader and coordinator, so agree the merge order before step 3. ADR-051, proposed in pull request 986, covers durable read holds and must agree with the hold rule above.
+Pull request 838 limits native commits to tables Arco owns and should land before step 2. Pull request 580 changes the same Delta reader and coordinator, so agree the merge order before step 3. ADR-051, proposed in pull request 986, covers durable read holds.

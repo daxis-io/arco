@@ -63,3 +63,4 @@ Each ADR follows this structure:
 | [048](adr-048-independent-catalog-storage-identity.md) | Independent Catalog Storage Identity | Proposed |
 | [049](adr-049-indexed-catalog-authority.md) | Indexed Catalog Authority And Final Format | Proposed |
 | [052](adr-052-catalog-column-identity.md) | Catalog column identity | Proposed |
+| [053](adr-053-in-place-column-changes.md) | In-place column changes | Proposed |

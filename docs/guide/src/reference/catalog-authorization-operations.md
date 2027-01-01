@@ -478,6 +478,13 @@ and chronology cannot close the window, the row reports the chronology
 reason. Control/v1 timestamp regression takes precedence for every
 time-based mapping. An older gap can leave a recent catalog address provable.
 
+A grant on a schema with a dot in its name or its catalog's always needs an exact
+approval. Its [object ID](./catalog-privilege-matrix.md#principles), such as
+`a~~b~1c`, can also be the name of a namespace from before catalogs had IDs, and
+no history tells which one the grant meant. The planner reports
+`ambiguous_historical_name` for every schema grant whose ID contains `~~` and no
+dot, and for every table grant whose name starts with such a schema.
+
 A direct address must name a live ID and be unambiguous at effective
 admission. Catalogs, schemas and tables use the retained catalog window.
 External locations, managed roots and storage credentials use the settled

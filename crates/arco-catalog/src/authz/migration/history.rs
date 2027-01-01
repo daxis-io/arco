@@ -558,6 +558,9 @@ impl History {
         lower: i64,
         upper: i64,
     ) -> std::result::Result<(ObjectRef, Vec<Revision>), Failure> {
+        if reads_as_escaped_id(kind, name) {
+            return Err(Failure::AmbiguousName);
+        }
         let (resolution, evidence) =
             self.prove_window(lower, upper, |objects| matching_names(objects, kind, name))?;
         match resolution.as_slice() {
@@ -674,6 +677,26 @@ impl History {
     }
 }
 
+/// Whether a grant on `name` can mean two schemas: the one whose escaped ID it
+/// is (see [`schema_object_id`]), or a namespace of that name without a catalog.
+///
+/// Which one exists at some time does not tell what the grant meant, so no
+/// history proves a mapping. This looks only for the separator and not for a
+/// valid escape: a name that merely contains it also goes to an operator.
+pub(super) fn reads_as_escaped_id(kind: Type, name: &str) -> bool {
+    match kind {
+        Type::Schema => !name.contains('.') && name.contains("~~"),
+        // A table name that starts with such a schema.
+        Type::Table => name
+            .split_once('.')
+            .is_some_and(|(schema, _)| schema.contains("~~")),
+        _ => false,
+    }
+}
+
+// Every object that `name` can mean. A caller that picks one must first exclude
+// `reads_as_escaped_id`.
+//
 // Parent IDs participate in the match, even if a reparent preserves the
 // rendered name. We never synthesize a schema or a parent record.
 pub(super) fn matching_names(
@@ -700,7 +723,7 @@ pub(super) fn matching_names(
             continue;
         };
         // A schema with a dot in its name or its catalog's is granted on by its
-        // escaped ID alone. That ID is never the joined name of another schema.
+        // escaped ID alone.
         if kind == Type::Schema {
             let catalog = schema
                 .parent

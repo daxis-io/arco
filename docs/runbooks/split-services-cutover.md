@@ -102,12 +102,13 @@ keeps other workspaces from getting the marker.
 4. Confirm the marker in every workspace. Read
    `state/orchestration/manifest.pointer.json` under the workspace root, then
    the object its `manifest_path` names, and check that `fold_capabilities`
-   contains `lease_expiry.v1`.
+   contains `lease_expiry.v1`. A pointer without `manifest_path` is pending or
+   claimed: see [Pending, claimed and missing pointers](#pending-claimed-and-missing-pointers).
 
 ### Workspaces that stay idle
 
 A workspace without the marker keeps legacy expiry until something is published
-there. One of these activates an otherwise idle workspace:
+there. In a provisioned push workspace, one of these activates it:
 
 - **A new run.** Its submission is a publication.
 - **A new manifest deploy**, even if no schedule changes. It also makes the
@@ -115,6 +116,31 @@ there. One of these activates an otherwise idle workspace:
   or filter backfill that is still running can be rejected if the new manifest drops
   its asset or changes that asset's partitioning in an incompatible way. Repeating
   a finished deploy with its idempotency key publishes nothing.
+
+### Pending, claimed and missing pointers
+
+Look at `state/orchestration/manifest.pointer.json` before you count on a run or
+a deploy:
+
+- **Pending:** the object is exactly `{"bootstrap":"pending-v1"}`. The workspace
+  is provisioned and nothing has been published yet. Its first publication
+  selects the marker.
+- **Claimed:** the object has the fields `envelope_version`,
+  `logical_pointer_base64` and `claim`. The remote compactor refuses it, so this
+  rollout does not apply there.
+- **Missing:** the workspace is not provisioned, or its pointer was lost. A new
+  run is refused. Follow
+  [the missing-pointer procedure](control-plane-repair-and-dark-launch.md#missing-pointer-or-uncertain-provisioning).
+
+A successful deploy is not proof of the marker. Two kinds of deploy update the
+manifest index, return 201, and publish nothing in Flow:
+
+- a deploy through an API that runs the worker-pull pilot;
+- a deploy without schedules to a workspace whose Flow pointer is missing.
+
+Confirm the marker as in step 4.
+
+### Repeated cancellations
 
 Repeating a run cancellation does not help. The first request is a publication;
 a repeated one takes the compaction lock and publishes nothing. That leaves the
@@ -137,16 +163,18 @@ for its completion should retry it promptly.
 
 ### The refresh endpoint
 
-`POST /internal/refresh-fold-capability` on the compactor takes the compaction
-lock itself. Under the contract's grants the compactor may only read that lock,
-so the request fails with 500 and writes nothing. Do not use it as a rollout
+When `POST /internal/refresh-fold-capability` on the compactor has to publish the
+marker, it takes the compaction lock itself. Under the contract's grants the
+compactor may only read that lock, so the request fails with 500 and writes
+nothing. Do not use it as a rollout
 step, and do not widen the grant for it. A deployment whose compactor can write
 the lock can still use it, with one caution: it does not check for an earlier
 append that was never published, and its publication hides such an append from the
 freshness check.
 
 The response header `x-arco-lease-expiry-refresh` names how the request ended.
-The compactor logs the same code, with its own error on failure.
+The compactor logs the same code. On failure it adds `cause`, the kind of error
+in fixed words. The response body has the full error, which can quote stored state.
 
 | Code | Status | Meaning |
 |---|---|---|
@@ -154,10 +182,10 @@ The compactor logs the same code, with its own error on failure.
 | `already_selected` | 204 | The workspace has the marker |
 | `published` | 204 | This request published the marker |
 | `worker_pull` | 409 | Worker-pull workspaces have no refresh |
-| `load_failed` | error | The selected manifest could not be loaded |
-| `lock_contended` | 500 | Another holder kept the lock for the whole wait, about 20 seconds |
-| `lock_failed` | 500 | Taking the lock failed. The compactor log has the cause |
-| `publish_unconfirmed` | error | The lock was taken and the publication returned an error. Read the selected manifest to see whether it is visible |
+| `load_failed` | 400, 404, 409 or 500 | The selected manifest could not be loaded |
+| `lock_contended` | 500 | All ten attempts to take the lock, over about 20 seconds, found it held or lost it to another writer. The holder can have changed in between |
+| `lock_failed` | 404, 409 or 500 | Taking the lock failed for another reason. 500 is a storage error, such as a refused write. 404 means that storage did not find the bucket or object. 409 means that the lock's fencing sequence is used up, so retrying does not help |
+| `publish_unconfirmed` | 400, 404, 409 or 500 | The lock was taken and the publication returned an error. Read the selected manifest to see whether it is visible |
 | `not_visible` | 500 | The publication did not become visible |
 
 A sweeper or automation reconciler that has the setting and a remote compactor
@@ -165,8 +193,9 @@ asks at most once a minute per process. If the marker is still missing, it logs
 `lease expiry refresh failed; continuing with legacy semantics` with the code and
 the status, and increments `arco_flow_lease_expiry_refresh_failed_total`. The
 rest of the activation runs as before. `unclassified` means that the answer had
-no single known code, for example from an older compactor or a proxy. These
-callers wait six seconds, so they report a held lock as a timeout.
+no single known code, or a code with a status that is not in its row, for example
+from an older compactor or a proxy. These callers wait six seconds, so they report
+a contended lock as a timeout.
 
 ### After activation
 

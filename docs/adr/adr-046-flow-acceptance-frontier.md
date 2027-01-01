@@ -117,9 +117,9 @@ enabling:
   `lease_expiry.v1` with their next publication, whatever that publication is
   for. A controller with the setting can also ask for a publication. Without a
   remote compactor it publishes in process. With one, it calls the compactor's
-  refresh endpoint, which takes the compaction lock itself. The storage access
-  contract lets the compactor only read that lock, so under those grants the
-  endpoint fails and writes nothing. The controller then keeps the legacy
+  refresh endpoint, which takes the compaction lock itself when it has to
+  publish. The storage access contract lets the compactor only read that lock, so
+  under those grants the publication fails and nothing is written. The controller then keeps the legacy
   semantics: it takes no lock and sends no compaction, because an acquisition
   can make a current workspace look stale, and a publication can hide an earlier
   unpublished append. The endpoint names the failed step in a response header,
@@ -156,7 +156,7 @@ an upgraded API or automation reconciler binds its first run to
 Set `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` only after all three steps are done, on
 the compactors and on any component that compacts in process. Leave it off on
 controllers that use a remote compactor: they follow the selected marker, not
-their own setting. An otherwise idle workspace gets the marker with its next new
+their own setting. An otherwise idle, provisioned push workspace gets the marker with its next new
 run or new manifest deploy. The split-services cutover runbook has the steps.
 v0.3.0 and older releases predate the barrier and support neither capability.
 Once any workspace carries a marker, never roll a reader back to a release

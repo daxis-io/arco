@@ -201,7 +201,7 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   on the compactors. Leave it off on controllers that use a remote compactor.
   The next publication through a ready compactor selects the permanent
   `lease_expiry.v1` marker, so a new run or a new manifest deploy activates an
-  otherwise idle workspace. With in-process compaction, the sweeper can publish
+  otherwise idle, provisioned push workspace. With in-process compaction, the sweeper can publish
   the marker itself after readers are upgraded. A completion that was saved but
   never published can still be expired. v0.3.0 and older releases do not support
   the marker. See the
@@ -409,9 +409,10 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   compaction lock there, which the storage access contract lets it only read, so
   the request fails under the documented grants. The endpoint now names the step
   that ended it in the `x-arco-lease-expiry-refresh` response header, and the
-  compactor logs that code with its own error. Statuses and bodies are unchanged.
+  compactor logs that code with the kind of error, in fixed words. Statuses and bodies are unchanged.
   The sweeper and the automation reconciler log only a known code, or
-  `unclassified`, and the numeric status. No grant and no default changes.
+  `unclassified` if the code is unknown or does not fit the status, and the
+  numeric status. No grant and no default changes.
 - **Breaking for Unity Catalog Delta clients:** `POST /api/2.1/unity-catalog/delta/preview/commits`
   with a `commit_info` object returns 501 `delta_preview_commit_unsupported` and writes
   nothing. It used to return 200 after publishing a log version that Arco built

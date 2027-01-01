@@ -339,7 +339,7 @@ Enable lease-expiry readiness only after that, on the compactors and on any
 component that compacts in process. It is off by default. Leave it off on
 controllers that use a remote compactor. The next publication through a ready
 compactor then selects the marker, so a new run or a new manifest deploy
-activates an otherwise idle workspace. With the marker, a completion that was
+activates an otherwise idle, provisioned push workspace. With the marker, a completion that was
 saved but never published can still be expired. v0.3.0 and older releases do not
 support the marker. The split-services cutover runbook ("Lease expiry rollout")
 has the steps, and ADR-046 ("Deployment order") explains the order. Rolling a compactor back after a barrier exists halts compaction

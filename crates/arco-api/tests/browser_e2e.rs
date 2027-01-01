@@ -429,7 +429,7 @@ mod authorization {
             assert_no_manifest_reads(&backend);
             let events = sink.events();
             let audit = serde_json::to_string(&events)?;
-            for requested in [path.as_str()].into_iter().chain(invented) {
+            for requested in std::iter::once(path.as_str()).chain(invented) {
                 assert!(!audit.contains(requested), "requested path in audit");
             }
             let denial = events

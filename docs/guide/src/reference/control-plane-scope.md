@@ -122,12 +122,18 @@ who may manage that table gets the recorded outcome, even after the name was
 dropped or reused.
 
 A used idempotency key records what its catalog operation was authorized on: the
-table and its catalog and schema, or the schema alone. A caller who does not hold
-that authority gets one `403`, `idempotency_key_denied:authz_absence_of_allow`,
-whatever state the earlier transaction is in and whatever the request contains.
-(A rename without `CREATE_TABLE` on the schema is refused before the key is read.)
-A root without a catalog operation is held to this too when its key was used by a
-root with one. A key used without a catalog operation needs no catalog grant.
+table and its catalog and schema, or the schema alone. A caller without that
+authority is not told about the earlier transaction, whatever state it is in:
+
+- If they may not make the requested change either, they get the same `403` as for
+  an unused key. They do not learn that the key was used. A request without a
+  principal is refused before its name or key is looked up.
+- If they may make the change, but the key was used for something they may not
+  manage, they get `403`, `idempotency_key_denied:authz_absence_of_allow`, and
+  need another key.
+- A root without a catalog operation gets `409`, as for a key used by any other
+  request. This does not say that the key belongs to a catalog change. A key used
+  without a catalog operation needs no catalog grant.
 
 A claim from an earlier version does not record this. The same update or drop is
 then authorized on the table that the claim's event names. If no table can be

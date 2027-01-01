@@ -131,7 +131,9 @@ Probes receive no admin grants. A starter grant names one declared principal,
 the stable ID of an active native catalog or schema, and one of
 `USE_CATALOG`, `CREATE_SCHEMA`, `USE_SCHEMA`, or `CREATE_TABLE`, on the
 corresponding securable type. It does not imply parent usage or create
-catalog objects. Do not put credentials or tokens in the file.
+catalog objects. Today's routes look catalog and schema grants up by name and
+do not read `CREATE_SCHEMA`, so a starter grant is recorded but has no effect on
+them. Do not put credentials or tokens in the file.
 
 ```json
 {

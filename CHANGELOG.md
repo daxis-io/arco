@@ -187,10 +187,33 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   changing or dropping either, also with `force`, needs `MANAGE` on it.
   Renaming a table needs `MANAGE` on the table and `CREATE_TABLE` on its schema.
   Setting a catalog or schema `storage_root` also needs metastore `MANAGE`.
+  Renaming a catalog or schema also needs the right to create the new name,
+  because grants stay on a name: revoke them when a name is given up.
   Metastore `MANAGE` satisfies every rule, and today only it can create a
   catalog, because compiled permissions do not read `CREATE_CATALOG` and
-  `CREATE_SCHEMA` grants yet. Unity Catalog catalog and schema reads show
+  `CREATE_SCHEMA` grants yet: such a grant is accepted and has no effect. The
+  creator of an object gets no `MANAGE` on it unless a metastore ledger record
+  names them as owner. Unity Catalog catalog and schema reads show
   `properties` and `storage_root` only to a caller with `MANAGE` on the object.
+- **Schemas with a dot in a name:** schema `b.c` of catalog `a` and schema `c` of
+  catalog `a.b` shared one object ID, so a grant on one applied to the other.
+  **Upgrade note:** grants on a schema whose own name or catalog name has a dot
+  stop working. Record them again under the
+  [new ID](docs/guide/src/reference/catalog-privilege-matrix.md#principles).
+  Other IDs do not change.
+- **Delta commits need usage grants:** staging and committing through
+  `/api/v1/delta`, allocating and probing managed Delta storage, and the Unity
+  Catalog Delta preview routes use the same rule as other table routes.
+  **Upgrade note:** before upgrading, grant `USE_CATALOG` and `USE_SCHEMA` to
+  every principal that has only `MODIFY`, `SELECT` or `CREATE_TABLE` there,
+  including the principals of worker-pull runs. A metastore administrator is now
+  allowed. A caller without the grants gets `403` also for a table that does not
+  exist or has another format.
+- **Retries of Iceberg registration and of drops:** a failed registration rolls
+  back only the table it registered, a keyed retry returns that table, and
+  `overwrite` no longer replaces a table of another format. On `control/v1`
+  scopes a keyed drop through the Unity Catalog and Iceberg routes, and a keyed
+  Unity Catalog delete of a catalog or schema, succeeds again after a lost reply.
 - **Iceberg REST authorization:** these routes checked only the workspace. They
   now apply the same grants. Listing and `HEAD` show visible tables, loading a
   table or its credentials needs `SELECT` or `MODIFY`, and a commit needs

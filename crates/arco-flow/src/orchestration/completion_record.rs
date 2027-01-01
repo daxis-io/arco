@@ -558,20 +558,19 @@ fn check_event(
     let reported = output
         .as_ref()
         .and_then(|output| output.publication.as_ref());
-    // A worker cannot vouch for its own output.
+    // A worker cannot vouch for its own output. The server marks it as pending
+    // exactly when a success publishes it.
+    let claim = publication_claim(&event.data);
+    let state = claim.map(|_| TaskOutputVisibilityState::Pending);
     if output.as_ref().is_some_and(|output| {
         output.published_at.is_some()
             || output.publish_error.is_some()
-            || !matches!(
-                output.output_visibility_state,
-                None | Some(TaskOutputVisibilityState::Pending)
-            )
+            || output.output_visibility_state != state
     }) || reported.is_some_and(|publication| publication.owner_evidence.is_some())
     {
-        return Err("the event claims a verified output");
+        return Err("the event claims an output state that the server did not set");
     }
     // The fold takes the publication from either field, so they must agree.
-    let claim = publication_claim(&event.data);
     let consistent = match output_visibility {
         None => claim.is_none(),
         Some(update) => {

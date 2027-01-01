@@ -992,6 +992,13 @@ async fn the_event_must_be_the_completion_of_this_attempt() {
     };
     let mut claims_visible = output(Some(own.clone()));
     claims_visible.output_visibility_state = Some(TaskOutputVisibilityState::Visible);
+    // Only the nested state is wrong here: there is no top-level update.
+    let nested_pending = |outcome: &str, publication: Option<PublicationDescriptor>| {
+        let mut output = output(publication);
+        output.output_visibility_state = Some(TaskOutputVisibilityState::Pending);
+        let changes = json!({"outcome": outcome, "output": output});
+        event(changed(&completion(&key), &changes))
+    };
     let visible = OutputVisibilityUpdate {
         visibility_state: OutputVisibilityState::Visible,
         ..pending(Some(own.clone()))
@@ -1070,6 +1077,26 @@ async fn the_event_must_be_the_completion_of_this_attempt() {
             published_but(json!({"output": claims_visible})),
         ),
         (
+            "pending output of a failure",
+            nested_pending("failed", Some(own.clone())),
+        ),
+        (
+            "pending output of a failure without a descriptor",
+            nested_pending("failed", None),
+        ),
+        (
+            "pending output of a cancellation",
+            nested_pending("cancelled", Some(own.clone())),
+        ),
+        (
+            "pending output of a success without a descriptor",
+            nested_pending("succeeded", None),
+        ),
+        (
+            "published output without a state",
+            published_but(json!({"output": output(Some(own.clone()))})),
+        ),
+        (
             "visibility of a failure",
             published_but(json!({"outcome": "failed"})),
         ),
@@ -1105,11 +1132,19 @@ async fn the_event_must_be_the_completion_of_this_attempt() {
         &completion(&key),
         &json!({"output_visibility": pending(None)}),
     );
-    let failed = changed(
-        &completion(&key),
-        &json!({"outcome": "failed", "output": output(Some(foreign))}),
-    );
-    for data in [awaited, failed] {
+    let awaited_with_output = changed(&awaited, &json!({"output": output(None)}));
+    let inert = |outcome: &str| {
+        changed(
+            &completion(&key),
+            &json!({"outcome": outcome, "output": output(Some(foreign.clone()))}),
+        )
+    };
+    for data in [
+        awaited,
+        awaited_with_output,
+        inert("failed"),
+        inert("cancelled"),
+    ] {
         let claim = create(&storage(), &key, &reported(&event(data)), now()).await;
         assert!(matches!(claim, Ok(Claim::Won)), "{claim:?}");
     }

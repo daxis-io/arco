@@ -130,6 +130,7 @@ fn compatible_parquet_type(kind: &str, data_type: &DataType) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Disclosure {
     Descriptor { include_catalog_columns: bool },
     Bundle,
@@ -183,7 +184,7 @@ async fn disclose_snapshot(
         table_id,
         version,
         expected_snapshot_id,
-        SnapshotRead::Bundle,
+        SnapshotRead::Bundle(disclosure),
     )
     .await?;
     match disclosure {
@@ -242,7 +243,7 @@ struct VerifiedSnapshot {
 
 #[derive(Clone, Copy)]
 enum SnapshotRead {
-    Bundle,
+    Bundle(Disclosure),
     Retained,
     RangeBinding,
 }
@@ -493,6 +494,14 @@ async fn verify_snapshot(
         return Err(UnityCatalogError::Conflict {
             message: "table_read_snapshot_mismatch".to_string(),
         });
+    }
+    if matches!(
+        read,
+        SnapshotRead::Bundle(Disclosure::Descriptor {
+            include_catalog_columns: true
+        })
+    ) {
+        super::validate_catalog_columns(&authority.table, &authority.columns)?;
     }
     audit::emit_table_read_allow(
         state,
@@ -1094,8 +1103,7 @@ mod tests {
     };
     use axum::body::to_bytes;
 
-    #[tokio::test]
-    async fn catalog_columns_fixture_keeps_delta_fields_separate() {
+    fn descriptor_fixture() -> (Table, [Column; 2]) {
         let table = Table {
             id: "01900000-0000-7000-8000-000000000001".into(),
             namespace_id: "analytics".into(),
@@ -1132,6 +1140,12 @@ mod tests {
                 0,
             ),
         ];
+        (table, columns)
+    }
+
+    #[tokio::test]
+    async fn catalog_columns_fixture_keeps_delta_fields_separate() {
+        let (table, columns) = descriptor_fixture();
         let mut identity = json!({
             "format":"delta","bundle_version":1,"tenant":"acme","workspace":"sales",
             "table_id":table.id, "table_fingerprint":table_fingerprint(&table,&columns).unwrap(),
@@ -1156,6 +1170,13 @@ mod tests {
         let decode = async |response: axum::response::Response| -> Value {
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
         };
+        let legacy = to_bytes(describe("amount_cents", false).into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            legacy.as_ref(),
+            include_bytes!("../../../tests/fixtures/descriptor-delta.json")
+        );
         let mut extended = decode(describe("amount_cents", true)).await;
         let expected = include_str!("../../../tests/fixtures/catalog-columns-v1.json").trim_end();
         assert_eq!(
@@ -1177,6 +1198,48 @@ mod tests {
         assert!(
             delta_descriptor_response(&table, &columns, fields("amount_cents"), &stale, true)
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn parquet_descriptor_matches_base_bytes() {
+        use super::super::{AuthorizedTableRead, snapshot_id, table_descriptor_response};
+
+        let (mut table, columns) = descriptor_fixture();
+        let ctx = super::super::tests::context("acme");
+        table.format = Some("parquet".into());
+        let table_fingerprint = table_fingerprint(&table, &columns).unwrap();
+        let object_version_sha256 = "a".repeat(64);
+        let content_sha256 = "b".repeat(64);
+        let physical_schema_sha256 = "c".repeat(64);
+        let snapshot_id = snapshot_id(
+            &ctx,
+            &table.id,
+            &table_fingerprint,
+            &object_version_sha256,
+            &content_sha256,
+            1024,
+            &physical_schema_sha256,
+        )
+        .unwrap();
+        let read = AuthorizedTableRead {
+            bytes: bytes::Bytes::new(),
+            table,
+            columns: columns.into(),
+            table_fingerprint,
+            object_version_sha256,
+            content_sha256,
+            byte_size: 1024,
+            physical_schema_sha256,
+            snapshot_id,
+            permission_watermark: String::new(),
+            audit_event_id: String::new(),
+        };
+        let response = table_descriptor_response(&ctx, &read, false).unwrap();
+        let legacy = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            legacy.as_ref(),
+            include_bytes!("../../../tests/fixtures/descriptor-parquet.json")
         );
     }
 

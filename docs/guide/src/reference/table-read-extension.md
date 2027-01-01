@@ -122,7 +122,7 @@ The additional top-level member has this shape (illustrative IDs).
     "table_fingerprint": "<same digest as input_identity.table_fingerprint>",
     "physical_binding": "unresolved",
     "columns": [
-      {"column_id": "column-1", "name": "amount_cents", "data_type": "long", "nullable": false, "ordinal": 0}
+      {"column_id": "01900000-0000-7000-8000-000000000002", "name": "amount_cents", "data_type": "long", "nullable": false, "ordinal": 0}
     ]
   }
 }
@@ -132,8 +132,11 @@ Check the authenticated tenant, workspace, table and expected snapshot against
 `input_identity`. The table ID and fingerprint in `catalog_columns` must match
 that identity. The catalog fingerprint already covers the complete catalog
 columns. The existing schema, semantic metadata digest and input identity are
-unchanged. The list is ordered by catalog ordinal. An empty list means that
-no columns were registered.
+unchanged. Version 1 lists top-level columns by stored ordinal, then column ID.
+Legacy registrations can have gaps, repeated ordinals and repeated names.
+An empty list means that no columns were registered.
+
+Delta already fills `schema[].meaning` from the description of the first catalog column with the same name. This text is descriptive only and never establishes identity.
 
 The list describes catalog records only. It is independent of `schema` and
 can differ from the fields of a pinned Delta version. Never join the two by

@@ -15,7 +15,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arco_catalog::authz::privileges::Privilege;
-use arco_catalog::column_identity::CatalogColumns;
 use arco_catalog::credential_vending::{CredentialOperation, DEFAULT_CREDENTIAL_TTL};
 use arco_catalog::storage_governance::path_normalization::GovernedPath;
 use arco_catalog::{CatalogAuthority, Column, Table};
@@ -272,6 +271,9 @@ async fn authorized_table_read(
         });
     }
 
+    if request.include_catalog_columns == Some(true) {
+        validate_catalog_columns(&final_table, &final_columns)?;
+    }
     audit::emit_table_read_allow(
         state,
         ctx,
@@ -788,13 +790,27 @@ const fn is_compact_thrift_value_type(value_type: u8) -> bool {
     )
 }
 
-fn table_fingerprint(table: &Table, columns: &[Column]) -> UnityCatalogResult<String> {
+fn validate_catalog_columns(table: &Table, columns: &[Column]) -> UnityCatalogResult<()> {
+    arco_catalog::column_identity::validate_catalog_columns(&table.id, columns).map_err(|error| {
+        tracing::error!(cause = %error, "invalid catalog columns for table descriptor");
+        UnityCatalogError::Internal {
+            message: "table_read_invalid_catalog_columns".to_string(),
+        }
+    })
+}
+
+fn ordered_columns(columns: &[Column]) -> Vec<&Column> {
     let mut columns = columns.iter().collect::<Vec<_>>();
     columns.sort_by(|left, right| {
         left.ordinal
             .cmp(&right.ordinal)
             .then_with(|| left.id.cmp(&right.id))
     });
+    columns
+}
+
+fn table_fingerprint(table: &Table, columns: &[Column]) -> UnityCatalogResult<String> {
+    let columns = ordered_columns(columns);
     let document = TableFingerprintDocument {
         domain_version: 1,
         table: TableFingerprintTable {
@@ -924,13 +940,7 @@ fn table_descriptor_response(
     read: &AuthorizedTableRead,
     include_catalog_columns: bool,
 ) -> UnityCatalogResult<Response> {
-    let mut columns = read.columns.iter().collect::<Vec<_>>();
-    columns.sort_by(|left, right| {
-        left.ordinal
-            .cmp(&right.ordinal)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    let schema = columns
+    let schema = ordered_columns(&read.columns)
         .into_iter()
         .map(|column| {
             serde_json::json!({"name":column.name,"type":column.data_type,
@@ -1015,16 +1025,14 @@ fn dataset_descriptor_response(
     if let Some(records) = catalog_records {
         // Only the catalog can identify its columns. The file schema and
         // descriptions above are deliberately not inputs to this projection.
-        let columns = CatalogColumns::new(&table.id, records).map_err(|_| table_read_conflict())?;
         let fingerprint = table_fingerprint(table, records)?;
         if input_identity["table_id"] != table.id
             || input_identity["table_fingerprint"] != fingerprint
         {
             return Err(table_read_conflict());
         }
-        let entries = columns
-            .by_ordinal()
-            .iter()
+        let entries = ordered_columns(records)
+            .into_iter()
             .map(|column| {
                 serde_json::json!({
                     "column_id": column.id, "name": column.name, "data_type": column.data_type,
@@ -1167,7 +1175,7 @@ mod tests {
         preflight_parquet_footer,
     };
 
-    fn context(tenant: &str) -> super::UnityCatalogRequestContext {
+    pub(super) fn context(tenant: &str) -> super::UnityCatalogRequestContext {
         super::UnityCatalogRequestContext {
             tenant: tenant.into(),
             workspace: "analytics".into(),

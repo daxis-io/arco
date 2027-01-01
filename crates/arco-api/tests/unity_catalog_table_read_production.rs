@@ -276,6 +276,161 @@ async fn production_owner_path_returns_pinned_dataset_descriptor() {
     );
 }
 
+async fn descriptor_with_columns(
+    columns: Vec<ColumnDefinition>,
+) -> (Router, String, Vec<arco_catalog::Column>) {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
+    let writer = table_read_catalog(&storage).await;
+    let table = writer
+        .register_table(
+            RegisterTableRequest {
+                namespace: "analytics".into(),
+                name: "orders".into(),
+                description: None,
+                location: Some(format!(
+                    "{STORAGE_ROOT}/tenant={TENANT}/workspace={WORKSPACE}/{OBJECT_PATH}"
+                )),
+                format: Some("parquet".into()),
+                columns,
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    storage
+        .put_raw(
+            OBJECT_PATH,
+            single_column_parquet(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    seed_table_read_authority(&storage, STORAGE_ROOT, &table.id, &table.name, READER, true).await;
+    let (_, records) = arco_catalog::CatalogReader::new(storage)
+        .get_table_with_columns_by_id(&table.id)
+        .await
+        .unwrap()
+        .unwrap();
+    (production_router(backend), table.id, records)
+}
+
+#[tokio::test]
+async fn catalog_columns_preserve_sparse_and_repeated_legacy_ordinals() {
+    let (router, id, mut records) = descriptor_with_columns(
+        [10, 5, 5, 1]
+            .map(|ordinal| ColumnDefinition {
+                ordinal,
+                ..revenue_column()
+            })
+            .into(),
+    )
+    .await;
+    let response = router
+        .oneshot(table_descriptor_request(
+            &id,
+            READER,
+            &json!({"include_catalog_columns":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let descriptor: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    records.sort_by_key(|record| (record.ordinal, record.id.clone()));
+    let columns = descriptor["catalog_columns"]["columns"].as_array().unwrap();
+    assert_eq!(columns.len(), 4);
+    for ((column, record), ordinal) in columns.iter().zip(records).zip([1, 5, 5, 10]) {
+        assert_eq!(column["ordinal"], ordinal);
+        assert_eq!(column["column_id"], record.id);
+        assert_eq!(column["name"], "revenue");
+    }
+}
+
+#[tokio::test]
+async fn invalid_catalog_columns_only_fail_opt_in_and_redact_ids() {
+    let (router, id, records) = descriptor_with_columns(vec![ColumnDefinition {
+        data_type: String::new(),
+        ..revenue_column()
+    }])
+    .await;
+    let legacy = router
+        .clone()
+        .oneshot(table_descriptor_request(&id, READER, &json!({})))
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::OK);
+    let response = router
+        .oneshot(table_descriptor_request(
+            &id,
+            READER,
+            &json!({"include_catalog_columns":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    let body =
+        String::from_utf8(to_bytes(response.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+    assert!(!body.contains(&id));
+    assert!(!body.contains(&records.first().unwrap().id));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"error":{"error_code":"INTERNAL","message":"table_read_invalid_catalog_columns"}})
+    );
+}
+
+#[tokio::test]
+async fn catalog_columns_require_current_select_in_the_exact_scope() {
+    let backend = Arc::new(MemoryBackend::new());
+    let fixture = seed_table_read_fixture(backend.clone()).await;
+    let other_scopes = [("tenant2", WORKSPACE), (TENANT, "workspace2")];
+    for (tenant, workspace) in other_scopes {
+        seed_table_read_fixture_in_scope(
+            backend.clone(),
+            tenant,
+            workspace,
+            None,
+            "parquet",
+            single_column_parquet(),
+            true,
+        )
+        .await;
+    }
+    let router = production_router(backend);
+    let request = async |tenant: &str, workspace: &str| {
+        router
+            .clone()
+            .oneshot(table_descriptor_request_in_scope(
+                &fixture.table_id,
+                tenant,
+                workspace,
+                READER,
+                &json!({"include_catalog_columns":true}),
+            ))
+            .await
+            .unwrap()
+    };
+    assert_eq!(request(TENANT, WORKSPACE).await.status(), StatusCode::OK);
+    for (tenant, workspace) in other_scopes {
+        assert_uc_error(
+            request(tenant, workspace).await,
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            None,
+        )
+        .await;
+    }
+    revoke_fixture_select(&fixture, READER).await;
+    assert_uc_error(
+        request(TENANT, WORKSPACE).await,
+        StatusCode::FORBIDDEN,
+        "FORBIDDEN",
+        None,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn catalog_columns_require_an_authorized_descriptor_and_matching_pin() {
     let backend = Arc::new(MemoryBackend::new());

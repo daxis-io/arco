@@ -112,6 +112,7 @@ pub mod state_store;
 pub mod storage_allocation;
 pub mod storage_governance;
 pub mod sync_compactor;
+pub mod table_location;
 pub mod tier1_compactor;
 pub mod tier1_events;
 pub mod tier1_snapshot;

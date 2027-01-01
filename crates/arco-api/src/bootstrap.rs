@@ -2,12 +2,16 @@
 
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use arco_api::config::Config as ApiConfig;
 use arco_api::indexed_permissions::PermissionPublisher;
 use arco_catalog::authz::decision::IdentityBinding;
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::ledger::bootstrap::{BootstrapSpec, NamedIdentityCut, OrphanRecovery};
+use arco_catalog::table_location::overlapping_tables;
+use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use serde::Deserialize;
 
@@ -16,6 +20,8 @@ const USAGE: &str = "arco-api bootstrap-metastore TENANT WORKSPACE OPERATOR --pr
   [--metastore ID --identity-manifest ID --identity-sequence N] [--recover]
 arco-api bootstrap-metastore --config FILE [--recover]
 arco-api bootstrap-metastore --config FILE --recover-orphaned-slot --accept-forward-only";
+
+const OVERLAP_USAGE: &str = "arco-api list-overlapping-tables TENANT WORKSPACE";
 
 const FIRST_ADMIN_USAGE: &str =
     "arco-api grant-first-admin TENANT WORKSPACE OPERATOR --principal ID";
@@ -297,6 +303,35 @@ pub async fn grant_first_administrator(args: impl Iterator<Item = String>) -> Re
         .grant_first_administrator(principal, operator)
         .await?;
     let report = serde_json::json!({ "principal": principal, "changed": changed });
+    writeln!(io::stdout().lock(), "{report}")?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Prints the tables of a workspace that share files. The catalog refuses to
+/// register such a table now, and leaves the ones from before as they are.
+pub async fn list_overlapping_tables(args: impl Iterator<Item = String>) -> Result<ExitCode> {
+    let args = args.collect::<Vec<_>>();
+    let [tenant, workspace] = args.as_slice() else {
+        bail!("usage: {OVERLAP_USAGE}");
+    };
+    let bucket = std::env::var("ARCO_STORAGE_BUCKET")
+        .context("list-overlapping-tables requires ARCO_STORAGE_BUCKET")?;
+    let storage = ScopedStorage::new(arco_storage::from_bucket(&bucket)?, tenant, workspace)?;
+    let bindings = ApiConfig::from_env()?.catalog_authority_bindings()?;
+    let authority = match bindings.resolve(tenant, workspace) {
+        CatalogAuthorityKind::Legacy => {
+            let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
+            CatalogAuthority::legacy_existing(storage, compactor)
+        }
+        CatalogAuthorityKind::ControlV1 => CatalogAuthority::control_v1_bound(
+            storage,
+            StateScope::new(tenant, workspace, "catalog"),
+            &bindings,
+        )?,
+    };
+    let (_, tables) = authority.tables_at_current_cut().await?;
+    let pairs = overlapping_tables(tenant, workspace, &tables);
+    let report = serde_json::json!({ "tables": tables.len(), "overlapping": pairs });
     writeln!(io::stdout().lock(), "{report}")?;
     Ok(ExitCode::SUCCESS)
 }

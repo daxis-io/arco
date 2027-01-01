@@ -35,7 +35,7 @@ use arco_catalog::metastore::publish::publish_current_metastore_projection;
 use arco_catalog::{CatalogReader, RegisterTableInSchemaRequest, WriteOptions};
 use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition};
 use arco_core::{ControlPlaneScope, ScopedStorage};
-use arco_proto::arco::catalog::v1::catalog_ddl_operation;
+use arco_proto::arco::catalog::v1::{TableFormat, catalog_ddl_operation};
 use arco_proto::arco::controlplane::v1::{
     ApplyCatalogDdlRequest, CommitRootTransactionRequest, DomainMutation, domain_mutation,
 };
@@ -1164,5 +1164,541 @@ async fn an_owner_of_record_manages_its_catalog() -> Result<()> {
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     let dropped = fixture.send(&drop("spare"), None, Some(OTHER)).await?;
     assert_eq!(dropped.status, StatusCode::OK, "{}", dropped.text());
+    Ok(())
+}
+
+/// A principal that may create tables and holds nothing on existing ones.
+const CREATOR: &str = "object-creator";
+/// The table whose files nobody else may reach. Its name and ID must not
+/// appear in an answer.
+const VICTIM: &str = "payroll";
+
+fn at(relative: &str) -> String {
+    object_url(relative)
+}
+
+/// Locations that reach the files of a table registered at `data/private`.
+fn overlapping_locations() -> Vec<(&'static str, String)> {
+    let scope = format!("tenant={TENANT}/workspace={WORKSPACE}");
+    vec![
+        ("same", at("data/private")),
+        ("trailing slash", at("data/private/")),
+        ("parent", at("data")),
+        ("child", at("data/private/part")),
+        ("doubled slash", at("data//private")),
+        ("other case", at("data/PRIVATE")),
+        (
+            "other scheme and bucket case",
+            at("data/private").replace("s3://object", "S3A://Object"),
+        ),
+        ("percent-encoded", at("data/priv%61te")),
+        ("percent-encoded twice", at("data/priv%2561te")),
+        ("encoded separator", at("data%2Fprivate")),
+        ("dot segment", at("data/./private")),
+        ("parent segment", at("data/open/../private")),
+        ("encoded parent segment", at("data/open/%2E%2E/private")),
+        ("relative", "data/private".to_string()),
+        ("scope-relative", format!("{scope}/data/private")),
+        ("whole workspace", at("")),
+        ("whole bucket", format!("{ROOT_URL}/")),
+    ]
+}
+
+/// Locations next to `data/private` that share only a name prefix with it.
+fn sibling_locations() -> Vec<(&'static str, String)> {
+    vec![
+        ("longer sibling", at("data/private2")),
+        ("shorter sibling", at("data/priv")),
+        ("sibling below a longer name", at("data/private.old/part")),
+    ]
+}
+
+fn iceberg_metadata(location: &str) -> Value {
+    json!({
+        "format-version": 2,
+        "table-uuid": "550e8400-e29b-41d4-a716-446655440000",
+        "location": location,
+        "last-sequence-number": 0,
+        "last-updated-ms": 1_700_000_000_000_i64,
+        "last-column-id": 1,
+        "current-schema-id": 0,
+        "schemas": [{
+            "schema-id": 0,
+            "type": "struct",
+            "fields": [{"id": 1, "name": "id", "type": "long", "required": true}]
+        }],
+        "snapshots": [],
+        "snapshot-log": [],
+        "metadata-log": [],
+        "properties": {},
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 0,
+        "refs": {},
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}]
+    })
+}
+
+async fn stage_metadata(storage: &ScopedStorage, path: &str, location: &str) -> Result<()> {
+    let bytes = Bytes::from(iceberg_metadata(location).to_string());
+    storage
+        .put_raw(path, bytes, WritePrecondition::None)
+        .await?;
+    Ok(())
+}
+
+const STAGED: &str = "staged/metadata/v1.metadata.json";
+
+fn iceberg_register(name: &str, metadata: &str, overwrite: bool) -> Change {
+    Change::Json(
+        "POST",
+        format!("{ICE}/namespaces/sales/register"),
+        Some(json!({"name": name, "metadata-location": metadata, "overwrite": overwrite})),
+    )
+}
+
+/// The registration of `default.sales.fresh` at `location` on each route that
+/// accepts a location, with the answer for success.
+fn registrations(location: &str) -> Vec<(&'static str, Change, StatusCode)> {
+    let mut ddl = support::catalog_register_table_request("", "", "sales", "fresh");
+    if let Some(catalog_ddl_operation::Op::RegisterTable(register)) =
+        ddl.ddl.as_mut().and_then(|ddl| ddl.op.as_mut())
+    {
+        register.location = Some(location.to_string());
+        register.format = Some(TableFormat::Parquet as i32);
+    }
+    let mut iceberg = iceberg_table("fresh");
+    iceberg["location"] = json!(location);
+    vec![
+        (
+            "native",
+            Change::Json(
+                "POST",
+                "/api/v1/catalogs/default/schemas/sales/tables".to_string(),
+                Some(json!({
+                    "name": "fresh", "format": "parquet", "location": location,
+                    "columns": columns()
+                })),
+            ),
+            StatusCode::CREATED,
+        ),
+        (
+            "applyCatalogDdl",
+            Change::Apply(ddl.clone()),
+            StatusCode::OK,
+        ),
+        ("commitRootTransaction", Change::Root(ddl), StatusCode::OK),
+        (
+            "unity",
+            Change::Json(
+                "POST",
+                format!("{UC}/tables"),
+                Some(json!({
+                    "name": "fresh", "catalog_name": "default", "schema_name": "sales",
+                    "table_type": "EXTERNAL", "data_source_format": "PARQUET",
+                    "storage_location": location,
+                    "columns": [{
+                        "name": "id", "type_text": "bigint", "type_json": "\"long\"",
+                        "type_name": "LONG", "position": 0, "nullable": false
+                    }]
+                })),
+            ),
+            StatusCode::OK,
+        ),
+        (
+            "iceberg create",
+            Change::Json(
+                "POST",
+                format!("{ICE}/namespaces/sales/tables"),
+                Some(iceberg),
+            ),
+            StatusCode::OK,
+        ),
+        (
+            "iceberg register",
+            iceberg_register("fresh", STAGED, false),
+            StatusCode::OK,
+        ),
+    ]
+}
+
+/// [`Fixture::new`] with [`VICTIM`] at `location` and [`CREATOR`].
+async fn with_victim(location: &str) -> Result<(Fixture, String)> {
+    let fixture = Fixture::new().await?;
+    let storage = &fixture.storage;
+    let id = register(
+        storage,
+        "default",
+        "sales",
+        VICTIM,
+        Some(location.to_string()),
+    )
+    .await?;
+    own(storage, "TABLE", &id).await?;
+    seed_principal(storage, CREATOR).await?;
+    for (privilege, object) in [
+        ("USE_CATALOG", ("CATALOG", "default")),
+        ("USE_SCHEMA", ("SCHEMA", "default.sales")),
+        ("CREATE_TABLE", ("SCHEMA", "default.sales")),
+    ] {
+        grant(storage, CREATOR, privilege, object).await?;
+    }
+    Ok((fixture, id))
+}
+
+/// `CREATE_TABLE` does not let a principal put a table over another table's
+/// files, on any route and however the location is spelled.
+#[tokio::test]
+async fn a_new_table_cannot_overlap_another_table() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (overlaps, spellings) in [
+        (true, overlapping_locations()),
+        (false, sibling_locations()),
+    ] {
+        for (what, location) in spellings {
+            for (surface, change, success) in registrations(&location) {
+                let (fixture, victim) = with_victim(&at("data/private")).await?;
+                stage_metadata(&fixture.storage, STAGED, &location).await?;
+                let reply = fixture.send(&change, None, Some(CREATOR)).await?;
+                let registered = table_id(&fixture.storage, "default", "sales", "fresh")
+                    .await?
+                    .is_some();
+                let named = reply.text().contains(VICTIM)
+                    || reply.text().contains(&victim)
+                    || reply.text().contains(OWNER);
+                println!(
+                    "MATRIX | {surface} | register at {what} | {}{}",
+                    reply.status.as_u16(),
+                    if registered { " registered" } else { "" }
+                );
+                let right = if overlaps {
+                    matches!(reply.status, StatusCode::CONFLICT | StatusCode::BAD_REQUEST)
+                        && !registered
+                        && !named
+                } else {
+                    reply.status == success && registered
+                };
+                if !right {
+                    wrong.push(format!(
+                        "{surface} | {what}: {} registered={registered} {}",
+                        reply.status,
+                        reply.text()
+                    ));
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+    Ok(())
+}
+
+/// The same for a table without a location, whose files are below
+/// `tables/{id}`.
+#[tokio::test]
+async fn a_new_table_cannot_overlap_a_default_location() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    grant(
+        &fixture.storage,
+        OTHER,
+        "CREATE_TABLE",
+        ("SCHEMA", "default.sales"),
+    )
+    .await?;
+    for (privilege, object) in [
+        ("USE_CATALOG", ("CATALOG", "default")),
+        ("USE_SCHEMA", ("SCHEMA", "default.sales")),
+    ] {
+        grant(&fixture.storage, OTHER, privilege, object).await?;
+    }
+    let orders = table_id(&fixture.storage, "default", "sales", "orders")
+        .await?
+        .context("orders")?;
+    let mut wrong = Vec::new();
+    for (name, location) in [
+        ("one", format!("tables/{orders}")),
+        // The Delta coordinator ignores the bucket.
+        ("two", format!("s3://another-bucket/tables/{orders}")),
+    ] {
+        let change = Change::Json(
+            "POST",
+            "/api/v1/catalogs/default/schemas/sales/tables".to_string(),
+            Some(json!({
+                "name": name, "format": "delta", "location": location, "columns": columns()
+            })),
+        );
+        let reply = fixture.send(&change, None, Some(OTHER)).await?;
+        println!(
+            "MATRIX | native | register Delta at a default location | {}",
+            reply.status.as_u16()
+        );
+        if reply.status != StatusCode::CONFLICT {
+            wrong.push(format!("{location}: {}", reply.status));
+        }
+    }
+    assert_none(&wrong);
+    Ok(())
+}
+
+/// A Parquet table in another bucket shares nothing with `orders`. As a Delta
+/// table it would use the log of `orders`.
+#[tokio::test]
+async fn a_format_change_cannot_reach_another_table() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let storage = &fixture.storage;
+    let orders = table_id(storage, "default", "sales", "orders")
+        .await?
+        .context("orders")?;
+    let location = format!("s3://another-bucket/tables/{orders}");
+    let id = register(storage, "default", "sales", "mine", Some(location)).await?;
+    seed_securable(storage, "TABLE", &id).await?;
+    for (privilege, object) in [
+        ("USE_CATALOG", ("CATALOG", "default")),
+        ("USE_SCHEMA", ("SCHEMA", "default.sales")),
+        ("MANAGE", ("TABLE", id.as_str())),
+    ] {
+        grant(storage, OTHER, privilege, object).await?;
+    }
+    let mut wrong = Vec::new();
+    let routes: [(&str, fn(ApplyCatalogDdlRequest) -> Change); 2] = [
+        ("applyCatalogDdl", Change::Apply),
+        ("commitRootTransaction", Change::Root),
+    ];
+    for (surface, wrap) in routes {
+        let describe = support::catalog_update_table_request("", "", "sales", "mine", Some("x"));
+        let mut change = describe.clone();
+        if let Some(catalog_ddl_operation::Op::UpdateTable(update)) =
+            change.ddl.as_mut().and_then(|ddl| ddl.op.as_mut())
+        {
+            update.format = Some(TableFormat::Delta as i32);
+        }
+        let described = fixture.send(&wrap(describe), None, Some(OTHER)).await?;
+        assert_eq!(described.status, StatusCode::OK, "{}", described.text());
+        let reply = fixture.send(&wrap(change), None, Some(OTHER)).await?;
+        println!(
+            "MATRIX | {surface} | change format onto another table's files | {}",
+            reply.status.as_u16()
+        );
+        if reply.status != StatusCode::CONFLICT {
+            wrong.push(format!("{surface}: {} {}", reply.status, reply.text()));
+        }
+    }
+    assert_none(&wrong);
+    Ok(())
+}
+
+/// Iceberg registration returns the metadata file that it was pointed at, so
+/// it must not read one that belongs to another table. A refused overwrite
+/// keeps the table that it would have replaced.
+#[tokio::test]
+async fn iceberg_register_does_not_return_another_tables_metadata() -> Result<()> {
+    let (fixture, _) = with_victim(&at("data/private")).await?;
+    let storage = &fixture.storage;
+    let inside = "data/private/metadata/v1.metadata.json";
+    let mut secret = iceberg_metadata(&at("data/elsewhere"));
+    secret["properties"] = json!({"note": "only for payroll readers"});
+    storage
+        .put_raw(
+            inside,
+            Bytes::from(secret.to_string()),
+            WritePrecondition::None,
+        )
+        .await?;
+    let reply = fixture
+        .send(
+            &iceberg_register("fresh", inside, false),
+            None,
+            Some(CREATOR),
+        )
+        .await?;
+    println!(
+        "MATRIX | iceberg register | metadata file of another table | {} returned={}",
+        reply.status.as_u16(),
+        reply.text().contains("only for")
+    );
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert!(!reply.text().contains("only for"));
+    // A file that does not exist gets the same answer.
+    let absent = fixture
+        .send(
+            &iceberg_register("fresh", "data/private/metadata/none.json", false),
+            None,
+            Some(CREATOR),
+        )
+        .await?;
+    assert_eq!((absent.status, absent.body), (reply.status, reply.body));
+
+    let own_location = at("data/ice");
+    stage_metadata(storage, STAGED, &own_location).await?;
+    let overwrite = iceberg_register("ice", STAGED, true);
+    let reply = fixture.send(&overwrite, None, Some(ADMIN)).await?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    // The same location again: the table it replaces does not count.
+    let reply = fixture.send(&overwrite, None, Some(ADMIN)).await?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let kept = table_id(storage, "default", "sales", "ice").await?;
+    stage_metadata(storage, STAGED, &at("data/private")).await?;
+    let reply = fixture.send(&overwrite, None, Some(ADMIN)).await?;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert_eq!(table_id(storage, "default", "sales", "ice").await?, kept);
+    Ok(())
+}
+
+/// A commit cannot send a table's files to another table, and may use any path
+/// inside its own location.
+#[tokio::test]
+async fn an_iceberg_commit_cannot_write_into_another_table() -> Result<()> {
+    let mut wrong = Vec::new();
+    for key in [
+        "write.data.path",
+        "write.metadata.path",
+        "write.object-storage.path",
+    ] {
+        let fixture = Fixture::with_iceberg_table().await?;
+        register(
+            &fixture.storage,
+            "default",
+            "sales",
+            VICTIM,
+            Some(at("data/private")),
+        )
+        .await?;
+        let own = format!("tenant={TENANT}/workspace={WORKSPACE}/warehouse/sales/ice/files");
+        for (what, path, allowed) in [
+            ("another table", at("data/private/part"), false),
+            ("its own location", own, true),
+        ] {
+            let commit = json!({
+                "requirements": [],
+                "updates": [{"action": "set-properties", "updates": {key: path}}]
+            });
+            let mut transaction = commit.clone();
+            transaction["identifier"] = json!({"namespace": ["sales"], "name": "ice"});
+            for (surface, change, success) in [
+                (
+                    "iceberg commit",
+                    Change::Json(
+                        "POST",
+                        format!("{ICE}/namespaces/sales/tables/ice"),
+                        Some(commit.clone()),
+                    ),
+                    StatusCode::OK,
+                ),
+                (
+                    "iceberg transaction",
+                    Change::Json(
+                        "POST",
+                        format!("{ICE}/transactions/commit"),
+                        Some(json!({"table-changes": [transaction]})),
+                    ),
+                    StatusCode::NO_CONTENT,
+                ),
+            ] {
+                let reply = fixture.send(&change, None, Some(OWNER)).await?;
+                println!(
+                    "MATRIX | {surface} | set {key} to {what} | {}",
+                    reply.status.as_u16()
+                );
+                let right = if allowed {
+                    reply.status == success
+                } else {
+                    reply.status == StatusCode::BAD_REQUEST && !reply.text().contains(VICTIM)
+                };
+                if !right {
+                    wrong.push(format!("{surface} {key} {what}: {}", reply.text()));
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+    Ok(())
+}
+
+/// The whole path: register over another table's file, then read it through
+/// the table-read extension.
+#[tokio::test]
+async fn a_new_table_cannot_read_another_tables_data() -> Result<()> {
+    let file = at("data/private.parquet");
+    let private_bytes = parquet(2)?;
+    let mut wrong = Vec::new();
+    for (surface, change, _) in registrations(&file) {
+        if surface.starts_with("iceberg") {
+            continue;
+        }
+        let (fixture, _) = with_victim(&file).await?;
+        let storage = &fixture.storage;
+        storage
+            .put_raw(
+                "data/private.parquet",
+                private_bytes.clone(),
+                WritePrecondition::None,
+            )
+            .await?;
+        govern_storage(storage).await?;
+        let reply = fixture.send(&change, None, Some(CREATOR)).await?;
+        let mut leaked = false;
+        if let Some(id) = table_id(storage, "default", "sales", "fresh").await? {
+            // The registrant's own table: it gets the read grant.
+            seed_securable(storage, "TABLE", &id).await?;
+            grant(storage, CREATOR, "SELECT", ("TABLE", &id)).await?;
+            publish_current_metastore_projection(storage, &ProjectionRegistry::default()).await?;
+            let read = Change::Json(
+                "POST",
+                format!("{UC}/extensions/table-reads/{id}"),
+                Some(json!({})),
+            );
+            leaked = fixture.send(&read, None, Some(CREATOR)).await?.body == private_bytes;
+        }
+        println!(
+            "MATRIX | {surface} | register over another table, then read | {} other table's \
+             data={leaked}",
+            reply.status.as_u16()
+        );
+        if leaked || reply.status != StatusCode::CONFLICT {
+            wrong.push(format!("{surface}: {} leaked={leaked}", reply.status));
+        }
+    }
+    assert_none(&wrong);
+    Ok(())
+}
+
+/// Two registrations of one location at the same time: one of them commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_registrations_of_one_location_cannot_both_pass() -> Result<()> {
+    let (fixture, _) = with_victim(&at("data/private")).await?;
+    let mut both = Vec::new();
+    for round in 0..8 {
+        let register_at = |name: &str, location: String| {
+            Change::Json(
+                "POST",
+                "/api/v1/catalogs/default/schemas/sales/tables".to_string(),
+                Some(json!({
+                    "name": name, "format": "parquet", "location": location,
+                    "columns": columns()
+                })),
+            )
+        };
+        let left = register_at(&format!("left{round}"), at(&format!("race/{round}")));
+        let right = register_at(
+            &format!("right{round}"),
+            at(&format!("race/{round}/inner/")),
+        );
+        let (one, two) = tokio::join!(
+            fixture.send(&left, None, Some(CREATOR)),
+            fixture.send(&right, None, Some(CREATOR)),
+        );
+        let created = [one?, two?]
+            .iter()
+            .filter(|reply| reply.status == StatusCode::CREATED)
+            .count();
+        if created != 1 {
+            both.push(format!("round {round}: {created} registrations passed"));
+        }
+    }
+    println!(
+        "MATRIX | native | concurrent registrations of one location | rounds wrong={}",
+        both.len()
+    );
+    assert_none(&both);
     Ok(())
 }

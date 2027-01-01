@@ -6425,6 +6425,11 @@ impl CommitOutcomeV2 {
 }
 
 impl ControlMvpTxn {
+    /// The authority root this transaction commits to.
+    pub(crate) const fn scope(&self) -> &StateScope {
+        &self.store.scope
+    }
+
     /// Staged KV writes in key order. Instrumentation for adapter tests that
     /// must prove the exact write shape they stage before it commits.
     #[cfg(test)]

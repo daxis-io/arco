@@ -20,6 +20,7 @@ use arco_catalog::CatalogError;
 use arco_catalog::metastore::publish::{
     PublishedStorageGovernance, load_published_storage_governance_if_configured,
 };
+use arco_catalog::table_location::is_inside_location;
 use arco_core::ScopedStorage;
 
 use crate::error::{IcebergError, IcebergResult};
@@ -167,6 +168,40 @@ impl TableLocationGovernance {
         properties: &HashMap<String, String, H>,
     ) -> IcebergResult<()> {
         validate_location_bearing_table_properties(&self.storage, &self.workspace, properties).await
+    }
+
+    /// Refuses a commit that sends files outside the table's own location.
+    ///
+    /// The catalog compares the paths of two tables when it registers one, and
+    /// a commit does not change the catalog entry. A path that a commit could
+    /// move elsewhere would escape that comparison, so a separate path must be
+    /// declared when the table is created or registered. A path that the
+    /// commit leaves as it was is accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed 400 naming the offending property.
+    pub fn require_paths_in_table<H: BuildHasher>(
+        &self,
+        table_location: &str,
+        current: &HashMap<String, String, H>,
+        new: &HashMap<String, String, H>,
+    ) -> IcebergResult<()> {
+        for key in LOCATION_BEARING_TABLE_PROPERTIES {
+            let Some(path) = new.get(key) else { continue };
+            if current.get(key) != Some(path)
+                && !is_inside_location(&self.storage, table_location, path)
+            {
+                return Err(IcebergError::BadRequest {
+                    message: format!(
+                        "Table property '{key}' can only be changed to a path inside the table's \
+                         own location"
+                    ),
+                    error_type: "BadRequestException",
+                });
+            }
+        }
+        Ok(())
     }
 }
 

@@ -5779,6 +5779,7 @@ async fn register_table(
         updated_at: occurred_at_ms,
         owner_principal_id: owner.map(str::to_string),
     };
+    require_separate_files(txn, &record).await?;
     txn.put(
         &object_key(TABLE_KIND, id),
         encode_json(&record, "table object")?,
@@ -5821,6 +5822,7 @@ async fn update_table(
     let (_, schema_record) = resolve_schema(txn, &catalog_record.id, schema).await?;
     let (_, mut record) = resolve_table_expecting(txn, &schema_record.id, name, expect).await?;
     ensure_record_writable(&record, owners_allowed)?;
+    let before = (record.location.clone(), record.format.clone());
     if let Some(description) = patch.description {
         record.description = description;
     }
@@ -5833,6 +5835,9 @@ async fn update_table(
             .map(TableFormat::normalize)
             .transpose()
             .map_err(CatalogError::from)?;
+    }
+    if (&record.location, &record.format) != (&before.0, &before.1) {
+        require_separate_files(txn, &record).await?;
     }
     record.updated_at = occurred_at_ms;
     txn.put(
@@ -6029,6 +6034,20 @@ async fn assert_name_available(
         });
     }
     txn.point_assert_absent(key).await
+}
+
+/// Applies [`crate::table_location`] to the tables this transaction commits on.
+/// The commit compares the authority head, so a table registered meanwhile
+/// makes it start again.
+async fn require_separate_files(txn: &mut ControlMvpTxn, record: &TableRecordV1) -> Result<()> {
+    let tables = txn_scan_decoded::<TableRecordV1>(txn, &object_prefix(TABLE_KIND)).await?;
+    let scope = txn.scope();
+    crate::table_location::require_separate_files(
+        scope.tenant_id(),
+        scope.workspace_id(),
+        &Table::from(record.clone()),
+        tables.into_iter().map(|(_, other)| Ok(Table::from(other))),
+    )
 }
 
 async fn txn_scan_decoded<T: AuthorityRecord>(
@@ -8865,6 +8884,81 @@ mod adr045_writer_tests {
             table_type: None,
             properties: None,
             columns: Vec::new(),
+        }
+    }
+
+    /// The versioned authority compares locations in the transaction that it
+    /// commits, so a concurrent registration cannot pass either.
+    #[tokio::test]
+    async fn a_table_cannot_overlap_another_one() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let first = authority(&storage);
+        let second = authority(&storage);
+        first
+            .create_catalog("sales", None, WriteOptions::default())
+            .await
+            .unwrap();
+        first
+            .create_schema("sales", "raw", None, WriteOptions::default())
+            .await
+            .unwrap();
+        let at = |name: &str, location: &str, format: &str| RegisterTableInSchemaRequest {
+            location: Some(location.to_string()),
+            format: Some(format.to_string()),
+            ..table_request(name)
+        };
+        let overlap = |error: &CatalogError| {
+            matches!(error, CatalogError::RequestFailed { http_status: 409, message }
+                if message.contains("overlaps"))
+        };
+        for round in 0..4 {
+            let (folder, part) = (format!("raw/{round}"), format!("s3://any/raw/{round}/part"));
+            let (left, right) = (format!("left{round}"), format!("right{round}"));
+            let (left, right) = tokio::join!(
+                first.register_table_in_schema(
+                    "sales",
+                    "raw",
+                    at(&left, &folder, "delta"),
+                    WriteOptions::default()
+                ),
+                second.register_table_in_schema(
+                    "sales",
+                    "raw",
+                    at(&right, &part, "iceberg"),
+                    WriteOptions::default()
+                ),
+            );
+            let errors: Vec<_> = [left.err(), right.err()].into_iter().flatten().collect();
+            assert!(
+                errors.len() == 1 && errors.iter().all(overlap),
+                "{errors:?}"
+            );
+        }
+        first
+            .register_table_in_schema(
+                "sales",
+                "raw",
+                at("apart", "s3://elsewhere/raw/0", "parquet"),
+                WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        for patch in [
+            TablePatch {
+                format: Some(Some("delta".to_string())),
+                ..TablePatch::default()
+            },
+            TablePatch {
+                location: Some(Some("raw/0".to_string())),
+                ..TablePatch::default()
+            },
+        ] {
+            let error = first
+                .update_table_in_schema("sales", "raw", "apart", patch, WriteOptions::default())
+                .await
+                .unwrap_err();
+            assert!(overlap(&error), "{error:?}");
         }
     }
 

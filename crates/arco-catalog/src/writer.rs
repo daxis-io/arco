@@ -5595,6 +5595,10 @@ impl CatalogWriter {
             updated_at: now,
             owner_principal_id: identity.owner_for_create(),
         };
+        if let Err(err) = self.require_separate_files(&table, &state) {
+            guard.release().await?;
+            return Err(err);
+        }
 
         let columns: Vec<ColumnRecord> = req
             .columns
@@ -5758,6 +5762,10 @@ impl CatalogWriter {
             updated_at: now,
             owner_principal_id: identity.owner_for_create(),
         };
+        if let Err(err) = self.require_separate_files(&table, &state) {
+            guard.release().await?;
+            return Err(err);
+        }
 
         let columns: Vec<ColumnRecord> = req
             .columns
@@ -5831,6 +5839,17 @@ impl CatalogWriter {
         self.register_table_in_schema_reporting(catalog, schema, req, opts)
             .await
             .map(|(table, _)| table)
+    }
+
+    /// Applies [`crate::table_location`] to the tables of `state`, which the
+    /// caller loaded under the catalog lock that it still holds.
+    fn require_separate_files(&self, table: &Table, state: &CatalogState) -> Result<()> {
+        crate::table_location::require_separate_files(
+            self.storage.tenant_id(),
+            Some(self.storage.workspace_id()),
+            table,
+            state.tables.iter().cloned().map(Table::try_from),
+        )
     }
 
     /// Registers a table like [`Self::register_table_in_schema`] and reports
@@ -6195,6 +6214,10 @@ impl CatalogWriter {
                 updated_at: now,
                 owner_principal_id: identity.owner_for_create(),
             };
+            if let Err(err) = self.require_separate_files(&table, &state) {
+                guard.release().await?;
+                return Err(err);
+            }
 
             let columns: Vec<ColumnRecord> = req
                 .columns
@@ -6446,6 +6469,10 @@ impl CatalogWriter {
             updated_at: now,
             owner_principal_id: identity.owner_for_create(),
         };
+        if let Err(err) = self.require_separate_files(&table, &state) {
+            guard.release().await?;
+            return Err(err);
+        }
         let columns: Vec<ColumnRecord> = req
             .columns
             .iter()
@@ -6617,10 +6644,11 @@ impl CatalogWriter {
             }
         };
 
-        let table_rec = match state
+        let mut table_rec = match state
             .tables
-            .iter_mut()
+            .iter()
             .find(|table| table.namespace_id == namespace_id && table.name == name)
+            .cloned()
         {
             Some(table) => table,
             None => {
@@ -6633,6 +6661,7 @@ impl CatalogWriter {
         };
 
         let now = Utc::now().timestamp_millis();
+        let before = (table_rec.location.clone(), table_rec.format.clone());
         table_rec.updated_at = now;
 
         if let Some(desc) = patch.description {
@@ -6658,6 +6687,13 @@ impl CatalogWriter {
                 self.storage.tenant_id(),
                 self.storage.workspace_id(),
             )?;
+        }
+        if (&table_rec.location, &table_rec.format) != (&before.0, &before.1)
+            && let Err(err) =
+                self.require_separate_files(&Table::try_from(table_rec.clone())?, &state)
+        {
+            guard.release().await?;
+            return Err(err);
         }
 
         let table_record = table_rec.clone();
@@ -6790,10 +6826,11 @@ impl CatalogWriter {
 
         let default_catalog_repair_pending = default_catalog.repair_pending;
 
-        let table_rec = match state
+        let mut table_rec = match state
             .tables
-            .iter_mut()
+            .iter()
             .find(|table| table.namespace_id == namespace_id && table.name == name)
+            .cloned()
         {
             Some(table) => table,
             None => {
@@ -6806,6 +6843,7 @@ impl CatalogWriter {
         };
 
         let now = Utc::now().timestamp_millis();
+        let before = (table_rec.location.clone(), table_rec.format.clone());
         table_rec.updated_at = now;
 
         if let Some(desc) = patch.description {
@@ -6831,6 +6869,13 @@ impl CatalogWriter {
                 self.storage.tenant_id(),
                 self.storage.workspace_id(),
             )?;
+        }
+        if (&table_rec.location, &table_rec.format) != (&before.0, &before.1)
+            && let Err(err) =
+                self.require_separate_files(&Table::try_from(table_rec.clone())?, &state)
+        {
+            guard.release().await?;
+            return Err(err);
         }
 
         let event = CatalogDdlEvent::TableUpdated {
@@ -7044,10 +7089,11 @@ impl CatalogWriter {
             (namespace_id, false)
         };
 
-        let table_rec = match state
+        let mut table_rec = match state
             .tables
-            .iter_mut()
+            .iter()
             .find(|table| table.namespace_id == namespace_id && table.name == name)
+            .cloned()
         {
             Some(table) => table,
             None => {
@@ -7060,6 +7106,7 @@ impl CatalogWriter {
         };
 
         let now = Utc::now().timestamp_millis();
+        let before = (table_rec.location.clone(), table_rec.format.clone());
         // Keep the timestamp monotonic when another host's clock is ahead.
         table_rec.updated_at = now.max(table_rec.updated_at);
         if let Some(description) = patch.description {
@@ -7085,6 +7132,13 @@ impl CatalogWriter {
                 self.storage.tenant_id(),
                 self.storage.workspace_id(),
             )?;
+        }
+        if (&table_rec.location, &table_rec.format) != (&before.0, &before.1)
+            && let Err(err) =
+                self.require_separate_files(&Table::try_from(table_rec.clone())?, &state)
+        {
+            guard.release().await?;
+            return Err(err);
         }
 
         let event = CatalogDdlEvent::TableUpdated {
@@ -10318,7 +10372,7 @@ mod tests {
                     namespace: "default".to_string(),
                     name: "legacy_parquet".to_string(),
                     description: None,
-                    location: Some("../legacy/parquet/path".to_string()),
+                    location: Some("s3://bucket/legacy%20parquet/path".to_string()),
                     format: Some("parquet".to_string()),
                     columns: vec![],
                 },
@@ -10604,6 +10658,192 @@ mod tests {
                 matches!(absent, Err(CatalogError::NotFound { .. })),
                 "{catalog}"
             );
+        }
+    }
+
+    /// Tables that shared files before the catalog refused that stay usable.
+    #[tokio::test]
+    async fn tables_that_already_overlap_keep_working() {
+        let writer = setup();
+        writer.initialize().await.expect("initialize");
+        writer
+            .create_namespace("sales", None, WriteOptions::default())
+            .await
+            .expect("create namespace");
+        let request = |name: &str, location: &str, format: &str| RegisterTableInSchemaRequest {
+            name: name.to_string(),
+            description: None,
+            location: Some(location.to_string()),
+            format: Some(format.to_string()),
+            table_type: None,
+            properties: None,
+            columns: vec![],
+        };
+        let register = |request| {
+            writer.register_table_in_schema("default", "sales", request, WriteOptions::default())
+        };
+        let first = register(request("first", "s3://lake/raw/orders", "parquet"))
+            .await
+            .expect("register first");
+
+        // The row that an earlier release accepted.
+        let second = Table {
+            id: Uuid::now_v7().to_string(),
+            name: "second".to_string(),
+            location: Some("s3://lake/raw/orders/part".to_string()),
+            ..first.clone()
+        };
+        let guard = writer
+            .tier1
+            .acquire_lock(writer.lock_ttl, writer.lock_max_retries)
+            .await
+            .expect("lock");
+        let event = CatalogDdlEvent::TableRegistered {
+            table: TableRecord::try_from(&second).expect("record"),
+            columns: vec![],
+        };
+        let event_id = writer
+            .tier1
+            .append_ledger_event(&guard, CatalogDomain::Catalog, &event, "earlier-release")
+            .await
+            .expect("append");
+        let compact = writer.single_event_sync_compact_request(
+            CatalogDomain::Catalog,
+            &event_id,
+            guard.fencing_token().sequence(),
+            None,
+        );
+        writer
+            .sync_compactor()
+            .expect("compactor")
+            .sync_compact(compact)
+            .await
+            .expect("compact");
+        guard.release().await.expect("release");
+
+        let (_, tables) = CatalogReader::new(writer.storage.clone())
+            .tables_at_current_cut()
+            .await
+            .expect("tables");
+        assert_eq!(
+            crate::table_location::overlapping_tables(
+                writer.storage.tenant_id(),
+                writer.storage.workspace_id(),
+                &tables
+            )
+            .len(),
+            1
+        );
+
+        // A third one is refused, and the two stay changeable.
+        let refused = register(request("third", "s3://lake/raw/orders", "parquet")).await;
+        assert!(
+            matches!(&refused, Err(CatalogError::RequestFailed { http_status: 409, message })
+                if !message.contains("first") && !message.contains(&first.id)),
+            "{refused:?}"
+        );
+        register(request("apart", "s3://lake/raw/orders2", "parquet"))
+            .await
+            .expect("register apart");
+        let describe = TablePatch {
+            description: Some(Some("still here".to_string())),
+            ..Default::default()
+        };
+        writer
+            .update_table("sales", "second", describe, WriteOptions::default())
+            .await
+            .expect("describe");
+        writer
+            .rename_table(
+                "sales",
+                "second",
+                "sales",
+                "renamed",
+                WriteOptions::default(),
+            )
+            .await
+            .expect("rename");
+        writer
+            .drop_table("sales", "renamed", WriteOptions::default())
+            .await
+            .expect("drop");
+    }
+
+    /// A new format can change which files a location means.
+    #[tokio::test]
+    async fn a_table_update_cannot_reach_another_tables_files() {
+        let writer = setup();
+        writer.initialize().await.expect("initialize");
+        writer
+            .create_namespace("sales", None, WriteOptions::default())
+            .await
+            .expect("create namespace");
+        for (name, location) in [
+            ("own", "raw/orders"),
+            ("other", "s3://elsewhere/raw/orders"),
+        ] {
+            writer
+                .register_table(
+                    RegisterTableRequest {
+                        namespace: "sales".to_string(),
+                        name: name.to_string(),
+                        description: None,
+                        location: Some(location.to_string()),
+                        format: Some("parquet".to_string()),
+                        columns: vec![],
+                    },
+                    WriteOptions::default(),
+                )
+                .await
+                .expect("register");
+        }
+        for patch in [
+            TablePatch {
+                format: Some(Some("delta".to_string())),
+                ..Default::default()
+            },
+            TablePatch {
+                location: Some(Some("raw/orders/part".to_string())),
+                ..Default::default()
+            },
+        ] {
+            let refused = [
+                writer
+                    .update_table("sales", "other", patch.clone(), WriteOptions::default())
+                    .await
+                    .err(),
+                writer
+                    .update_table_transaction(
+                        "sales",
+                        "other",
+                        patch.clone(),
+                        WriteOptions::default(),
+                    )
+                    .await
+                    .err(),
+                writer
+                    .update_table_in_schema_transaction(
+                        "default",
+                        "sales",
+                        "other",
+                        patch,
+                        WriteOptions::default(),
+                    )
+                    .await
+                    .err(),
+            ];
+            for error in refused {
+                assert!(
+                    matches!(
+                        error,
+                        Some(CatalogError::RequestFailed {
+                            http_status: 409,
+                            ..
+                        })
+                    ),
+                    "{error:?}"
+                );
+            }
         }
     }
 

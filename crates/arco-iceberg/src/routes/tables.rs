@@ -21,6 +21,7 @@ use serde::Deserialize;
 use tracing::instrument;
 
 use arco_catalog::authz::object_access::{CallerView, CatalogAccess};
+use arco_catalog::table_location::require_unclaimed_path;
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{RegisterTableInSchemaRequest, TableExpectation};
 use arco_core::TableFormat;
@@ -36,7 +37,8 @@ use crate::commit::{CommitError, CommitService};
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
 use crate::governance::{
-    validate_client_supplied_location, validate_location_bearing_table_properties,
+    LOCATION_BEARING_TABLE_PROPERTIES, validate_client_supplied_location,
+    validate_location_bearing_table_properties,
 };
 use crate::idempotency::canonical_request_hash;
 use crate::paths::resolve_metadata_path;
@@ -1185,22 +1187,6 @@ async fn register_table(
     )
     .await?;
 
-    let metadata_path = resolve_metadata_path(&req.metadata_location, &ctx.tenant, &ctx.workspace)?;
-    let metadata_bytes =
-        storage
-            .get_raw(&metadata_path)
-            .await
-            .map_err(|e| IcebergError::BadRequest {
-                message: format!("Cannot read metadata at {}: {e}", req.metadata_location),
-                error_type: "BadRequestException",
-            })?;
-
-    let mut metadata: TableMetadata =
-        serde_json::from_slice(&metadata_bytes).map_err(|e| IcebergError::BadRequest {
-            message: format!("Invalid metadata file: {e}"),
-            error_type: "BadRequestException",
-        })?;
-
     let catalog = authority::read_for_write(&state, &ctx).await?;
     let existing = catalog
         .get_native_table(&namespace_name, &req.name)
@@ -1220,6 +1206,32 @@ async fn register_table(
         authority::require(&state, &ctx, &access, "drop_table_denied").await?;
     }
 
+    // The response returns this file, so it must not belong to another table.
+    // Checked before the read, so the answer does not tell whether it exists.
+    let replaced = existing.as_ref().map(|table| table.id.as_str());
+    let (_, tables) = catalog
+        .tables_at_current_cut()
+        .await
+        .map_err(IcebergError::from)?;
+    require_unclaimed_path(&storage, &req.metadata_location, &tables, replaced)
+        .map_err(IcebergError::from)?;
+
+    let metadata_path = resolve_metadata_path(&req.metadata_location, &ctx.tenant, &ctx.workspace)?;
+    let metadata_bytes =
+        storage
+            .get_raw(&metadata_path)
+            .await
+            .map_err(|e| IcebergError::BadRequest {
+                message: format!("Cannot read metadata at {}: {e}", req.metadata_location),
+                error_type: "BadRequestException",
+            })?;
+
+    let mut metadata: TableMetadata =
+        serde_json::from_slice(&metadata_bytes).map_err(|e| IcebergError::BadRequest {
+            message: format!("Invalid metadata file: {e}"),
+            error_type: "BadRequestException",
+        })?;
+
     // #358: a registered metadata file is entirely client-controlled and is
     // persisted wholesale, so both of its location channels must satisfy
     // storage governance when it is enabled for this scope. Validating only
@@ -1238,6 +1250,16 @@ async fn register_table(
                 error_type: "BadRequestException",
             }
         })?;
+
+    // The registration checks this again on the state that it commits on. An
+    // overwrite drops the old table first, so refuse it while that one exists.
+    for path in std::iter::once(&metadata.location).chain(
+        LOCATION_BEARING_TABLE_PROPERTIES
+            .iter()
+            .filter_map(|key| metadata.properties.get(*key)),
+    ) {
+        require_unclaimed_path(&storage, path, &tables, replaced).map_err(IcebergError::from)?;
+    }
 
     let catalog = authority::write(&state, &ctx).await?;
 

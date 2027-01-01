@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use arco_api::config::Config;
+use arco_catalog::authz::object_access::schema_object_id;
 use arco_catalog::metastore::events::{
     CatalogObjectRecord, ExternalLocationRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
     StorageCredentialRecord, WorkspaceBindingRecord,
@@ -1780,5 +1781,48 @@ async fn concurrent_registrations_of_one_location_cannot_both_pass() -> Result<(
         both.len()
     );
     assert_none(&both);
+    Ok(())
+}
+
+/// Names may hold a dot, so `a` + `b.c` and `a.b` + `c` are two schemas. A
+/// grant on one is not a grant on the other, and a grant recorded under the
+/// plain joined name is on neither.
+#[tokio::test]
+async fn a_grant_on_a_dotted_name_covers_only_its_own_schema() -> Result<()> {
+    let own = schema_object_id("a.b", "c");
+    for (granted, expected) in [
+        (own.as_str(), StatusCode::CREATED),
+        ("a.b.c", StatusCode::FORBIDDEN),
+    ] {
+        let fixture = Fixture::new().await?;
+        let storage = &fixture.storage;
+        let writer = catalog_writer(storage).await?;
+        for (catalog, schema) in [("a", "b.c"), ("a.b", "c")] {
+            writer
+                .create_catalog(catalog, None, WriteOptions::default())
+                .await?;
+            writer
+                .create_schema(catalog, schema, None, WriteOptions::default())
+                .await?;
+            seed_securable(storage, "CATALOG", catalog).await?;
+            grant(storage, OTHER, "USE_CATALOG", ("CATALOG", catalog)).await?;
+        }
+        seed_securable(storage, "SCHEMA", granted).await?;
+        for privilege in ["USE_SCHEMA", "CREATE_TABLE"] {
+            grant(storage, OTHER, privilege, ("SCHEMA", granted)).await?;
+        }
+        for (path, status) in [
+            ("catalogs/a/schemas/b.c", StatusCode::FORBIDDEN),
+            ("catalogs/a.b/schemas/c", expected),
+        ] {
+            let change = Change::Json(
+                "POST",
+                format!("/api/v1/{path}/tables"),
+                Some(json!({"name": "fresh", "format": "delta", "columns": columns()})),
+            );
+            let reply = fixture.send(&change, None, Some(OTHER)).await?;
+            assert_eq!(reply.status, status, "{granted} {path}: {}", reply.text());
+        }
+    }
     Ok(())
 }

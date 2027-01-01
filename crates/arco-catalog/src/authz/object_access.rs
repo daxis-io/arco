@@ -73,10 +73,22 @@ pub const SCHEMA_OBJECT_TYPE: &str = "SCHEMA";
 /// Object type of a table securable.
 pub const TABLE_OBJECT_TYPE: &str = "TABLE";
 
-/// Returns the securable object ID of a schema.
+/// Returns the securable object ID of a schema. Nothing else may build one.
+///
+/// It is `catalog.schema` unless a name holds a dot. Then the joined form would
+/// be the same for `a` + `b.c` and `a.b` + `c`, so each name is escaped (`~` as
+/// `~0`, `.` as `~1`) and `~~` joins them: `a~~b~1c` and `a~1b~~c`. The plain
+/// form always holds a dot and the escaped form never does, so the ID of one
+/// schema is never that of another, nor the plain joined name that a grant may
+/// have been recorded under. Storage paths accept these characters, and an
+/// event ID or a file name may hold an object ID.
 #[must_use]
 pub fn schema_object_id(catalog: &str, schema: &str) -> String {
-    format!("{catalog}.{schema}")
+    if !catalog.contains('.') && !schema.contains('.') {
+        return format!("{catalog}.{schema}");
+    }
+    let escape = |name: &str| name.replace('~', "~0").replace('.', "~1");
+    format!("{}~~{}", escape(catalog), escape(schema))
 }
 
 /// A securable named by a table requirement.
@@ -89,7 +101,7 @@ pub enum Securable {
         /// Catalog name.
         catalog: String,
     },
-    /// A schema, keyed by `catalog.schema`.
+    /// A schema, keyed by [`schema_object_id`].
     Schema {
         /// Parent catalog name.
         catalog: String,
@@ -588,6 +600,35 @@ mod tests {
         ] {
             assert!(!allowed(&access, vec![manage_catalog()]));
         }
+    }
+
+    #[test]
+    fn every_schema_has_its_own_object_id() {
+        let mut names = vec![String::new()];
+        let mut all = Vec::new();
+        for _ in 0..3 {
+            names = names
+                .iter()
+                .flat_map(|name| ["a", ".", "~", "0", "1"].map(|part| format!("{name}{part}")))
+                .collect();
+            all.extend(names.clone());
+        }
+        let mut seen = std::collections::HashMap::new();
+        for catalog in &all {
+            for schema in &all {
+                let id = schema_object_id(catalog, schema);
+                let plain = format!("{catalog}.{schema}");
+                if catalog.contains('.') || schema.contains('.') {
+                    assert!(!id.contains('.'), "{id} may be a plain joined name");
+                } else {
+                    assert_eq!(id, plain, "names without a dot keep their ID");
+                }
+                let other = seen.insert(id.clone(), (catalog, schema));
+                assert_eq!(other, None, "{id} also names {catalog} + {schema}");
+            }
+        }
+        assert_eq!(schema_object_id("a", "b.c"), "a~~b~1c");
+        assert_eq!(schema_object_id("a.b", "c"), "a~1b~~c");
     }
 
     #[test]

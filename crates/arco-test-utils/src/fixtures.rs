@@ -107,7 +107,7 @@ pub async fn seed_principal(storage: &ScopedStorage, principal: &str) {
 /// Registers an active securable with an owner in a fixture's permission ledger.
 ///
 /// `object_id` uses the securable keys of `arco_uc::catalog_access`: the
-/// metastore ID, a catalog name, `catalog.schema`, or a table UUID.
+/// metastore ID, a catalog name, `schema_object_id`, or a table UUID.
 pub async fn seed_securable_owner(
     storage: &ScopedStorage,
     object_id: &str,
@@ -186,7 +186,7 @@ pub async fn seed_table_creator(
     schema: &str,
     principal: &str,
 ) {
-    let schema_id = format!("{catalog}.{schema}");
+    let schema_id = arco_catalog::authz::object_access::schema_object_id(catalog, schema);
     seed_principal(storage, principal).await;
     seed_securable_owner(storage, catalog, "CATALOG", "fixture_owner").await;
     seed_securable_owner(storage, &schema_id, "SCHEMA", "fixture_owner").await;

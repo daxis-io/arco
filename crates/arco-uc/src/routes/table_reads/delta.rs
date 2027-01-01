@@ -131,7 +131,7 @@ fn compatible_parquet_type(kind: &str, data_type: &DataType) -> bool {
 }
 
 pub(super) enum Disclosure {
-    Descriptor,
+    Descriptor { include_catalog_columns: bool },
     Bundle,
 }
 
@@ -187,17 +187,36 @@ async fn disclose_snapshot(
     )
     .await?;
     match disclosure {
-        Disclosure::Descriptor => dataset_descriptor_response(
+        Disclosure::Descriptor {
+            include_catalog_columns,
+        } => delta_descriptor_response(
             &verified.authority.table,
-            &descriptor_schema(verified.snapshot.fields, &verified.authority.columns),
+            &verified.authority.columns,
+            verified.snapshot.fields,
             &verified.identity,
-            &json!({
-                "object": "bounded_delta_snapshot_v1", "snapshot": "explicit_committed_delta_version",
-                "row_filter": "unsupported", "column_mask": "unsupported",
-            }),
+            include_catalog_columns,
         ),
         Disclosure::Bundle => bundle_response(ctx, &verified),
     }
+}
+
+fn delta_descriptor_response(
+    table: &Table,
+    columns: &[Column],
+    fields: Vec<SchemaField>,
+    identity: &Value,
+    include_catalog_columns: bool,
+) -> UnityCatalogResult<Response> {
+    dataset_descriptor_response(
+        table,
+        include_catalog_columns.then_some(columns),
+        &descriptor_schema(fields, columns),
+        identity,
+        &json!({
+            "object": "bounded_delta_snapshot_v1", "snapshot": "explicit_committed_delta_version",
+            "row_filter": "unsupported", "column_mask": "unsupported",
+        }),
+    )
 }
 
 fn bundle_response(
@@ -1069,7 +1088,97 @@ fn changed_object() -> UnityCatalogError {
 mod tests {
     use arrow::datatypes::TimeUnit;
 
-    use super::{DataType, compatible_parquet_type};
+    use super::{
+        Column, DataType, SchemaField, Table, Value, canonical_digest, compatible_parquet_type,
+        delta_descriptor_response, json, table_fingerprint, to_canonical_bytes,
+    };
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn catalog_columns_fixture_keeps_delta_fields_separate() {
+        let table = Table {
+            id: "01900000-0000-7000-8000-000000000001".into(),
+            namespace_id: "analytics".into(),
+            name: "orders".into(),
+            description: Some("Orders".into()),
+            location: None,
+            format: Some("delta".into()),
+            table_type: Some("MANAGED".into()),
+            properties: None,
+            created_at: 1,
+            updated_at: 1,
+            owner_principal_id: None,
+        };
+        let column = |id: &str, name: &str, kind: &str, ordinal| Column {
+            id: id.into(),
+            table_id: table.id.clone(),
+            name: name.into(),
+            data_type: kind.into(),
+            is_nullable: false,
+            ordinal,
+            description: None,
+        };
+        let columns = [
+            column(
+                "01900000-0000-7000-8000-000000000003",
+                "amount_cents",
+                "long",
+                1,
+            ),
+            column(
+                "01900000-0000-7000-8000-000000000002",
+                "order_id",
+                "string",
+                0,
+            ),
+        ];
+        let mut identity = json!({
+            "format":"delta","bundle_version":1,"tenant":"acme","workspace":"sales",
+            "table_id":table.id, "table_fingerprint":table_fingerprint(&table,&columns).unwrap(),
+            "delta_table_id":"11111111-2222-4333-8444-555555555555","delta_version":0,
+            "byte_size":1024,"manifest_sha256":"a".repeat(64)
+        });
+        let digest = canonical_digest(&identity).unwrap();
+        identity
+            .as_object_mut()
+            .unwrap()
+            .insert("snapshot_id".into(), json!(digest));
+        let fields = |name: &str| -> Vec<SchemaField> {
+            serde_json::from_value(json!([
+                {"name":"order_id","type":"string","nullable":false,"metadata":{}},
+                {"name":name,"type":"long","nullable":false,"metadata":{}}
+            ]))
+            .unwrap()
+        };
+        let describe = |name, include| {
+            delta_descriptor_response(&table, &columns, fields(name), &identity, include).unwrap()
+        };
+        let decode = async |response: axum::response::Response| -> Value {
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+        };
+        let mut extended = decode(describe("amount_cents", true)).await;
+        let expected = include_str!("../../../tests/fixtures/catalog-columns-v1.json").trim_end();
+        assert_eq!(
+            to_canonical_bytes(&extended).unwrap().as_slice(),
+            expected.as_bytes()
+        );
+        let different = decode(describe("gross", true)).await;
+        assert_eq!(different["catalog_columns"], extended["catalog_columns"]);
+        assert_eq!(different["schema"][1]["name"], "gross");
+        assert!(different["schema"][1].get("column_id").is_none());
+        extended.as_object_mut().unwrap().remove("catalog_columns");
+        assert_eq!(decode(describe("amount_cents", false)).await, extended);
+
+        let mut stale = identity.clone();
+        stale
+            .as_object_mut()
+            .unwrap()
+            .insert("table_fingerprint".into(), json!("0".repeat(64)));
+        assert!(
+            delta_descriptor_response(&table, &columns, fields("amount_cents"), &stale, true)
+                .is_err()
+        );
+    }
 
     #[test]
     fn delta_long_accepts_arrow_duration_but_not_timestamp() {

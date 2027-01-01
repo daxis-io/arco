@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arco_catalog::authz::privileges::Privilege;
+use arco_catalog::column_identity::CatalogColumns;
 use arco_catalog::credential_vending::{CredentialOperation, DEFAULT_CREDENTIAL_TTL};
 use arco_catalog::storage_governance::path_normalization::GovernedPath;
 use arco_catalog::{CatalogAuthority, Column, Table};
@@ -87,6 +88,14 @@ pub fn routes() -> Router<UnityCatalogState> {
 struct TableReadRequest {
     expected_snapshot_id: Option<String>,
     delta_version: Option<i64>,
+    #[serde(deserialize_with = "descriptor_flag")]
+    include_catalog_columns: Option<bool>,
+}
+
+// Absence preserves the original wire contract. A supplied value must be
+// boolean, even when false. The binary read route rejects either value.
+fn descriptor_flag<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(de).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +119,11 @@ async fn post_table_read(
         profile.require_table(&ctx, &table_id)?;
     }
     let request = parse_table_read_request(request).await?;
+    if request.include_catalog_columns.is_some() {
+        return Err(UnityCatalogError::BadRequest {
+            message: "table_read_request_invalid".to_string(),
+        });
+    }
     if let Some(version) = request.delta_version {
         return delta::respond(
             &state,
@@ -162,12 +176,15 @@ async fn post_table_descriptor(
             &table_id,
             version,
             request.expected_snapshot_id.as_deref(),
-            delta::Disclosure::Descriptor,
+            delta::Disclosure::Descriptor {
+                include_catalog_columns: request.include_catalog_columns.unwrap_or_default(),
+            },
         )
         .await;
     }
+    let include_catalog_columns = request.include_catalog_columns.unwrap_or_default();
     let read = authorized_table_read(&state, &ctx, &table_id, request).await?;
-    table_descriptor_response(&ctx, &read)
+    table_descriptor_response(&ctx, &read, include_catalog_columns)
 }
 
 struct AuthorizedTableRead {
@@ -905,6 +922,7 @@ fn table_read_response(
 fn table_descriptor_response(
     ctx: &UnityCatalogRequestContext,
     read: &AuthorizedTableRead,
+    include_catalog_columns: bool,
 ) -> UnityCatalogResult<Response> {
     let mut columns = read.columns.iter().collect::<Vec<_>>();
     columns.sort_by(|left, right| {
@@ -921,6 +939,7 @@ fn table_descriptor_response(
         .collect::<Vec<_>>();
     dataset_descriptor_response(
         &read.table,
+        include_catalog_columns.then_some(read.columns.as_slice()),
         &schema,
         &serde_json::json!({"snapshot_id":read.snapshot_id,"sha256":read.content_sha256,
             "byte_size":read.byte_size,"physical_schema_sha256":read.physical_schema_sha256,
@@ -935,6 +954,7 @@ fn table_descriptor_response(
 
 fn dataset_descriptor_response(
     table: &Table,
+    catalog_records: Option<&[Column]>,
     schema: &[Value],
     input_identity: &Value,
     limitations: &Value,
@@ -977,7 +997,7 @@ fn dataset_descriptor_response(
                 message: "table_descriptor_identity_unavailable".to_string(),
             })?,
         );
-    let descriptor = serde_json::json!({
+    let mut descriptor = serde_json::json!({
         "dataset_id":table.id,
         "schema":schema,
         "grain":property("arco.dataset.grain"),
@@ -992,6 +1012,35 @@ fn dataset_descriptor_response(
             "row_filter":"unsupported","column_mask":"unsupported"},
         "limitations":limitations
     });
+    if let Some(records) = catalog_records {
+        // Only the catalog can identify its columns. The file schema and
+        // descriptions above are deliberately not inputs to this projection.
+        let columns = CatalogColumns::new(&table.id, records).map_err(|_| table_read_conflict())?;
+        let fingerprint = table_fingerprint(table, records)?;
+        if input_identity["table_id"] != table.id
+            || input_identity["table_fingerprint"] != fingerprint
+        {
+            return Err(table_read_conflict());
+        }
+        let entries = columns
+            .by_ordinal()
+            .iter()
+            .map(|column| {
+                serde_json::json!({
+                    "column_id": column.id, "name": column.name, "data_type": column.data_type,
+                    "nullable": column.is_nullable, "ordinal": column.ordinal
+                })
+            })
+            .collect::<Vec<_>>();
+        let extension = serde_json::json!({
+            "version": 1, "table_id": table.id, "table_fingerprint": fingerprint,
+            "physical_binding": "unresolved", "columns": entries
+        });
+        descriptor
+            .as_object_mut()
+            .ok_or_else(table_read_conflict)?
+            .insert("catalog_columns".into(), extension);
+    }
     json_response(&descriptor)
 }
 

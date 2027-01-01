@@ -1,0 +1,19 @@
+# ADR-052 Catalog column identity
+
+## Status
+
+Proposed. This change exposes existing registrations. It adds no column mutation, physical mapping, branch or merge operation.
+
+## Decision
+
+Arco owns the pair `(table_id, column_id)` within an authorized catalog scope. A reader must check the scope and table fingerprint for the read it is using. Names, positions, storage paths and fingerprints can change independently of identity. Knowing an ID grants no access.
+
+Keep the IDs already assigned by the [catalog writer](../../crates/arco-catalog/src/catalog_authority.rs). Give each new column a fresh ID, including columns created independently on different branches. A retry of the same accepted registration must return the original IDs. A future rename or reorder preserves the ID when the operation explicitly identifies the original column. A drop retires that ID. A subsequent add always receives a new one, even at the same name and position. Re-registering a table creates a new identity too.
+
+The [Iceberg projector](../../crates/arco-iceberg/src/schema_projection.rs) derives a UUID from a table UUID and field number. Treat it as a format-specific reference. Keep existing catalog IDs unchanged. Record verified links to Iceberg or Delta field identities separately for each applicable table history and schema version. A match by name, type or ordinal cannot establish continuity. An ambiguous import or apparent rename requires explicit review before binding.
+
+## Disclosure and limits
+
+The [descriptor extension](../guide/src/reference/table-read-extension.md#catalog-column-identity) exposes the authorized catalog columns for the descriptor's fingerprint. Its first version always reports `physical_binding: "unresolved"`. Even a pinned historical Delta snapshot can be described alongside current catalog metadata. Consumers must keep the two sets separate and refuse execution that requires a proven binding. A future resolved binding needs its own evidence and contract.
+
+Schema mutation remains deferred until the format writer and every admitted reader agree on the change. A consumer may use IDs for comparison and impact analysis. A stable ID alone establishes neither semantic compatibility nor approval to promote an edit.

@@ -104,6 +104,42 @@ SELECT` grant and storage-governance read decision, reads one cataloged object,
 and repeats those checks before returning bytes. Arco resolves the location,
 credential, and authorization from its own configuration and catalog.
 
+## Catalog column identity
+
+On either descriptor profile, include `"include_catalog_columns": true` in the
+JSON request body to receive the existing catalog IDs. For example, for an
+explicit Delta version send `{"delta_version":0,"include_catalog_columns":true}`.
+The flag is valid only on `table-descriptors`. Omitting it or sending `false`
+leaves the existing response unchanged. An older server may reject the flag.
+
+The additional top-level member has this shape (illustrative IDs).
+
+```json
+{
+  "catalog_columns": {
+    "version": 1,
+    "table_id": "table-1",
+    "table_fingerprint": "<same digest as input_identity.table_fingerprint>",
+    "physical_binding": "unresolved",
+    "columns": [
+      {"column_id": "column-1", "name": "amount_cents", "data_type": "long", "nullable": false, "ordinal": 0}
+    ]
+  }
+}
+```
+
+Check the authenticated tenant, workspace, table and expected snapshot against
+`input_identity`. The table ID and fingerprint in `catalog_columns` must match
+that identity. The catalog fingerprint already covers the complete catalog
+columns. The existing schema, semantic metadata digest and input identity are
+unchanged. The list is ordered by catalog ordinal. An empty list means that
+no columns were registered.
+
+The list describes catalog records only. It is independent of `schema` and
+can differ from the fields of a pinned Delta version. Never join the two by
+name or array position. Missing or unresolved associations cannot be used to
+select physical columns by ID. See the [synthetic response](../../../../crates/arco-uc/tests/fixtures/catalog-columns-v1.json).
+
 ## Enablement and storage mapping
 
 The extension is off by default. These settings enable the UC facade and the

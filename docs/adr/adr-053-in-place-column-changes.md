@@ -131,7 +131,7 @@ Append one nullable, top-level column of type `boolean`, `integer`, `long`, `str
 | 3 | The bounded reader and append check accept one appended nullable column | Both pass every fixture. Rename, drop, type change, reorder and reused names are still refused |
 | 4 | A new catalog event version, with compactor support deployed before any writer | The first apply adds exactly one new ID and keeps the rest. A repeat changes nothing. A wrong table, wrong predecessor or reused ID fails |
 | 5 | Version 0 records, lookup by version, and the pending rules for readers and writers | Lookup is right before and after a change, and gaps return `unresolved` |
-| 6 | Intents, coordinator integration, fences and recovery, with no public route | Every interruption ends in one settled change with its original ID, or a proven rejection that changed nothing |
+| 6 | Intents, coordinator integration, fences and recovery, with no public route | Every interruption settles one change with its original ID, proves a rejection that changed nothing, or stays pending with repair required |
 | 7 | A public route, off by default | Every race, permission and hold rule above is tested. It may be enabled only after steps 1 to 6 are deployed |
 
 Step 1 tests the riskiest assumption, that the execution engines handle a second `metaData` action and fill in nulls correctly. It needs no product code.
@@ -141,7 +141,7 @@ Step 2 changes a public write contract, so it needs its own decision and a notic
 ## Consequences
 
 - A column change alters the table fingerprint. Existing snapshot pins stop matching, and Turntable bindings must be selected and reviewed again.
-- During each change, reads of the latest version return a conflict. This is normally brief, but a failed recovery can make the latest version unavailable until someone repairs it.
+- Between finalization and settlement, reads of the latest version return a conflict. This is normally brief, but a failed recovery can make that version unavailable until an authorized repair.
 - Work on the legacy authority is temporary. Intents and schema records must not depend on it, so that they can move to the ADR-049 format.
 
 ## Decisions needed

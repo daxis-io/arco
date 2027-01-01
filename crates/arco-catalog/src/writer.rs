@@ -6600,7 +6600,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let mut state =
+        let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
 
         let ns = match Self::find_default_namespace(&state, namespace) {
@@ -6786,7 +6786,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let mut state =
+        let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
 
         let ns = match Self::find_default_namespace(&state, namespace) {
@@ -6997,7 +6997,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let mut state =
+        let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
 
         let (namespace_id, default_catalog_repair_pending) = if catalog == "default" {

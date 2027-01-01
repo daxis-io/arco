@@ -606,8 +606,8 @@ mod tests {
             rows.extend_from_slice(extra);
             rows
         };
-        assert!(!allowed(&access, with(&[manage.clone()])));
-        assert!(!allowed(&access, with(&[create.clone()])));
+        assert!(!allowed(&access, with(std::slice::from_ref(&manage))));
+        assert!(!allowed(&access, with(std::slice::from_ref(&create))));
         assert!(allowed(&access, with(&[manage, create])));
     }
 

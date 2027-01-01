@@ -10,7 +10,8 @@
 //! checks reports every open case and not only the first one. The gRPC cases
 //! are in `src/grpc_transactions_tests.rs`.
 
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, clippy::indexing_slicing, clippy::too_many_lines)]
+#![allow(clippy::print_stdout)] // the matrix
 #![allow(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -410,6 +411,9 @@ fn native_cases() -> Vec<Case> {
         ),
     ]
 }
+
+/// Wraps one DDL request for a transaction route.
+type DdlRoute = fn(ApplyCatalogDdlRequest) -> Change;
 
 fn unity_cases() -> Vec<Case> {
     let case = |operation, method, path: &str, body, allowed, success| Case {
@@ -1460,7 +1464,7 @@ async fn a_format_change_cannot_reach_another_table() -> Result<()> {
         grant(storage, OTHER, privilege, object).await?;
     }
     let mut wrong = Vec::new();
-    let routes: [(&str, fn(ApplyCatalogDdlRequest) -> Change); 2] = [
+    let routes: [(&str, DdlRoute); 2] = [
         ("applyCatalogDdl", Change::Apply),
         ("commitRootTransaction", Change::Root),
     ];
@@ -1636,8 +1640,7 @@ async fn a_new_table_cannot_read_another_tables_data() -> Result<()> {
             .await?;
         govern_storage(storage).await?;
         let reply = fixture.send(&change, None, Some(CREATOR)).await?;
-        let mut leaked = false;
-        if let Some(id) = table_id(storage, "default", "sales", "fresh").await? {
+        let leaked = if let Some(id) = table_id(storage, "default", "sales", "fresh").await? {
             // The registrant's own table: it gets the read grant.
             seed_securable(storage, "TABLE", &id).await?;
             grant(storage, CREATOR, "SELECT", ("TABLE", &id)).await?;
@@ -1647,8 +1650,10 @@ async fn a_new_table_cannot_read_another_tables_data() -> Result<()> {
                 format!("{UC}/extensions/table-reads/{id}"),
                 Some(json!({})),
             );
-            leaked = fixture.send(&read, None, Some(CREATOR)).await?.body == private_bytes;
-        }
+            fixture.send(&read, None, Some(CREATOR)).await?.body == private_bytes
+        } else {
+            false
+        };
         println!(
             "MATRIX | {surface} | register over another table, then read | {} other table's \
              data={leaked}",

@@ -125,7 +125,7 @@ impl TableReadView {
 
 /// Decides the Iceberg REST routes with the same rules and permission view as
 /// the native ones.
-pub(crate) struct IcebergAuthorizer(pub(crate) Arc<AppState>);
+pub struct IcebergAuthorizer(pub Arc<AppState>);
 
 fn native_context(ctx: &IcebergRequestContext) -> RequestContext {
     RequestContext {

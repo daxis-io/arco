@@ -5848,6 +5848,7 @@ async fn update_table(
     Ok(MutationResponseV1::Table(record))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rename_table(
     txn: &mut ControlMvpTxn,
     catalog: &str,

@@ -2747,7 +2747,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
 3ZY8LYVGrqZXZTcgn2ujn8uKjXLZVD5TdQIDAQAB
 -----END RSA PUBLIC KEY-----";
 
-    pub(super) const TEST_USER_ID: &str = "test-user";
+    pub const TEST_USER_ID: &str = "test-user";
 
     fn release_config(compactor_url: Option<String>) -> Config {
         Config {

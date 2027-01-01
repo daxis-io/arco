@@ -91,6 +91,7 @@ const ACCEPTED_PLAN: &str = "crates/arco-flow/src/orchestration/accepted_plan.rs
 const ANTI_ENTROPY: &str = "crates/arco-compactor/src/anti_entropy.rs";
 const API_CATALOG_AUTHORITY: &str = "crates/arco-api/src/routes/catalog_authority.rs";
 const AUTHZ_FORMATS: &str = "crates/arco-catalog/src/authz/formats.rs";
+const API_CATALOG_AUTHZ: &str = "crates/arco-api/src/routes/catalog_authz.rs";
 const API_CONFIG: &str = "crates/arco-api/src/config.rs";
 const API_DELTA_ROUTES: &str = "crates/arco-api/src/routes/delta.rs";
 const API_BOOTSTRAP: &str = "crates/arco-api/src/bootstrap.rs";
@@ -1429,9 +1430,9 @@ fn ledger_families() -> Vec<Family> {
                     "let state = ledger.replay().await?;",
                 ),
                 caller(
-                    API_DELTA_ROUTES,
-                    Item::Fn("require_catalog_privilege"),
-                    ".compiled_permissions(&ctx.tenant, &ctx.workspace)",
+                    API_CATALOG_AUTHZ,
+                    Item::Fn("require"),
+                    "arco_uc::permissions::resolve_admitted_permissions(",
                 ),
                 caller(
                     METASTORE_LEDGER,
@@ -4437,7 +4438,7 @@ fn gated_families() -> Vec<Family> {
             key_template: "metadata/{version}-{uuid}.metadata.json",
             samples: strings(["metadata/00000-0190f5d4-6a2b-7c3d-8e4f-0123456789ab.metadata.json"]),
             access: vec![gated(Api, &[Read, Create, Delete], ICEBERG)],
-            create: &[Cond::IfAbsent, Cond::Unconditional],
+            create: CREATE_ONLY,
             overwrite: NONE,
             unreached: None,
             shared_prefix_group: None,
@@ -4455,12 +4456,6 @@ fn gated_families() -> Vec<Family> {
                 ),
                 does(
                     Create,
-                    ICEBERG_TABLES,
-                    Item::Fn("register_table"),
-                    "arco_core::storage::WritePrecondition::None,",
-                ),
-                does(
-                    Create,
                     ICEBERG_COMMIT,
                     Item::Fn("commit_table"),
                     "WritePrecondition::DoesNotExist,",
@@ -4471,14 +4466,13 @@ fn gated_families() -> Vec<Family> {
                     Item::Fn("roll_back"),
                     "self.storage.delete(&self.metadata_path).await",
                 ),
-                does(
-                    Delete,
+                caller(
                     ICEBERG_TABLES,
                     Item::Fn("register_table"),
-                    "storage.delete(&new_metadata_storage_path).await",
+                    "let published = TablePublication {",
                 ),
             ],
-            note: "Iceberg table creation writes the first metadata file create-only and registration writes its copy without a precondition, and each removes its own file on rollback; commits create later metadata files create-only",
+            note: "Iceberg table creation and registration write the first metadata file create-only, and each removes its own file on rollback; commits create later metadata files create-only",
         },
         Family {
             id: "managed-delta-placements",

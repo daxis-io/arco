@@ -482,8 +482,8 @@
           ]
         },
         {
-          "file": "crates/arco-api/src/routes/delta.rs",
-          "item": "fn require_catalog_privilege",
+          "file": "crates/arco-api/src/routes/catalog_authz.rs",
+          "item": "fn require",
           "shows": [
             "caller"
           ]
@@ -4961,11 +4961,10 @@
       "root": "table",
       "prefix": "metadata/",
       "key_template": "metadata/{version}-{uuid}.metadata.json",
-      "description": "Iceberg table creation writes the first metadata file create-only and registration writes its copy without a precondition, and each removes its own file on rollback; commits create later metadata files create-only",
+      "description": "Iceberg table creation and registration write the first metadata file create-only, and each removes its own file on rollback; commits create later metadata files create-only",
       "conditions": {
         "create": [
-          "if-absent",
-          "unconditional"
+          "if-absent"
         ],
         "overwrite": []
       },
@@ -5000,14 +4999,6 @@
           ]
         },
         {
-          "file": "crates/arco-iceberg/src/routes/tables.rs",
-          "item": "fn register_table",
-          "shows": [
-            "create",
-            "delete"
-          ]
-        },
-        {
           "file": "crates/arco-iceberg/src/commit.rs",
           "item": "fn commit_table",
           "shows": [
@@ -5019,6 +5010,13 @@
           "item": "fn roll_back",
           "shows": [
             "delete"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/routes/tables.rs",
+          "item": "fn register_table",
+          "shows": [
+            "caller"
           ]
         }
       ]
@@ -5426,8 +5424,8 @@
           ]
         },
         {
-          "file": "crates/arco-api/src/routes/delta.rs",
-          "item": "fn require_catalog_privilege",
+          "file": "crates/arco-api/src/routes/catalog_authz.rs",
+          "item": "fn require",
           "shows": [
             "caller"
           ]

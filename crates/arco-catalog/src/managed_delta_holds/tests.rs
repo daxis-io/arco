@@ -164,6 +164,8 @@ fn snapshot_id(entry: &DescriptorEntry) -> String {
 struct Draft {
     predecessor: HoldSet,
     set: HoldSet,
+    /// Receipts of the predecessor after the receipt rule and before compaction.
+    carried: Vec<Receipt>,
     observed_ms: u64,
     members: Vec<String>,
 }
@@ -197,12 +199,14 @@ impl Draft {
             publication.observed_ms,
         )
         .unwrap();
+        let carried = set.receipts.clone();
         set.receipts
             .retain(|receipt| receipt.retain_until_ms > floor);
         set.holds.retain(|hold| hold.deadline_ms > floor);
         Self {
             predecessor: predecessor.clone(),
             set,
+            carried,
             observed_ms: publication.observed_ms,
             members: Vec::new(),
         }
@@ -289,20 +293,13 @@ impl Draft {
         let hold = self.set.holds.iter().find(|hold| hold.hold_id == id);
         let hold = hold.unwrap().clone();
         let granted = self
-            .set
-            .receipts
+            .carried
             .iter()
-            .position(|receipt| receipt.request_id == hold.request_id);
-        let receipt = abandon_hold(
-            &hold,
-            granted.map(|index| &self.set.receipts[index]),
-            submitted,
-            expires_ms,
-            self.set.generation,
-        )?;
-        if let Some(index) = granted {
-            self.set.receipts.remove(index);
-        }
+            .find(|receipt| receipt.request_id == hold.request_id);
+        let receipt = abandon_hold(&hold, granted, submitted, expires_ms, self.set.generation)?;
+        self.set
+            .receipts
+            .retain(|receipt| receipt.request_id != hold.request_id);
         self.take(id);
         self.push(receipt);
         Ok(())

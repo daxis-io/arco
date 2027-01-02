@@ -287,6 +287,111 @@ fn deadlines_are_exact_integers_in_range() {
     }
 }
 
+/// Recomputes the snapshot ID, so that only the changed value itself can be refused.
+fn authenticate(identity: &mut Value) {
+    let fields = identity.as_object_mut().unwrap();
+    fields.remove("snapshot_id");
+    let snapshot = sha256_hex(&canonical(&fields).unwrap());
+    fields.insert("snapshot_id".into(), json!(snapshot));
+}
+
+/// Puts `entry` in place of the only descriptor. Every digest around it is correct.
+fn decode_with(entry: &DescriptorEntry) -> Result<HoldSet> {
+    let mut set = stored(TWO);
+    for hold in &mut set.holds {
+        hold.descriptor_sha256 = entry.sha256.clone();
+    }
+    for receipt in &mut set.receipts {
+        receipt.descriptor_sha256 = Some(entry.sha256.clone());
+        receipt.snapshot_id = Some(snapshot_id(entry));
+    }
+    set.descriptors = vec![entry.clone()];
+    set.accounting = set.measure(&storage())?;
+    decode(&canonical(&set).unwrap())
+}
+
+#[test]
+fn descriptor_identity_values_are_exact() {
+    let with = |key: &str, value: Value| {
+        let mut entry = stored(TWO).descriptors.remove(0);
+        entry.descriptor.input_identity[key] = value;
+        authenticate(&mut entry.descriptor.input_identity);
+        entry.sha256 = sha256_hex(&canonical(&entry.descriptor).unwrap());
+        decode_with(&entry)
+    };
+    with("table_fingerprint", json!(label("other"))).unwrap();
+    for wrong in [
+        Value::Null,
+        json!(1),
+        json!("a".repeat(63)),
+        json!("AB".repeat(32)),
+    ] {
+        assert_refused(
+            with("table_fingerprint", wrong),
+            "fingerprint is not a raw SHA-256",
+        );
+    }
+    let id = "abcdef01-2345-4789-abcd-ef0123456789";
+    with("delta_table_id", json!(id)).unwrap();
+    for wrong in [
+        Value::Null,
+        json!({"id": id}),
+        json!("events"),
+        json!(id.to_uppercase()),
+        json!(id.replace('-', "")),
+        json!(format!("{{{id}}}")),
+        json!(format!("urn:uuid:{id}")),
+    ] {
+        assert_refused(
+            with("delta_table_id", wrong),
+            "Delta metadata ID is not a canonical UUID",
+        );
+    }
+}
+
+/// Each refused entry has a neighbor that is accepted and differs only in the tested value.
+#[test]
+fn authenticated_descriptors_still_obey_the_source_limits() {
+    const SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+    let invalid = "invalid managed Delta snapshot descriptor";
+    let table = Uuid::from_u128(1);
+    let file = |byte_size| vec![object("part-000.parquet", byte_size)];
+    let at = |version| decode_with(&descriptor(&storage(), table, version, file(1000)));
+    at(15).unwrap();
+    assert_refused(at(16), invalid);
+
+    let sized = |total: u64| {
+        // The one log has 100 bytes.
+        decode_with(&descriptor(&storage(), table, 0, file(total - 100)))
+    };
+    sized(SOURCE_BYTES).unwrap();
+    assert_refused(sized(SOURCE_BYTES + 1), invalid);
+
+    let mut objects = descriptor(&storage(), table, 1, file(1000))
+        .descriptor
+        .objects;
+    let with = |objects: &[ManagedDeltaSnapshotObject]| {
+        decode_with(&describe(&storage(), table, 1, objects.to_vec()))
+    };
+    with(&objects).unwrap();
+    objects.swap(0, 1);
+    assert_refused(with(&objects), invalid);
+}
+
+#[test]
+fn descriptors_are_ordered_and_unique() {
+    let mut draft = Draft::new(&stored(TWO), 60_000, 50, 51);
+    draft.acquire(&hold_id(9), named_owner(), "other", 3_600_000, &small(9));
+    let mut set = draft.finish().unwrap();
+    assert_eq!(set.descriptors.len(), 2);
+    let order = "descriptors are duplicated or out of order";
+    set.descriptors.reverse();
+    assert_refused(decode(&canonical(&set).unwrap()), order);
+    set.descriptors.reverse();
+    set.descriptors.insert(0, set.descriptors[0].clone());
+    assert_refused(decode(&canonical(&set).unwrap()), order);
+}
+
 #[test]
 fn descriptors_are_complete_used_and_authentic() {
     refused(TWO, "hold has no descriptor", |v| {
@@ -310,6 +415,7 @@ fn descriptors_are_complete_used_and_authentic() {
         let mut set = stored(TWO);
         let entry = &mut set.descriptors[0];
         change(&mut entry.descriptor);
+        authenticate(&mut entry.descriptor.input_identity);
         entry.sha256 = sha256_hex(&canonical(&entry.descriptor).unwrap());
         for hold in &mut set.holds {
             hold.descriptor_sha256 = entry.sha256.clone();
@@ -343,9 +449,6 @@ fn descriptors_are_complete_used_and_authentic() {
         replaced(&|d| {
             let identity = d.input_identity.as_object_mut().unwrap();
             identity.insert("table_id".into(), json!("00000000000000000000000000000001"));
-            identity.remove("snapshot_id");
-            let snapshot = sha256_hex(&canonical(&identity).unwrap());
-            identity.insert("snapshot_id".into(), json!(snapshot));
         }),
         "table ID is not canonical",
     );

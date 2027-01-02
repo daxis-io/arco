@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 
 use super::barrier::apply_receipt_rule;
 use super::root::{HoldSet, Outcome, PublicationKind, Receipt, StoredHold};
-use super::{KEY_WINDOW_MS, MAX_BATCH_MEMBERS, require};
+use super::{KEY_WINDOW_MS, MAX_BATCH_MEMBERS, portable, require};
 use crate::error::{CatalogError, Result};
 
 /// Builds the receipt of an acquisition that its requester abandoned while the hold existed.
 ///
-/// `stored` is the hold's `granted` receipt, after the receipt rule. Without one, the digest
-/// still comes from the hold. A request with another digest is a conflict.
+/// `stored` is the hold's `granted` receipt from the predecessor, after the receipt rule and
+/// before compaction. It is used even when it is due in this same publication. Without one,
+/// the digest still comes from the hold. A request with another digest is a conflict.
 pub fn abandon_hold(
     hold: &StoredHold,
     stored: Option<&Receipt>,
@@ -23,6 +24,8 @@ pub fn abandon_hold(
             message: "abandon request differs from the acquisition".into(),
         });
     }
+    portable(Some(generation))?;
+    portable(Some(expires_ms))?;
     Ok(Receipt {
         request_id: hold.request_id.clone(),
         request_sha256: hold.request_sha256.clone(),
@@ -51,6 +54,7 @@ pub fn check_transition(
     require(
         successor.publication_kind == PublicationKind::Commit
             && successor.previous.as_ref() == Some(&predecessor.as_previous()?)
+            && successor.generation == portable(predecessor.generation.checked_add(1))?
             && successor.batch_id != predecessor.batch_id,
         "commit does not follow its predecessor",
     )?;
@@ -130,11 +134,18 @@ impl Transition<'_> {
     fn check_holds(&self) -> Result<()> {
         for (id, hold) in &self.before {
             let result = self.results.get(id).map(|receipt| receipt.result);
+            if hold.deadline_ms <= self.successor.time_floor_ms {
+                // Compaction comes before the members, so none of them can name this hold.
+                require(
+                    result.is_none() && !self.after.contains_key(id),
+                    "an expired hold was not compacted",
+                )?;
+                continue;
+            }
             match self.after.get(id) {
                 Some(next) => self.check_kept(hold, next, result)?,
                 None => require(
-                    matches!(result, Some(Outcome::Released | Outcome::Abandoned))
-                        || (result.is_none() && hold.deadline_ms <= self.successor.time_floor_ms),
+                    matches!(result, Some(Outcome::Released | Outcome::Abandoned)),
                     "a live hold was removed without a result",
                 )?,
             }
@@ -197,7 +208,10 @@ impl Transition<'_> {
             .collect::<BTreeMap<_, _>>();
         for receipt in &carried {
             match next.remove(receipt.request_id.as_str()) {
-                Some(kept) if kept == receipt => {}
+                Some(kept) if kept == receipt => require(
+                    receipt.retain_until_ms > self.successor.time_floor_ms,
+                    "a due receipt was not compacted",
+                )?,
                 Some(changed) => self.check_replaced(receipt, changed)?,
                 None => require(
                     receipt.retain_until_ms <= self.successor.time_floor_ms,
@@ -244,7 +258,13 @@ impl Transition<'_> {
         let after = id.and_then(|id| self.after.get(id));
         let valid = match receipt.result {
             Outcome::Granted => before.is_none() && after.is_some(),
-            Outcome::Renewed => before.is_some() && after.is_some(),
+            Outcome::Renewed => {
+                before.is_some()
+                    && after.is_some_and(|hold| {
+                        receipt.revision == Some(hold.revision)
+                            && receipt.deadline_ms == Some(hold.deadline_ms)
+                    })
+            }
             Outcome::Released => {
                 after.is_none()
                     && before.is_some_and(|hold| {

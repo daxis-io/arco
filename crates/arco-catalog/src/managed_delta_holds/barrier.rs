@@ -5,8 +5,8 @@ use arco_core::ScopedStorage;
 use super::enrollment::Enrollment;
 use super::root::{Accounting, HoldSet, PublicationKind, RECORD_TYPE, Receipt};
 use super::{
-    ENCODER, MAX_ENROLLMENT_BYTES, POLICY_VERSION, RECEIPT_TAIL_MS, encode_canonical, require,
-    sha256_hex,
+    ENCODER, MAX_ENROLLMENT_BYTES, POLICY_VERSION, RECEIPT_TAIL_MS, encode_canonical, portable,
+    require, sha256_hex,
 };
 use crate::error::Result;
 use crate::retention_coordination::hold_intent::ArmedHoldPublicationIntent;
@@ -48,13 +48,10 @@ pub fn apply_receipt_rule(
     predecessor_generation: u64,
     observed_ms: u64,
 ) -> Result<()> {
-    let readable = observed_ms.checked_add(RECEIPT_TAIL_MS);
-    require(readable.is_some(), "receipt retention overflows")?;
+    let readable = portable(observed_ms.checked_add(RECEIPT_TAIL_MS))?;
     for receipt in receipts {
         if receipt.generation == predecessor_generation {
-            receipt.retain_until_ms = receipt
-                .retain_until_ms
-                .max(readable.unwrap_or(receipt.retain_until_ms));
+            receipt.retain_until_ms = receipt.retain_until_ms.max(readable);
         }
     }
     Ok(())
@@ -66,15 +63,14 @@ pub fn barrier(
     publication: &PlannedPublication<'_>,
     storage: &ScopedStorage,
 ) -> Result<HoldSet> {
-    let generation = predecessor.generation.checked_add(1);
+    let generation = portable(predecessor.generation.checked_add(1))?;
     require(
         publication.time_floor_ms >= predecessor.time_floor_ms
             && publication.time_floor_ms <= publication.observed_ms,
         "publication time does not follow its predecessor",
     )?;
-    require(generation.is_some(), "hold set generations are exhausted")?;
     let mut set = HoldSet {
-        generation: generation.unwrap_or_default(),
+        generation,
         publication_id: publication.publication_id.into(),
         publication_kind: PublicationKind::Barrier,
         previous: Some(predecessor.as_previous()?),

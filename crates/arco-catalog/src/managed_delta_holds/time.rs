@@ -1,6 +1,6 @@
 //! Time decisions with a bounded clock error. Nothing here reads a clock.
 
-use super::CLOCK_UNCERTAINTY_MS;
+use super::{CLOCK_UNCERTAINTY_MS, portable};
 
 /// One reading of a monitored clock. A caller without a current report has none.
 #[derive(Clone, Copy)]
@@ -28,7 +28,7 @@ impl ClockBounds {
     pub(crate) fn new(reading: Option<ClockReading>, time_floor_ms: u64) -> Option<Self> {
         let reading =
             reading.filter(|reading| reading.reported_error_ms <= CLOCK_UNCERTAINTY_MS)?;
-        let latest_ms = reading.now_ms.checked_add(CLOCK_UNCERTAINTY_MS)?;
+        let latest_ms = portable(reading.now_ms.checked_add(CLOCK_UNCERTAINTY_MS)).ok()?;
         (latest_ms >= time_floor_ms).then(|| Self {
             earliest_ms: reading
                 .now_ms

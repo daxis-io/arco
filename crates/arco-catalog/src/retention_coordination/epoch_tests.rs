@@ -1312,7 +1312,7 @@ fn an_armed_hold_must_have_a_valid_intent() {
         ),
         (
             |intent| intent["observed_ms"] = (MAX_INTEGER + 1).into(),
-            "outside 0 to 2^53 - 1",
+            "above 2^53 - 1",
         ),
         (|intent| intent["version"] = 2.into(), "unsupported hold"),
         (|intent| intent["note"] = 1.into(), "unknown field `note`"),

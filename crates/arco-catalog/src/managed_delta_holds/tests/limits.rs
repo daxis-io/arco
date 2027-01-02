@@ -1,4 +1,8 @@
-//! The largest legal shapes, measured with the real encoder and with every separator.
+//! The largest shapes, measured with the real encoder and with every separator.
+//!
+//! The maximum hold set is a structural upper bound. It satisfies every rule for one hold
+//! set, but no sequence of publications has to reach it. For example, all its times and
+//! generations are 2^53 - 1.
 
 use super::super::root::{Accounting, OwnerKind, Previous, check_slots, slots};
 use super::super::{
@@ -144,6 +148,7 @@ fn assemble(
             receipts,
             ..stored("01-genesis.json")
         },
+        carried: Vec::new(),
         observed_ms: 0,
         members: Vec::new(),
     };

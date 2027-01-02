@@ -35,7 +35,9 @@ fn clock_is_unusable_without_a_bounded_monotone_reading() {
     assert_eq!(bounds(START, 2001, START), None);
     assert_eq!(clock(START - 2001), None);
     assert_eq!(bounds(u64::MAX, 0, START), None);
-    assert!(bounds(MAX_INTEGER, 0, START).is_some());
+    // The upper bound is stored as `observed_ms`.
+    assert!(bounds(MAX_INTEGER - 2000, 0, START).is_some());
+    assert_eq!(bounds(MAX_INTEGER - 1999, 0, START), None);
 }
 
 /// Vector 05: the bytes of 04, read at each side of both clock bounds.

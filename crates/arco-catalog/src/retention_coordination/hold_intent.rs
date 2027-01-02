@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::managed_delta_holds::{
-    ENCODER, MAX_BATCH_MEMBERS, MAX_HOLD_SET_BYTES, is_ulid, require,
+    ENCODER, MAX_BATCH_MEMBERS, MAX_HOLD_SET_BYTES, is_ulid, portable, require,
 };
 
 const INTENT_TYPE: &str = "arco.managed_delta_hold.publication-intent";
@@ -72,6 +72,7 @@ impl ArmedHoldPublicationIntent {
             self.time_floor_ms <= self.observed_ms,
             "hold publication observed a time before its floor",
         )?;
+        portable(Some(self.observed_ms))?;
         let sorted = self.request_ids.iter().collect::<BTreeSet<_>>();
         require(
             self.request_ids.len() <= MAX_BATCH_MEMBERS

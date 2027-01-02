@@ -4056,6 +4056,7 @@ fn record_compaction_publish_retry(
     clippy::large_futures
 )]
 mod tests {
+    mod orphan_report;
     #[cfg(feature = "test-utils")]
     mod push_lease_renewal;
     mod push_pointer_takeover;

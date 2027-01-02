@@ -198,10 +198,6 @@
     {
       "id": "catalog-repair",
       "enabled_when": "Full-scope repair via ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce or the compactor's internal reconcile endpoint"
-    },
-    {
-      "id": "orchestration-repair",
-      "enabled_when": "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the flow compactor's internal reconcile endpoint"
     }
   ],
   "families": [
@@ -3419,7 +3415,7 @@
       "root": "workspace",
       "prefix": "state/orchestration/",
       "key_template": "state/orchestration/{l0/{delta_id}|base/{snapshot_id}}/{table}.parquet, state/orchestration/manifests/{revision}.json",
-      "description": "the flow compactor writes immutable L0, base and manifest objects create-only and lists them for on-demand checks or opt-in periodic repair checks; any controller or API without a remote compactor URL compacts in-process and writes them itself",
+      "description": "the flow compactor writes immutable L0, base and manifest objects create-only and lists them for on-demand checks or opt-in periodic repair checks; no component deletes them; any controller or API without a remote compactor URL compacts in-process and writes them itself",
       "conditions": {
         "create": [
           "if-absent"
@@ -3435,15 +3431,6 @@
             "list"
           ],
           "when": []
-        },
-        {
-          "component": "flow-compactor",
-          "operations": [
-            "delete"
-          ],
-          "when": [
-            "orchestration-repair"
-          ]
         },
         {
           "component": "api",
@@ -3577,21 +3564,6 @@
           "item": "fn check",
           "shows": [
             "caller"
-          ]
-        },
-        {
-          "file": "crates/arco-flow/src/orchestration/compactor/reconciler.rs",
-          "item": "fn repair_with_scope",
-          "shows": [
-            "delete",
-            "caller"
-          ]
-        },
-        {
-          "file": "crates/arco-flow/src/orchestration/compactor/reconciler.rs",
-          "item": "fn delete_prefix",
-          "shows": [
-            "delete"
           ]
         }
       ]

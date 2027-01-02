@@ -150,6 +150,17 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Changed
 
+- Orchestration repair only reports orphans and no longer deletes one, for any
+  report age, policy or scope. The responses of the flow compactor do not change:
+  it repairs the report it has just made, which already deferred every deletion.
+  Library callers that passed an aged report to `OrchestrationReconciler::repair`
+  now get `deferred_paths`, and `OrchestrationReconciler::DELETES_ORPHANS` is
+  `false`. Refusals that only guarded a deletion with an aged report are gone. The
+  storage access contract no longer lists delete on `state/orchestration/` for
+  the flow compactor. On GCS, replacing the manifest pointer still needs it.
+  `docs/runbooks/control-plane-repair-and-dark-launch.md` lists the two conditions
+  before deletion may return.
+
 - The API now rejects uppercase letters in tenant and workspace IDs from JWT
   claims and debug headers. Send the canonical lowercase IDs when issuing
   tokens or setting headers.

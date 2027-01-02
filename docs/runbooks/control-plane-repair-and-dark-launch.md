@@ -206,10 +206,25 @@ heads and validated retention pins. A selected executions snapshot protects the 
 `state/executions/` prefix.
 
 Flow repair defaults to `disabled`; opt in to `dry_run` for periodic diagnostics or `enforce`
-for existing repair attempts. Flow orphan deletion is not effective through either the loop or
-the endpoint: each call checks a fresh report and defers deletion until that report has aged an
-hour. Use report-only reconcile to observe accumulated orphans until durable quarantine and
-fenced deletion are available. `current_head_only` remains for request/config compatibility.
+for existing repair attempts. `current_head_only` remains for request/config compatibility.
+
+### Flow orphans stay in storage
+
+Flow repair never deletes an orphan, in any mode or scope and for any report age, and no setting
+enables deletion. The `full` scope counts each orphan in `deferred_paths`. The `current_head_only`
+scope counts it in `skipped_paths`. Library callers can read
+`OrchestrationReconciler::DELETES_ORPHANS`, which is `false`. Orphans accumulate, so plan storage
+for them and use report-only reconcile to observe them. Repair needs no delete permission
+under `state/orchestration/`. On GCS, replacing the manifest pointer still does.
+
+**Do not delete a reported path by hand while the workspace can publish.** A running publication
+has written objects that no manifest refers to yet. Two conditions must be met before deletion may
+return. The age of a report replaces neither:
+
+1. Every outstanding right to publish can be ended, and no publication can run while a deletion
+   does.
+2. Each deletion is bound to the version of the object that was judged, because manifest IDs are
+   reused.
 
 ## Preconditions
 
@@ -234,7 +249,6 @@ curl -fsS "${ARCO_FLOW_COMPACTOR_ORIGIN:?set the private Flow compactor origin}/
 - `arco_catalog_reconciler_issues_total`
 - `arco_catalog_reconciler_repairs_total`
 - `arco_flow_orch_reconciler_orphans_total`
-- `arco_flow_orch_reconciler_deletes_total`
 - `arco_flow_orch_reconciler_deferred_paths_total`
 - `arco_flow_orch_reconciler_skipped_paths_total`
 - `arco_catalog_repair_automation_runs_total`
@@ -285,8 +299,8 @@ curl --fail-with-body --silent --show-error \
   -d '{"repair":false,"repairScope":"full"}'
 ```
 
-Enforce catalog cleanup explicitly (the flow request below reports deferred paths; it does not
-provide effective orphan deletion):
+Enforce catalog cleanup explicitly (the flow request below reports deferred paths and deletes
+nothing):
 
 ```bash
 curl -fsS http://$ARCO_COMPACTOR_HOST/internal/reconcile \
@@ -369,16 +383,15 @@ protects any artifacts referenced by the legacy root while writers refuse to pro
 
 After upgrading a workspace that failed this way:
 
-- Review the first dry-run report before you delete anything by hand. Once the check passes, it
-  reports the orphans that accumulated while it was failing.
+- Review the first dry-run report. Once the check passes, it reports the orphans that accumulated
+  while it was failing. See [Flow orphans stay in storage](#flow-orphans-stay-in-storage).
 - Expect the flow repair backlog warnings, `ArcoControlPlaneRepairBacklogCountHigh` and
   `ArcoControlPlaneRepairBacklogAgeHigh`, to keep firing while the repair loop runs, in `enforce`
-  mode too. The reconcile endpoint and the repair loop repair the report they have just created,
-  and the one-hour delete quarantine defers every deletion, so these orphans do not drain (#532).
+  mode too. Repair deletes no orphan, so these do not drain (#532).
 
 ### Chain errors
 
-Three errors make the check and the repair fail closed, so nothing is deleted while they remain.
+Three errors make the check and the repair fail closed.
 Repair automation counts each such run as `check_failed`, so
 `ArcoControlPlaneRepairAutomationFailures` fires, and logs the message in the `error` field of its
 `orchestration repair automation check failed` event. The reconcile endpoint returns the message in
@@ -395,10 +408,9 @@ orchestration manifest pointer state/orchestration/manifest.pointer.json is miss
 ```
 
 The error includes the eight newest observed snapshots and the legacy root, when present.
-A check can report a younger snapshot during its quarantine window. An aged repair
-refuses deletion if the report or live listing contains a snapshot and the pointer
-has not selected one. Repair retains the typed missing-pointer conflict and includes snapshots
-known to the report or current listing. Follow [the missing-pointer recovery procedure](#missing-pointer-or-uncertain-provisioning)
+A check reports a snapshot younger than one hour as an orphan instead. Without a pointer, a full
+repair of a report that lists any orphan fails with the typed missing-pointer conflict, which
+includes the snapshots in the current listing. Follow [the missing-pointer recovery procedure](#missing-pointer-or-uncertain-provisioning)
 to establish the last selected head from independent evidence before restoring.
 
 **The legacy root ends the chain above older snapshots:**
@@ -418,9 +430,7 @@ the directories only they reference, may be live history.
   snapshot's original content.
 - If the older snapshots are history from before a lost pointer and you decide that nothing needs
   them, move them out of `state/orchestration/manifests/` instead of deleting them. The directories
-  that only they reference are then reported as orphans, and an enforcing repair with an aged
-  report deletes them. To keep the option of moving the snapshots back, copy those directories
-  too.
+  that only they reference are then reported as orphans and stay in storage.
 
 Then rerun the dry-run reconcile command above and confirm the check passes.
 
@@ -625,7 +635,7 @@ If the removed compatibility request path itself is the problem:
 4. If a compatibility fallback is required, roll back `arco-flow-compactor` and the affected
    writers to the last PI-2-compatible release. This is a temporary escape hatch only.
 5. Re-run dry-run and catalog enforce repair until catalog cleanup findings converge. Track flow
-   orphans separately; flow enforcement does not currently clear them.
+   orphans separately; flow enforcement does not clear them.
 6. Resume traffic only after the compatibility-dependent caller is either upgraded to PI-3 fenced
    requests or the temporary rollback deployment is explicitly accepted.
 
@@ -636,5 +646,6 @@ If the removed compatibility request path itself is the problem:
   not informational telemetry
 - stale fencing rejects should remain zero outside of intentional drills
 - catalog full repair cleans up eligible unversioned orphans and retains versioned snapshots
-- flow orphan cleanup remains deferred until durable quarantine and fenced deletion are available
+- flow orphans stay in storage until the
+  [two conditions for deletion](#flow-orphans-stay-in-storage) are met
 - legacy catalog/orchestration mirror writes and catalog commit-chain writes should remain absent

@@ -1729,7 +1729,7 @@ mod tests {
                 .await
                 .expect("head orphan manifest")
                 .is_some(),
-            "fresh full-scope reports should still defer generic cleanup until the delete quarantine expires"
+            "full-scope repair must defer the orphan"
         );
     }
 

@@ -525,11 +525,10 @@ enum Gate {
     Usage,
     ManagedDelta,
     CatalogRepair,
-    OrchestrationRepair,
 }
 
 impl Gate {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 12] = [
         Self::CatalogEnrollment,
         Self::ControlV1,
         Self::OperatorEndpoints,
@@ -542,7 +541,6 @@ impl Gate {
         Self::Usage,
         Self::ManagedDelta,
         Self::CatalogRepair,
-        Self::OrchestrationRepair,
     ];
 
     const fn id(self) -> &'static str {
@@ -559,7 +557,6 @@ impl Gate {
             Self::Usage => "usage",
             Self::ManagedDelta => "managed-delta",
             Self::CatalogRepair => "catalog-repair",
-            Self::OrchestrationRepair => "orchestration-repair",
         }
     }
 
@@ -592,9 +589,6 @@ impl Gate {
             Self::ManagedDelta => "ARCO_MANAGED_DELTA_ROOT is set on the API",
             Self::CatalogRepair => {
                 "Full-scope repair via ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce or the compactor's internal reconcile endpoint"
-            }
-            Self::OrchestrationRepair => {
-                "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the flow compactor's internal reconcile endpoint"
             }
         }
     }
@@ -657,11 +651,6 @@ impl Gate {
                 COMPACTOR_MAIN,
                 Item::Const("ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV"),
                 r#""ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE""#,
-            ),
-            Self::OrchestrationRepair => (
-                FLOW_COMPACTOR_MAIN,
-                Item::Const("ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV"),
-                r#""ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE""#,
             ),
         };
         caller(file, item, needle)
@@ -3219,7 +3208,7 @@ fn orchestration_families() -> Vec<Family> {
     use Component::{
         Api, FlowAutomationReconciler, FlowCompactor, FlowDispatcher, FlowSweeper, FlowTimerIngest,
     };
-    use Op::{Create, Delete, List, Overwrite, Read};
+    use Op::{Create, List, Overwrite, Read};
     const LOCAL_FLOW: &[Gate] = &[Gate::FlowLocalCompaction];
     const LOCAL_API: &[Gate] = &[Gate::ApiLocalOrchestrationCompaction];
 
@@ -3459,7 +3448,6 @@ fn orchestration_families() -> Vec<Family> {
             ],
             access: vec![
                 always(FlowCompactor, &[Read, Create, List]),
-                gated(FlowCompactor, &[Delete], &[Gate::OrchestrationRepair]),
                 always(Api, &[Read]),
                 gated(Api, &[Create], LOCAL_API),
                 always(FlowDispatcher, &[Read]),
@@ -3519,25 +3507,8 @@ fn orchestration_families() -> Vec<Family> {
                     Item::Fn("check"),
                     "let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;",
                 ),
-                caller(
-                    FLOW_RECONCILER,
-                    Item::Fn("repair_with_scope"),
-                    "let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;",
-                ),
-                does(
-                    Delete,
-                    FLOW_RECONCILER,
-                    Item::Fn("repair_with_scope"),
-                    "self.storage.delete(manifest_path).await?;",
-                ),
-                does(
-                    Delete,
-                    FLOW_RECONCILER,
-                    Item::Fn("delete_prefix"),
-                    "self.storage.delete(&path).await?;",
-                ),
             ],
-            note: "the flow compactor writes immutable L0, base and manifest objects create-only and lists them for on-demand checks or opt-in periodic repair checks; any controller or API without a remote compactor URL compacts in-process and writes them itself",
+            note: "the flow compactor writes immutable L0, base and manifest objects create-only and lists them for on-demand checks or opt-in periodic repair checks; no component deletes them; any controller or API without a remote compactor URL compacts in-process and writes them itself",
         },
         Family {
             id: "orchestration-manifest-pointer",

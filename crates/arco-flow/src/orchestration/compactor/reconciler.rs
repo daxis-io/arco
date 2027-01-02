@@ -1,8 +1,21 @@
-//! Orchestration snapshot reconciliation and orphan cleanup.
+//! Orchestration snapshot reconciliation and orphan reporting.
 //!
-//! This describes ordinary workspaces. A component that serves protected ones has
-//! another walk, which reads the complete history or fails, and never deletes. The
-//! file `reconciler/protected.rs` describes it.
+//! # Orphans stay in storage
+//!
+//! A check reports orphans, and a repair defers every one of them. Nothing here
+//! deletes an object, whatever the report age, policy or scope. Two conditions
+//! must be met before deletion may return; the age of a report replaces neither:
+//!
+//! 1. Every outstanding right to publish can be ended, and no publication can
+//!    run while a deletion does.
+//! 2. Each deletion is bound to the version of the object that was judged,
+//!    because manifest ids are reused.
+//!
+//! # Ordinary and protected workspaces
+//!
+//! The rest of this documentation describes ordinary workspaces. A component that
+//! serves protected ones refuses every repair, and has another walk, which reads the
+//! complete history or fails. The file `reconciler/protected.rs` describes it.
 //!
 //! # Manifest chain walk
 //!
@@ -24,15 +37,12 @@
 //!   yet, or state whose pointer was lost or never landed. The walk cannot
 //!   tell then which snapshot holds the current state, and the legacy root,
 //!   if any, can predate all of them, because builds since v0.1.5 no longer
-//!   update it. A snapshot older than the delete quarantine is not a publish
-//!   in flight, so the check fails with an
+//!   update it. A snapshot that has settled past the policy's minimum age is
+//!   not treated as a publish in flight, so the check fails with an
 //!   [`OrchestrationManifestPointerMissing`]. The check reports a younger one
-//!   as an orphan, which the quarantine defers. While the pointer is still
-//!   missing, a repair whose report has aged fails the same way when the
-//!   report or storage lists any snapshot, settled or not: a snapshot
-//!   published after the report was made is not in it, and a younger one can
-//!   be a first publish whose L0 directory, written before the snapshot, the
-//!   report lists as an orphan.
+//!   as an orphan. While the pointer is still missing, a full repair of a
+//!   report that lists any orphan fails with
+//!   [`Error::MissingManifestPointer`].
 //! - **The legacy root ends the chain at its oldest snapshot.** Builds before
 //!   v0.1.5 recorded the legacy root as the predecessor of a snapshot they
 //!   published while no pointer existed, and overwrote that object with
@@ -45,7 +55,7 @@
 //!   legacy root is history the walk cut off: that link was rewritten, or
 //!   such a build published over a lost pointer. The check then fails with
 //!   an [`OrchestrationManifestChainLegacyRootLink`], and a repair fails the
-//!   same way when its report or the current listing shows such a snapshot.
+//!   same way when its report lists such a snapshot.
 //! - **A revisited manifest fails the check and the repair.** Writers link
 //!   each snapshot to the one the pointer selected when it was published,
 //!   which has a smaller manifest id, so a link back to a manifest the walk
@@ -53,14 +63,14 @@
 //!   source is an [`OrchestrationManifestChainCycle`].
 //!
 //! In these failures the snapshots the walk cannot reach would look like
-//! orphans, and cleanup could delete history or state that is still live,
-//! so the reconciler fails closed instead of reporting a finding and
+//! orphans although they can be history or state that is still live, so the
+//! reconciler fails closed instead of reporting a finding and
 //! carrying on. A legacy root that cannot be read or does not parse fails
 //! closed too, because the walk cannot tell what it references. The chain
 //! errors name the current manifest and every hop with the manifest id,
 //! revision and epoch it records; the missing pointer error names what the
 //! legacy root records and every snapshot. Repair automation counts such a
-//! run as `check_failed` and deletes nothing.
+//! run as `check_failed`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -71,7 +81,7 @@ use serde::{Deserialize, Serialize};
 
 use arco_core::{FlowPaths, ScopedStorage};
 
-use crate::error::{Error, MissingPointerReason, Result};
+use crate::error::{Error, Result};
 use crate::metrics::{labels as metric_labels, names as metric_names};
 use crate::paths::{
     orchestration_base_snapshot_dir, orchestration_l0_dir, orchestration_manifest_pointer_path,
@@ -242,13 +252,10 @@ impl std::error::Error for OrchestrationManifestChainLegacyRootLink {}
 /// A missing manifest pointer while storage lists manifest snapshots.
 ///
 /// Every publish creates the pointer right after its snapshot, so a snapshot
-/// that has outlived the delete quarantine without a pointer means that the
+/// that has settled past the policy's minimum age without a pointer means that the
 /// pointer was lost, or that a first publish stopped before its pointer. The
-/// module documentation describes why the reconciler fails closed then. A
-/// repair with an aged report also fails with it over a younger snapshot,
-/// which can be a first publish in flight; that repair succeeds once the
-/// pointer lands.
-/// [`OrchestrationReconciler`] checks and repairs fail with a storage error
+/// module documentation describes why the reconciler fails closed then.
+/// [`OrchestrationReconciler`] checks fail with a storage error
 /// whose source is this value; [`Self::from_error`] recovers it. The message
 /// starts with `orchestration manifest pointer <path> is missing while
 /// manifest snapshots exist`, then names the legacy root and the eight newest
@@ -260,8 +267,7 @@ pub struct OrchestrationManifestPointerMissing {
     /// What the retired legacy root manifest records, if it exists. Without
     /// a pointer the compactor bootstraps from it.
     pub legacy_root: Option<OrchestrationManifestChainHop>,
-    /// Canonical manifest snapshots, newest first: every one storage lists
-    /// for a check, or that the report or storage lists for a repair.
+    /// Every canonical manifest snapshot storage lists, newest first.
     pub snapshot_paths: Vec<String>,
 }
 
@@ -378,7 +384,7 @@ pub enum CurrentHeadLegacyManifestIssue {
 /// Reconciliation report for immutable orchestration artifacts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrchestrationReconciliationReport {
-    /// When the report was generated. Repair uses this as the start of the delete quarantine.
+    /// When the report was generated. Its age never makes an orphan deletable.
     pub checked_at: DateTime<Utc>,
     /// Current immutable manifest snapshot protected by the pointer, when present.
     pub current_manifest_path: Option<String>,
@@ -405,20 +411,21 @@ impl OrchestrationReconciliationReport {
     }
 }
 
-/// Result of deleting orphaned orchestration artifacts.
+/// Result of an orchestration repair. A repair deletes nothing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OrchestrationRepairResult {
     /// Number of repaired post-commit side-effect paths.
     pub repaired_paths: u64,
     /// Number of repair attempts that failed.
     pub failed_repairs: u64,
-    /// Number of deleted objects.
+    /// Number of deleted objects. Always 0.
     pub deleted_objects: u64,
     /// Number of skipped protected paths from a stale report.
     pub skipped_paths: u64,
-    /// Number of orphan paths deferred until the report ages past the delete quarantine.
+    /// Number of orphan paths left in storage. They are not waiting for the report to age:
+    /// see [`OrchestrationReconciler::DELETES_ORPHANS`].
     pub deferred_paths: u64,
-    /// Total deleted bytes.
+    /// Total deleted bytes. Always 0.
     pub deleted_bytes: u64,
 }
 
@@ -428,7 +435,7 @@ pub struct OrchestrationRepairResult {
 pub enum OrchestrationRepairScope {
     /// Only repair current-head side effects for the visible pointer target.
     CurrentHeadOnly,
-    /// Apply all repairable items, including generic cleanup work such as orphan deletion.
+    /// Apply all repairable items, and count every orphan as deferred.
     Full,
 }
 
@@ -438,10 +445,13 @@ impl OrchestrationRepairScope {
     }
 }
 
-/// Policy controlling destructive orchestration reconciliation behavior.
+/// Policy controlling when a check treats a manifest snapshot as settled.
 #[derive(Debug, Clone)]
 pub struct OrchestrationReconciliationPolicy {
-    /// Minimum age of a reconciliation report before `repair()` deletes discovered orphan paths.
+    /// Minimum age of a manifest snapshot before a check without a pointer fails over it.
+    ///
+    /// The name is from when a repair also compared it with the age of its report. No value
+    /// makes a repair delete anything.
     pub minimum_report_age_before_delete: Duration,
 }
 
@@ -549,10 +559,8 @@ impl ProtectedReferences {
     }
 
     /// Fails when no pointer selects a snapshot while `snapshots` lists a
-    /// canonical snapshot that counts; the module documentation describes
-    /// why. Each entry pairs a path with whether it counts: the check counts
-    /// a snapshot that has settled past the delete quarantine, and an aged
-    /// repair counts every one.
+    /// canonical snapshot that has settled; the module documentation describes
+    /// why. Each entry pairs a path with whether it has settled.
     fn missing_selected_snapshot<'a>(
         &self,
         snapshots: impl IntoIterator<Item = (&'a str, bool)>,
@@ -648,13 +656,19 @@ pub struct OrchestrationReconciler {
 }
 
 impl OrchestrationReconciler {
+    /// Whether any repair deletes the orphans it finds. While this is `false`,
+    /// [`OrchestrationRepairResult::deferred_paths`] counts orphans that stay in
+    /// storage, and a later repair with an older report does not delete them either.
+    /// The module documentation says what must be true before this may change.
+    pub const DELETES_ORPHANS: bool = false;
+
     /// Creates a new orchestration reconciler.
     #[must_use]
     pub fn new(storage: ScopedStorage) -> Self {
         Self::with_policy(storage, OrchestrationReconciliationPolicy::default())
     }
 
-    /// Creates a new orchestration reconciler with an explicit repair policy.
+    /// Creates a new orchestration reconciler with an explicit policy.
     #[must_use]
     pub fn with_policy(
         storage: ScopedStorage,
@@ -677,7 +691,7 @@ impl OrchestrationReconciler {
     ///
     /// Returns an error if manifests or storage metadata cannot be read, if
     /// the legacy root manifest does not parse, if the pointer is missing
-    /// while storage lists a snapshot older than the delete quarantine, if
+    /// while storage lists a snapshot older than the policy's minimum age, if
     /// the manifest chain revisits a manifest, or if it ends at the legacy
     /// root while storage lists an older snapshot outside it. Those last
     /// three errors carry an [`OrchestrationManifestPointerMissing`], an
@@ -746,11 +760,11 @@ impl OrchestrationReconciler {
         })
     }
 
-    /// Deletes orphan immutable manifest snapshots and data directories.
+    /// Repairs a report under the full scope. Orphans are deferred, not deleted.
     ///
     /// # Errors
     ///
-    /// Returns an error if storage reads or deletes fail, or if the manifest
+    /// Returns an error if storage reads fail, or if the manifest
     /// chain fails the walk (see [`Self::repair_with_scope`]).
     pub async fn repair(
         &self,
@@ -762,18 +776,15 @@ impl OrchestrationReconciler {
 
     /// Repairs orchestration issues found in a reconciliation report using an explicit scope.
     ///
-    /// Re-walks the manifest chain first, so it deletes nothing when the
-    /// chain revisits a manifest, or ends at the legacy root while the report
-    /// lists an older snapshot outside it. Without a pointer, a repair that
-    /// would delete, under the full scope with a report aged past the delete
-    /// quarantine, also deletes nothing when the report or storage lists any
-    /// snapshot.
+    /// Re-walks the manifest chain first. It counts a reported path that the
+    /// chain protects as skipped, and every other orphan as deferred. It deletes
+    /// nothing: see [`Self::DELETES_ORPHANS`].
     ///
     /// # Errors
     ///
-    /// Returns an error if storage reads, listings or deletes fail, if the
-    /// legacy root manifest does not parse, if the pointer is missing while
-    /// such a repair finds a snapshot, if the manifest chain revisits a
+    /// Returns an error if storage reads fail, if the legacy root manifest does
+    /// not parse, if the pointer is missing while a full repair gets a report
+    /// that lists any orphan, if the manifest chain revisits a
     /// manifest, or if it ends at the legacy root while the report lists an
     /// older snapshot outside it (see [`Self::check`]).
     ///
@@ -789,56 +800,16 @@ impl OrchestrationReconciler {
             walk.refuse_repair()?;
         }
         let protected = self.current_references(ReadPointer::LegacyEffects).await?;
-        let report_ready_for_delete = self.report_ready_for_delete(report);
-        // A report inside the quarantine, or a scope without generic cleanup,
-        // deletes nothing, so a first publish whose pointer has not landed
-        // yet does not fail it.
-        if report_ready_for_delete && scope.allows_generic_cleanup() && protected.pointer_missing {
-            // A snapshot published after the report was made is not in it.
-            // Every snapshot storage lists counts, settled or not: a younger
-            // one can be a first publish whose L0 directory, written before
-            // the snapshot, the report lists as an orphan.
-            let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;
-            if let Some(missing) = protected.missing_selected_snapshot(
-                report
-                    .orphan_manifest_snapshots
-                    .iter()
-                    .chain(manifest_paths.iter().map(|object| &object.path))
-                    .map(|path| (path.as_str(), true)),
-            ) {
-                return Err(Error::MissingManifestPointer {
-                    reason: MissingPointerReason::CanonicalSnapshots(
-                        missing.snapshot_paths.into_iter().rev().collect(),
-                    ),
-                });
-            }
-        }
-        let report_paths = report.orphan_manifest_snapshots.iter().map(String::as_str);
-        if report_ready_for_delete
-            && scope.allows_generic_cleanup()
-            && protected.legacy_root_link.is_some()
-        {
-            let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;
-            protected.ensure_legacy_root_ends_the_chain(
-                report_paths.chain(manifest_paths.iter().map(|object| object.path.as_str())),
-            )?;
-        } else {
-            protected.ensure_legacy_root_ends_the_chain(report_paths)?;
-        }
+        protected.ensure_legacy_root_ends_the_chain(
+            report.orphan_manifest_snapshots.iter().map(String::as_str),
+        )?;
         if scope.allows_generic_cleanup()
-            && protected.current_manifest_path.is_none()
+            && protected.pointer_missing
             && !(report.orphan_manifest_snapshots.is_empty()
                 && report.orphan_base_dirs.is_empty()
                 && report.orphan_l0_dirs.is_empty())
         {
-            if protected.pointer_missing {
-                return Err(super::bootstrap::missing_pointer(&self.storage).await);
-            }
-            if report_ready_for_delete {
-                return Err(Error::storage(
-                    "refusing destructive repair without a selected orchestration pointer",
-                ));
-            }
+            return Err(super::bootstrap::missing_pointer(&self.storage).await);
         }
         let mut result = OrchestrationRepairResult::default();
 
@@ -866,31 +837,12 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if !report_ready_for_delete {
-                result.deferred_paths += 1;
-                counter!(
-                    metric_names::ORCH_RECONCILER_DEFERRED_PATHS_TOTAL,
-                    metric_labels::REASON => "manifest_snapshot".to_string(),
-                )
-                .increment(1);
-                continue;
-            }
-
-            if let Some(meta) = self.storage.head_raw(manifest_path).await? {
-                self.storage.delete(manifest_path).await?;
-                result.deleted_objects += 1;
-                result.deleted_bytes += meta.size;
-                counter!(
-                    metric_names::ORCH_RECONCILER_DELETES_TOTAL,
-                    metric_labels::REASON => "manifest_snapshot".to_string(),
-                )
-                .increment(1);
-                counter!(
-                    metric_names::ORCH_RECONCILER_DELETED_BYTES_TOTAL,
-                    metric_labels::REASON => "manifest_snapshot".to_string(),
-                )
-                .increment(meta.size);
-            }
+            result.deferred_paths += 1;
+            counter!(
+                metric_names::ORCH_RECONCILER_DEFERRED_PATHS_TOTAL,
+                metric_labels::REASON => "manifest_snapshot".to_string(),
+            )
+            .increment(1);
         }
 
         for prefix in &report.orphan_base_dirs {
@@ -917,33 +869,12 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if !report_ready_for_delete {
-                result.deferred_paths += 1;
-                counter!(
-                    metric_names::ORCH_RECONCILER_DEFERRED_PATHS_TOTAL,
-                    metric_labels::REASON => "base_dir".to_string(),
-                )
-                .increment(1);
-                continue;
-            }
-
-            let (deleted_objects, deleted_bytes) = self.delete_prefix(prefix).await?;
-            result.deleted_objects += deleted_objects;
-            result.deleted_bytes += deleted_bytes;
-            if deleted_objects > 0 {
-                counter!(
-                    metric_names::ORCH_RECONCILER_DELETES_TOTAL,
-                    metric_labels::REASON => "base_dir".to_string(),
-                )
-                .increment(deleted_objects);
-            }
-            if deleted_bytes > 0 {
-                counter!(
-                    metric_names::ORCH_RECONCILER_DELETED_BYTES_TOTAL,
-                    metric_labels::REASON => "base_dir".to_string(),
-                )
-                .increment(deleted_bytes);
-            }
+            result.deferred_paths += 1;
+            counter!(
+                metric_names::ORCH_RECONCILER_DEFERRED_PATHS_TOTAL,
+                metric_labels::REASON => "base_dir".to_string(),
+            )
+            .increment(1);
         }
 
         for prefix in &report.orphan_l0_dirs {
@@ -970,45 +901,19 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if !report_ready_for_delete {
-                result.deferred_paths += 1;
-                counter!(
-                    metric_names::ORCH_RECONCILER_DEFERRED_PATHS_TOTAL,
-                    metric_labels::REASON => "l0_dir".to_string(),
-                )
-                .increment(1);
-                continue;
-            }
-
-            let (deleted_objects, deleted_bytes) = self.delete_prefix(prefix).await?;
-            result.deleted_objects += deleted_objects;
-            result.deleted_bytes += deleted_bytes;
-            if deleted_objects > 0 {
-                counter!(
-                    metric_names::ORCH_RECONCILER_DELETES_TOTAL,
-                    metric_labels::REASON => "l0_dir".to_string(),
-                )
-                .increment(deleted_objects);
-            }
-            if deleted_bytes > 0 {
-                counter!(
-                    metric_names::ORCH_RECONCILER_DELETED_BYTES_TOTAL,
-                    metric_labels::REASON => "l0_dir".to_string(),
-                )
-                .increment(deleted_bytes);
-            }
+            result.deferred_paths += 1;
+            counter!(
+                metric_names::ORCH_RECONCILER_DEFERRED_PATHS_TOTAL,
+                metric_labels::REASON => "l0_dir".to_string(),
+            )
+            .increment(1);
         }
 
         Ok(result)
     }
 
-    fn report_ready_for_delete(&self, report: &OrchestrationReconciliationReport) -> bool {
-        Utc::now().signed_duration_since(report.checked_at)
-            >= self.policy.minimum_report_age_before_delete
-    }
-
     /// Returns the cutoff at or before which a listed object has settled past
-    /// the delete quarantine, or `None` when the quarantine reaches past the
+    /// the policy's minimum age, or `None` when that age reaches past the
     /// earliest representable time.
     fn settled_before(&self) -> Option<DateTime<Utc>> {
         Utc::now().checked_sub_signed(self.policy.minimum_report_age_before_delete)
@@ -1151,25 +1056,6 @@ impl OrchestrationReconciler {
 
         Ok(dirs.into_iter().collect())
     }
-
-    async fn delete_prefix(&self, prefix: &str) -> Result<(u64, u64)> {
-        let scoped_prefix = format!("{prefix}/");
-        let entries = self.storage.list_meta(&scoped_prefix).await?;
-        let mut deleted_objects = 0;
-        let mut deleted_bytes = 0;
-
-        for entry in entries {
-            let path = entry.path.to_string();
-            if !path.starts_with(&scoped_prefix) {
-                continue;
-            }
-            self.storage.delete(&path).await?;
-            deleted_objects += 1;
-            deleted_bytes += entry.size;
-        }
-
-        Ok((deleted_objects, deleted_bytes))
-    }
 }
 
 #[cfg(test)]
@@ -1190,6 +1076,7 @@ mod tests {
     use bytes::Bytes;
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
+    use crate::error::MissingPointerReason;
     use crate::paths::orchestration_manifest_snapshot_path;
 
     use super::super::manifest::{BaseSnapshot, L0Delta, RowCounts, TableArtifact, TablePaths};
@@ -1269,7 +1156,7 @@ mod tests {
     }
 
     /// Storage whose listings report every object two hours old, past the
-    /// default one-hour delete quarantine.
+    /// default one-hour minimum age.
     fn create_settled_storage() -> Result<ScopedStorage> {
         let backend = TestBackend {
             listing_age: Duration::hours(2),
@@ -1305,6 +1192,16 @@ mod tests {
     /// Distinct per manifest so cycle reports can be checked hop by hop.
     fn revision_for(manifest_id: &str) -> String {
         format!("01HQXYZREV{manifest_id}")
+    }
+
+    /// Every object of the workspace, with its version.
+    async fn inventory(storage: &ScopedStorage) -> Result<HashMap<String, String>> {
+        Ok(storage
+            .list_meta("state/orchestration")
+            .await?
+            .into_iter()
+            .map(|meta| (meta.path.to_string(), meta.version))
+            .collect())
     }
 
     async fn write_pointer(
@@ -1640,7 +1537,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repair_defers_fresh_orphans_until_report_ages_out() -> Result<()> {
+    async fn repair_defers_fresh_orphans() -> Result<()> {
         let storage = create_storage().await?;
         let (_current_manifest_path, _current_base_dir, _current_l0_dir) =
             seed_current_manifest(&storage).await?;
@@ -1687,7 +1584,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repair_deletes_aged_orphans_without_touching_current_targets() -> Result<()> {
+    async fn repair_defers_every_orphan_at_any_report_age_and_policy() -> Result<()> {
         let storage = create_storage().await?;
         let (current_manifest_path, current_base_dir, current_l0_dir) =
             seed_current_manifest(&storage).await?;
@@ -1720,16 +1617,38 @@ mod tests {
             )
             .await?;
 
-        let reconciler = OrchestrationReconciler::new(storage.clone());
-        let mut report = reconciler.check().await?;
-        report.checked_at -= Duration::hours(2);
-        let result = reconciler.repair(&report).await?;
-
-        assert!(result.deleted_objects >= 3);
-        assert_eq!(result.deferred_paths, 0);
-        assert!(storage.head_raw(&orphan_manifest_path).await?.is_none());
-        assert!(storage.head_raw(&orphan_base_path).await?.is_none());
-        assert!(storage.head_raw(&orphan_l0_path).await?.is_none());
+        const { assert!(!OrchestrationReconciler::DELETES_ORPHANS) };
+        let before = inventory(&storage).await?;
+        for path in [&orphan_manifest_path, &orphan_base_path, &orphan_l0_path] {
+            assert!(before.contains_key(path), "{path}");
+        }
+        for minimum in [Duration::hours(1), Duration::zero(), Duration::hours(-1)] {
+            let reconciler = OrchestrationReconciler::with_policy(
+                storage.clone(),
+                OrchestrationReconciliationPolicy {
+                    minimum_report_age_before_delete: minimum,
+                },
+            );
+            let report = reconciler.check().await?;
+            for age in [Duration::zero(), Duration::hours(2), Duration::days(3_650)] {
+                let report = OrchestrationReconciliationReport {
+                    checked_at: report.checked_at - age,
+                    ..report.clone()
+                };
+                for (scope, deferred, skipped) in [
+                    (OrchestrationRepairScope::Full, 3, 0),
+                    (OrchestrationRepairScope::CurrentHeadOnly, 0, 3),
+                ] {
+                    let result = reconciler.repair_with_scope(&report, scope).await?;
+                    let case = format!("minimum {minimum}, age {age}, {scope:?}: {result:?}");
+                    assert_eq!(result.deferred_paths, deferred, "{case}");
+                    assert_eq!(result.skipped_paths, skipped, "{case}");
+                    assert_eq!(result.deleted_objects, 0, "{case}");
+                    assert_eq!(result.deleted_bytes, 0, "{case}");
+                    assert_eq!(inventory(&storage).await?, before, "{case}");
+                }
+            }
+        }
         assert!(storage.head_raw(&current_manifest_path).await?.is_some());
         assert!(
             storage
@@ -1919,13 +1838,13 @@ mod tests {
         report.checked_at -= Duration::hours(2);
         let result = reconciler.repair(&report).await?;
 
-        assert_eq!(result.deferred_paths, 0);
+        assert_eq!(result.deferred_paths, 3);
         assert!(storage.head_raw(&history_manifest_path).await?.is_some());
         assert!(storage.head_raw(&history_base_path).await?.is_some());
         assert!(storage.head_raw(&history_l0_path).await?.is_some());
-        assert!(storage.head_raw(&orphan_manifest_path).await?.is_none());
-        assert!(storage.head_raw(&orphan_base_path).await?.is_none());
-        assert!(storage.head_raw(&orphan_l0_path).await?.is_none());
+        assert!(storage.head_raw(&orphan_manifest_path).await?.is_some());
+        assert!(storage.head_raw(&orphan_base_path).await?.is_some());
+        assert!(storage.head_raw(&orphan_l0_path).await?.is_some());
 
         Ok(())
     }
@@ -1975,8 +1894,9 @@ mod tests {
 
         let mut aged_report = report;
         aged_report.checked_at -= Duration::hours(2);
-        let deleted_result = reconciler.repair(&aged_report).await?;
-        assert!(deleted_result.deleted_objects >= 3);
+        let aged_result = reconciler.repair(&aged_report).await?;
+        assert_eq!(aged_result.deferred_paths, 3);
+        assert_eq!(aged_result.deleted_objects, 0);
 
         let stale_report = OrchestrationReconciliationReport {
             checked_at: Utc::now(),
@@ -2021,36 +1941,12 @@ mod tests {
             metric_names::ORCH_RECONCILER_DEFERRED_PATHS_TOTAL,
             "reason=\"l0_dir\"",
         );
-        assert_metric_lines_contain(
-            &metrics,
+        for name in [
             metric_names::ORCH_RECONCILER_DELETES_TOTAL,
-            "reason=\"manifest_snapshot\"",
-        );
-        assert_metric_lines_contain(
-            &metrics,
-            metric_names::ORCH_RECONCILER_DELETES_TOTAL,
-            "reason=\"base_dir\"",
-        );
-        assert_metric_lines_contain(
-            &metrics,
-            metric_names::ORCH_RECONCILER_DELETES_TOTAL,
-            "reason=\"l0_dir\"",
-        );
-        assert_metric_lines_contain(
-            &metrics,
             metric_names::ORCH_RECONCILER_DELETED_BYTES_TOTAL,
-            "reason=\"manifest_snapshot\"",
-        );
-        assert_metric_lines_contain(
-            &metrics,
-            metric_names::ORCH_RECONCILER_DELETED_BYTES_TOTAL,
-            "reason=\"base_dir\"",
-        );
-        assert_metric_lines_contain(
-            &metrics,
-            metric_names::ORCH_RECONCILER_DELETED_BYTES_TOTAL,
-            "reason=\"l0_dir\"",
-        );
+        ] {
+            assert!(!metrics.contains(&format!("{name}{{")), "{name}: {metrics}");
+        }
         assert_metric_lines_contain(
             &metrics,
             metric_names::ORCH_RECONCILER_SKIPPED_PATHS_TOTAL,
@@ -2118,12 +2014,13 @@ mod tests {
             assert!(report.orphan_base_dirs.is_empty(), "{report:?}");
             assert_eq!(report.orphan_l0_dirs, vec![orphan_l0_dir.clone()]);
 
-            // The rest of the check runs: aged orphans are deleted and the
+            // The rest of the check runs: aged orphans are deferred, and the
             // chain, its artifacts and the legacy root object are kept.
             report.checked_at -= Duration::hours(2);
             let result = reconciler.repair(&report).await?;
-            assert_eq!(result.deleted_objects, 2, "{result:?}");
-            assert!(storage.head_raw(&orphan_manifest_path).await?.is_none());
+            assert_eq!(result.deferred_paths, 2, "{result:?}");
+            assert_eq!(result.deleted_objects, 0, "{result:?}");
+            assert!(storage.head_raw(&orphan_manifest_path).await?.is_some());
             for (manifest_path, base_dir, l0_dir) in &chain {
                 assert!(storage.head_raw(manifest_path).await?.is_some());
                 assert!(!storage.list_meta(base_dir).await?.is_empty());
@@ -2594,14 +2491,11 @@ mod tests {
                 orphan_manifest_snapshots: Vec::new(),
                 ..report
             };
-            let error = reconciler
-                .repair(&stale_report)
-                .await
-                .expect_err("current older snapshots still protect their directories");
-            assert_eq!(
-                OrchestrationManifestChainLegacyRootLink::from_error(&error),
-                Some(link)
-            );
+            // A report that names no older snapshot does not fail the repair,
+            // which keeps the directories anyway.
+            let result = reconciler.repair(&stale_report).await?;
+            assert_eq!(result.deferred_paths, 4, "{result:?}");
+            assert_eq!(result.deleted_objects, 0, "{result:?}");
             for (manifest_path, base_dir, l0_dir) in [&first, &second, &third, &fourth, &fifth] {
                 assert!(storage.head_raw(manifest_path).await?.is_some());
                 assert!(!storage.list_meta(base_dir).await?.is_empty());
@@ -2846,8 +2740,8 @@ mod tests {
         Ok(())
     }
 
-    /// Without a pointer, snapshots that have settled past the delete
-    /// quarantine mean that the pointer was lost. The legacy root, if any,
+    /// Without a pointer, snapshots that have settled past the policy's
+    /// minimum age mean that the pointer was lost. The legacy root, if any,
     /// can predate every one of them, so the check and an aged repair fail
     /// closed instead of reporting the snapshots and the directories only
     /// they reference as orphans.
@@ -2962,7 +2856,7 @@ mod tests {
             );
 
             // Report-only scope still runs. Full cleanup requires a pointer,
-            // even when the requested candidates are still quarantined.
+            // whatever the age of the report.
             let skipped = reconciler
                 .repair_with_scope(&report, OrchestrationRepairScope::CurrentHeadOnly)
                 .await?;
@@ -2987,8 +2881,8 @@ mod tests {
     }
 
     /// A first publish writes its snapshot before its pointer. A check in
-    /// between reports a snapshot inside the delete quarantine as an orphan,
-    /// which the quarantine defers, instead of failing; once the pointer
+    /// between reports a snapshot that has not settled as an orphan
+    /// instead of failing; once the pointer
     /// lands the snapshot is protected.
     #[tokio::test]
     async fn check_reports_an_unsettled_snapshot_without_a_pointer_as_an_orphan() -> Result<()> {
@@ -3015,7 +2909,7 @@ mod tests {
             .expect_err("full repair requires a pointer");
         assert!(matches!(error, Error::MissingManifestPointer { .. }));
 
-        // Should the pointer never land, the report fails closed once aged.
+        // Should the pointer never land, an aged report fails the same way.
         let mut aged_report = report.clone();
         aged_report.checked_at -= Duration::hours(2);
         let repair = reconciler.repair(&aged_report).await;
@@ -3115,10 +3009,9 @@ mod tests {
         Ok(())
     }
 
-    /// A snapshot inside the quarantine that the report does not list may be
+    /// An unsettled snapshot that the report does not list may be
     /// a first publish in flight, whose directories the report can list as
-    /// orphans, so it fails an aged repair closed too: nothing is deleted
-    /// until the pointer lands.
+    /// orphans, so an aged repair fails closed until the pointer lands.
     #[tokio::test]
     async fn aged_repair_without_a_pointer_fails_closed_on_an_unsettled_snapshot_it_does_not_list()
     -> Result<()> {
@@ -3157,21 +3050,21 @@ mod tests {
         assert!(storage.head_raw(&first.0).await?.is_some());
         assert!(!storage.list_meta(&first.2).await?.is_empty());
 
-        // Once the pointer lands, the same aged report deletes the orphan and
-        // keeps the snapshot's directories.
+        // Once the pointer lands, the same aged report defers the orphan.
         write_pointer(&storage, "00000000000000000001", &first.0).await?;
         let result = reconciler.repair(&report).await?;
-        assert_eq!(result.deleted_objects, 1, "{result:?}");
-        assert!(storage.list_meta(&orphan_l0_dir).await?.is_empty());
+        assert_eq!(result.deferred_paths, 1, "{result:?}");
+        assert_eq!(result.deleted_objects, 0, "{result:?}");
+        assert!(!storage.list_meta(&orphan_l0_dir).await?.is_empty());
         assert!(storage.head_raw(&first.0).await?.is_some());
         assert!(!storage.list_meta(&first.2).await?.is_empty());
 
         Ok(())
     }
 
-    /// The report counts too: a snapshot the report lists that storage no
-    /// longer lists, for example one moved out after the check, still fails an
-    /// aged repair without a pointer closed, and its directories are kept.
+    /// A snapshot the report lists that storage no longer lists, for example
+    /// one moved out after the check, still fails an aged repair without a
+    /// pointer closed, and its directories are kept.
     #[tokio::test]
     async fn aged_repair_without_a_pointer_fails_closed_on_a_reported_snapshot_storage_lost()
     -> Result<()> {
@@ -3198,7 +3091,7 @@ mod tests {
             .await
             .expect_err("an aged repair without a pointer must not delete what a report lists");
         assert!(
-            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths.as_slice() == std::slice::from_ref(&first.0)),
+            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths.is_empty()),
             "{repair_error}"
         );
         assert!(!storage.list_meta(&first.1).await?.is_empty());
@@ -3207,7 +3100,7 @@ mod tests {
         Ok(())
     }
 
-    /// With a pointer, snapshots older than the quarantine are ordinary
+    /// With a pointer, snapshots older than the minimum age are ordinary
     /// history, so the missing-pointer guard must stay out of the way. A
     /// regression there would fail the check on every workspace that has a
     /// pointer and a snapshot older than an hour.

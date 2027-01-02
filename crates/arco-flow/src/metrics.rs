@@ -149,15 +149,17 @@ pub mod names {
     pub const ORCH_RECONCILER_ORPHANS_TOTAL: &str = "arco_flow_orch_reconciler_orphans_total";
     /// Counter: Repair actions attempted by orchestration reconciliation.
     pub const ORCH_RECONCILER_REPAIRS_TOTAL: &str = "arco_flow_orch_reconciler_repairs_total";
-    /// Counter: Orchestration orphan objects deleted by reconciliation repair.
+    /// Counter: Orchestration orphan objects deleted by reconciliation repair. Repair deletes
+    /// nothing, so this has no samples.
     pub const ORCH_RECONCILER_DELETES_TOTAL: &str = "arco_flow_orch_reconciler_deletes_total";
-    /// Counter: Total bytes deleted by orchestration reconciliation repair.
+    /// Counter: Total bytes deleted by orchestration reconciliation repair. It has no samples
+    /// either.
     pub const ORCH_RECONCILER_DELETED_BYTES_TOTAL: &str =
         "arco_flow_orch_reconciler_deleted_bytes_total";
     /// Counter: Protected paths skipped during orchestration reconciliation repair.
     pub const ORCH_RECONCILER_SKIPPED_PATHS_TOTAL: &str =
         "arco_flow_orch_reconciler_skipped_paths_total";
-    /// Counter: Orphan paths deferred until the reconciliation quarantine window elapses.
+    /// Counter: Orphan paths that orchestration reconciliation repair left in storage.
     pub const ORCH_RECONCILER_DEFERRED_PATHS_TOTAL: &str =
         "arco_flow_orch_reconciler_deferred_paths_total";
     /// Counter: Automated orchestration repair executor runs.
@@ -392,7 +394,7 @@ pub fn register_metrics() {
     );
     describe_counter!(
         names::ORCH_RECONCILER_DEFERRED_PATHS_TOTAL,
-        "Orphan paths deferred until the reconciliation quarantine window elapses"
+        "Orphan paths that orchestration reconciliation repair left in storage"
     );
     describe_counter!(
         names::ORCH_REPAIR_AUTOMATION_RUNS_TOTAL,

@@ -722,18 +722,27 @@ follower at once, on these terms:
 
 - The follower pins HEAD again, authorizes its callers, looks up their receipts
   and writes on the condition of the version that it pinned.
-- If HEAD has not moved, both writes name the same version. The provider accepts
-  at most one of them. `write.sequence` rises and `write.attempt` is random, so
-  HEAD bytes never repeat and the version of the loser never returns, also when
-  the version is a hash of the bytes. The loser can never land, whatever its delay.
-- If the unclear attempt landed first, the follower gets a conflict. It starts
-  again on a base that shows the state and the receipts of that attempt.
+- If the unclear attempt landed before that pin, the follower starts from the
+  state and the receipts of the attempt. Both can then take effect, one after
+  the other.
+- If HEAD has not moved at the pin, both writes name the same version. The
+  provider accepts at most one of them. `write.sequence` rises and
+  `write.attempt` is random, so HEAD bytes never repeat and the version never
+  returns, also when it is a hash of the bytes. If the follower lands first, the
+  attempt can never land, whatever its delay.
+- If the attempt lands between the pin and the write of the follower, the
+  follower gets a conflict. It starts again on a base that shows the state and
+  the receipts of the attempt.
 - A retry with the same key obeys the same rule. Either the receipt is there and
-  is replayed, or the retry competes on the version that the first attempt still
-  needs. One key never selects two creates.
+  is replayed, or the retry competes with a new object ID on the version that the
+  first attempt still needs. One key never selects two creates. ADR-049 has this
+  rule, and the one case where a retry is denied before the attempt is settled: a
+  caller who was disabled in the meantime.
 
-The follower does not need the attempt to be resolved. If the history of the
-attempt cannot be read, only its own callers stay without an answer.
+The follower has no duty to settle the attempt. It still needs all evidence for
+its own commands, which includes the check that HEAD was not rolled back. That
+evidence can lie in the same history as the attempt. If it cannot be read, the
+follower fails too.
 
 An unpublished attempt can be prepared again after authorization and receipt
 lookup on a fresh base. A proof pin cannot serve as the disclosure pin. Read HEAD again after proof,

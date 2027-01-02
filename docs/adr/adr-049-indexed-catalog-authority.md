@@ -78,6 +78,9 @@ no reader for earlier formats and no dual write.
   history reached from HEAD.
 - A missing receipt leaves the outcome unclear while the attempt's original
   HEAD predicate still matches, because a delayed write can still land.
+- An independent follower may publish after an inconclusive proof. It does not
+  wait until the earlier attempt is settled, and it does not settle it. It pins
+  HEAD again and meets every rule here for its own commands.
 - After current authorization and a receipt lookup, the same caller, key and
   frozen command may compete again on that exact HEAD predicate, provided the
   command has no independently visible effect outside HEAD. A new request with

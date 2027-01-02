@@ -4,11 +4,12 @@ use super::super::load::{LoadedHoldSet, load_hold_set};
 use super::super::time::ClockReading;
 use super::super::{ENROLLMENT_PATH, HOLD_SET_PATH};
 use super::workspace::{
-    Probe, State, block_states, enrolled, enrolled_r2, never_enrolled, plain, put, witnessed,
+    Probe, State, block_states, enrolled, enrolled_r2, never_enrolled, plain, plain_of_size, put,
+    witnessed,
 };
 use super::*;
 use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
-use crate::workspace_io_budget::WorkspaceIoBudget;
+use crate::workspace_io_budget::{EPOCH_BYTES, WorkspaceIoBudget};
 
 async fn load(storage: &ScopedStorage) -> Result<Option<LoadedHoldSet>> {
     load_hold_set(storage, &mut WorkspaceIoBudget::new()).await
@@ -298,4 +299,15 @@ fn every_state_is_named_once() {
     assert_eq!(names.len(), states.len());
     let refusals = |state: &State| !state.refusal.is_empty();
     assert!(states.iter().all(refusals));
+}
+
+/// Claims, recovery, collectors and repair have their own tests with the same two sizes.
+#[tokio::test]
+async fn an_epoch_over_the_limit_is_not_read() {
+    for (size, accepted) in [(EPOCH_BYTES, true), (EPOCH_BYTES + 1, false)] {
+        let storage = storage();
+        let epoch = plain_of_size(7, false, size);
+        put(&storage, RETENTION_MUTATION_EPOCH_PATH, epoch).await;
+        assert_eq!(load(&storage).await.is_ok(), accepted, "{size}");
+    }
 }

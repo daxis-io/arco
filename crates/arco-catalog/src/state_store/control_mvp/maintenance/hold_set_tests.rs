@@ -4,9 +4,10 @@
 use super::super::TxnOptions;
 use super::*;
 use crate::managed_delta_holds::tests::workspace::{
-    Probe, State, block_states, enrolled, enrolled_r2, never_enrolled, root_vector,
+    Probe, State, block_states, enrolled, enrolled_r2, never_enrolled, plain_of_size, root_vector,
 };
 use crate::retention_coordination::{RETENTION_MUTATION_EPOCH_PATH, RetentionMutationKind};
+use crate::workspace_io_budget::EPOCH_BYTES;
 use arco_core::{MemoryBackend, ScopedStorage, WritePrecondition};
 use std::collections::BTreeMap;
 
@@ -132,6 +133,36 @@ async fn repeated_collections_never_launder_an_epoch_at_the_floor() {
         }
     }
     assert_eq!(tested, 4);
+}
+
+/// A claim writes a small record. It must not replace an epoch that the loader refuses.
+#[tokio::test]
+async fn an_oversized_epoch_stops_every_page_and_is_kept() {
+    for (size, accepted) in [(EPOCH_BYTES, true), (EPOCH_BYTES + 1, false)] {
+        for cursor in [None, Some(PIN_GC_CURSOR)] {
+            let case = format!("{size} bytes, {cursor:?}");
+            let storage = memory();
+            let (worker, now) = expired_job(&storage).await;
+            let epoch = plain_of_size(7, false, size);
+            let state = never_enrolled().remove(1).with_epoch(epoch.clone());
+            state.install(&storage).await;
+            let before = inventory(&storage).await;
+            let plan = worker.plan_gc_page_at(now, [], cursor).await;
+            assert_eq!(plan.is_ok(), accepted, "{case}");
+            if accepted {
+                let page = worker.collect_gc_page_at(now, [], cursor).await.unwrap();
+                assert!(page.objects_deleted > 0, "{case}");
+                continue;
+            }
+            for pass in 1..=2 {
+                let page = worker.collect_gc_page_at(now, [], cursor).await;
+                assert!(page.is_err(), "{case}, pass {pass}");
+                assert_eq!(inventory(&storage).await, before, "{case}, pass {pass}");
+                let kept = storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await;
+                assert_eq!(kept.unwrap(), epoch, "{case}, pass {pass}");
+            }
+        }
+    }
 }
 
 /// A claim that deletes nothing and settles at once, as a snapshot does.

@@ -1108,6 +1108,97 @@ async fn no_recovery_settles_an_epoch_that_was_claimed_at_the_floor() {
     }
 }
 
+/// Every path that takes over an epoch writes a small record. That must not hide from the
+/// next reader that the epoch was over the limit, which comes from no writer of this format.
+#[tokio::test]
+async fn no_path_replaces_an_oversized_workspace_epoch() {
+    use RetentionMutationKind::{ControlGc, WorkspaceRestoreApply};
+    let ids = BTreeSet::from(["dead".to_owned()]);
+    let settled = idle(claimed(7, ControlGc, "dead"));
+    let restore = claimed(7, WorkspaceRestoreApply, "dead");
+    for (path, record) in [
+        ("root", settled.clone()),
+        ("workspace", settled.clone()),
+        ("maintenance root", settled.clone()),
+        ("bounded", settled),
+        ("adopt", claimed(7, ControlGc, "dead")),
+        ("override", claimed(7, ControlGc, "dead")),
+        ("replay", claimed(7, Claim::MaintenanceRoot.kind(), "claim")),
+        ("terminal", restore.clone()),
+        ("terminal bounded", restore),
+    ] {
+        for (size, accepted) in [(ARMED_EPOCH_LIMIT, true), (ARMED_EPOCH_LIMIT + 1, false)] {
+            let case = format!("{path}, {size} bytes");
+            // The bounded paths refuse every layout but the canonical one, at any size.
+            let accepted = accepted && !path.contains("bounded");
+            let (_, storage) = workspace();
+            let root = RootStorage::from(storage.clone());
+            let epoch = encode_record(&record).unwrap();
+            store(&root, RETENTION_MUTATION_EPOCH_PATH, epoch).await;
+            if record.state == IN_FLIGHT {
+                make_stale(&root).await;
+            }
+            let mut before = stored_bytes(&root).await.unwrap().to_vec();
+            before.resize(size, b' ');
+            store(&root, RETENTION_MUTATION_EPOCH_PATH, before.clone()).await;
+            let result = match path {
+                "root" | "adopt" => Claim::Root.run(&storage).await.map(|_| ()),
+                "workspace" => Claim::Workspace.run(&storage).await.map(|_| ()),
+                "maintenance root" | "replay" => {
+                    Claim::MaintenanceRoot.run(&storage).await.map(|_| ())
+                }
+                "bounded" => Claim::Bounded.run(&storage).await.map(|_| ()),
+                "override" => recover_stale_retention_epoch(&root, "the holder is dead")
+                    .await
+                    .map(|recovered| assert!(recovered.is_some())),
+                "terminal" => RetentionMutationEpoch::settle_terminal_matching_workspace(
+                    storage.clone(),
+                    &mut lease(&storage).await,
+                    WorkspaceRestoreApply,
+                    &ids,
+                )
+                .await
+                .map(|settled| assert!(settled)),
+                _ => {
+                    let mut budget = WorkspaceIoBudget::new();
+                    let mut guard = budget
+                        .acquire_retention_lock(storage.clone(), "terminal")
+                        .await
+                        .unwrap();
+                    RetentionMutationEpoch::settle_terminal_matching_bounded(
+                        &storage,
+                        &mut guard,
+                        WorkspaceRestoreApply,
+                        &ids,
+                        &mut budget,
+                    )
+                    .await
+                    .map(|settled| assert!(settled))
+                }
+            };
+            assert_eq!(result.is_ok(), accepted, "{case}: {result:?}");
+            let kept = stored_bytes(&root).await.unwrap() == before;
+            assert_eq!(kept, !accepted, "{case}");
+        }
+    }
+}
+
+/// The limit protects the hold set. Roots without one keep their behaviour.
+#[tokio::test]
+async fn an_oversized_epoch_of_another_root_is_still_claimed() {
+    let root: RootStorage = IdentityStorage::new(Arc::new(MemoryBackend::new()), "tenant")
+        .unwrap()
+        .into();
+    let mut epoch = vector("epoch-v1-idle.json");
+    epoch.resize(ARMED_EPOCH_LIMIT + 1, b' ');
+    store(&root, RETENTION_MUTATION_EPOCH_PATH, epoch).await;
+    let mut guard = lease(&root).await;
+    let kind = RetentionMutationKind::IdentityReferencePublish;
+    let claim = RetentionMutationEpoch::claim(root.clone(), &mut guard, kind, "claim").await;
+    claim.unwrap().settle().await.unwrap();
+    guard.release().await.unwrap();
+}
+
 struct Enrolled {
     backend: Arc<Recorder>,
     storage: ScopedStorage,

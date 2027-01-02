@@ -271,7 +271,8 @@ impl RetentionMutationEpochRecord {
         Ok(record)
     }
 
-    /// Plain version 1 records have no limit here, as before.
+    /// Every version has the same limit in a workspace, but only these records have it in every
+    /// root. See [`decode_scoped_record`].
     const fn is_bounded(&self) -> bool {
         self.has_armed_intent() || self.hold_set_witness.is_some()
     }
@@ -941,8 +942,8 @@ impl RetentionMutationEpoch {
 ///
 /// # Errors
 ///
-/// Returns an error for an identity root, an armed hold publication or an epoch that does not
-/// follow its enrollment, when `reason` is not a
+/// Returns an error for an identity root, an armed hold publication, an epoch over 256 KiB or an
+/// epoch that does not follow its enrollment, when `reason` is not a
 /// safe audit string, when the retention lease cannot be acquired (a live holder is still
 /// running), or when the record cannot be read or settled exactly.
 pub async fn recover_stale_retention_epoch(
@@ -1180,7 +1181,7 @@ pub struct HoldSetEpoch {
     pub(crate) armed: Option<Box<ArmedHoldPublicationIntent>>,
 }
 
-/// Accepts a plain epoch in any layout, as every claim does.
+/// Accepts a plain epoch in any layout up to the limit, as the unbounded claims do.
 pub(crate) async fn read_hold_set_epoch(
     storage: &ScopedStorage,
     budget: &mut WorkspaceIoBudget,
@@ -1251,11 +1252,19 @@ fn decode_record(bytes: &[u8]) -> Result<RetentionMutationEpochRecord> {
     Ok(record)
 }
 
-/// Decodes a record and checks that its version is legal for this root.
+/// Decodes a record and checks that its version and size are legal for this root.
+///
+/// Every claim, adoption, recovery and settlement reads the epoch through this function before
+/// it writes a small record. Without the size check, that write would hide an epoch which the
+/// hold set loader refuses.
 fn decode_scoped_record(
     bytes: &[u8],
     scope: &AuthorityScope,
 ) -> Result<RetentionMutationEpochRecord> {
+    require(
+        bytes.len() <= ARMED_EPOCH_LIMIT || !has_hold_set(scope),
+        "workspace retention epoch exceeds 256 KiB",
+    )?;
     let record = decode_record(bytes)?;
     require_epoch_scope(&record, scope)?;
     Ok(record)

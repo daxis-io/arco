@@ -2272,6 +2272,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn repair_deletes_nothing_and_keeps_an_oversized_epoch() {
+        use crate::managed_delta_holds::tests::workspace::{plain_of_size, put};
+        use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
+        use crate::workspace_io_budget::EPOCH_BYTES;
+
+        for (size, accepted) in [(EPOCH_BYTES, true), (EPOCH_BYTES + 1, false)] {
+            let storage =
+                ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+            seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+            let stale = seed_unversioned_orphan(&storage, "stale.parquet").await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let reconciler = reconciler_without_minimum_age(storage.clone());
+            let report = reconciler.check(CatalogDomain::Catalog).await.unwrap();
+            let epoch = plain_of_size(7, false, size);
+            put(&storage, RETENTION_MUTATION_EPOCH_PATH, epoch.clone()).await;
+            for pass in 1..=2 {
+                let repaired = reconciler
+                    .repair_with_scope(&report, RepairScope::Full)
+                    .await;
+                assert_eq!(repaired.is_ok(), accepted, "{size} bytes, pass {pass}");
+                let kept = storage.head_raw(&stale).await.unwrap().is_some();
+                assert_eq!(kept, !accepted, "{size} bytes, pass {pass}");
+                let stored = storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await;
+                assert_eq!(stored.unwrap() == epoch, !accepted, "{size}, pass {pass}");
+            }
+        }
+    }
+
     /// A repair with nothing to delete reports success only when the hold state is sound.
     #[tokio::test]
     async fn repair_without_a_deletion_still_stops_at_a_block_state() {

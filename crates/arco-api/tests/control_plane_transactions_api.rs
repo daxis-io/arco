@@ -2123,10 +2123,16 @@ async fn protect_selected_workspace(storage: &arco_core::ScopedStorage) -> Resul
     const ORIGIN_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     let pointer_path = arco_flow::orchestration_manifest_pointer_path();
     let pointer: serde_json::Value = serde_json::from_slice(&storage.get_raw(pointer_path).await?)?;
-    let manifest_path = pointer["manifest_path"].as_str().context("manifest path")?;
+    let manifest_path = pointer
+        .get("manifest_path")
+        .and_then(serde_json::Value::as_str)
+        .context("manifest path")?;
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&storage.get_raw(manifest_path).await?)?;
-    manifest["protected_origin_id"] = ORIGIN_ID.into();
+    manifest
+        .as_object_mut()
+        .context("manifest object")?
+        .insert("protected_origin_id".into(), ORIGIN_ID.into());
     let reservation = serde_json::json!({
         "format_version": 2,
         "mode": "protected",

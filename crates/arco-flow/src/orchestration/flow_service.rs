@@ -48,7 +48,7 @@ static REFUSED_REFRESHES: std::sync::Mutex<BTreeMap<RefreshTarget, (Instant, Str
     std::sync::Mutex::new(BTreeMap::new());
 
 /// How long a refusal answers for the compactor.
-const REFUSED_REFRESH_WAIT: Duration = Duration::from_secs(60);
+const REFUSED_REFRESH_WAIT: Duration = Duration::from_mins(1);
 
 /// Ends the message of a refusal that no request was sent for.
 const REPEATED_REFUSAL: &str =

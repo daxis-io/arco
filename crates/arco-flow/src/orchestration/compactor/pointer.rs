@@ -102,6 +102,20 @@ pub(in crate::orchestration) enum ReadPointer {
     LegacyEffects,
 }
 
+impl ReadPointer {
+    /// Returns whether the reader causes effects, and so must be admitted.
+    const fn has_legacy_effects(self) -> bool {
+        matches!(
+            self,
+            Self::LegacyWrite
+                | Self::LegacyEffects
+                | Self::Manifest {
+                    legacy_effects: true
+                }
+        )
+    }
+}
+
 fn invalid(error: impl std::fmt::Display) -> Error {
     Error::serialization(format!("invalid orchestration manifest pointer: {error}"))
 }
@@ -205,14 +219,7 @@ async fn read_if_present_as(
     mode: ReadPointer,
 ) -> Result<Option<PointerObservation>> {
     let path = orchestration_manifest_pointer_path();
-    let legacy_effects = matches!(
-        mode,
-        ReadPointer::LegacyWrite
-            | ReadPointer::LegacyEffects
-            | ReadPointer::Manifest {
-                legacy_effects: true
-            }
-    );
+    let legacy_effects = mode.has_legacy_effects();
     if legacy_effects {
         super::service::refuse_durable_push_journal(storage).await?;
     }

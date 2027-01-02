@@ -438,7 +438,7 @@ impl<'de> Visitor<'de> for RepeatedKeyVisitor {
                 let known = NAMED_MANIFEST_FIELDS
                     .into_iter()
                     .find(|name| *name == repeated);
-                first = first.or(Some(known.unwrap_or("a field with another name")));
+                first = first.or_else(|| Some(known.unwrap_or("a field with another name")));
             }
         }
         Ok(RepeatedKey(first))

@@ -891,8 +891,7 @@ async fn operations_outside_this_mode_refuse_every_workspace() {
             ("durable start", started.map(drop)),
             (
                 "durable recovery",
-                compactor
-                    .recover_durable_claimed_push(operation)
+                Box::pin(compactor.recover_durable_claimed_push(operation))
                     .await
                     .map(drop),
             ),

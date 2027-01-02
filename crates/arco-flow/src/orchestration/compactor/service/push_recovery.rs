@@ -143,7 +143,10 @@ impl MicroCompactor {
                 let lease = match self.acquire_push_compaction_lease().await {
                     Ok(lease) => lease,
                     Err(cause) => {
-                        tracing::debug!(%cause, "claimed push recovery could not acquire a fresh lease");
+                        self.log_failed_recovery(
+                            &cause,
+                            "claimed push recovery could not acquire a fresh lease",
+                        );
                         return Err(attempt.error);
                     }
                 };
@@ -220,7 +223,10 @@ impl MicroCompactor {
             match self.verify_and_claim_attempt(&put, &error, guard).await {
                 Ok(resolution) => resolution,
                 Err(cause) => {
-                    tracing::debug!(%cause, "claimed push recovery could not establish takeover");
+                    self.log_failed_recovery(
+                        &cause,
+                        "claimed push recovery could not establish takeover",
+                    );
                     return Err(error);
                 }
             };
@@ -234,7 +240,13 @@ impl MicroCompactor {
             claim
                 .verify(&self.storage, &claim.version)
                 .await
-                .map_err(|_| error)?;
+                .map_err(|cause| {
+                    self.log_failed_recovery(
+                        &cause,
+                        "claimed push recovery could not verify its claim",
+                    );
+                    error
+                })?;
             (candidate, claim.version)
         };
         Ok(ClaimedPushResolution {
@@ -251,6 +263,23 @@ impl MicroCompactor {
                 published: false,
             },
         })
+    }
+
+    /// Logs why a recovery failed. Its caller gets the outcome of the publication
+    /// and never this cause, so a refused workspace is a warning for the operator.
+    /// A refusal has no stored text of unbounded length.
+    fn log_failed_recovery(&self, cause: &Error, what: &str) {
+        match cause {
+            Error::ProtectedWorkspaceDamaged { message }
+            | Error::WorkspaceRequiresRecreation { message } => {
+                tracing::warn!(refusal = %message, "{what}");
+            }
+            // The text of this error lists every stored manifest.
+            Error::MissingManifestPointer { .. } if self.workspace.is_protected() => {
+                tracing::warn!(refusal = "the workspace has no pointer", "{what}");
+            }
+            _ => tracing::debug!(%cause, "{what}"),
+        }
     }
 
     async fn verify_and_claim_attempt<'a>(

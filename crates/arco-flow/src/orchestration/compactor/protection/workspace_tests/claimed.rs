@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use arco_core::{ObjectMeta, WritePrecondition, WriteResult};
+use arco_core::{LockInfo, ObjectMeta, WritePrecondition, WriteResult};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -23,14 +23,37 @@ use crate::orchestration::state::{
 #[derive(Debug, Clone, Copy)]
 struct Loss {
     applied: bool,
-    /// Removes the reservation at the same moment.
-    damaged: bool,
+    /// When the reservation disappears.
+    damage: Option<Damage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Damage {
+    WithTheReply,
+    /// After the recovery took its lease, and so after the admission for it.
+    AfterTheLease,
+}
+
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
 struct LossyBackend {
     inner: MemoryBackend,
     armed: Mutex<Option<(Loss, usize)>>,
+    /// The reservation to remove when the next lease is taken.
+    doomed: Mutex<Option<String>>,
 }
 
 impl LossyBackend {
@@ -81,19 +104,34 @@ impl StorageBackend for LossyBackend {
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
         let Some(loss) = self.take_loss(path) else {
-            return self.inner.put(path, data, precondition).await;
+            // A released lock and a floor are records that already expired.
+            let doomed = if path == orchestration_compaction_lock_path()
+                && !serde_json::from_slice::<LockInfo>(&data)
+                    .unwrap()
+                    .is_expired()
+            {
+                self.doomed.lock().unwrap().take()
+            } else {
+                None
+            };
+            let written = self.inner.put(path, data, precondition).await?;
+            if let Some(reservation) = doomed {
+                self.inner.delete(&reservation).await?;
+            }
+            return Ok(written);
         };
         if loss.applied {
             let written = self.inner.put(path, data, precondition).await?;
             assert!(matches!(written, WriteResult::Success { .. }));
         }
-        if loss.damaged {
-            let root = path
-                .strip_suffix(orchestration_manifest_pointer_path())
-                .unwrap();
-            self.inner
-                .delete(&format!("{root}{RESERVATION_PATH}"))
-                .await?;
+        let root = path
+            .strip_suffix(orchestration_manifest_pointer_path())
+            .unwrap();
+        let reservation = format!("{root}{RESERVATION_PATH}");
+        match loss.damage {
+            Some(Damage::WithTheReply) => self.inner.delete(&reservation).await?,
+            Some(Damage::AfterTheLease) => *self.doomed.lock().unwrap() = Some(reservation),
+            None => {}
         }
         Err(arco_core::Error::storage("injected: the reply was lost"))
     }
@@ -345,7 +383,7 @@ async fn a_lost_publication_reply_is_resolved_in_the_same_history() {
         let original = lease.fencing_token().sequence();
         let loss = Loss {
             applied,
-            damaged: false,
+            damage: None,
         };
         backend.lose_publication(loss);
         let done = compactor
@@ -372,11 +410,17 @@ async fn a_lost_publication_reply_is_resolved_in_the_same_history() {
     }
 }
 
-/// The recovery takes a claim of its own. It needs an admission like every other.
+/// The recovery takes a lease and a claim of its own. Both need an admission. The
+/// caller learns the outcome of its publication, and the operator of the damage.
 #[tokio::test]
 async fn a_recovery_does_not_claim_a_workspace_that_was_damaged_meanwhile() {
     let _admission = admit_completion_record();
-    for applied in [true, false] {
+    for (applied, damage) in [
+        (true, Damage::WithTheReply),
+        (false, Damage::WithTheReply),
+        (true, Damage::AfterTheLease),
+        (false, Damage::AfterTheLease),
+    ] {
         let (backend, compactor, _) = lossy_workspace().await;
         let storage = compactor.scoped_storage();
         let paths = ledger_only(storage, "second").await;
@@ -384,14 +428,24 @@ async fn a_recovery_does_not_claim_a_workspace_that_was_damaged_meanwhile() {
         let original = lease.fencing_token().sequence();
         let loss = Loss {
             applied,
-            damaged: true,
+            damage: Some(damage),
         };
         backend.lose_publication(loss);
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
         let error = compactor
             .compact_events_claimed_recovering_requiring(paths, &protected_capabilities(), lease)
             .await
             .map(drop)
             .expect_err("no reservation");
+        drop(logging);
+        assert_eq!(*backend.doomed.lock().unwrap(), None);
         // The outcome of the publication is what the caller must know.
         assert!(
             matches!(
@@ -404,6 +458,17 @@ async fn a_recovery_does_not_claim_a_workspace_that_was_damaged_meanwhile() {
             "{error:?}"
         );
         assert_eq!(stored(storage).await.claim().unwrap().0.get(), original);
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let step = match damage {
+            Damage::WithTheReply => "could not acquire a fresh lease",
+            Damage::AfterTheLease => "could not establish takeover",
+        };
+        assert!(
+            logs.lines().any(|line| line.contains(" WARN ")
+                && line.contains(step)
+                && line.contains(PROTECTED_STATE_DAMAGED)),
+            "{damage:?}: {logs}"
+        );
     }
 }
 

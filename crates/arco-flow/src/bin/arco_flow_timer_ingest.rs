@@ -74,6 +74,8 @@ struct ErrorResponse {
 struct ApiError {
     status: StatusCode,
     message: String,
+    /// The code of a 409 answer.
+    conflict_code: &'static str,
 }
 
 impl ApiError {
@@ -81,6 +83,7 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             message: message.into(),
+            conflict_code: "CONFLICT",
         }
     }
 }
@@ -95,6 +98,7 @@ impl From<Error> for ApiError {
                 StatusCode::INTERNAL_SERVER_ERROR
             },
             message: message.unwrap_or_else(|| error.to_string()),
+            conflict_code: error.workspace_conflict_code(),
         }
     }
 }
@@ -102,7 +106,10 @@ impl From<Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if self.status == StatusCode::CONFLICT {
-            return arco_flow::service::flow_conflict_response(&self.message);
+            return arco_flow::service::flow_conflict_response_with_code(
+                self.conflict_code,
+                &self.message,
+            );
         }
         (
             self.status,
@@ -392,6 +399,21 @@ mod tests {
         })
         .into_response();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    /// The queue retries by status alone, so the code cannot start a retry.
+    #[tokio::test]
+    async fn timer_ingest_answers_each_workspace_refusal_with_its_code() {
+        for refusal in arco_flow::error::WorkspaceRefusal::ALL {
+            let response = ApiError::from(refusal.received("refused".into())).into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .expect("body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+            assert_eq!(body["code"], refusal.code());
+            assert_eq!(body["message"], "refused");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use arco_core::ScopedStorage;
 
 use super::{
-    DecodedPointer, Error, LogicalPointer, MicroCompactor, OrchestrationManifest,
+    ClaimedPointer, DecodedPointer, Error, LogicalPointer, MicroCompactor, OrchestrationManifest,
     PublishManifestError, ReadPointer, Result, fold_capabilities, pointer,
 };
 use crate::error::PROTECTED_WORKSPACE;
@@ -61,10 +61,24 @@ impl MicroCompactor {
             legacy_effects: true,
         };
         let observed = pointer::read_as(&self.storage, self.workspace, mode).await?;
+        self.admit_selection(&observed.decoded).await
+    }
+
+    /// Returns which workspaces this compactor serves.
+    pub(in crate::orchestration) const fn workspace_mode(&self) -> WorkspaceMode {
+        self.workspace
+    }
+
+    /// Judges a pointer that was already read, and reads the manifest it selects.
+    pub(in crate::orchestration) async fn admit_selection(
+        &self,
+        decoded: &DecodedPointer,
+    ) -> Result<Admission> {
+        decoded.require_kind(&self.storage, self.workspace).await?;
         let (manifest, _) = self
-            .manifest_and_snapshot(&observed.decoded.logical, observed.decoded.protected)
+            .manifest_and_snapshot(&decoded.logical, decoded.protected)
             .await?;
-        self.admit(&observed.decoded, &manifest).await
+        self.admit(decoded, &manifest).await
     }
 
     /// Judges a pointer and the manifest it selects, which were already read.
@@ -152,23 +166,31 @@ impl MicroCompactor {
     /// Returns the IDs that the next publication must keep, from the exact
     /// pointer that it replaces.
     ///
-    /// No caller can supply them. An ordinary publication has none.
+    /// No caller can supply them. An ordinary publication has none. A claimed
+    /// publication takes them from the pointer it claimed, and the exact version of
+    /// that claim is the condition of its write.
     pub(super) async fn predecessor_ids(
         &self,
         current_pointer_version: &str,
+        claim: Option<&ClaimedPointer<'_>>,
     ) -> std::result::Result<Option<ProtectedIds>, PublishManifestError> {
         if !self.workspace.is_protected() {
             return Ok(None);
         }
-        let observed =
-            pointer::read_as(&self.storage, self.workspace, ReadPointer::LegacyWrite).await?;
-        if observed.physical_version.as_deref() != Some(current_pointer_version) {
-            return Err(PublishManifestError::ConcurrentWrite);
-        }
-        observed
-            .decoded
-            .protected
-            .map(Some)
+        let ids = if let Some(claim) = claim {
+            if claim.version != current_pointer_version {
+                return Err(PublishManifestError::ConcurrentWrite);
+            }
+            claim.decoded.protected
+        } else {
+            let observed =
+                pointer::read_as(&self.storage, self.workspace, ReadPointer::LegacyWrite).await?;
+            if observed.physical_version.as_deref() != Some(current_pointer_version) {
+                return Err(PublishManifestError::ConcurrentWrite);
+            }
+            observed.decoded.protected
+        };
+        ids.map(Some)
             .ok_or_else(|| damaged_state("its pointer changed to an ordinary one").into())
     }
 }

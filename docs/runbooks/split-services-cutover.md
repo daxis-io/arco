@@ -198,9 +198,10 @@ no single known code, or a code with a status that is not in its row, for exampl
 from an older compactor or a proxy. These callers wait six seconds, so they report
 a contended lock as a timeout.
 
-One answer stops the activation: a 409 whose body has the code
-`PROTECTED_WORKSPACE`. The caller then appends and enqueues nothing, answers 409
-itself, logs `lease expiry refresh refused; stopping this pass`, and increments
+One kind of answer stops the activation: a 409 whose body has the code
+`PROTECTED_WORKSPACE`, `WORKSPACE_REQUIRES_RECREATION` or
+`PROTECTED_WORKSPACE_DAMAGED`. The caller then appends and enqueues nothing,
+answers 409 itself, logs `lease expiry refresh refused; stopping this pass`, and increments
 the same counter. For the next minute, each process answers its other activations
 with the same 409 and sends no request. The message of such an answer ends with
 `(repeated from a refusal in the last minute; the compactor was not asked again)`.
@@ -210,14 +211,29 @@ wait one minute before you judge the result, or restart the process.
 ### Refused protected workspaces
 
 No released build serves protected workspaces yet. A component that does serve
-them refuses every other workspace, and its message says what to do:
+them refuses every other workspace. The compactor, the API, the dispatcher, the
+sweeper, timer ingest, the automation reconciler and worker pull answer 409 with
+one of the codes below. Two kinds of repetition are different:
 
-- `orchestration workspace requires recreation`: the workspace was not protected
-  from its start. Nothing can add the protection later.
-- `protected orchestration state is damaged or incomplete`: stop the writers and
-  **check whether recovery is possible**. It may not be. Create nothing until you
-  know. This message does not prove that the workspace was ever protected. It says
-  only that its stored parts are damaged, missing or contradict each other.
+- **Application retries:** no Arco service sends the same request again because of
+  such an answer.
+- **Queue redelivery:** a queue or a scheduler can deliver the same task again after
+  any unsuccessful answer, whatever its code. How often is the queue's own setting,
+  and a queue that you operate can have no limit. Each redelivery is refused again
+  until you repair the workspace. No user code runs while the workspace stays
+  refused. After a repair, a running attempt can execute again under the
+  at-least-once rules.
+
+The code and the start of the message say what to do:
+
+- `WORKSPACE_REQUIRES_RECREATION`, `orchestration workspace requires recreation`:
+  the workspace was not protected from its start. Nothing can add the protection
+  later.
+- `PROTECTED_WORKSPACE_DAMAGED`, `protected orchestration state is damaged or
+  incomplete`: stop the writers and **check whether recovery is possible**. It may
+  not be. Create nothing until you know. This message does not prove that the
+  workspace was ever protected. It says only that its stored parts are damaged,
+  missing or contradict each other.
 
 A damaged workspace stays refused at restore in these cases:
 
@@ -230,6 +246,26 @@ Do not write or edit a reservation, a pointer or a manifest by hand. If a manife
 does not record a required capability, do not add the capability to it: that would
 only relabel a history that was made without it. Recovery then needs a protected
 cut that was verified separately.
+
+`/internal/reconcile` only reports orphans of a protected workspace, and never deletes
+one. It makes the report first, also for a request with `repair`. If the report fails,
+the answer is the error of the report. Otherwise a request with `repair` gets 409
+`PROTECTED_WORKSPACE`. Use the dry-run mode of repair automation, because enforcement
+fails in each run that finds an orphan. The report reads the complete history first. There is no report if
+the workspace is refused, if a manifest is missing or damaged, if the history has more
+than 65,536 manifests, or if the pointer changes meanwhile. A longer history is not
+damaged. A reported path is a candidate only, because a running publication has
+written objects that no manifest refers to yet.
+
+**Do not delete a reported path by hand.** Two conditions must be met before any
+deletion is enabled. The age of a report replaces neither:
+
+1. Every outstanding right to publish can be ended, and no publication can run during
+   the deletion. Without this, a publisher that pauses before its pointer write can
+   resume after the deletion and select objects that no longer exist.
+2. Each deletion is bound to the version of the object that was judged. Manifest IDs
+   are reused. Without this, a second cleanup with the same report can delete a
+   manifest that was published again under the same path.
 
 ### After activation
 

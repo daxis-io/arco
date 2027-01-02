@@ -85,9 +85,13 @@ impl IndexedCatalog {
     ///
     /// `load` must return the enforcing authorizer for exactly the given scope
     /// and ledger position. It runs at admission and disclosure after HEAD is pinned
-    /// and before any other read of the indexed root. Only a
-    /// [`CatalogError::Storage`] from it is reported to the caller; other
-    /// evidence errors refuse.
+    /// and before any other read of the indexed root.
+    ///
+    /// If `load` fails at admission, nobody is admitted and nothing is written.
+    /// A [`CatalogError::Storage`] from it is returned unchanged, with its message.
+    /// Any other error is logged and becomes a [`CatalogError::Storage`] without
+    /// the reason. Neither is a denial. Only the HTTP response hides the reason in
+    /// both cases. If `load` fails at disclosure, the outcome is unknown.
     ///
     /// # Errors
     /// Refuses an invalid name or key, a denied or unverifiable caller, a taken
@@ -188,7 +192,7 @@ impl IndexedCatalog {
             .into_iter()
             .map(|(name, caller, key)| self.catalog_command(name, caller, key))
             .collect::<Result<Vec<_>>>()?;
-        let mut publisher = self.publisher();
+        let publisher = self.publisher();
         let mut results = Vec::with_capacity(commands.len());
         while !commands.is_empty() {
             let count = commands.len();

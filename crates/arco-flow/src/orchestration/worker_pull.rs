@@ -57,6 +57,7 @@ use super::{
         DispatchOutboxRow, DispatchStatus, FoldState, MicroCompactor, OrchestrationManifest,
         TaskRow, TaskState,
         pointer::claim::{ClaimedPointer, prepare_lock_floor},
+        protection::WorkspaceMode,
         service::{DeltaTombstoneMode, refuse_durable_push_journal},
     },
     events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome},
@@ -142,6 +143,15 @@ impl PullError {
         match self {
             Self::Authority(error) => error.workspace_refusal_message(),
             _ => None,
+        }
+    }
+
+    /// The code of a 409 answer with this error.
+    #[must_use]
+    pub fn workspace_conflict_code(&self) -> &'static str {
+        match self {
+            Self::Authority(error) => error.workspace_conflict_code(),
+            _ => "CONFLICT",
         }
     }
 
@@ -1809,11 +1819,18 @@ impl WorkerPull {
     ) -> crate::error::Result<(ClaimedPointer<'a>, OrchestrationManifest)> {
         refuse_durable_push_journal(&self.storage).await?;
         let mut selected = None;
-        let claim = ClaimedPointer::acquire_checked(&self.storage, guard, async |logical| {
-            selected = Some(self.compactor.manifest_for_pointer(logical).await?);
-            Ok(())
-        })
-        .await?;
+        // Worker pull refused protected mode before it took the lock.
+        let ordinary = WorkspaceMode::UNPROTECTED;
+        let claim =
+            ClaimedPointer::acquire_checked(&self.storage, ordinary, guard, async |pointer| {
+                selected = Some(
+                    self.compactor
+                        .manifest_for_pointer(&pointer.logical)
+                        .await?,
+                );
+                Ok(())
+            })
+            .await?;
         let manifest = selected
             .ok_or_else(|| Error::configuration("pointer claim did not read its manifest"))?;
         Ok((claim, manifest))

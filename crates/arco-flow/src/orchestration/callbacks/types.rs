@@ -7,6 +7,8 @@ pub use arco_worker_contract::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::error::WorkspaceRefusal;
+
 #[cfg(test)]
 use chrono::Utc;
 
@@ -322,9 +324,9 @@ pub enum CallbackStorageError {
     /// The selected or pending orchestration pointer is missing.
     #[error("{0}")]
     MissingManifestPointer(String),
-    /// This build refuses the workspace, because it is protected.
-    #[error("{0}")]
-    ProtectedWorkspace(String),
+    /// The whole workspace is refused, for this reason and with this message.
+    #[error("{1}")]
+    RefusedWorkspace(WorkspaceRefusal, String),
     /// Any other failure to write or reload callback state.
     #[error("{0}")]
     Other(String),
@@ -359,8 +361,8 @@ pub enum CallbackResult<T> {
     NotFound(CallbackError),
     /// The orchestration pointer was lost (409).
     MissingManifestPointer(String),
-    /// This build refuses the workspace, because it is protected (409).
-    ProtectedWorkspace(String),
+    /// The whole workspace is refused, for this reason and with this message (409).
+    RefusedWorkspace(WorkspaceRefusal, String),
     /// Internal error (500).
     InternalError(String),
 }
@@ -374,7 +376,9 @@ impl<T> CallbackResult<T> {
             CallbackStorageError::MissingManifestPointer(message) => {
                 Self::MissingManifestPointer(message)
             }
-            CallbackStorageError::ProtectedWorkspace(message) => Self::ProtectedWorkspace(message),
+            CallbackStorageError::RefusedWorkspace(refusal, message) => {
+                Self::RefusedWorkspace(refusal, message)
+            }
             CallbackStorageError::Other(message) => fallback(message),
         }
     }
@@ -385,9 +389,7 @@ impl<T> CallbackResult<T> {
         match self {
             Self::Ok(_) => 200,
             Self::BadRequest(_) => 400,
-            Self::Conflict(_) | Self::MissingManifestPointer(_) | Self::ProtectedWorkspace(_) => {
-                409
-            }
+            Self::Conflict(_) | Self::MissingManifestPointer(_) | Self::RefusedWorkspace(..) => 409,
             Self::Gone(_) => 410,
             Self::Unauthorized(_) => 401,
             Self::NotFound(_) => 404,

@@ -1179,7 +1179,7 @@ async fn the_fence_of_a_new_deploy_selects_the_marker_under_the_documented_grant
         .expect("acquire lock");
 
     fence_earlier_publishers(
-        &deployment.api_storage(),
+        &MicroCompactor::new(deployment.api_storage()),
         Some(&url),
         lease.fencing_token().sequence(),
     )

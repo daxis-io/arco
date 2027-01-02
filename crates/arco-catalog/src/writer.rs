@@ -53,7 +53,8 @@ use crate::event_writer::EventWriter;
 use crate::idempotency::{
     CatalogIdempotencyMarker, CatalogOperation, DEFAULT_STALE_TIMEOUT, IdempotencyCheck,
     IdempotencyStatus, IdempotencyStore, IdempotencyStoreImpl, MarkerStanding, ObjectVersion,
-    ReplayBindings, canonical_request_hash, check_idempotency_bound, validate_uuidv7,
+    ReplayBindings, canonical_request_hash, check_idempotency_bound, replay_target_unavailable,
+    validate_uuidv7,
 };
 use crate::lock::DistributedLock;
 use crate::managed_delta::{
@@ -2072,22 +2073,12 @@ impl CatalogWriter {
         Ok(Some(table))
     }
 
-    fn idempotency_target_changed(kind: &str) -> CatalogError {
-        Self::idempotency_request_failed(
-            409,
-            format!(
-                "the {kind} created by this request was deleted or replaced since it was \
-                 created; use a new Idempotency-Key to create it again"
-            ),
-        )
-    }
-
     async fn replay_catalog_by_name(&self, name: &str, entity_id: &str) -> Result<Catalog> {
         crate::reader::CatalogReader::new_with_scope(self.storage.clone(), self.scope.clone())
             .get_catalog(name)
             .await?
             .filter(|catalog| catalog.id == entity_id)
-            .ok_or_else(|| Self::idempotency_target_changed("catalog"))
+            .ok_or_else(replay_target_unavailable)
     }
 
     async fn replay_schema_by_name(
@@ -2101,7 +2092,7 @@ impl CatalogWriter {
             .await?
             .into_iter()
             .find(|candidate| candidate.name == schema && candidate.id == entity_id)
-            .ok_or_else(|| Self::idempotency_target_changed("schema"))
+            .ok_or_else(replay_target_unavailable)
     }
 
     async fn replay_table_by_name(
@@ -2115,7 +2106,7 @@ impl CatalogWriter {
             .get_table_in_schema(catalog, schema, table)
             .await?
             .filter(|candidate| candidate.id == entity_id)
-            .ok_or_else(|| Self::idempotency_target_changed("table"))
+            .ok_or_else(replay_target_unavailable)
     }
 
     fn single_event_sync_compact_request(
@@ -8475,7 +8466,7 @@ mod tests {
             .expect_err("a deleted schema must not replay");
         assert!(
             matches!(&deleted, CatalogError::RequestFailed { http_status: 409, message }
-                if message.contains("use a new Idempotency-Key")),
+                if message.contains("only for an intentional new create")),
             "unexpected error: {deleted:?}"
         );
 
@@ -8545,7 +8536,7 @@ mod tests {
             .expect_err("a dropped table must not replay");
         assert!(
             matches!(&dropped, CatalogError::RequestFailed { http_status: 409, message }
-                if message.contains("use a new Idempotency-Key")),
+                if message.contains("only for an intentional new create")),
             "unexpected error: {dropped:?}"
         );
         let recreated = writer
@@ -8601,7 +8592,7 @@ mod tests {
             .expect_err("a deleted catalog must not replay");
         assert!(
             matches!(&deleted, CatalogError::RequestFailed { http_status: 409, message }
-                if message.contains("use a new Idempotency-Key")),
+                if message.contains("only for an intentional new create")),
             "unexpected error: {deleted:?}"
         );
 

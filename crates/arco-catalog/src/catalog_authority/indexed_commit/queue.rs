@@ -1,5 +1,17 @@
 //! Optional, process-local admission to one tenant-bound indexed publisher.
 //! No authority lives here. Another process can always win the HEAD CAS.
+//!
+//! No attempt is held after a HEAD write with an unknown outcome. The next group
+//! pins HEAD again and sees one of two states:
+//! - HEAD has moved. The group starts from that state. It has the receipts of the
+//!   original if that landed. Otherwise the original can never land.
+//! - HEAD has not moved. Both writes then name the same version, and the store
+//!   accepts at most one. If the original lands first, the group conflicts and
+//!   starts again. If the group lands first, the original can never land, because
+//!   HEAD bytes never repeat.
+//!
+//! The original callers keep the unknown outcome and retry with their keys. Direct
+//! creates and a restarted server rely on the same argument.
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -10,8 +22,8 @@ use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep_until};
 
 use super::{
-    Attempt, CatalogAuthorizer, CatalogCaller, CatalogError, ControlPlaneScope, IndexedCatalog,
-    PermissionPin, Publisher, RawValue, Resolution, Result, Work, unknown,
+    CatalogAuthorizer, CatalogCaller, CatalogError, ControlPlaneScope, IndexedCatalog,
+    PermissionPin, Publisher, RawValue, Result, unknown,
 };
 use crate::catalog_authority::validate_name;
 use crate::idempotency::validate_uuidv7;
@@ -47,9 +59,6 @@ struct State {
     stopped: bool,
     // Charge the entire sealed batch until all ordered suffixes have drained.
     active: usize,
-    // An unresolved conditional write must survive an empty queue. The
-    // next drain attempts proof before allowing any new publication.
-    pending: Option<Attempt>,
 }
 
 struct Entry {
@@ -169,8 +178,9 @@ impl IndexedCatalogQueue {
     }
 }
 
-// Closing admission on abnormal exit prevents a replacement worker from
-// bypassing an unrecorded attempt. In-flight receivers see Unknown.
+// A worker that ends abnormally closes this queue until the metastore is opened
+// again. Its write may still land, so in-flight receivers see Unknown. Closing
+// is not what makes a later create safe. The condition on HEAD does that.
 struct Worker {
     queue: Arc<IndexedCatalogQueue>,
     finished: bool,
@@ -197,11 +207,10 @@ enum Next {
 }
 
 impl State {
-    fn next(&mut self, pending: &mut Option<Attempt>) -> Next {
+    fn next(&mut self) -> Next {
         self.active = 0;
         self.fifo.retain(|entry| !entry.reply.is_closed());
         let Some(first) = self.fifo.front() else {
-            self.pending = pending.take();
             self.running = false;
             return Next::Done;
         };
@@ -228,19 +237,13 @@ impl State {
 
 impl Worker {
     async fn run(mut self) {
-        let mut publisher = self.queue.catalog.publisher();
-        publisher.root.pending = {
-            let Ok(mut state) = self.queue.state.lock() else {
-                return;
-            };
-            state.pending.take()
-        };
+        let publisher = self.queue.catalog.publisher();
         loop {
             let next = {
                 let Ok(mut state) = self.queue.state.lock() else {
                     return;
                 };
-                state.next(&mut publisher.root.pending)
+                state.next()
             };
             match next {
                 Next::Done => {
@@ -252,18 +255,7 @@ impl Worker {
                     () = self.queue.wake.notified() => {},
                 },
                 Next::Sealed(batch) => {
-                    if publisher.root.pending.is_some()
-                        && !matches!(
-                            publisher.root.settle(&mut Work::default()).await,
-                            Ok(Resolution::Published(_) | Resolution::NotPublished)
-                        )
-                    {
-                        for item in batch {
-                            let _ = item.reply.send(Err(busy()));
-                        }
-                        continue;
-                    }
-                    if Box::pin(self.queue.publish(&mut publisher, batch))
+                    if Box::pin(self.queue.publish(&publisher, batch))
                         .await
                         .is_err()
                     {
@@ -276,7 +268,7 @@ impl Worker {
 }
 
 impl IndexedCatalogQueue {
-    async fn publish(&self, publisher: &mut Publisher<'_>, batch: Vec<Entry>) -> Result<()> {
+    async fn publish(&self, publisher: &Publisher<'_>, batch: Vec<Entry>) -> Result<()> {
         let mut commands = Vec::with_capacity(batch.len());
         let mut senders = VecDeque::with_capacity(batch.len());
         let (names, entries): (Vec<_>, Vec<_>) = batch
@@ -323,7 +315,8 @@ impl IndexedCatalogQueue {
 }
 
 // An error outside the ordered outcomes belongs to the entire remaining
-// submission. Never copy caller-specific diagnostics to another member.
+// submission. A denial is always an outcome of one member. Never copy
+// caller-specific diagnostics to another member.
 fn group_error(error: &CatalogError) -> CatalogError {
     match error {
         CatalogError::ConflictBudgetExhausted { .. } => CatalogError::ConflictBudgetExhausted {
@@ -333,9 +326,6 @@ fn group_error(error: &CatalogError) -> CatalogError {
         CatalogError::MaintenanceBackpressure { .. } => CatalogError::MaintenanceBackpressure {
             message: "indexed authority needs maintenance".into(),
         },
-        CatalogError::RequestFailed {
-            http_status: 403, ..
-        } => super::catalog_create_forbidden(),
         CatalogError::RequestFailed {
             http_status: 503, ..
         } => CatalogError::RequestFailed {
@@ -381,23 +371,108 @@ mod tests {
         for _ in 0..=MEMBERS {
             push(2);
         }
-        let mut pending = None;
-        let Next::Sealed(first) = state.next(&mut pending) else {
+        let Next::Sealed(first) = state.next() else {
             panic!("expected byte cutoff")
         };
         assert_eq!(first.len(), 1);
-        let Next::Sealed(second) = state.next(&mut pending) else {
+        let Next::Sealed(second) = state.next() else {
             panic!("expected member cutoff")
         };
         assert_eq!(second.len(), MEMBERS);
         assert_eq!(state.active, MEMBERS);
         assert_eq!(second.first().unwrap().name, "2");
         assert_eq!(state.fifo.len(), 1);
-        assert!(matches!(state.next(&mut pending), Next::Wait(at) if at==deadline));
+        assert!(matches!(state.next(), Next::Wait(at) if at==deadline));
         state.fifo.front_mut().unwrap().deadline = Instant::now();
-        assert!(matches!(state.next(&mut pending),Next::Sealed(batch) if batch.len()==1));
-        assert!(matches!(state.next(&mut pending), Next::Done));
+        assert!(matches!(state.next(),Next::Sealed(batch) if batch.len()==1));
+        assert!(matches!(state.next(), Next::Done));
         assert!(!state.running);
         assert_eq!(state.active, 0);
+    }
+
+    /// The worker never seals more than `MEMBERS`, and small creates do not fill
+    /// a revision. A longer batch splits at the publisher's limit of 64 results.
+    /// The replies then take the same path as after a split on a full revision.
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn an_unknown_second_part_keeps_the_first_results_and_the_next_batch_recovers() {
+        use crate::catalog_authority::indexed_schema::tests::{
+            caller, catalog_creator, key_of, open_catalog,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let batch = |labels: &[&str]| -> (Vec<Entry>, Vec<oneshot::Receiver<Reply>>) {
+            labels
+                .iter()
+                .map(|label| {
+                    let (reply, answer) = oneshot::channel();
+                    let entry = Entry {
+                        name: (*label).into(),
+                        key: key_of(label),
+                        caller: caller("alice"),
+                        bytes: 0,
+                        deadline: Instant::now(),
+                        reply,
+                    };
+                    (entry, answer)
+                })
+                .unzip()
+        };
+        let (backend, catalog) = Box::pin(open_catalog()).await;
+        let catalog = Arc::new(catalog);
+        let loads = Arc::new(AtomicUsize::new(0));
+        let queue = IndexedCatalogQueue {
+            catalog: Arc::clone(&catalog),
+            loader: Box::new({
+                let (backend, loads) = (Arc::clone(&backend), Arc::clone(&loads));
+                move || {
+                    let (backend, loads) = (Arc::clone(&backend), Arc::clone(&loads));
+                    Box::new(move |_, pin| {
+                        // The first part loads at admission and at disclosure.
+                        // The third load admits the second part.
+                        if loads.fetch_add(1, Ordering::SeqCst) == 2 {
+                            backend.lose("/indexed/head", false);
+                        }
+                        Box::pin(std::future::ready(Ok(catalog_creator(pin.position()))))
+                    })
+                }
+            }),
+            state: Mutex::default(),
+            wake: Notify::new(),
+        };
+        let publisher = catalog.publisher();
+        backend.counts.reset();
+
+        let mut labels = vec!["sales"; 64];
+        labels.extend(["inventory", "orders"]);
+        let (entries, answers) = batch(&labels);
+        queue.publish(&publisher, entries).await.unwrap();
+        let mut settled = Vec::new();
+        for (place, mut answer) in answers.into_iter().enumerate() {
+            let answer = answer.try_recv().unwrap();
+            if place < 64 {
+                settled.push(answer.unwrap().get().to_owned());
+            } else {
+                assert!(
+                    matches!(answer, Err(CatalogError::AmbiguousAuthorityOutcome { .. })),
+                    "{place}: {answer:?}"
+                );
+            }
+        }
+        assert!(settled.first().unwrap().contains("sales"));
+        assert!(settled.iter().all(|one| Some(one) == settled.first()));
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+        assert_eq!(backend.counts.snapshot()[4], 2);
+
+        let (entries, answers) = batch(&["orders", "inventory", "sales"]);
+        queue.publish(&publisher, entries).await.unwrap();
+        for (mut answer, name) in answers.into_iter().zip(["orders", "inventory", "sales"]) {
+            let created = answer.try_recv().unwrap().unwrap();
+            assert!(created.get().contains(name), "{created}");
+            if name == "sales" {
+                assert_eq!(Some(created.get()), settled.first().map(String::as_str));
+            }
+        }
+        assert_eq!(backend.counts.snapshot()[4], 3);
     }
 }

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock, LockGuard};
-use arco_core::{FlowPaths, MemoryBackend, StorageBackend};
+use arco_core::{FlowPaths, MemoryBackend, StorageBackend, VisibilityStatus};
 use bytes::Bytes;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -16,6 +16,10 @@ use super::fixtures::{
     RESERVATION_PATH, activate, overwrite, protected_component, reservation, stored_ids,
 };
 use super::*;
+
+mod claimed;
+mod cleanup;
+
 use crate::orchestration::LedgerWriter;
 use crate::orchestration::compactor::manifest::{
     LedgerRebuildManifest, MANIFEST_SCHEMA_VERSION_WORKER_PULL, manifest_supports,
@@ -25,11 +29,14 @@ use crate::orchestration::compactor::{CompactionResult, MicroCompactor};
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TriggerInfo};
 use crate::orchestration::flow_service::test_support::ListDeniedBackend;
 use crate::orchestration::flow_service::{
-    append_events_and_compact, append_events_at_epoch, establish_fold_capability_barrier,
-    fence_earlier_publishers, publish_lease_expiry_marker, publish_unless_hiding,
+    admit_workspace, append_events_and_compact, append_events_at_epoch,
+    establish_fold_capability_barrier, fence_earlier_publishers, publish_lease_expiry_marker,
+    publish_unless_hiding,
 };
 use crate::orchestration::fold_capabilities::test_admission::admit_completion_record;
-use crate::orchestration::state::{CancelRunRequest, OrchestrationStateService};
+use crate::orchestration::state::{
+    CancelRunDisposition, CancelRunRequest, OrchestrationStateService, StateServiceError,
+};
 use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 
 fn memory() -> ScopedStorage {
@@ -208,10 +215,13 @@ enum Broken {
     ReservationOfAnotherOrigin,
     ReservationOfAnotherWorkspace,
     PendingWithLegacyManifest,
+    ManifestMissing,
     ManifestWithoutOrigin,
     ManifestOfAnotherOrigin,
     ManifestWithoutCapability,
     ManifestOfAnotherId,
+    /// The pointer has the lower epoch, which would become the floor of a lease.
+    ManifestOfAnotherEpoch,
     /// The last of two origins is the right one, which a lenient parser keeps.
     ManifestWithTwoOrigins,
     /// The same for what admission decides on: the last one is the right one.
@@ -223,7 +233,7 @@ enum Broken {
 }
 
 impl Broken {
-    const ALL: [(Self, Advice, &'static str); 18] = [
+    const ALL: [(Self, Advice, &'static str); 20] = [
         (
             Self::OrdinaryPending,
             Advice::Recreate,
@@ -265,6 +275,11 @@ impl Broken {
             "legacy manifest",
         ),
         (
+            Self::ManifestMissing,
+            Advice::CheckRecovery,
+            "the manifest that its pointer selects is missing",
+        ),
+        (
             Self::ManifestWithoutOrigin,
             Advice::CheckRecovery,
             "does not have the origin",
@@ -283,6 +298,11 @@ impl Broken {
             Self::ManifestOfAnotherId,
             Advice::CheckRecovery,
             "does not have the ID",
+        ),
+        (
+            Self::ManifestOfAnotherEpoch,
+            Advice::CheckRecovery,
+            "does not have the epoch of its pointer",
         ),
         (
             Self::ManifestWithTwoOrigins,
@@ -373,6 +393,17 @@ impl Broken {
                 let other = ScopedStorage::new(storage.backend().clone(), "tenant", "other");
                 let other = reservation(&other.unwrap(), ids.origin_id);
                 overwrite(&storage, RESERVATION_PATH, other).await;
+            }
+            Self::ManifestMissing => {
+                let stored = ProtectedPointer::decode(&pointer_bytes(&storage).await).unwrap();
+                storage.delete(&stored.pointer.manifest_path).await.unwrap();
+            }
+            Self::ManifestOfAnotherEpoch => {
+                edit_selected_manifest(&storage, |stored| {
+                    let epoch = stored["epoch"].as_u64().unwrap();
+                    stored["epoch"] = json!(epoch + 40);
+                })
+                .await;
             }
             Self::ManifestWithoutOrigin => {
                 edit_selected_manifest(&storage, |stored| {
@@ -800,10 +831,18 @@ async fn an_ordinary_component_never_publishes_into_a_protected_workspace() {
     }
 }
 
-/// The fence and a cancellation build their own ordinary compactor and have no
-/// protected mode yet, so they refuse the workspace wherever they run.
+fn cancellation(run_id: &str) -> CancelRunRequest {
+    CancelRunRequest {
+        run_id: run_id.into(),
+        reason: None,
+        requested_by: "tester".into(),
+    }
+}
+
+/// An ordinary fence and an ordinary cancellation refuse a protected workspace
+/// before they append or publish.
 #[tokio::test]
-async fn the_fence_and_a_cancellation_refuse_a_protected_workspace() {
+async fn an_ordinary_fence_and_cancellation_refuse_a_protected_workspace() {
     let _admission = admit_completion_record();
     let storage = memory();
     activate(&storage).await;
@@ -814,27 +853,165 @@ async fn the_fence_and_a_cancellation_refuse_a_protected_workspace() {
     let (pointer, events) = (pointer_bytes(&storage).await, ledger_len(&storage).await);
 
     let guard = hold(&storage).await;
-    let fenced = fence_earlier_publishers(&storage, None, guard.fencing_token().sequence()).await;
+    let ordinary = MicroCompactor::new(storage.clone());
+    let fenced = fence_earlier_publishers(&ordinary, None, guard.fencing_token().sequence()).await;
     guard.release().await.unwrap();
     assert!(
         matches!(fenced, Err(Error::ProtectedWorkspace { .. })),
         "{fenced:?}"
     );
     let cancelled = OrchestrationStateService::new(storage.clone())
-        .cancel_run(CancelRunRequest {
-            run_id: "run".into(),
-            reason: None,
-            requested_by: "tester".into(),
-        })
+        .cancel_run(cancellation("run"))
         .await
         .expect_err("a cancellation");
     assert!(
-        cancelled.to_string().contains(PROTECTED_WORKSPACE),
+        matches!(
+            cancelled,
+            StateServiceError::Flow(Error::ProtectedWorkspace { .. })
+        ),
         "{cancelled:?}"
     );
 
     assert_eq!(pointer_bytes(&storage).await, pointer);
     assert_eq!(ledger_len(&storage).await, events);
+}
+
+/// A caller that holds the lock itself, as the API does, is admitted under each
+/// lock. A workspace that is refused gets no event, no fence and no cancellation.
+#[tokio::test]
+async fn a_refused_workspace_gets_nothing_from_a_caller_that_holds_the_lock() {
+    let _admission = admit_completion_record();
+    for (broken, expected, why) in Broken::ALL {
+        let storage = broken.build().await;
+        let (compactor, _) = protected_component(&storage);
+        let (pointer, events) = (pointer_bytes(&storage).await, ledger_len(&storage).await);
+        let check = |result: Result<()>, path: &str| {
+            let (advice, message) = refusal(result);
+            assert_eq!(advice, expected, "{broken:?}, {path}: {message}");
+            assert!(message.contains(why), "{broken:?}, {path}: {message}");
+        };
+
+        let guard = hold(&storage).await;
+        check(admit_workspace(&compactor).await.map(drop), "admission");
+        // The request would fail if it were sent: nothing listens there.
+        for url in [None, Some("http://127.0.0.1:1")] {
+            let sequence = guard.fencing_token().sequence();
+            let fenced = fence_earlier_publishers(&compactor, url, sequence).await;
+            check(fenced.map(drop), "fence");
+        }
+        guard.release().await.unwrap();
+        let cancelled = protected_state_service(&storage)
+            .cancel_run(cancellation("run"))
+            .await;
+        match cancelled {
+            Err(StateServiceError::Flow(error)) => check(Err(error), "cancellation"),
+            other => panic!("{broken:?}: {other:?}"),
+        }
+
+        assert_eq!(pointer_bytes(&storage).await, pointer, "{broken:?}");
+        assert_eq!(ledger_len(&storage).await, events, "{broken:?}");
+    }
+}
+
+fn protected_state_service(storage: &ScopedStorage) -> OrchestrationStateService {
+    OrchestrationStateService::new(storage.clone()).with_workspace_mode(WorkspaceMode::PROTECTED)
+}
+
+/// The steps of an API append: lock, fence, admission, append, compaction. Then
+/// the steps of a transaction repair: an earlier caller appended and published
+/// nothing, and another one compacts the same paths under a new lock.
+async fn append_then_repair(storage: &ScopedStorage, url: Option<&str>, prefix: &str) {
+    let (compactor, _) = protected_component(storage);
+    let ids = stored_ids(storage).await;
+    let none = BTreeSet::new();
+    let appended = format!("{prefix}_appended");
+    let repaired = format!("{prefix}_repaired");
+
+    let guard = hold(storage).await;
+    let sequence = guard.fencing_token().sequence();
+    assert!(
+        fence_earlier_publishers(&compactor, url, sequence)
+            .await
+            .unwrap()
+    );
+    let workspace = admit_workspace(&compactor).await.unwrap();
+    let event = triggered(&appended);
+    let paths = vec![LedgerWriter::event_path(&event)];
+    workspace.append(vec![event]).await.unwrap();
+    let compacted = workspace
+        .compact_fenced(url, paths, &none, sequence, None)
+        .await
+        .unwrap();
+    assert!(compacted.published);
+    // This one stays in the ledger only.
+    let event = triggered(&repaired);
+    let lost = vec![LedgerWriter::event_path(&event)];
+    workspace.append(vec![event]).await.unwrap();
+    guard.release().await.unwrap();
+    let (_, state) = compactor.load_state_for_legacy_effects().await.unwrap();
+    assert!(state.runs.contains_key(&appended));
+    assert!(!state.runs.contains_key(&repaired));
+
+    let events = ledger_len(storage).await;
+    let guard = hold(storage).await;
+    let sequence = guard.fencing_token().sequence();
+    let workspace = admit_workspace(&compactor).await.unwrap();
+    let result = workspace
+        .compact_fenced(url, lost, &none, sequence, Some("repair"))
+        .await
+        .unwrap();
+    guard.release().await.unwrap();
+    assert!(result.published);
+    assert_eq!(result.visibility_status, VisibilityStatus::Visible);
+    assert_eq!(ledger_len(storage).await, events);
+    let (manifest, state) = compactor.load_state_for_legacy_effects().await.unwrap();
+    assert!(state.runs.contains_key(&repaired));
+    assert_eq!(manifest.manifest_id, result.manifest_id);
+    assert_eq!(manifest.epoch, sequence);
+    assert_eq!(stored_ids(storage).await, ids);
+}
+
+async fn cancel_twice(storage: &ScopedStorage, url: Option<&str>, run_id: &str) {
+    let ids = stored_ids(storage).await;
+    let mut service = protected_state_service(storage);
+    if let Some(url) = url {
+        service = service.with_orchestration_compactor_url(url.to_owned());
+    }
+    let events = ledger_len(storage).await;
+    for expected in [
+        CancelRunDisposition::Requested,
+        CancelRunDisposition::AlreadyRequested,
+    ] {
+        let outcome = service.cancel_run(cancellation(run_id)).await.unwrap();
+        assert_eq!(outcome.disposition, expected);
+        assert_eq!(ledger_len(storage).await, events + 1);
+    }
+    let (compactor, _) = protected_component(storage);
+    let (_, state) = compactor.load_state_for_legacy_effects().await.unwrap();
+    assert!(state.runs.get(run_id).unwrap().cancel_requested);
+    assert_eq!(stored_ids(storage).await, ids);
+}
+
+#[tokio::test]
+async fn a_caller_with_its_own_lock_serves_a_protected_workspace_in_process() {
+    let _admission = admit_completion_record();
+    let storage = memory();
+    activate(&storage).await;
+    Box::pin(append_then_repair(&storage, None, "local")).await;
+    Box::pin(cancel_twice(&storage, None, "local_appended")).await;
+}
+
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+#[tokio::test]
+async fn a_caller_with_its_own_lock_serves_a_protected_workspace_remotely() {
+    let _admission = admit_completion_record();
+    let storage = memory();
+    activate(&storage).await;
+    let (compactor, _) = protected_component(&storage);
+    let (url, server) = serve_protected(compactor).await;
+    Box::pin(append_then_repair(&storage, Some(&url), "remote")).await;
+    Box::pin(cancel_twice(&storage, Some(&url), "remote_appended")).await;
+    server.abort();
 }
 
 /// Protected mode does not have these operations yet, or never will. They refuse
@@ -855,39 +1032,11 @@ async fn operations_outside_this_mode_refuse_every_workspace() {
         let none = BTreeSet::new();
         let path = orchestration_compaction_lock_path();
         let rebuild = LedgerRebuildManifest::default;
-        let claim = || async {
-            lock(&storage)
-                .with_acquisition_identity()
-                .acquire(DEFAULT_LOCK_TTL, 1)
-                .await
-                .unwrap()
-        };
-        let guard = claim().await;
-        let claimed = compactor
-            .compact_events_claimed_requiring(Vec::new(), &none, &guard)
-            .await;
-        guard.release().await.unwrap();
-        // These two release the lease themselves.
-        let guard = claim().await;
-        let renewing = compactor
-            .compact_events_claimed_renewing_requiring(Vec::new(), &none, guard)
-            .await;
-        let guard = claim().await;
-        let recovering = compactor
-            .compact_events_claimed_recovering_requiring(Vec::new(), &none, guard)
-            .await;
         let operation = Ulid::new();
         let started = compactor
             .start_durable_claimed_push(operation, Vec::new(), &none)
             .await;
         for (name, result) in [
-            (
-                "lease",
-                compactor.acquire_push_compaction_lease().await.map(drop),
-            ),
-            ("claimed", claimed.map(drop)),
-            ("renewing", renewing.map(drop)),
-            ("recovering", recovering.map(drop)),
             ("durable start", started.map(drop)),
             (
                 "durable recovery",
@@ -945,21 +1094,14 @@ async fn operations_outside_this_mode_refuse_every_workspace() {
     }
 }
 
+/// A remote compactor in protected mode. Each request must name the protection.
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-#[tokio::test]
-async fn a_remote_compactor_gives_the_same_protected_result() {
-    use arco_core::{
-        OrchestrationCompactRequest, OrchestrationCompactionResponse, VisibilityStatus,
-    };
+async fn serve_protected(compactor: MicroCompactor) -> (String, tokio::task::JoinHandle<()>) {
+    use arco_core::{OrchestrationCompactRequest, OrchestrationCompactionResponse};
     use axum::{Json, Router, routing::post};
 
-    let _admission = admit_completion_record();
-    let storage = memory();
-    let ids = activate(&storage).await;
-    let (compactor, ledger) = protected_component(&storage);
-    let remote = compactor.clone();
     let route = post(move |Json(request): Json<OrchestrationCompactRequest>| {
-        let remote = remote.clone();
+        let remote = compactor.clone();
         async move {
             let named: BTreeSet<_> = request.required_fold_capabilities.into_iter().collect();
             assert_eq!(named, protected_capabilities());
@@ -978,7 +1120,7 @@ async fn a_remote_compactor_gives_the_same_protected_result() {
                 manifest_id: result.manifest_id,
                 manifest_revision: result.manifest_revision,
                 pointer_version: result.pointer_version,
-                visibility_status: VisibilityStatus::Visible,
+                visibility_status: result.visibility_status.into(),
                 repair_pending: result.repair_pending,
                 published: result.published,
             })
@@ -988,6 +1130,17 @@ async fn a_remote_compactor_gives_the_same_protected_result() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().route("/compact", route);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, server)
+}
+
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+#[tokio::test]
+async fn a_remote_compactor_gives_the_same_protected_result() {
+    let _admission = admit_completion_record();
+    let storage = memory();
+    let ids = activate(&storage).await;
+    let (compactor, ledger) = protected_component(&storage);
+    let (url, server) = serve_protected(compactor.clone()).await;
 
     for (run, url) in [
         ("remote_first", Some(&*url)),
@@ -1031,11 +1184,6 @@ fn every_product_writer_of_the_ledger_is_known() {
         ("arco-flow/src/bin/arco_flow_timer_ingest.rs", 1, 0),
         ("arco-flow/src/orchestration/dispatcher_service.rs", 1, 0),
         ("arco-flow/src/orchestration/sweeper_service.rs", 1, 0),
-        // These have no protected mode yet. A cancellation loads for effects
-        // under the lock first, which refuses a protected workspace. The API
-        // append reads nothing first, and its compaction refuses.
-        ("arco-flow/src/orchestration/state.rs", 1, 1),
-        ("arco-api/src/orchestration_compaction.rs", 1, 1),
     ];
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut pending = vec![crates.join("arco-flow/src"), crates.join("arco-api/src")];

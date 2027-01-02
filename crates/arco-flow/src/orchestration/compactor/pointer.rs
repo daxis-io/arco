@@ -46,7 +46,7 @@ pub(in crate::orchestration) struct DecodedPointer {
     pub logical_bytes: Bytes,
     pub logical: LogicalPointer,
     /// The IDs of a protected pointer. An ordinary one has none.
-    pub(super) protected: Option<ProtectedIds>,
+    pub(in crate::orchestration) protected: Option<ProtectedIds>,
     claim: Option<PointerClaim>,
 }
 
@@ -68,7 +68,11 @@ impl DecodedPointer {
 
     /// Refuses an ordinary pointer to a component in protected mode, before
     /// anything that the pointer selects is read.
-    async fn require_kind(&self, storage: &ScopedStorage, workspace: WorkspaceMode) -> Result<()> {
+    pub(in crate::orchestration) async fn require_kind(
+        &self,
+        storage: &ScopedStorage,
+        workspace: WorkspaceMode,
+    ) -> Result<()> {
         if workspace.is_protected() && self.protected.is_none() {
             return Err(super::bootstrap::refuse_ordinary_pointer(storage).await);
         }
@@ -152,7 +156,22 @@ pub(in crate::orchestration) fn decode(bytes: Bytes) -> Result<DecodedPointer> {
     decode_as(WorkspaceMode::UNPROTECTED, bytes)
 }
 
+/// Decodes a pointer for a component that serves `workspace`.
+///
+/// # Errors
+///
+/// In protected mode, bytes that are no pointer at all are damage of the
+/// workspace. No refusal copies them.
 pub(super) fn decode_as(workspace: WorkspaceMode, bytes: Bytes) -> Result<DecodedPointer> {
+    decode_bytes(workspace, bytes).map_err(|error| match error {
+        Error::Serialization { .. } if workspace.is_protected() => {
+            protection::damaged_state("its pointer cannot be read")
+        }
+        error => error,
+    })
+}
+
+fn decode_bytes(workspace: WorkspaceMode, bytes: Bytes) -> Result<DecodedPointer> {
     let value = serde_json::from_slice(&bytes).map_err(invalid)?;
     if !has_envelope_fields(&value) {
         let (logical, protected) = decode_logical(workspace, &value, &bytes, invalid)?;
@@ -162,6 +181,10 @@ pub(super) fn decode_as(workspace: WorkspaceMode, bytes: Bytes) -> Result<Decode
             protected,
             claim: None,
         });
+    }
+    // The derived decoder would also take the fields of a claim by position.
+    if value.get("claim").is_some_and(serde_json::Value::is_array) {
+        return Err(invalid_envelope("its claim is not an object"));
     }
     let envelope: PointerEnvelope = serde_json::from_slice(&bytes).map_err(invalid_envelope)?;
     if envelope.envelope_version != 1 || envelope.claim.acquisition_id.trim().is_empty() {
@@ -195,7 +218,7 @@ pub(in crate::orchestration) async fn read(
     read_as(storage, WorkspaceMode::UNPROTECTED, mode).await
 }
 
-pub(super) async fn read_as(
+pub(in crate::orchestration) async fn read_as(
     storage: &ScopedStorage,
     workspace: WorkspaceMode,
     mode: ReadPointer,
@@ -240,6 +263,8 @@ async fn read_if_present_as(
             let decoded = decode_as(workspace, bytes)?;
             if legacy_effects {
                 decoded.require_unclaimed()?;
+            }
+            if legacy_effects || claims {
                 decoded.require_kind(storage, workspace).await?;
             }
             if meta.version.is_empty()

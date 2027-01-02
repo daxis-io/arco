@@ -72,6 +72,8 @@ struct ErrorResponse {
 struct ApiError {
     status: StatusCode,
     message: String,
+    /// The code of a 409 answer.
+    conflict_code: &'static str,
 }
 
 impl From<Error> for ApiError {
@@ -84,6 +86,7 @@ impl From<Error> for ApiError {
                 StatusCode::SERVICE_UNAVAILABLE
             },
             message: message.unwrap_or_else(|| error.to_string()),
+            conflict_code: error.workspace_conflict_code(),
         }
     }
 }
@@ -91,7 +94,10 @@ impl From<Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if self.status == StatusCode::CONFLICT {
-            return arco_flow::service::flow_conflict_response(&self.message);
+            return arco_flow::service::flow_conflict_response_with_code(
+                self.conflict_code,
+                &self.message,
+            );
         }
         (
             self.status,
@@ -1576,6 +1582,10 @@ mod tests {
                 .await
                 .expect_err("the compactor refused the workspace");
             assert_eq!(error.status, StatusCode::CONFLICT, "{}", error.message);
+            assert_eq!(
+                error.conflict_code,
+                arco_flow::error::PROTECTED_WORKSPACE_CODE
+            );
             assert_eq!(refreshes.load(SeqCst), 1);
             assert_eq!(ledger_events(&storage).await.len(), appended);
         }

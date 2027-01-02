@@ -20,6 +20,7 @@ use super::{
     DecodedPointer, LogicalPointer, PointerClaim, PointerEnvelope, PointerObservation, ReadPointer,
 };
 use crate::error::{Error, Result};
+use crate::orchestration::compactor::protection::WorkspaceMode;
 use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 
 const LOCK_RECORD_LIMIT: usize = 64 * 1024;
@@ -29,23 +30,25 @@ const LEASE_READS: usize = 3;
 pub(in crate::orchestration) async fn prepare_lock_floor(
     storage: &ScopedStorage,
 ) -> Result<Option<u64>> {
-    prepare_lock_floor_checked(storage, async |_| Ok(())).await
+    prepare_lock_floor_checked(storage, WorkspaceMode::UNPROTECTED, async |_| Ok(())).await
 }
 
 pub(in crate::orchestration) async fn prepare_lock_floor_checked(
     storage: &ScopedStorage,
-    check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
+    workspace: WorkspaceMode,
+    check: impl AsyncFnOnce(&DecodedPointer) -> Result<()>,
 ) -> Result<Option<u64>> {
-    prepare_lock_floor_at_least(storage, 0, check).await
+    prepare_lock_floor_at_least(storage, workspace, 0, check).await
 }
 
 pub(in crate::orchestration) async fn prepare_lock_floor_at_least(
     storage: &ScopedStorage,
+    workspace: WorkspaceMode,
     additional_floor: u64,
-    check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
+    check: impl AsyncFnOnce(&DecodedPointer) -> Result<()>,
 ) -> Result<Option<u64>> {
-    let (pointer, _) = read(storage).await?;
-    check(&pointer.logical).await?;
+    let (pointer, _) = read(storage, workspace).await?;
+    check(&pointer).await?;
     let floor = lease_floor(&pointer).max(additional_floor);
     if floor == 0 {
         return Ok(None);
@@ -223,6 +226,8 @@ pub(in crate::orchestration) struct ClaimedPointer<'a> {
     pub version: String,
     identity: PointerClaim,
     lease: LeaseIdentity<'a>,
+    /// The mode under which the claim was taken. Each later read uses it too.
+    workspace: WorkspaceMode,
 }
 
 impl<'a> ClaimedPointer<'a> {
@@ -234,22 +239,28 @@ impl<'a> ClaimedPointer<'a> {
         lease: impl Into<LeaseIdentity<'a>>,
     ) -> Result<Self> {
         super::super::service::refuse_durable_push_journal(storage).await?;
-        Self::acquire_checked(storage, lease, async |_| Ok(())).await
+        let ordinary = WorkspaceMode::UNPROTECTED;
+        Self::acquire_checked(storage, ordinary, lease, async |_| Ok(())).await
     }
 
+    /// Claims the pointer after `check` has judged what it selects. Nothing is
+    /// written if the check refuses it.
     pub(in crate::orchestration) async fn acquire_checked(
         storage: &ScopedStorage,
+        workspace: WorkspaceMode,
         lease: impl Into<LeaseIdentity<'a>>,
-        check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
+        check: impl AsyncFnOnce(&DecodedPointer) -> Result<()>,
     ) -> Result<Self> {
         let lease = lease.into();
         validate_lock(storage, lease).await?;
-        let (decoded, version) = read(storage).await?;
-        Self::claim_observation(storage, lease, decoded, version, true, check).await
+        let observed = read(storage, workspace).await?;
+        Self::claim_observation(storage, workspace, lease, observed, true, check).await
     }
 
+    /// Claims a pointer that the caller has read with `workspace` and judged.
     pub(in crate::orchestration) async fn acquire_for_recovery(
         storage: &ScopedStorage,
+        workspace: WorkspaceMode,
         lease: impl Into<LeaseIdentity<'a>>,
         observation: PointerObservation,
     ) -> Result<Self> {
@@ -258,9 +269,9 @@ impl<'a> ClaimedPointer<'a> {
             .ok_or_else(|| refused("orchestration pointer claim has no CAS token"))?;
         Self::claim_observation(
             storage,
+            workspace,
             lease.into(),
-            observation.decoded,
-            version,
+            (observation.decoded, version),
             false,
             async |_| Ok(()),
         )
@@ -269,11 +280,11 @@ impl<'a> ClaimedPointer<'a> {
 
     async fn claim_observation(
         storage: &ScopedStorage,
+        workspace: WorkspaceMode,
         lease: LeaseIdentity<'a>,
-        decoded: DecodedPointer,
-        version: String,
+        (decoded, version): (DecodedPointer, String),
         reconcile_lost_reply: bool,
-        check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
+        check: impl AsyncFnOnce(&DecodedPointer) -> Result<()>,
     ) -> Result<Self> {
         let lease_sequence = NonZeroU64::new(lease.sequence)
             .ok_or_else(|| refused("missing orchestration lease sequence"))?;
@@ -294,12 +305,13 @@ impl<'a> ClaimedPointer<'a> {
             ));
         }
 
-        check(&decoded.logical).await?;
+        check(&decoded).await?;
         let mut claimed = Self {
             decoded,
             version,
             identity,
             lease,
+            workspace,
         };
         if !resume {
             let bytes = claimed.wrap(&claimed.decoded.logical_bytes)?;
@@ -319,7 +331,7 @@ impl<'a> ClaimedPointer<'a> {
                 Err(error) if reconcile_lost_reply => (None, Some(error)),
                 Err(error) => return Err(error.into()),
             };
-            let (observed, observed_version) = match read(storage).await {
+            let (observed, observed_version) = match read(storage, workspace).await {
                 Ok(observed) => observed,
                 Err(error) => return Err(write_error.map_or(error, Error::from)),
             };
@@ -377,7 +389,7 @@ impl<'a> ClaimedPointer<'a> {
         storage: &ScopedStorage,
         version: &str,
     ) -> Result<DecodedPointer> {
-        let (decoded, observed_version) = read(storage).await?;
+        let (decoded, observed_version) = read(storage, self.workspace).await?;
         if observed_version != version
             || !self.owns(&decoded)
             || (version == self.version && decoded.logical_bytes != self.decoded.logical_bytes)
@@ -391,8 +403,11 @@ impl<'a> ClaimedPointer<'a> {
     }
 }
 
-async fn read(storage: &ScopedStorage) -> Result<(DecodedPointer, String)> {
-    let observation = super::read(storage, ReadPointer::Claim).await?;
+async fn read(
+    storage: &ScopedStorage,
+    workspace: WorkspaceMode,
+) -> Result<(DecodedPointer, String)> {
+    let observation = super::read_as(storage, workspace, ReadPointer::Claim).await?;
     let version = observation
         .physical_version
         .ok_or_else(|| refused("orchestration pointer claim has no CAS token"))?;

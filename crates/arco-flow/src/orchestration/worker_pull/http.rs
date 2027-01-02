@@ -85,7 +85,10 @@ impl WorkerPull {
 impl IntoResponse for PullError {
     fn into_response(self) -> Response {
         if let Some(message) = self.workspace_refusal_message() {
-            return crate::service::flow_conflict_response(&message);
+            return crate::service::flow_conflict_response_with_code(
+                self.workspace_conflict_code(),
+                &message,
+            );
         }
         let (status, message) = match self {
             Self::Invalid(message) => (StatusCode::BAD_REQUEST, message),

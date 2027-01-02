@@ -19,11 +19,9 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::orchestration::compactor::bootstrap;
-use crate::orchestration::compactor::pointer::{self, LogicalPointer, ReadPointer};
+use crate::orchestration::compactor::pointer::{self, DecodedPointer, LogicalPointer, ReadPointer};
 use crate::orchestration::compactor::protection::WorkspaceMode;
-use crate::orchestration::compactor::{
-    LEASE_EXPIRY_V1, OrchestrationManifestPointer, manifest_supports,
-};
+use crate::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
 use crate::orchestration::events::OrchestrationEvent;
 use crate::orchestration::fold_capabilities::{
     PARTITION_MATERIALIZATION_ORDER_V1, WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1,
@@ -81,10 +79,10 @@ impl MicroCompactor {
     ///
     /// Fails if selection, genesis, a replay policy or any referenced data is missing.
     pub async fn export_selected_cut(&self) -> Result<Vec<u8>> {
-        let pointer = pointer::read(&self.storage, ReadPointer::Logical)
+        let pointer = pointer::read_as(&self.storage, self.workspace, ReadPointer::Logical)
             .await?
             .decoded;
-        let (chain, objects) = self.cut_inventory(pointer.selected()?).await?;
+        let (chain, objects) = self.cut_inventory(&pointer).await?;
         let head = chain.last().ok_or_else(|| invalid("empty history"))?;
         let projection_sha256 = self.cold_digest(head).await?;
         serde_json::to_vec(&RetainedCut {
@@ -104,7 +102,7 @@ impl MicroCompactor {
 
     async fn cut_inventory(
         &self,
-        pointer: &OrchestrationManifestPointer,
+        pointer: &DecodedPointer,
     ) -> Result<(Vec<OrchestrationManifest>, BTreeMap<String, Bytes>)> {
         let mut ancestry = SelectedAncestry::new(&self.storage, pointer)?;
         let mut objects = BTreeMap::new();
@@ -165,19 +163,7 @@ impl MicroCompactor {
             if &OrchestrationPublicationWitness::for_events(&events).map_err(invalid)? != witness {
                 return Err(invalid("event witness mismatch"));
             }
-            for (directory, file, artifact) in projection_artifacts(&manifest)? {
-                let hash = artifact
-                    .checksum_sha256()
-                    .ok_or_else(|| invalid("missing artifact checksum"))?;
-                if !hash
-                    .strip_prefix("sha256:")
-                    .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    return Err(invalid("invalid artifact SHA-256"));
-                }
-                if hash_suffixed_artifact_path(&directory, &file, hash) != artifact.path() {
-                    return Err(invalid("non-canonical projection artifact path"));
-                }
+            for (artifact, hash) in bound_artifacts(&manifest)? {
                 let bytes = read_object(&self.storage, &mut objects, artifact.path()).await?;
                 if artifact.byte_size() != Some(bytes.len() as u64)
                     || sha256_prefixed(bytes) != hash
@@ -278,14 +264,14 @@ impl MicroCompactor {
         let pointer_path = orchestration_manifest_pointer_path();
         let input = pointer::decode(Bytes::from(STANDARD.decode(&cut.pointer).map_err(invalid)?))?;
         input.require_unclaimed()?;
-        let input_selection = input.selected()?;
+        input.selected()?;
         let originals = self.offline_stage()?;
         let inventory_len = cut.objects.len();
         for (path, encoded) in cut.objects {
             let data = Bytes::from(STANDARD.decode(encoded).map_err(invalid)?);
             put_immutable(&originals.storage, &path, data).await?;
         }
-        let (chain, mut objects) = originals.cut_inventory(input_selection).await?;
+        let (chain, mut objects) = originals.cut_inventory(&input).await?;
         let pointer = input.logical_bytes;
         if objects.len() != inventory_len {
             return Err(invalid("unselected objects in inventory"));
@@ -310,7 +296,7 @@ impl MicroCompactor {
             .as_ref()
             .and_then(|head| match &head.decoded.logical {
                 LogicalPointer::Pending => None,
-                LogicalPointer::Selected(pointer) => Some((pointer, &head.decoded.logical_bytes)),
+                LogicalPointer::Selected(_) => Some((&head.decoded, &head.decoded.logical_bytes)),
             });
         let observed = selected.and(physical_version);
         let stage = self.offline_stage()?.storage;
@@ -503,6 +489,33 @@ fn restored(
         repair_pending: false,
         published: false,
     }
+}
+
+/// Returns every artifact of a manifest with its hash, and requires that its path is
+/// the one which the ID of its directory and the hash give.
+///
+/// Readers follow the path. Whoever keeps or reports directories goes by the ID.
+pub(in crate::orchestration::compactor) fn bound_artifacts(
+    manifest: &OrchestrationManifest,
+) -> Result<Vec<(&TableArtifact, &str)>> {
+    projection_artifacts(manifest)?
+        .into_iter()
+        .map(|(directory, file, artifact)| {
+            let hash = artifact
+                .checksum_sha256()
+                .ok_or_else(|| invalid("missing artifact checksum"))?;
+            if !hash
+                .strip_prefix("sha256:")
+                .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(invalid("invalid artifact SHA-256"));
+            }
+            if hash_suffixed_artifact_path(&directory, &file, hash) != artifact.path() {
+                return Err(invalid("non-canonical projection artifact path"));
+            }
+            Ok((artifact, hash))
+        })
+        .collect()
 }
 
 fn projection_artifacts(

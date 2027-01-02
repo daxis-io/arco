@@ -461,7 +461,9 @@ fn flow_error(error: PullError) -> ApiError {
         PullError::Retryable(_) => retry_publication(),
         PullError::Authority(error) => error
             .workspace_refusal_message()
-            .map_or_else(retry_publication, ApiError::conflict),
+            .map_or_else(retry_publication, |message| {
+                ApiError::flow_workspace_conflict(error.workspace_conflict_code(), message)
+            }),
         error => pilot_acceptance_error(&error),
     }
 }

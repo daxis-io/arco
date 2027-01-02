@@ -724,7 +724,7 @@ follower at once, on these terms:
   and writes on the condition of the version that it pinned.
 - If the unclear attempt landed before that pin, the follower starts from the
   state and the receipts of the attempt. Both can then take effect, one after
-  the other.
+  the other. If another write landed before the pin, the attempt can never land.
 - If HEAD has not moved at the pin, both writes name the same version. The
   provider accepts at most one of them. `write.sequence` rises and
   `write.attempt` is random, so HEAD bytes never repeat and the version never

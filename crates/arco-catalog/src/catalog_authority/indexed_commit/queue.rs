@@ -3,7 +3,8 @@
 //!
 //! No attempt is held after a HEAD write with an unknown outcome. The next group
 //! pins HEAD again and sees one of two states:
-//! - The original has landed. The group starts from its state and receipts.
+//! - HEAD has moved. The group starts from that state. It has the receipts of the
+//!   original if that landed. Otherwise the original can never land.
 //! - HEAD has not moved. Both writes then name the same version, and the store
 //!   accepts at most one. If the original lands first, the group conflicts and
 //!   starts again. If the group lands first, the original can never land, because
@@ -314,7 +315,8 @@ impl IndexedCatalogQueue {
 }
 
 // An error outside the ordered outcomes belongs to the entire remaining
-// submission. A denial is always an outcome of one member. Never copy caller-specific diagnostics to another member.
+// submission. A denial is always an outcome of one member. Never copy
+// caller-specific diagnostics to another member.
 fn group_error(error: &CatalogError) -> CatalogError {
     match error {
         CatalogError::ConflictBudgetExhausted { .. } => CatalogError::ConflictBudgetExhausted {

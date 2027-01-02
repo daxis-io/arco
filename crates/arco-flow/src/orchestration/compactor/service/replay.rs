@@ -20,6 +20,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::orchestration::compactor::bootstrap;
 use crate::orchestration::compactor::pointer::{self, LogicalPointer, ReadPointer};
+use crate::orchestration::compactor::protection::WorkspaceMode;
 use crate::orchestration::compactor::{
     LEASE_EXPIRY_V1, OrchestrationManifestPointer, manifest_supports,
 };
@@ -240,6 +241,8 @@ impl MicroCompactor {
                 selected,
                 WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1,
             ),
+            // A cut of a protected workspace is refused before it is staged.
+            workspace: WorkspaceMode::UNPROTECTED,
         }
     }
 
@@ -259,6 +262,7 @@ impl MicroCompactor {
         fence: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
+        self.require_unprotected_mode("a restore")?;
         self.validate_fencing_lock(Some(fence), Some(lock_path))
             .await?;
         let cut: RetainedCut = serde_json::from_slice(bytes).map_err(invalid)?;

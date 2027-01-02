@@ -18,6 +18,7 @@ use ulid::Ulid;
 use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::{ScopedStorage, WritePrecondition, WriteResult};
 
+use super::compactor::protection::WorkspaceMode;
 use super::events::OrchestrationEvent;
 use crate::error::{Error, Result};
 use crate::paths::orchestration_event_path;
@@ -90,13 +91,33 @@ pub const MAX_EVENT_ID_FUTURE_SKEW: chrono::Duration = chrono::Duration::minutes
 #[derive(Clone)]
 pub struct LedgerWriter {
     storage: ScopedStorage,
+    workspace: WorkspaceMode,
 }
 
 impl LedgerWriter {
     /// Creates a new ledger writer.
     #[must_use]
     pub fn new(storage: ScopedStorage) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            workspace: WorkspaceMode::UNPROTECTED,
+        }
+    }
+
+    /// Sets which workspaces this writer serves.
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::orchestration) const fn with_workspace_mode(
+        mut self,
+        workspace: WorkspaceMode,
+    ) -> Self {
+        self.workspace = workspace;
+        self
+    }
+
+    /// Returns which workspaces this writer serves.
+    pub(in crate::orchestration) const fn workspace_mode(&self) -> WorkspaceMode {
+        self.workspace
     }
 
     /// Returns the scoped storage used by this ledger writer.
@@ -151,7 +172,8 @@ impl LedgerWriter {
     ///
     /// # Errors
     ///
-    /// Returns an error if serialization fails or the storage write fails.
+    /// Returns an error if serialization fails or the storage write fails. A
+    /// writer for protected workspaces always fails here.
     #[tracing::instrument(
         skip(self, event),
         fields(
@@ -164,6 +186,11 @@ impl LedgerWriter {
         )
     )]
     pub async fn append(&self, event: OrchestrationEvent) -> Result<()> {
+        if self.workspace.is_protected() {
+            return Err(Error::configuration(
+                "a protected workspace accepts ledger events only after admission",
+            ));
+        }
         Self::validate_event_id_horizon(&event.event_id, Utc::now())?;
 
         // Derive date from event timestamp (or fallback to event_id ULID)

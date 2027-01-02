@@ -2,13 +2,17 @@
 //! pending pointer by version match, but can never recreate a missing pointer.
 use super::MicroCompactor;
 use super::pointer::PENDING;
-use super::protection::{ORDINARY_RESERVATION, require_ordinary_reservation};
+use super::protection::{
+    ORDINARY_RESERVATION, damaged_state, require_ordinary_reservation, requires_recreation,
+    reserved_origin,
+};
 use crate::error::{Error, MissingPointerReason, Result};
 use crate::orchestration::compactor::parse_manifest_id;
 use crate::paths::orchestration_manifest_pointer_path;
 use arco_core::ScopedStorage;
 use arco_core::{WritePrecondition, WriteResult};
 use bytes::Bytes;
+use ulid::Ulid;
 
 const RESERVATION: &str = "state/orchestration/bootstrap-reservation.v1";
 const MANIFESTS: &str = "state/orchestration/manifests/";
@@ -96,6 +100,38 @@ pub(super) async fn reserve_for_restore(storage: &ScopedStorage) -> Result<()> {
         return Ok(());
     }
     require_ordinary_reservation(storage, &storage.get_raw(RESERVATION).await?)
+}
+
+/// Explains an ordinary pointer to a component in protected mode.
+///
+/// An ordinary workspace must be created again. But if the scope was reserved for
+/// protection, the pointer is the part that is wrong, and an operator must check
+/// whether recovery is possible.
+pub(super) async fn refuse_ordinary_pointer(storage: &ScopedStorage) -> Error {
+    match storage.get_raw(RESERVATION).await {
+        Ok(bytes) if bytes.as_ref() != ORDINARY_RESERVATION => {
+            damaged_state("its pointer is an ordinary one, but its reservation is not")
+        }
+        Ok(_) | Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
+            requires_recreation("its pointer is an ordinary one")
+        }
+        Err(error) => error.into(),
+    }
+}
+
+/// Reads the origin of a workspace with a protected pointer from its reservation.
+///
+/// # Errors
+///
+/// Refuses a scope without a protected reservation.
+pub(super) async fn read_protected_origin(storage: &ScopedStorage) -> Result<Ulid> {
+    match storage.get_raw(RESERVATION).await {
+        Ok(bytes) => reserved_origin(storage, &bytes),
+        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
+            Err(damaged_state("its reservation is missing"))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn reserve(storage: &ScopedStorage) -> Result<bool> {

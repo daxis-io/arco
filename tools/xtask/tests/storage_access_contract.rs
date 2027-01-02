@@ -624,7 +624,7 @@ impl Gate {
             Self::FlowLocalCompaction => (
                 FLOW_SERVICE,
                 Item::Fn("append_with_guard"),
-                "local_compactor.compact_events_fenced(",
+                "local_compactor.compact_events_fenced_requiring(",
             ),
             Self::UnityCatalog => (
                 API_CONFIG,
@@ -1869,7 +1869,7 @@ fn lock_families() -> Vec<Family> {
                 caller(
                     FLOW_SERVICE,
                     Item::Fn("append_checked_events_and_compact"),
-                    "let guard = orchestration_compaction_lock(&storage)",
+                    "let guard = orchestration_compaction_lock(&ledger.storage())",
                 ),
                 does(
                     Read,
@@ -1885,7 +1885,7 @@ fn lock_families() -> Vec<Family> {
                 caller(
                     FLOW_SERVICE,
                     Item::Fn("publish_unless_hiding"),
-                    "let guard = orchestration_compaction_lock(&storage)",
+                    "let guard = orchestration_compaction_lock(compactor.scoped_storage())",
                 ),
                 caller(
                     FLOW_SERVICE,

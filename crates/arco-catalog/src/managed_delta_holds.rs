@@ -86,6 +86,13 @@ pub fn require(condition: bool, message: &str) -> Result<()> {
     }
 }
 
+/// Checks a time or generation that is about to be stored.
+pub fn portable(value: Option<u64>) -> Result<u64> {
+    value
+        .filter(|value| *value <= MAX_INTEGER)
+        .ok_or_else(|| invalid("a stored time or generation is above 2^53 - 1"))
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }

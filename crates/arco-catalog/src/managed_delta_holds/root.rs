@@ -327,13 +327,25 @@ impl DescriptorEntry {
             }),
             "descriptor identity keys differ",
         )?;
+        let text = |key| {
+            identity
+                .and_then(|identity| identity.get(key))
+                .and_then(Value::as_str)
+        };
+        require(
+            text("table_fingerprint").is_some_and(is_snapshot_digest),
+            "descriptor table fingerprint is not a raw SHA-256",
+        )?;
+        // The Delta reader parses the metadata ID as a UUID and writes this one spelling.
+        require(
+            text("delta_table_id")
+                .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)),
+            "descriptor Delta metadata ID is not a canonical UUID",
+        )?;
         let reference = self.descriptor.reference(storage, self.sha256.clone())?;
         // The shared reference accepts other UUID spellings, which would give one table two digests.
         require(
-            identity
-                .and_then(|identity| identity.get("table_id"))
-                .and_then(Value::as_str)
-                == Some(reference.table_id.to_string().as_str()),
+            text("table_id") == Some(reference.table_id.to_string().as_str()),
             "descriptor table ID is not canonical",
         )?;
         let paths = self.descriptor.source_paths(&reference)?;
@@ -592,7 +604,7 @@ impl HoldSet {
                 "two holds share one acquisition request",
             )?;
         }
-        let mut renewals = BTreeMap::<&str, usize>::new();
+        let mut renewals = BTreeMap::<&str, BTreeSet<Option<u64>>>::new();
         for receipt in &self.receipts {
             let hold_id = receipt.hold_id.as_deref();
             require(
@@ -613,9 +625,12 @@ impl HoldSet {
             )?;
             if receipt.result == Outcome::Renewed {
                 let stored = renewals.entry(hold.hold_id.as_str()).or_default();
-                *stored += 1;
                 require(
-                    *stored <= MAX_RENEWAL_RECEIPTS,
+                    stored.insert(receipt.revision),
+                    "live hold repeats a renewal revision",
+                )?;
+                require(
+                    stored.len() <= MAX_RENEWAL_RECEIPTS,
                     "live hold stores too many renewals",
                 )?;
             }

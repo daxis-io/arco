@@ -1,6 +1,6 @@
-use super::super::MAX_BATCH_MEMBERS;
 use super::super::barrier::genesis;
 use super::super::root::{OwnerKind, check_slots, slots};
+use super::super::{MAX_BATCH_MEMBERS, MAX_INTEGER, RECEIPT_TAIL_MS};
 use super::*;
 
 const LATER: u64 = 2 * 3_600_000;
@@ -325,6 +325,156 @@ fn new_receipts_describe_the_change_they_record() {
     );
 }
 
+#[test]
+fn a_renewal_receipt_states_the_renewed_revision_and_deadline() {
+    let fit = "does not fit the change";
+    let old = stored("03-renewed.json");
+    let old = old.holds.iter().find(|hold| hold.hold_id == NAMED).unwrap();
+    let (revision, deadline) = (old.revision, old.deadline_ms);
+    refused(
+        renew,
+        |d| {
+            let receipt = receipt(d, "renew");
+            receipt.revision = Some(revision);
+            receipt.deadline_ms = Some(deadline);
+        },
+        fit,
+    );
+    refused(
+        renew,
+        |d| receipt(d, "renew").revision = Some(revision),
+        fit,
+    );
+    refused(
+        renew,
+        |d| *receipt(d, "renew").deadline_ms.as_mut().unwrap() -= 1,
+        fit,
+    );
+
+    // The same with the stored bytes of vector 12.
+    let mut ceiling = stored("12-renewal-ceiling.json");
+    let id = label("request:named-renew-2");
+    let check = |set: &HoldSet| {
+        let observed = set.time_floor_ms + 4000;
+        check_transition(
+            &stored("03-renewed.json"),
+            set,
+            std::slice::from_ref(&id),
+            observed,
+        )
+    };
+    check(&ceiling).unwrap();
+    let newest = ceiling.receipts.iter_mut().find(|row| row.request_id == id);
+    newest.unwrap().revision = Some(2);
+    assert_refused(check(&ceiling), fit);
+    assert_refused(
+        HoldSet::decode(&canonical(&ceiling).unwrap(), &enrollment(), &storage()),
+        "repeats a renewal revision",
+    );
+}
+
+/// A late first successor extends the grant. It is then due at the floor of the commit that
+/// abandons the live hold, and that commit must still carry its extended retention.
+#[test]
+fn a_due_grant_is_still_replaced_when_its_hold_is_abandoned() {
+    let late = Draft::new(&stored("02-two-owners.json"), 1_000_000, 50, 51);
+    let late = late.finish().unwrap();
+    let request = label("request:named-acquire");
+    let find = |set: &HoldSet| {
+        let mut rows = set.receipts.iter();
+        rows.find(|row| row.request_id == request).unwrap().clone()
+    };
+    let retained = find(&late).retain_until_ms;
+    assert_eq!(retained, START + 1_304_000);
+
+    let build = |after_ms| {
+        let mut draft = Draft::new(&late, after_ms, 52, 53);
+        let submitted = label("body:named-acquire");
+        draft.abandon(NAMED, &submitted, START + 609_000).unwrap();
+        draft
+    };
+    for after_ms in [1_303_999, 1_304_000, 1_304_001] {
+        let ended = build(after_ms).finish().unwrap();
+        let receipt = find(&ended);
+        assert_eq!(receipt.result, Outcome::Abandoned);
+        assert_eq!(receipt.retain_until_ms, retained);
+        // The next publication makes it readable again for five minutes.
+        let next = Draft::new(&ended, after_ms + 60_000, 54, 55);
+        assert_eq!(
+            find(&next.finish().unwrap()).retain_until_ms,
+            START + after_ms + 64_000 + RECEIPT_TAIL_MS
+        );
+    }
+    let mut lower = build(1_304_000);
+    receipt(&mut lower, "named-acquire").retain_until_ms = START + 609_000;
+    lower.arrange();
+    assert_refused(lower.check(), "stored receipt changed");
+}
+
+#[test]
+fn a_commit_drops_everything_that_is_due() {
+    let due = "was not compacted";
+    let ceiling = stored("12-renewal-ceiling.json");
+    let mut draft = Draft::new(&ceiling, 700_000, 50, 51);
+    draft.arrange();
+    draft.check().unwrap();
+    let id = label("request:named-renew-1");
+    let old = ceiling.receipts.iter().find(|row| row.request_id == id);
+    draft.set.receipts.push(old.unwrap().clone());
+    draft.arrange();
+    assert_refused(draft.check(), due);
+
+    // The named hold ends at exactly this floor.
+    let released = stored("04-released.json");
+    let expired = || Draft::new(&released, 7_260_000, 50, 51);
+    let hold = released.holds[0].clone();
+    let mut kept = expired();
+    kept.set.holds.push(hold.clone());
+    assert_refused(kept.check(), due);
+    // No member can act on a hold that compaction already removed.
+    let mut ended = expired();
+    ended.push(ended.receipt("release", Outcome::Released, Some(&hold)));
+    ended.arrange();
+    assert_refused(ended.check(), due);
+    let mut abandoned = expired();
+    abandoned.set.holds.push(hold.clone());
+    abandoned
+        .abandon(NAMED, &hold.request_sha256, abandoned.observed_ms)
+        .unwrap();
+    abandoned.arrange();
+    assert_refused(abandoned.check(), due);
+}
+
+#[test]
+fn a_commit_keeps_every_integer_portable() {
+    let above = "above 2^53 - 1";
+    let successor_of = |generation| {
+        let mut predecessor = stored("03-renewed.json");
+        predecessor.generation = generation;
+        let mut draft = Draft::new(&predecessor, 120_000, 50, 51);
+        draft.arrange();
+        draft.check()
+    };
+    successor_of(MAX_INTEGER - 1).unwrap();
+    assert_refused(successor_of(MAX_INTEGER), above);
+
+    let last = MAX_INTEGER - RECEIPT_TAIL_MS;
+    let mut draft = Draft::new(&stored("03-renewed.json"), last - 4000 - START, 50, 51);
+    draft.arrange();
+    assert_eq!(draft.observed_ms, last);
+    draft.check().unwrap();
+    draft.observed_ms += 1;
+    assert_refused(draft.check(), above);
+
+    let hold = &stored("08-late-commit.json").holds[0];
+    let abandon = |expires_ms, generation| {
+        abandon_hold(hold, None, &hold.request_sha256, expires_ms, generation)
+    };
+    abandon(MAX_INTEGER, MAX_INTEGER).unwrap();
+    assert_refused(abandon(MAX_INTEGER + 1, MAX_INTEGER), above);
+    assert_refused(abandon(MAX_INTEGER, MAX_INTEGER + 1), above);
+}
+
 /// A small deterministic generator keeps every run and failure reproducible.
 struct Random(u64);
 
@@ -338,33 +488,51 @@ impl Random {
 }
 
 /// Every live hold must still have room to end, and to renew up to the ceiling.
+///
+/// The first part counts on its own, with the numbers from the format. The second part asks
+/// the production check about each hold.
 fn assert_entitlements(draft: &Draft) {
     let set = &draft.set;
-    let room = |receipt: Receipt, holds: &[StoredHold]| {
-        let mut receipts = set.receipts.clone();
-        receipts.push(receipt);
-        check_slots(slots(holds, &receipts)).unwrap();
-    };
-    for kind in [OwnerKind::FlowReader, OwnerKind::Named] {
-        let Some(index) = set.holds.iter().position(|hold| hold.owner.kind() == kind) else {
-            continue;
-        };
-        let hold = &set.holds[index];
-        let mut rest = set.holds.clone();
-        rest.remove(index);
-        room(draft.receipt("end", Outcome::Released, Some(hold)), &rest);
-    }
-    let renewable = set.holds.iter().find(|hold| {
+    let renewals_of = |hold: &StoredHold| {
         let stored = set.receipts.iter().filter(|receipt| {
             receipt.result == Outcome::Renewed && receipt.hold_id.as_ref() == Some(&hold.hold_id)
         });
-        hold.owner.kind() == OwnerKind::Named && stored.count() < 2
-    });
-    if let Some(hold) = renewable {
-        room(
-            draft.receipt("renew", Outcome::Renewed, Some(hold)),
-            &set.holds,
-        );
+        stored.count()
+    };
+    for (kind, pool) in [(OwnerKind::FlowReader, 496_usize), (OwnerKind::Named, 256)] {
+        let stored = set.receipts.iter();
+        let stored = stored.filter(|receipt| receipt.owner_kind == Some(kind));
+        let mut free = pool.checked_sub(stored.count()).unwrap();
+        // All holds use everything they may still use, one after the other.
+        for hold in set.holds.iter().filter(|hold| hold.owner.kind() == kind) {
+            let renewals = if kind == OwnerKind::Named {
+                2 - renewals_of(hold)
+            } else {
+                0
+            };
+            let left = free.checked_sub(renewals + 1);
+            free = left.unwrap_or_else(|| panic!("no room for {}", hold.hold_id));
+        }
+    }
+    let spare = set.receipts.iter().filter(|row| row.owner_kind.is_none());
+    assert!(spare.count() <= 16);
+
+    let mut holds = set.holds.clone();
+    let mut receipts = set.receipts.clone();
+    for index in 0..holds.len() {
+        let hold = holds[index].clone();
+        if hold.owner.kind() == OwnerKind::Named && renewals_of(&hold) < 2 {
+            receipts.push(draft.receipt("renew", Outcome::Renewed, Some(&hold)));
+            check_slots(slots(&holds, &receipts)).unwrap();
+            receipts.pop();
+        }
+        holds.swap_remove(index);
+        receipts.push(draft.receipt("end", Outcome::Released, Some(&hold)));
+        check_slots(slots(&holds, &receipts)).unwrap();
+        receipts.pop();
+        holds.push(hold);
+        let last = holds.len() - 1;
+        holds.swap(index, last);
     }
 }
 

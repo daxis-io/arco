@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use super::super::barrier::{barrier, genesis, rebuild_barrier};
 use super::super::root::DescriptorEntry;
-use super::super::{ENROLLMENT_PATH, HOLD_SET_PATH, MAX_HOLD_SET_BYTES, decode_canonical};
+use super::super::{
+    ENROLLMENT_PATH, HOLD_SET_PATH, MAX_HOLD_SET_BYTES, MAX_INTEGER, RECEIPT_TAIL_MS,
+    decode_canonical,
+};
 use super::*;
 use crate::retention_coordination::hold_intent::{ArmedHoldPublicationIntent, PlannedHoldSet};
 
@@ -49,7 +52,7 @@ fn keys_are_fixed_and_outside_the_legacy_descriptor_prefix() {
 #[test]
 fn every_vector_has_its_digest_and_both_encoders_agree() {
     let sums = sums();
-    assert_eq!(sums.len(), 19);
+    assert_eq!(sums.len(), 20);
     for (name, digest) in sums {
         let bytes = vector(&name);
         assert_eq!(sha256_hex(&bytes), digest, "{name}");
@@ -132,6 +135,14 @@ fn lifecycle_reaches_every_stored_hold_set() {
     assert!(compacted.holds.is_empty() && compacted.descriptors.is_empty());
     assert_eq!(compacted.receipts.len(), 1);
 
+    let mut draft = Draft::new(&renewed, 120_000, 15, 14);
+    for number in 0..32 {
+        let id = format!("hold_{}", ulid(60 + number));
+        let name = format!("member-{number}");
+        draft.acquire(&id, flow_owner(), &name, 300_000, &entry);
+    }
+    assert_builds(draft, "14-full-batch.json");
+
     let late = assert_builds(Draft::new(&renewed, HOUR, 8, 18), "08-late-commit.json");
     assert_eq!(
         late.receipts[0].retain_until_ms,
@@ -184,6 +195,82 @@ fn late_abandon_with_another_duration_changes_nothing() {
 
 fn intent(name: &str) -> ArmedHoldPublicationIntent {
     decode_canonical(&vector(name), 256 * 1024).unwrap()
+}
+
+/// Recovery accepts a candidate only if its new receipts are exactly the armed members.
+#[test]
+fn every_intent_names_a_stored_candidate_with_exactly_its_members() {
+    let sums = sums();
+    let predecessor = stored("03-renewed.json");
+    let names = sums.keys().filter(|name| name.starts_with("intent-"));
+    let mut largest = 0;
+    for name in names {
+        let intent = intent(name);
+        let find = |planned: &PlannedHoldSet| {
+            let file = sums.iter().find(|(_, digest)| **digest == planned.sha256);
+            let (file, _) = file.unwrap();
+            let set = stored(file);
+            assert_eq!(set.publication_id, planned.publication_id, "{name}");
+            assert_eq!(vector(file).len() as u64, planned.byte_size, "{name}");
+            set
+        };
+        let (candidate, barrier) = (find(&intent.candidate), find(&intent.barrier));
+        let members = candidate
+            .receipts
+            .iter()
+            .filter(|receipt| receipt.generation == candidate.generation)
+            .map(|receipt| receipt.request_id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(members, intent.request_ids, "{name}");
+        check_transition(
+            &predecessor,
+            &candidate,
+            &intent.request_ids,
+            intent.observed_ms,
+        )
+        .unwrap();
+        assert_eq!(candidate.batch_id, barrier.batch_id, "{name}");
+        assert_eq!(candidate.previous, barrier.previous, "{name}");
+        largest = largest.max(members.len());
+    }
+    assert_eq!(largest, 32);
+}
+
+#[test]
+fn barriers_and_intents_keep_every_integer_portable() {
+    let above = "above 2^53 - 1";
+    let mut last = intent("intent-sweep.json");
+    last.observed_ms = MAX_INTEGER;
+    last.validate().unwrap();
+    last.observed_ms += 1;
+    assert_refused(last.validate(), above);
+
+    let build = |generation, observed_ms| {
+        let mut predecessor = stored("03-renewed.json");
+        for receipt in &mut predecessor.receipts {
+            if receipt.generation == predecessor.generation {
+                receipt.generation = generation;
+            }
+        }
+        predecessor.generation = generation;
+        barrier(
+            &predecessor,
+            &PlannedPublication {
+                publication_id: &ulid(7),
+                batch_id: &ulid(14),
+                time_floor_ms: predecessor.time_floor_ms,
+                observed_ms,
+            },
+            &storage(),
+        )
+    };
+    let latest = MAX_INTEGER - RECEIPT_TAIL_MS;
+    let set = build(MAX_INTEGER - 1, latest).unwrap();
+    assert_eq!(set.generation, MAX_INTEGER);
+    let raised = set.receipts.iter().map(|row| row.retain_until_ms).max();
+    assert_eq!(raised, Some(MAX_INTEGER));
+    assert_refused(build(MAX_INTEGER - 1, latest + 1), above);
+    assert_refused(build(MAX_INTEGER, latest), above);
 }
 
 #[test]
@@ -278,7 +365,7 @@ fn barrier_refuses_a_time_before_its_predecessor() {
     build(floor, floor).unwrap();
     assert_refused(build(floor - 1, floor), "does not follow");
     assert_refused(build(floor + 1, floor), "does not follow");
-    assert_refused(build(floor, u64::MAX), "retention overflows");
+    assert_refused(build(floor, u64::MAX), "above 2^53 - 1");
 }
 
 #[test]

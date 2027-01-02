@@ -585,13 +585,15 @@ state table in the #910 hold format.
 
 With a witness, every claim and every recovery first compares the epoch with the enrollment. The
 message `the epoch witness belongs to another enrollment` means that the epoch is not later than
-the enrollment, or names another one. `the enrollment is missing` means that only the
-epoch is left. The operator override refuses both, because settling the epoch would make it look
+the enrollment, or names another one. `the enrollment is missing` means that the
+epoch has a witness and the enrollment does not exist. The hold set may still exist, so inspect
+all three objects. The operator override refuses both, because settling the epoch would make it look
 valid. Leave all three objects as they are and escalate (#910).
 
-These reads accept an epoch of at most 256 KiB, also in a workspace that never enrolled. A
-larger epoch now stops repair, control-store GC and the GC mark. Arco never writes one that
-large, so find out what did before you change it.
+A workspace epoch is at most 256 KiB, also in a workspace that never enrolled. A larger epoch
+stops repair, control-store GC, the GC mark and every other operation that claims the epoch.
+The operator override refuses it too, and nothing replaces it. Arco never writes one that
+large. Keep the object, find out what wrote it, and escalate (#910).
 
 The API, the compactor and the control-store worker log one line `readable retention record
 versions` at start, with the fields `retention_epoch`, `hold_enrollment`, `hold_set` and

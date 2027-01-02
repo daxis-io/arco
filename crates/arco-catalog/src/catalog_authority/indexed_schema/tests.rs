@@ -475,6 +475,7 @@ async fn an_expired_retry_cannot_publish_but_replays_a_late_receipt() {
                 WriteResult::Success { .. }
             ));
             let replay = create().await.unwrap();
+            assert!(replay.get().contains("sales"));
             assert_eq!(replay.get(), create().await.unwrap().get());
             assert_eq!(puts(), 1);
         })

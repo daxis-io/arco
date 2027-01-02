@@ -335,7 +335,7 @@ fn fail_group(error: &CatalogError, senders: VecDeque<oneshot::Sender<Reply>>) {
         },
         CatalogError::AmbiguousAuthorityOutcome { .. } => unknown,
         _ => {
-            // The permission loader already logged the cause of this placeholder.
+            // The publisher already logged the cause of this placeholder.
             if !matches!(error, CatalogError::Storage { message } if message == super::AUTHORIZATION_UNAVAILABLE)
             {
                 tracing::warn!(

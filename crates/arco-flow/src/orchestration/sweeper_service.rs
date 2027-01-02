@@ -335,6 +335,10 @@ async fn run_handler(
         }
     }
 
+    // A repair can enqueue before this pass appends, so the check that precedes an
+    // append is too late for it. In protected mode this reads the workspace again.
+    // It does not depend on whether this pass refreshed anything above.
+    let _admission = Box::pin(state.compactor.admit_effects()).await?;
     for repair in repairs {
         match repair {
             Repair::CreateDispatchOutbox {
@@ -593,15 +597,11 @@ async fn run_handler(
     } else {
         // The other repairs are recorded even if the cancellations must wait.
         let requested = requests.len();
-        let admitted = publish_unless_hiding(
-            &state.ledger,
-            &state.compactor,
-            compactor_url,
-            events,
-            requests,
-            |fold| can_settle_on_stale_ledger(fold, lease_expiry_supported),
-        )
-        .await?;
+        let admitted =
+            publish_unless_hiding(&state.compactor, compactor_url, events, requests, |fold| {
+                can_settle_on_stale_ledger(fold, lease_expiry_supported)
+            })
+            .await?;
         if admitted {
             repairs_created += requested;
         } else {
@@ -880,6 +880,7 @@ mod tests {
     use crate::error::Result as FlowResult;
 
     mod lost_completion;
+    mod protected_workspace;
     mod unused_evidence;
 
     use crate::orchestration::OrchestrationLedgerWriter;
@@ -1017,22 +1018,25 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let queue = Arc::new(RecordingQueue::default());
         state.compactor = state.compactor.with_lease_expiry_fold_support(true);
-        state.orch_compactor_url = Some(url.into());
+        state.orch_compactor_url = Some(url.clone().into());
         state.task_queue = queue.clone();
         let state = at(&state, Utc::now() + chrono::Duration::hours(1));
         let appended = read_ledger_events(&state.storage).await.len();
 
-        // The second pass starts within the minute between two refreshes.
-        for pass in 1..=2 {
+        // The second pass starts within the minute that the refusal counts for.
+        for _ in 1..=2 {
             let (status, body) = post_run_summary(state.clone()).await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            assert_eq!(requests.load(Ordering::SeqCst), pass);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
             assert_eq!(queue.envelopes.lock().expect("queue lock").len(), 0);
             assert_eq!(read_ledger_events(&state.storage).await.len(), appended);
         }
 
-        // The same pass has work to do. Its compaction then fails here.
+        // The same pass has work to do. Its compaction then fails here. The
+        // refusal does not count for another address.
         protected.store(false, Ordering::SeqCst);
+        let mut state = state;
+        state.orch_compactor_url = Some(format!("{url}/").into());
         let (status, body) = post_run_summary(state.clone()).await;
         assert_ne!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(queue.envelopes.lock().expect("queue lock").len(), 1);

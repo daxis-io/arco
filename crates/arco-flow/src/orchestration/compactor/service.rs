@@ -85,7 +85,10 @@ use super::pointer::{
     self, DecodedPointer, LogicalPointer, ReadPointer,
     claim::{ClaimedPointer, LeaseIdentity, prepare_lock_floor_checked},
 };
-use super::protection::parse_manifest;
+use super::protection::{
+    self, ProtectedIds, WorkspaceMode, parse_manifest, parse_protected_manifest,
+};
+mod admission;
 mod durable_push;
 mod push_recovery;
 mod push_renewal;
@@ -386,6 +389,7 @@ pub struct MicroCompactor {
     lease_expiry_fold_supported: bool,
     partition_materialization_order_ready: bool,
     wake_acknowledgement_ready: bool,
+    workspace: WorkspaceMode,
 }
 
 /// Result of a micro-compaction run.
@@ -409,6 +413,8 @@ pub struct CompactionResult {
     pub published: bool,
 }
 
+const SALVAGE: &str = "a ledger salvage";
+
 impl MicroCompactor {
     /// Creates a new micro-compactor.
     #[must_use]
@@ -427,6 +433,7 @@ impl MicroCompactor {
             retention_limits: RetentionLimits::from_env_or_default(),
             tombstone_mode: DeltaTombstoneMode::from_env(),
             wake_acknowledgement_ready: false,
+            workspace: WorkspaceMode::UNPROTECTED,
             partition_materialization_order_ready: std::env::var(
                 "ARCO_FLOW_PARTITION_MATERIALIZATION_ORDER_READY",
             )
@@ -648,7 +655,8 @@ impl MicroCompactor {
     /// # Errors
     ///
     /// Returns an error if this build does not implement a capability, the
-    /// visible manifest cannot be validated, or publication fails.
+    /// visible manifest cannot be validated, or publication fails. In protected
+    /// mode it always fails: use [`Self::require_fold_capabilities_fenced`].
     pub async fn require_fold_capabilities(
         &self,
         capabilities: &BTreeSet<String>,
@@ -701,6 +709,7 @@ impl MicroCompactor {
         &self,
         rebuild_manifest: LedgerRebuildManifest,
     ) -> Result<CompactionResult> {
+        self.require_unprotected_mode(SALVAGE)?;
         let (manifest, _) = self.read_manifest_selection(true).await?;
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
@@ -725,6 +734,7 @@ impl MicroCompactor {
         &self,
         rebuild_manifest_path: &str,
     ) -> Result<CompactionResult> {
+        self.require_unprotected_mode(SALVAGE)?;
         let bytes = self.storage.get_raw(rebuild_manifest_path).await?;
         let rebuild_manifest: LedgerRebuildManifest =
             serde_json::from_slice(&bytes).map_err(|e| {
@@ -750,6 +760,7 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
+        self.require_unprotected_mode(SALVAGE)?;
         let bytes = self.storage.get_raw(rebuild_manifest_path).await?;
         let rebuild_manifest: LedgerRebuildManifest =
             serde_json::from_slice(&bytes).map_err(|e| {
@@ -772,6 +783,7 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
+        self.require_unprotected_mode(SALVAGE)?;
         let (manifest, _) = self.read_manifest_selection(true).await?;
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
@@ -950,6 +962,7 @@ impl MicroCompactor {
         fence: u64,
         capture_projection: bool,
     ) -> Result<(CompactionResult, Option<(OrchestrationManifest, FoldState)>)> {
+        self.require_unprotected_mode("worker pull")?;
         if self.durability_mode != DurabilityMode::Visible || !self.tombstone_mode.emits() {
             return Err(Error::configuration(
                 "worker pull requires visible compaction with deletions",
@@ -1028,6 +1041,7 @@ impl MicroCompactor {
             };
             let predecessor_snapshot = predecessor_snapshot.filter(|_| capture.is_some());
             self.validate_compaction_manifest(&manifest)?;
+            self.require_protection_named(requested_capabilities, previous_pointer.is_none())?;
             if let Some(update) = pull {
                 let observed = previous_pointer
                     .as_ref()
@@ -1730,6 +1744,7 @@ impl MicroCompactor {
     }
 
     fn validate_claimed_push_mode(&self) -> Result<()> {
+        self.require_unprotected_mode("claimed or durable push")?;
         if self.durability_mode != DurabilityMode::Visible {
             return Err(Error::configuration(
                 "claimed push compaction requires visible durability",
@@ -1952,6 +1967,15 @@ impl MicroCompactor {
         lock_path: Option<&str>,
     ) -> Result<()> {
         let (Some(fencing_token), Some(lock_path)) = (fencing_token, lock_path) else {
+            // Each publication comes through here before its first read and again
+            // before it writes its manifest snapshot. Push has no later check. From
+            // there only the pointer's version stops a publisher that lost its lease.
+            if self.workspace.is_protected() {
+                return Err(Error::Core(arco_core::Error::Validation {
+                    message: "compaction of a protected workspace requires the compaction lock"
+                        .into(),
+                }));
+            }
             return Ok(());
         };
 
@@ -2013,13 +2037,16 @@ impl MicroCompactor {
         Option<OrchestrationManifestPointer>,
         Option<Bytes>,
     )> {
-        let observation = pointer::read(&self.storage, mode).await?;
+        let observation = pointer::read_as(&self.storage, self.workspace, mode).await?;
         let version = observation
             .physical_version
             .ok_or_else(|| Error::storage("orchestration pointer read has no physical version"))?;
         let (manifest, version, pointer, logical_bytes, _) = self
             .manifest_with_pointer_version(&observation.decoded, version)
             .await?;
+        if matches!(mode, ReadPointer::LegacyWrite) {
+            let _admission = self.admit(&observation.decoded, &manifest).await?;
+        }
         Ok((manifest, version, pointer, logical_bytes))
     }
 
@@ -2034,7 +2061,9 @@ impl MicroCompactor {
         Option<Bytes>,
         Option<Bytes>,
     )> {
-        let (manifest, snapshot) = self.manifest_and_snapshot(&decoded.logical).await?;
+        let (manifest, snapshot) = self
+            .manifest_and_snapshot(&decoded.logical, decoded.protected)
+            .await?;
         let LogicalPointer::Selected(pointer) = &decoded.logical else {
             return Ok((manifest, version, None, None, None));
         };
@@ -2051,11 +2080,18 @@ impl MicroCompactor {
         &self,
         legacy_effects: bool,
     ) -> Result<(OrchestrationManifest, bool)> {
-        let observation =
-            pointer::read(&self.storage, ReadPointer::Manifest { legacy_effects }).await?;
-        let manifest = self
-            .manifest_for_pointer(&observation.decoded.logical)
+        let observation = pointer::read_as(
+            &self.storage,
+            self.workspace,
+            ReadPointer::Manifest { legacy_effects },
+        )
+        .await?;
+        let (manifest, _) = self
+            .manifest_and_snapshot(&observation.decoded.logical, observation.decoded.protected)
             .await?;
+        if legacy_effects {
+            let _admission = self.admit(&observation.decoded, &manifest).await?;
+        }
         Ok((
             manifest,
             matches!(observation.decoded.logical, LogicalPointer::Selected(_)),
@@ -2066,7 +2102,7 @@ impl MicroCompactor {
         &self,
         logical: &LogicalPointer,
     ) -> Result<OrchestrationManifest> {
-        self.manifest_and_snapshot(logical)
+        self.manifest_and_snapshot(logical, None)
             .await
             .map(|(manifest, _)| manifest)
     }
@@ -2074,10 +2110,17 @@ impl MicroCompactor {
     async fn manifest_and_snapshot(
         &self,
         logical: &LogicalPointer,
+        protected: Option<ProtectedIds>,
     ) -> Result<(OrchestrationManifest, Option<Bytes>)> {
         let LogicalPointer::Selected(pointer) = logical else {
             let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
             let manifest = if self.storage.head_raw(legacy_path).await?.is_some() {
+                if protected.is_some() {
+                    // A protected history starts empty, so it cannot start from this.
+                    return Err(protection::requires_recreation(
+                        "it has a legacy manifest but never published",
+                    ));
+                }
                 let bytes = self.storage.get_raw(legacy_path).await?;
                 let legacy = parse_manifest(&bytes, |e| {
                     Error::serialization(format!("failed to parse legacy manifest: {e}"))
@@ -2096,9 +2139,14 @@ impl MicroCompactor {
         };
 
         let manifest_data = self.storage.get_raw(&pointer.manifest_path).await?;
-        let mut manifest = parse_manifest(&manifest_data, |e| {
-            Error::serialization(format!("failed to parse manifest: {e}"))
-        })?;
+        let mut manifest = match protected {
+            Some(ids) => {
+                parse_protected_manifest(&manifest_data, ids.origin_id, &pointer.manifest_id)?
+            }
+            None => parse_manifest(&manifest_data, |e| {
+                Error::serialization(format!("failed to parse manifest: {e}"))
+            })?,
+        };
 
         if manifest.uses_worker_pull()
             && (manifest.manifest_id != pointer.manifest_id
@@ -2782,6 +2830,9 @@ impl MicroCompactor {
     }
 
     /// Publishes a new manifest version.
+    ///
+    /// This is the only place that writes a pointer after provisioning. It copies
+    /// the IDs of a protected workspace from the pointer it replaces.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn publish_manifest(
         &self,
@@ -2794,6 +2845,20 @@ impl MicroCompactor {
         lock_path: Option<&str>,
         authority: Option<PublicationAuthority<'_>>,
     ) -> std::result::Result<PublishOutcome, PublishManifestError> {
+        let protected = Box::pin(self.predecessor_ids(current_pointer_version)).await?;
+        // The first manifest takes the origin. Every later one already has it.
+        let first = protected.filter(|_| previous_pointer.is_none());
+        let first = first.map(|ids| OrchestrationManifest {
+            protected_origin_id: Some(ids.origin_id),
+            ..manifest.clone()
+        });
+        let manifest = first.as_ref().unwrap_or(manifest);
+        if manifest.protected_origin_id != protected.map(|ids| ids.origin_id) {
+            return Err(protection::damaged_state(
+                "its next manifest does not have the origin of its pointer",
+            )
+            .into());
+        }
         let snapshot_path = orchestration_manifest_snapshot_path(&manifest.manifest_id);
         let manifest_json =
             serde_json::to_string_pretty(manifest).map_err(|e| Error::Serialization {
@@ -2820,12 +2885,12 @@ impl MicroCompactor {
             parent_pointer_hash: parent_pointer_hash.clone(),
             updated_at: Utc::now(),
         };
-        let pointer_json =
-            Bytes::from(
-                serde_json::to_vec_pretty(&pointer).map_err(|e| Error::Serialization {
-                    message: format!("failed to serialize manifest pointer: {e}"),
-                })?,
-            );
+        let pointer_json = Bytes::from(match protected {
+            Some(ids) => protection::encode_pointer(ids, &pointer)?,
+            None => serde_json::to_vec_pretty(&pointer).map_err(|e| Error::Serialization {
+                message: format!("failed to serialize manifest pointer: {e}"),
+            })?,
+        });
         let claim = match authority {
             Some(PublicationAuthority::Pull(update)) => update.pointer_claim,
             Some(PublicationAuthority::ClaimedPush { claim, .. }) => Some(claim),

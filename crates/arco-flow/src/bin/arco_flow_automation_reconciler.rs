@@ -1564,24 +1564,26 @@ mod tests {
         };
         let app = Router::new().route("/internal/refresh-fold-capability", post(refresh));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        state.orch_compactor_url =
-            Some(format!("http://{}", listener.local_addr().unwrap()).into());
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        state.orch_compactor_url = Some(url.clone().into());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         state.compactor = state.compactor.with_lease_expiry_fold_support(true);
         let appended = ledger_events(&storage).await.len();
 
-        // The second pass starts within the minute between two refreshes.
-        for pass in 1..=2 {
+        // The second pass starts within the minute that the refusal counts for.
+        for _ in 1..=2 {
             let error = Box::pin(run_handler(State(state.clone())))
                 .await
                 .expect_err("the compactor refused the workspace");
             assert_eq!(error.status, StatusCode::CONFLICT, "{}", error.message);
-            assert_eq!(refreshes.load(SeqCst), pass);
+            assert_eq!(refreshes.load(SeqCst), 1);
             assert_eq!(ledger_events(&storage).await.len(), appended);
         }
 
         // The same pass has an event to append. Its compaction then fails here.
+        // The refusal does not count for another address.
         protected.store(false, SeqCst);
+        state.orch_compactor_url = Some(format!("{url}/").into());
         let result = Box::pin(run_handler(State(state.clone()))).await;
         assert!(result.is_err());
         assert!(ledger_events(&storage).await.len() > appended);

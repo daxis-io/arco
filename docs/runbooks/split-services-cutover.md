@@ -201,7 +201,35 @@ a contended lock as a timeout.
 One answer stops the activation: a 409 whose body has the code
 `PROTECTED_WORKSPACE`. The caller then appends and enqueues nothing, answers 409
 itself, logs `lease expiry refresh refused; stopping this pass`, and increments
-the same counter. The next activation asks again at once.
+the same counter. For the next minute, each process answers its other activations
+with the same 409 and sends no request. The message of such an answer ends with
+`(repeated from a refusal in the last minute; the compactor was not asked again)`.
+A message without these words is a fresh refusal. After you repair a workspace,
+wait one minute before you judge the result, or restart the process.
+
+### Refused protected workspaces
+
+No released build serves protected workspaces yet. A component that does serve
+them refuses every other workspace, and its message says what to do:
+
+- `orchestration workspace requires recreation`: the workspace was not protected
+  from its start. Nothing can add the protection later.
+- `protected orchestration state is damaged or incomplete`: stop the writers and
+  **check whether recovery is possible**. It may not be. Create nothing until you
+  know. This message does not prove that the workspace was ever protected. It says
+  only that its stored parts are damaged, missing or contradict each other.
+
+A damaged workspace stays refused at restore in these cases:
+
+- its reservation is missing and the scope is not empty. A reservation is created
+  again only in an empty scope;
+- its reservation belongs to another workspace;
+- its reservation has another origin than the cut.
+
+Do not write or edit a reservation, a pointer or a manifest by hand. If a manifest
+does not record a required capability, do not add the capability to it: that would
+only relabel a history that was made without it. Recovery then needs a protected
+cut that was verified separately.
 
 ### After activation
 

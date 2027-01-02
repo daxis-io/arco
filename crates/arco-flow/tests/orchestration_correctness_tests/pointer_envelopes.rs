@@ -605,6 +605,9 @@ async fn protected_pointers_and_manifests_are_refused_everywhere_without_a_write
         .await?;
     set_pointer(&storage, pointer.to_string()).await?;
     assert_protected_workspace_is_refused(&storage, &event_path, orphan).await?;
+    let before = artifact_versions(&storage).await?;
+    assert_protected_refusal(reconciler.repair(&report).await);
+    assert_eq!(artifact_versions(&storage).await?, before);
 
     // The ordinary pointer still works afterwards.
     set_pointer(&storage, raw).await?;

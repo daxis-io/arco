@@ -10,6 +10,14 @@ pub(crate) const CLAIMED_MANIFEST_POINTER: &str =
 /// Starts every refusal of a protected workspace's stored forms.
 pub(crate) const PROTECTED_WORKSPACE: &str =
     "this build does not support protected orchestration workspaces";
+/// Starts every refusal of a workspace that is not protected by a component that
+/// serves only protected ones.
+pub(crate) const WORKSPACE_REQUIRES_RECREATION: &str =
+    "orchestration workspace requires recreation";
+/// Starts every refusal of a protected workspace whose stored forms are damaged,
+/// missing or do not match.
+pub(crate) const PROTECTED_STATE_DAMAGED: &str = "protected orchestration state is damaged or \
+     incomplete; check whether recovery is possible before anything is created again";
 pub(crate) const INVALID_POINTER_ENVELOPE_PREFIX: &str = "invalid orchestration pointer envelope: ";
 
 /// Response code of a conflict caused by [`Error::ProtectedWorkspace`].
@@ -113,6 +121,25 @@ pub enum Error {
     #[error("{message}")]
     ProtectedWorkspace {
         /// Names the refused form, and says if it is unknown or damaged.
+        message: String,
+    },
+
+    /// A component that serves only protected workspaces refuses this one,
+    /// because it was not protected from its start. Nothing can add that later,
+    /// so neither a retry nor a restore can help.
+    #[error("{message}")]
+    WorkspaceRequiresRecreation {
+        /// Says what is not protected.
+        message: String,
+    },
+
+    /// A component that serves only protected workspaces refuses this one,
+    /// because something shows that it is protected, but its reservation, pointer
+    /// and manifest do not agree. An operator must check whether recovery is
+    /// possible. It is not certain.
+    #[error("{message}")]
+    ProtectedWorkspaceDamaged {
+        /// Says what is damaged, missing or does not match.
         message: String,
     },
 
@@ -277,11 +304,14 @@ impl Error {
     }
 
     /// Returns the refusal of a workspace that stays refused until an operator
-    /// acts: its pointer is missing, or this build does not support it.
+    /// acts: its pointer is missing, this build does not support it, its
+    /// protected state is damaged, or it must be created again.
     #[must_use]
     pub fn workspace_refusal_message(&self) -> Option<String> {
         match self {
-            Self::ProtectedWorkspace { message } => Some(message.clone()),
+            Self::ProtectedWorkspace { message }
+            | Self::WorkspaceRequiresRecreation { message }
+            | Self::ProtectedWorkspaceDamaged { message } => Some(message.clone()),
             _ => self.missing_manifest_pointer_message(),
         }
     }
@@ -294,6 +324,8 @@ impl Error {
                 message == CLAIMED_MANIFEST_POINTER
             }
             Self::ProtectedWorkspace { .. }
+            | Self::WorkspaceRequiresRecreation { .. }
+            | Self::ProtectedWorkspaceDamaged { .. }
             | Self::Core(arco_core::Error::UnsupportedOperation {
                 operation: "get_bounded_with_meta",
             }) => true,
@@ -324,6 +356,8 @@ impl Error {
             Self::MissingManifestPointer { .. } => "manifest pointer is missing",
             Self::ConcurrentPublish => "another writer published first",
             Self::ProtectedWorkspace { .. } => "protected workspace",
+            Self::WorkspaceRequiresRecreation { .. } => "workspace requires recreation",
+            Self::ProtectedWorkspaceDamaged { .. } => "protected workspace is damaged",
             Self::StaleFencingToken { .. } => "stale fencing token",
             Self::FencingLockUnavailable { .. } => "fencing lock is missing or expired",
             Self::Serialization { .. } | Self::Core(CoreError::Serialization { .. }) => {

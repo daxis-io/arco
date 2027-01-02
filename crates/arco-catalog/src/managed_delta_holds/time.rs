@@ -44,7 +44,10 @@ pub fn is_protected(deadline_ms: u64, attempt: Attempt, clock: Option<ClockBound
     attempt == Attempt::Unresolved || clock.is_none_or(|clock| clock.earliest_ms < deadline_ms)
 }
 
+/// No reader uses a hold of the set before PR 4.
+///
 /// Readers use the files only while the hold is definitely live.
+#[cfg(test)]
 pub fn is_readable(deadline_ms: u64, attempt: Attempt, clock: Option<ClockBounds>) -> bool {
     attempt == Attempt::Settled && clock.is_some_and(|clock| clock.latest_ms < deadline_ms)
 }

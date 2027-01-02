@@ -201,11 +201,11 @@ impl ArmedRetainedPointerIntent {
 /// which do not exist yet, may set another one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HoldSetWitness {
-    allocation_id: uuid::Uuid,
-    generation: u64,
-    publication_id: String,
-    root_sha256: String,
+pub struct HoldSetWitness {
+    pub(crate) allocation_id: uuid::Uuid,
+    pub(crate) generation: u64,
+    pub(crate) publication_id: String,
+    pub(crate) root_sha256: String,
 }
 
 impl HoldSetWitness {
@@ -1143,6 +1143,36 @@ pub(crate) async fn settled_epoch_version(
         return Err(validation("retention mutation epoch is unsettled"));
     }
     Ok(version)
+}
+
+/// What the hold set loader needs to know about the epoch. It grants no claim.
+pub struct HoldSetEpoch {
+    pub(crate) version: String,
+    pub(crate) number: u64,
+    pub(crate) in_flight: bool,
+    pub(crate) witness: Option<HoldSetWitness>,
+    pub(crate) armed: Option<Box<ArmedHoldPublicationIntent>>,
+}
+
+/// Accepts a plain epoch in any layout, as every claim does.
+pub(crate) async fn read_hold_set_epoch(
+    storage: &ScopedStorage,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<Option<HoldSetEpoch>> {
+    let Some((bytes, version)) = budget
+        .read_optional_exact_record(storage, RETENTION_MUTATION_EPOCH_PATH, ARMED_EPOCH_LIMIT)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let record = decode_scoped_record(&bytes, storage.scope())?;
+    Ok(Some(HoldSetEpoch {
+        version,
+        number: record.epoch,
+        in_flight: record.state == RetentionMutationState::InFlight,
+        witness: record.hold_set_witness,
+        armed: record.armed_hold_publication,
+    }))
 }
 
 fn encode_record(record: &RetentionMutationEpochRecord) -> Result<Vec<u8>> {

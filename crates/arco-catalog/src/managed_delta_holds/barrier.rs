@@ -1,16 +1,23 @@
 //! Hold sets that follow from stored records alone, without a clock.
 
+#[cfg(test)]
 use arco_core::ScopedStorage;
 
 use super::enrollment::Enrollment;
-use super::root::{Accounting, HoldSet, PublicationKind, RECORD_TYPE, Receipt};
+#[cfg(test)]
+use super::root::Receipt;
+use super::root::{Accounting, HoldSet, PublicationKind, RECORD_TYPE};
+use super::{ENCODER, POLICY_VERSION};
+#[cfg(test)]
 use super::{
-    ENCODER, MAX_ENROLLMENT_BYTES, POLICY_VERSION, RECEIPT_TAIL_MS, encode_canonical, portable,
-    require, sha256_hex,
+    MAX_ENROLLMENT_BYTES, RECEIPT_TAIL_MS, encode_canonical, portable, require, sha256_hex,
 };
+#[cfg(test)]
 use crate::error::Result;
+#[cfg(test)]
 use crate::retention_coordination::hold_intent::ArmedHoldPublicationIntent;
 
+#[cfg(test)]
 /// The values that a publication fixes before it arms.
 pub struct PlannedPublication<'a> {
     pub(crate) publication_id: &'a str,
@@ -42,6 +49,7 @@ pub fn genesis(enrollment: &Enrollment) -> HoldSet {
     }
 }
 
+#[cfg(test)]
 /// Keeps results of the settled predecessor readable from the first successor's reading.
 pub fn apply_receipt_rule(
     receipts: &mut [Receipt],
@@ -57,6 +65,7 @@ pub fn apply_receipt_rule(
     Ok(())
 }
 
+#[cfg(test)]
 /// Builds the successor that changes no hold and defeats a delayed candidate.
 pub fn barrier(
     predecessor: &HoldSet,
@@ -87,6 +96,7 @@ pub fn barrier(
     Ok(set)
 }
 
+#[cfg(test)]
 /// Rebuilds the exact barrier bytes that an armed intent promised.
 ///
 /// `settled_sha256` is the digest in the epoch's witness and `batch_id` its operation ID.

@@ -231,6 +231,11 @@ fn every_intent_names_a_stored_candidate_with_exactly_its_members() {
         .unwrap();
         assert_eq!(candidate.batch_id, barrier.batch_id, "{name}");
         assert_eq!(candidate.previous, barrier.previous, "{name}");
+        assert_eq!(
+            [candidate.time_floor_ms, barrier.time_floor_ms],
+            [intent.time_floor_ms; 2],
+            "{name}"
+        );
         largest = largest.max(members.len());
     }
     assert_eq!(largest, 32);

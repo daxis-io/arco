@@ -9,12 +9,13 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::barrier::genesis;
+#[cfg(test)]
+use super::encode_canonical;
 use super::enrollment::Enrollment;
 use super::{
     ENCODER, FLOW_LIFETIME_MS, FLOW_SHARE, KEY_WINDOW_MS, MAX_HOLD_SET_BYTES,
     MAX_NAMED_LIFETIME_MS, MAX_RENEWAL_RECEIPTS, MIN_NAMED_LIFETIME_MS, NAMED_SHARE,
-    POLICY_VERSION, SPARE_SLOTS, Share, canonical, decode_canonical, encode_canonical, is_ulid,
-    require, sha256_hex,
+    POLICY_VERSION, SPARE_SLOTS, Share, canonical, decode_canonical, is_ulid, require, sha256_hex,
 };
 use crate::error::Result;
 use crate::managed_delta_snapshot::{Descriptor, MAX_DESCRIPTOR_BYTES};
@@ -439,6 +440,7 @@ impl HoldSet {
         Ok(set)
     }
 
+    #[cfg(test)]
     pub(crate) fn encode(
         &self,
         enrollment: &Enrollment,
@@ -448,6 +450,7 @@ impl HoldSet {
         encode_canonical(self, MAX_HOLD_SET_BYTES)
     }
 
+    #[cfg(test)]
     /// Identity of these exact bytes, as the next generation names them.
     pub(crate) fn as_previous(&self) -> Result<Previous> {
         Ok(Previous {

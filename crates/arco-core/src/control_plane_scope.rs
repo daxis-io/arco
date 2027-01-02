@@ -30,8 +30,7 @@ impl ControlPlaneScope {
         let workspace_id = workspace_id.into();
         let metastore_id = metastore_id.into();
 
-        Self::validate_id(&tenant_id, "tenant_id")?;
-        Self::validate_id(&workspace_id, "workspace_id")?;
+        Self::validate_workspace_ids(&tenant_id, &workspace_id)?;
         Self::validate_id(&metastore_id, "metastore_id")?;
 
         Ok(Self {
@@ -39,6 +38,16 @@ impl ControlPlaneScope {
             workspace: workspace_id,
             metastore: metastore_id,
         })
+    }
+
+    /// Validates tenant and workspace IDs without constructing a metastore scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either ID is empty or invalid for path construction.
+    pub fn validate_workspace_ids(tenant_id: &str, workspace_id: &str) -> Result<()> {
+        Self::validate_id(tenant_id, "tenant_id")?;
+        Self::validate_id(workspace_id, "workspace_id")
     }
 
     /// Creates a migration-compatible scope where `metastore_id == workspace_id`.

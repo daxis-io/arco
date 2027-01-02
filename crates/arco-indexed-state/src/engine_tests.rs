@@ -74,6 +74,8 @@ async fn largest_command(txn: &mut PointTxn, tag: &str) {
     }
 }
 
+mod tree_model;
+
 #[tokio::test]
 async fn first_head_has_two_empty_trees_and_is_never_overwritten() {
     let (backend, _, authority) = open().await;
@@ -87,6 +89,47 @@ async fn first_head_has_two_empty_trees_and_is_never_overwritten() {
     assert_eq!(head.current.catalog, head.current.records);
     assert_eq!(head.allocation, FIXTURE_ALLOCATION);
     assert_eq!(backend.counts.snapshot()[4], 2);
+}
+
+#[tokio::test]
+async fn filling_and_splitting_a_leaf_each_take_one_get_and_one_put() {
+    let (backend, _, authority) = open().await;
+    let mut txn = authority.begin_points().await.unwrap();
+    for i in 0..format::WIDTH - 1 {
+        txn.put(&format!("kv/{i:02}"), vec![1]).await.unwrap();
+    }
+    txn.publish().await.unwrap();
+    for (key, level) in [("kv/x", 0), ("kv/y", 1)] {
+        backend.counts.reset();
+        let token = put(&authority, key, "v").await;
+        assert_eq!(token.root.catalog.level, level);
+        assert_eq!(backend.counts.snapshot()[..5], [1, 0, 0, 0, 1]);
+    }
+}
+
+#[tokio::test]
+async fn joining_leaves_and_restoring_the_split_each_take_one_get_and_one_put() {
+    let (backend, _, authority) = open().await;
+    let mut txn = authority.begin_points().await.unwrap();
+    for i in 0..format::WIDTH {
+        txn.put(&format!("kv/{i:02}"), vec![1]).await.unwrap();
+    }
+    txn.publish().await.unwrap();
+    let split = put(&authority, "kv/x", "v").await;
+    assert_eq!(split.root.catalog.level, 1);
+    backend.counts.reset();
+    let mut txn = authority.begin_points().await.unwrap();
+    for i in 0..5 {
+        assert!(txn.remove(&format!("kv/{i:02}")).await.unwrap());
+    }
+    let (joined, _) = txn.publish().await.unwrap();
+    assert_eq!(joined.root.catalog.level, 0);
+    assert_eq!(backend.counts.snapshot()[..5], [1, 0, 0, 0, 1]);
+    backend.counts.reset();
+    let txn = authority.begin_restore(&split).await.unwrap();
+    let (restored, _) = txn.publish().await.unwrap();
+    assert_eq!(restored.root.catalog, split.root.catalog);
+    assert_eq!(backend.counts.snapshot()[..5], [1, 0, 0, 0, 1]);
 }
 
 #[tokio::test]
@@ -426,13 +469,7 @@ async fn an_excluded_command_leaves_nothing_behind() {
     let plain = build(false).await;
     let excluded = build(true).await;
     assert_eq!(plain.trees, excluded.trees);
-    let pages = |txn: &PointTxn| {
-        authority
-            .staged_pages(&txn.trees, &txn.session)
-            .unwrap()
-            .into_keys()
-            .collect::<Vec<_>>()
-    };
+    let pages = |txn: &PointTxn| txn.staged_pages().unwrap().into_keys().collect::<Vec<_>>();
     assert_eq!(pages(&plain), pages(&excluded));
     let token = excluded.publish().await.unwrap().0;
     let head = authority.pin().await.unwrap().head.encode().unwrap();

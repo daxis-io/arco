@@ -536,6 +536,11 @@ async fn an_ordinary_history_never_becomes_protected() {
         // A component in protected mode restores no ordinary cut.
         let (advice, message) = refusal(restore(&storage, &cut, None).await);
         assert_eq!(advice, Advice::Recreate, "{message}");
+        // The cut itself is the reason, before anything is replayed.
+        assert!(
+            message.contains("the retained cut has an ordinary history"),
+            "{message}"
+        );
         // And a protected pointer alone does not change what is below it.
         let pointer: OrchestrationManifestPointer =
             serde_json::from_slice(&cut_pointer(&cut)).unwrap();

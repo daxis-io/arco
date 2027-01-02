@@ -3,9 +3,11 @@ use super::{
     ArmedRetainedPointerIntent, Bytes, CatalogError, Digest, Future, LockGuard,
     RETENTION_MUTATION_EPOCH_PATH, Result, RetainedPointerIntentPrecondition,
     RetentionMutationEpoch, RetentionMutationEpochRecord, RetentionMutationKind,
-    RetentionMutationState, ScopedStorage, Sha256, WritePrecondition, WriteResult, decode_record,
-    encode_record, validate_identity, validation,
+    RetentionMutationState, ScopedStorage, Sha256, WritePrecondition, WriteResult,
+    decode_scoped_record, encode_record, has_hold_set, require_no_enrollment, validate_identity,
+    validation,
 };
+use crate::managed_delta_holds::ENROLLMENT_PATH;
 use crate::workspace_io_budget::{EPOCH_BYTES, WorkspaceIoBudget};
 
 async fn read_epoch(
@@ -18,7 +20,7 @@ async fn read_epoch(
     else {
         return Ok(None);
     };
-    let record = decode_record(&bytes)?;
+    let record = decode_scoped_record(&bytes, storage.scope())?;
     if encode_record(&record)? != bytes {
         return Err(validation("bounded retention epoch is not canonical"));
     }
@@ -621,6 +623,7 @@ impl RetentionMutationEpoch {
         budget: &mut WorkspaceIoBudget,
     ) -> Result<Self> {
         validate_identity(operation_id, "operation_id")?;
+        let mut witness = None;
         let (epoch, precondition) = match read_epoch(&storage, budget).await? {
             None => (1, WritePrecondition::DoesNotExist),
             Some((previous, version)) => {
@@ -636,15 +639,19 @@ impl RetentionMutationEpoch {
                         .ok_or_else(|| CatalogError::CasFailed {
                             message: "durable retention mutation epoch is exhausted".into(),
                         })?;
+                witness = previous.hold_set_witness;
                 (epoch, WritePrecondition::MatchesVersion(version))
             }
         };
+        if witness.is_none() && has_hold_set(storage.scope()) {
+            require_no_enrollment(budget.head(&storage, ENROLLMENT_PATH).await?.as_ref())?;
+        }
         let record = RetentionMutationEpochRecord::in_flight(
             epoch,
             guard.holder_id(),
             operation_kind,
             operation_id,
-            None,
+            witness,
         )?;
         budget.extend_retention_lock(guard).await?;
         let claimed_version = publish_epoch(&storage, &record, precondition, budget).await?;
@@ -702,6 +709,7 @@ impl RetentionMutationEpoch {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::panic)]
+    use super::super::decode_record;
     use super::*;
     use crate::workspace_io_budget::OPERATIONS;
     use crate::workspace_snapshot::RETENTION_GC_LOCK_PATH;
@@ -1763,8 +1771,9 @@ mod tests {
                     backend.set(fault);
                     epoch.settle_bounded(&mut guard, &mut budget).await
                 } else {
+                    // HEAD epoch, HEAD enrollment, three for the lease and the PUT.
                     budget
-                        .charge_operations(OPERATIONS - 5)
+                        .charge_operations(OPERATIONS - 6)
                         .expect("remaining claim operations");
                     backend.set(fault);
                     RetentionMutationEpoch::claim_bounded(

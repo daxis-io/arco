@@ -7,11 +7,15 @@
 )]
 
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Mutex;
 
 use arco_core::canonical_json::to_canonical_bytes;
+use arco_core::{ControlPlaneScope, IdentityStorage, MemoryBackend, ObjectMeta};
 use serde_json::Value;
 
 use super::*;
+use crate::managed_delta_holds::ENROLLMENT_PATH;
 
 const WITNESS_VECTORS: [&str; 3] = [
     "epoch-v4-idle.json",
@@ -343,4 +347,471 @@ fn version_4_requires_a_valid_witness_and_canonical_bytes() {
         padded.resize(ARMED_EPOCH_LIMIT + 1, b' ');
         assert_refused(&padded, "exceeds 256 KiB");
     }
+}
+
+/// Records every request except those for the lease. It can replace the epoch just before
+/// a write, as a competing process would.
+#[derive(Debug, Default)]
+struct Recorder {
+    inner: MemoryBackend,
+    requests: Mutex<Vec<String>>,
+    competing_epoch: Mutex<Option<Bytes>>,
+}
+
+impl Recorder {
+    fn note(&self, operation: &str, path: &str) {
+        for (suffix, name) in [
+            (RETENTION_MUTATION_EPOCH_PATH, "epoch"),
+            (ENROLLMENT_PATH, "enrollment"),
+        ] {
+            if path.ends_with(suffix) {
+                let request = format!("{operation} {name}");
+                self.requests.lock().unwrap().push(request);
+                return;
+            }
+        }
+        assert!(path.ends_with(RETENTION_GC_LOCK_PATH), "{operation} {path}");
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.requests.lock().unwrap())
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for Recorder {
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.note("GET", path);
+        self.inner.get(path).await
+    }
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.note("GET", path);
+        self.inner.get_range(path, range).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        bytes: Bytes,
+        condition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        self.note("PUT", path);
+        if path.ends_with(RETENTION_MUTATION_EPOCH_PATH) {
+            let competing = self.competing_epoch.lock().unwrap().take();
+            if let Some(competing) = competing {
+                let none = WritePrecondition::None;
+                self.inner.put(path, competing, none).await?;
+            }
+        }
+        self.inner.put(path, bytes, condition).await
+    }
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.note("DELETE", path);
+        self.inner.delete(path).await
+    }
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.note("LIST", prefix);
+        self.inner.list(prefix).await
+    }
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.note("HEAD", path);
+        self.inner.head(path).await
+    }
+    async fn signed_url(
+        &self,
+        path: &str,
+        expiry: std::time::Duration,
+    ) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+fn workspace() -> (Arc<Recorder>, ScopedStorage) {
+    let backend = Arc::new(Recorder::default());
+    let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+    (backend, storage)
+}
+
+async fn store(storage: &RootStorage, path: &str, bytes: Vec<u8>) {
+    storage
+        .put_raw(path, bytes.into(), WritePrecondition::None)
+        .await
+        .unwrap();
+}
+
+async fn stored_bytes(storage: &RootStorage) -> Option<Bytes> {
+    storage
+        .head_raw(RETENTION_MUTATION_EPOCH_PATH)
+        .await
+        .unwrap()?;
+    Some(
+        storage
+            .get_raw(RETENTION_MUTATION_EPOCH_PATH)
+            .await
+            .unwrap(),
+    )
+}
+
+async fn stored(storage: &RootStorage) -> RetentionMutationEpochRecord {
+    decode_record(&stored_bytes(storage).await.unwrap()).unwrap()
+}
+
+async fn lease<S: StorageBackend + Clone + 'static>(storage: &S) -> LockGuard<S> {
+    DistributedLock::new(Arc::new(storage.clone()), RETENTION_GC_LOCK_PATH)
+        .acquire(RETENTION_GC_LOCK_TTL, 1)
+        .await
+        .unwrap()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Claim {
+    Root,
+    Workspace,
+    MaintenanceRoot,
+    Bounded,
+}
+
+impl Claim {
+    const fn kind(self) -> RetentionMutationKind {
+        match self {
+            Self::Root => RetentionMutationKind::CatalogGc,
+            Self::Workspace => RetentionMutationKind::WorkspaceRestoreApply,
+            Self::MaintenanceRoot => RetentionMutationKind::MaintenanceRootPublish,
+            Self::Bounded => RetentionMutationKind::ManagedDeltaReaderHold,
+        }
+    }
+
+    async fn run(self, storage: &ScopedStorage) -> Result<RetentionMutationEpoch> {
+        let root = RootStorage::from(storage.clone());
+        let kind = self.kind();
+        match self {
+            Self::Root => {
+                let mut guard = lease(&root).await;
+                let claim = RetentionMutationEpoch::claim(root, &mut guard, kind, "claim").await;
+                guard.release().await.unwrap();
+                claim
+            }
+            Self::Workspace => {
+                let mut guard = lease(storage).await;
+                let claim = RetentionMutationEpoch::claim_workspace(
+                    storage.clone(),
+                    &mut guard,
+                    kind,
+                    "claim",
+                )
+                .await;
+                guard.release().await.unwrap();
+                claim
+            }
+            Self::MaintenanceRoot => {
+                let mut guard = lease(&root).await;
+                let claim =
+                    RetentionMutationEpoch::claim_maintenance_root(root, &mut guard, "claim", None)
+                        .await;
+                guard.release().await.unwrap();
+                claim
+            }
+            Self::Bounded => {
+                let mut budget = WorkspaceIoBudget::new();
+                let mut guard = budget
+                    .acquire_retention_lock(storage.clone(), "claim")
+                    .await
+                    .unwrap();
+                let claim = RetentionMutationEpoch::claim_bounded(
+                    storage.clone(),
+                    &mut guard,
+                    kind,
+                    "claim",
+                    &mut budget,
+                )
+                .await;
+                budget.release_retention_lock(guard).await.unwrap();
+                claim
+            }
+        }
+    }
+
+    /// The exact requests of one claim, without those for the lease.
+    fn requests(self, previous: bool, enrollment: bool) -> Vec<&'static str> {
+        let mut requests = vec!["HEAD epoch"];
+        if previous {
+            requests.push("GET epoch");
+            if matches!(self, Self::Bounded) {
+                requests.push("HEAD epoch");
+            }
+        }
+        if enrollment {
+            requests.push("HEAD enrollment");
+        }
+        requests.push("PUT epoch");
+        requests
+    }
+}
+
+/// A claim copies the witness. Without one it makes exactly one more request, for the
+/// enrollment, and refuses an enrolled workspace without writing.
+async fn assert_claim(claim: Claim) {
+    for (previous, number) in [
+        (None, 1),
+        (Some("epoch-v1-idle.json"), 8),
+        (Some("epoch-v4-idle.json"), 11),
+    ] {
+        let has_witness = previous == Some("epoch-v4-idle.json");
+        for enrolled in [false, true] {
+            let case = format!("{claim:?} after {previous:?}, enrolled {enrolled}");
+            let (backend, storage) = workspace();
+            let root = RootStorage::from(storage.clone());
+            if let Some(name) = previous {
+                store(&root, RETENTION_MUTATION_EPOCH_PATH, vector(name)).await;
+            }
+            if enrolled {
+                store(&root, ENROLLMENT_PATH, vector("enrollment-memory.json")).await;
+            }
+            let before = stored_bytes(&root).await;
+            backend.take();
+
+            let claimed = claim.run(&storage).await;
+            let requests = backend.take();
+            if enrolled && !has_witness {
+                let Err(error) = claimed else {
+                    panic!("{case}: claimed");
+                };
+                // Never a deferral: the worker must report this as a failure.
+                assert!(
+                    matches!(&error, CatalogError::InvariantViolation { message }
+                        if message.contains("enrolled for managed Delta holds")),
+                    "{case}: {error}"
+                );
+                assert!(!requests.contains(&"PUT epoch".to_owned()), "{case}");
+                assert_eq!(stored_bytes(&root).await, before, "{case}");
+                continue;
+            }
+            let claimed = claimed.unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(
+                requests,
+                claim.requests(previous.is_some(), !has_witness),
+                "{case}"
+            );
+            let record = stored(&root).await;
+            assert_eq!(record, claimed.record, "{case}");
+            assert_eq!(record.epoch, number, "{case}");
+            assert_eq!(record.operation_kind, claim.kind(), "{case}");
+            assert_eq!(record.state, RetentionMutationState::InFlight, "{case}");
+            assert_eq!(record.hold_set_witness, has_witness.then(witness), "{case}");
+            assert_eq!(record.version, if has_witness { 4 } else { 1 }, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn claim_copies_the_witness_or_requires_no_enrollment() {
+    assert_claim(Claim::Root).await;
+}
+
+#[tokio::test]
+async fn claim_workspace_copies_the_witness_or_requires_no_enrollment() {
+    assert_claim(Claim::Workspace).await;
+}
+
+#[tokio::test]
+async fn claim_maintenance_root_copies_the_witness_or_requires_no_enrollment() {
+    assert_claim(Claim::MaintenanceRoot).await;
+}
+
+#[tokio::test]
+async fn claim_bounded_copies_the_witness_or_requires_no_enrollment() {
+    assert_claim(Claim::Bounded).await;
+}
+
+/// The bounded claim charges the enrollment request to its budget.
+#[tokio::test]
+async fn claim_bounded_admits_the_enrollment_request() {
+    let operations = |name: &'static str| async move {
+        let (_, storage) = workspace();
+        let root = RootStorage::from(storage.clone());
+        store(&root, RETENTION_MUTATION_EPOCH_PATH, vector(name)).await;
+        let mut budget = WorkspaceIoBudget::new();
+        let mut guard = budget
+            .acquire_retention_lock(storage.clone(), "claim")
+            .await
+            .unwrap();
+        let before = budget.test_accounting().1;
+        RetentionMutationEpoch::claim_bounded(
+            storage,
+            &mut guard,
+            RetentionMutationKind::ManagedDeltaReaderHold,
+            "claim",
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        budget.test_accounting().1 - before
+    };
+    let with_witness = operations("epoch-v4-idle.json").await;
+    assert_eq!(operations("epoch-v1-idle.json").await, with_witness + 1);
+}
+
+/// An aged control GC epoch of an enrolled workspace is still settled. New work is not.
+#[tokio::test]
+async fn adoption_settles_the_older_operation_before_a_claim_is_refused() {
+    let (_, storage) = workspace();
+    let root = RootStorage::from(storage.clone());
+    store(
+        &root,
+        RETENTION_MUTATION_EPOCH_PATH,
+        vector("epoch-v1-claimed.json"),
+    )
+    .await;
+    store(&root, ENROLLMENT_PATH, vector("enrollment-memory.json")).await;
+    make_stale(&root).await;
+    assert!(Claim::Root.run(&storage).await.is_err());
+    let record = stored(&root).await;
+    assert_eq!((record.epoch, record.version), (7, 1));
+    assert_eq!(record.state, RetentionMutationState::Idle);
+}
+
+/// Dates the current in-flight epoch back beyond the adoption age.
+async fn make_stale(storage: &RootStorage) {
+    let mut record = stored(storage).await;
+    record.started_at = wall_clock() - Duration::seconds(STALE_RECLAMATION_EPOCH_MIN_AGE_SECS * 2);
+    store(
+        storage,
+        RETENTION_MUTATION_EPOCH_PATH,
+        encode_record(&record).unwrap(),
+    )
+    .await;
+}
+
+fn metastore(backend: Arc<Recorder>) -> ScopedStorage {
+    let scope = ControlPlaneScope::new("tenant", "metastore", "workspace").unwrap();
+    ScopedStorage::new_metastore_scoped(backend, &scope).unwrap()
+}
+
+/// Identity and metastore roots have no hold set. They keep their exact requests.
+#[tokio::test]
+async fn other_roots_claim_without_an_enrollment_request() {
+    for identity in [true, false] {
+        let backend = Arc::new(Recorder::default());
+        let root: RootStorage = if identity {
+            IdentityStorage::new(backend.clone(), "tenant")
+                .unwrap()
+                .into()
+        } else {
+            metastore(backend.clone()).into()
+        };
+        let mut guard = lease(&root).await;
+        for expected in [
+            Claim::Root.requests(false, false),
+            Claim::Root.requests(true, false),
+        ] {
+            backend.take();
+            let epoch = RetentionMutationEpoch::claim(
+                root.clone(),
+                &mut guard,
+                RetentionMutationKind::ControlGc,
+                "claim",
+            )
+            .await
+            .unwrap();
+            assert_eq!(backend.take(), expected);
+            epoch.settle().await.unwrap();
+        }
+        guard.release().await.unwrap();
+    }
+}
+
+#[track_caller]
+fn assert_wrong_scope<T>(result: Result<T>, case: &str) {
+    let Err(error) = result else {
+        panic!("{case}: version 4 was accepted");
+    };
+    assert!(
+        error.to_string().contains("only a workspace epoch"),
+        "{case}: {error}"
+    );
+}
+
+#[tokio::test]
+async fn every_caller_refuses_version_4_outside_a_workspace() {
+    let ids = BTreeSet::from(["restore-apply-12".to_owned()]);
+    let kind = RetentionMutationKind::WorkspaceRestoreApply;
+    for identity in [true, false] {
+        let backend = Arc::new(Recorder::default());
+        let root: RootStorage = if identity {
+            IdentityStorage::new(backend.clone(), "tenant")
+                .unwrap()
+                .into()
+        } else {
+            metastore(backend.clone()).into()
+        };
+        for name in WITNESS_VECTORS {
+            let case = format!("{name}, identity {identity}");
+            store(&root, RETENTION_MUTATION_EPOCH_PATH, vector(name)).await;
+            let mut guard = lease(&root).await;
+            assert_wrong_scope(
+                RetentionMutationEpoch::claim(root.clone(), &mut guard, kind, "claim").await,
+                &case,
+            );
+            assert_wrong_scope(
+                RetentionMutationEpoch::terminal_match_is_in_flight(&root, kind, &ids).await,
+                &case,
+            );
+            assert_wrong_scope(
+                RetentionMutationEpoch::maintenance_root_submitted_before(
+                    &root,
+                    "job",
+                    wall_clock(),
+                    wall_clock(),
+                )
+                .await,
+                &case,
+            );
+            assert_wrong_scope(
+                RetentionMutationEpoch::settle_terminal_matching(
+                    root.clone(),
+                    &mut guard,
+                    kind,
+                    &ids,
+                )
+                .await,
+                &case,
+            );
+            guard.release().await.unwrap();
+            assert_wrong_scope(recover_stale_epoch(&root, "scope test").await, &case);
+            assert_eq!(stored_bytes(&root).await.unwrap(), vector(name), "{case}");
+        }
+
+        // The readback after a lost settlement meets the same check.
+        store(
+            &root,
+            RETENTION_MUTATION_EPOCH_PATH,
+            encode_record(&claimed(12, kind, "restore-apply-12")).unwrap(),
+        )
+        .await;
+        *backend.competing_epoch.lock().unwrap() = Some(vector("epoch-v4-idle.json").into());
+        let mut guard = lease(&root).await;
+        assert_wrong_scope(
+            RetentionMutationEpoch::settle_terminal_matching(root.clone(), &mut guard, kind, &ids)
+                .await,
+            "readback",
+        );
+        guard.release().await.unwrap();
+    }
+}
+
+/// The bounded path takes workspace storage, but its type also admits a metastore.
+#[tokio::test]
+async fn the_bounded_path_refuses_version_4_outside_a_workspace() {
+    let storage = metastore(Arc::new(Recorder::default()));
+    let root = RootStorage::from(storage.clone());
+    store(
+        &root,
+        RETENTION_MUTATION_EPOCH_PATH,
+        vector("epoch-v4-idle.json"),
+    )
+    .await;
+    assert_wrong_scope(Claim::Bounded.run(&storage).await, "claim_bounded");
+    assert_wrong_scope(
+        settled_epoch_version(&storage, &mut WorkspaceIoBudget::new()).await,
+        "settled_epoch_version",
+    );
 }

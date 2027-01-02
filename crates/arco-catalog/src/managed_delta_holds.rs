@@ -37,7 +37,6 @@ use crate::error::{CatalogError, Result};
 #[cfg(test)]
 pub const HOLD_SET_PATH: &str = "retention/managed-delta-holds/v1/current.json";
 /// The create-only enrollment record beside it.
-#[cfg(test)]
 pub const ENROLLMENT_PATH: &str = "retention/managed-delta-holds/v1/enrollment.json";
 
 /// Name of the canonical encoder in every record.

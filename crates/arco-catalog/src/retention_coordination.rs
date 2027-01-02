@@ -22,11 +22,14 @@ use sha2::{Digest, Sha256};
 use arco_core::lock::{DistributedLock, LockGuard};
 use arco_core::managed_delta_snapshot::is_snapshot_digest;
 use arco_core::{
-    AuthorityRoot, RootStorage, ScopedStorage, StorageBackend, WritePrecondition, WriteResult,
+    AuthorityRoot, AuthorityScope, RootStorage, ScopedStorage, StorageBackend, WritePrecondition,
+    WriteResult,
 };
 
 use crate::error::{CatalogError, Result};
-use crate::managed_delta_holds::{MAX_INTEGER, has_portable_integers, is_ulid, require};
+use crate::managed_delta_holds::{
+    ENROLLMENT_PATH, MAX_INTEGER, has_portable_integers, is_ulid, require,
+};
 use crate::workspace_io_budget::WorkspaceIoBudget;
 use crate::workspace_snapshot::{
     RETENTION_GC_LOCK_MAX_RETRIES, RETENTION_GC_LOCK_PATH, RETENTION_GC_LOCK_TTL,
@@ -454,11 +457,13 @@ impl RetentionMutationEpoch {
         execution_admission: Option<(DateTime<Utc>, DateTime<Utc>)>,
     ) -> Result<Self> {
         let mut original_submission = None;
+        let mut witness = None;
         let (epoch, precondition) = match storage.head_raw(RETENTION_MUTATION_EPOCH_PATH).await? {
             None => (1, WritePrecondition::DoesNotExist),
             Some(meta) => {
                 let previous_bytes = storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await?;
-                let previous = decode_record(&previous_bytes)?;
+                let previous = decode_scoped_record(&previous_bytes, storage.scope())?;
+                witness.clone_from(&previous.hold_set_witness);
                 let mut observed_version = meta.version;
                 let identical_root = replay_maintenance_root
                     && operation_kind == RetentionMutationKind::MaintenanceRootPublish
@@ -496,12 +501,15 @@ impl RetentionMutationEpoch {
                 (epoch, WritePrecondition::MatchesVersion(observed_version))
             }
         };
+        if witness.is_none() && has_hold_set(storage.scope()) {
+            require_no_enrollment(storage.head_raw(ENROLLMENT_PATH).await?.as_ref())?;
+        }
         let mut record = RetentionMutationEpochRecord::in_flight(
             epoch,
             guard.holder_id(),
             operation_kind,
             operation_id,
-            None,
+            witness,
         )?;
         // New maintenance claims use the same effective clock as worker admission.
         // Repeated exact repair retains proof of the original submission.
@@ -644,7 +652,7 @@ impl RetentionMutationEpoch {
             if before.version != after.version {
                 continue;
             }
-            let record = decode_record(&bytes)?;
+            let record = decode_scoped_record(&bytes, storage.scope())?;
             return Ok(record.state == RetentionMutationState::InFlight
                 && record.operation_kind == operation_kind
                 && terminal_operation_ids.contains(&record.operation_id));
@@ -673,7 +681,7 @@ impl RetentionMutationEpoch {
                     .into(),
             });
         }
-        let record = decode_record(&bytes)?;
+        let record = decode_scoped_record(&bytes, storage.scope())?;
         Ok(record.state == RetentionMutationState::InFlight
             && record.operation_kind == RetentionMutationKind::MaintenanceRootPublish
             && record.operation_id == job_id
@@ -738,7 +746,7 @@ impl RetentionMutationEpoch {
                 message: "retention mutation epoch changed during reconciliation".to_string(),
             });
         }
-        let record = decode_record(&bytes)?;
+        let record = decode_scoped_record(&bytes, storage.scope())?;
         if record.state == RetentionMutationState::Idle {
             return Ok(false);
         }
@@ -769,8 +777,10 @@ impl RetentionMutationEpoch {
         match write {
             Ok(WriteResult::Success { .. }) => Ok(true),
             Ok(WriteResult::PreconditionFailed { .. }) | Err(_) => {
-                let selected =
-                    decode_record(&storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await?)?;
+                let selected = decode_scoped_record(
+                    &storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await?,
+                    storage.scope(),
+                )?;
                 if selected.epoch == record.epoch
                     && selected.state == RetentionMutationState::Idle
                     && selected.operation_kind == record.operation_kind
@@ -944,7 +954,10 @@ async fn recover_stale_epoch_while_locked(
     let Some(meta) = storage.head_raw(RETENTION_MUTATION_EPOCH_PATH).await? else {
         return Ok(None);
     };
-    let record = decode_record(&storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await?)?;
+    let record = decode_scoped_record(
+        &storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await?,
+        storage.scope(),
+    )?;
     if record.state == RetentionMutationState::Idle {
         return Ok(None);
     }
@@ -1099,7 +1112,7 @@ pub(crate) async fn settled_epoch_version(
     let (bytes, version) = budget
         .read_exact_stable_record(storage, RETENTION_MUTATION_EPOCH_PATH, ARMED_EPOCH_LIMIT)
         .await?;
-    if decode_record(&bytes)?.state != RetentionMutationState::Idle {
+    if decode_scoped_record(&bytes, storage.scope())?.state != RetentionMutationState::Idle {
         return Err(validation("retention mutation epoch is unsettled"));
     }
     Ok(version)
@@ -1144,6 +1157,43 @@ fn decode_record(bytes: &[u8]) -> Result<RetentionMutationEpochRecord> {
         return Err(validation("retention mutation epoch is not canonical"));
     }
     Ok(record)
+}
+
+/// Decodes a record and checks that its version is legal for this root.
+fn decode_scoped_record(
+    bytes: &[u8],
+    scope: &AuthorityScope,
+) -> Result<RetentionMutationEpochRecord> {
+    let record = decode_record(bytes)?;
+    require_epoch_scope(&record, scope)?;
+    Ok(record)
+}
+
+/// Only a workspace has a hold set. Identity and metastore roots never do.
+fn has_hold_set(scope: &AuthorityScope) -> bool {
+    scope.workspace_id().is_some()
+}
+
+fn require_epoch_scope(
+    record: &RetentionMutationEpochRecord,
+    scope: &AuthorityScope,
+) -> Result<()> {
+    require(
+        record.hold_set_witness.is_none() || has_hold_set(scope),
+        "only a workspace epoch can carry a hold set witness",
+    )
+}
+
+/// An enrolled workspace whose epoch has no witness lost evidence or is not finished.
+///
+/// This is not a lost race, so callers must not defer on it.
+fn require_no_enrollment(enrollment: Option<&arco_core::ObjectMeta>) -> Result<()> {
+    if enrollment.is_none() {
+        return Ok(());
+    }
+    Err(CatalogError::InvariantViolation {
+        message: "workspace is enrolled for managed Delta holds, but its retention mutation epoch has no hold set witness".into(),
+    })
 }
 
 fn validate_identity(value: &str, field: &str) -> Result<()> {

@@ -4,10 +4,11 @@
 use super::super::super::{ArcoStateTxn as _, TxnOptions};
 use super::*;
 use crate::managed_delta_holds::tests::workspace::{
-    Probe, block_states, enrolled, legacy_pin, never_enrolled, root_vector,
+    Probe, block_states, enrolled, enrolled_r2, legacy_pin, never_enrolled, put, root_vector,
     store_widest_version, widest_root, widest_scope, widest_state,
 };
 use crate::managed_delta_holds::{ENROLLMENT_PATH, HOLD_SET_PATH};
+use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
 use crate::state_store::{ControlMvpStateStore, StateScope};
 use arco_core::{MemoryBackend, ScopedStorage};
 use std::sync::Arc;
@@ -119,29 +120,96 @@ async fn no_mark_step_passes_a_block_state() {
     }
 }
 
-/// The dry run saw no hold. One arrives before the sweep.
+/// Only the root changes. The epoch keeps its bytes and its version, so nothing but the
+/// recorded version of the root can show the change.
 #[tokio::test]
-async fn a_hold_that_arrives_after_the_dry_run_makes_the_seed_stale() {
-    for first in [
-        never_enrolled().remove(1),
-        enrolled(root_vector("01-genesis.json")),
+async fn a_root_that_changes_after_the_dry_run_stops_the_session() {
+    let first = root_vector("01-genesis.json");
+    for (next, same_bytes) in [
+        (first.clone(), true),
+        (root_vector("03-renewed.json"), false),
     ] {
         let storage = memory();
         let worker = marked(&storage).await;
-        first.install(&storage).await;
-        let seed = worker.begin_gc_mark_at(Utc::now()).await.unwrap();
-        produce(&worker, &seed).await;
-        let mut planning = worker.begin_marked_gc_plan(&seed, [], None).await.unwrap();
+        enrolled(first.clone()).install(&storage).await;
+        let (seed, mut planning) = planned(&worker).await;
+        let epoch = epoch_version(&storage).await;
+        put(&storage, HOLD_SET_PATH, next).await;
 
-        enrolled(root_vector("03-renewed.json"))
-            .install(&storage)
-            .await;
-        assert_stale(worker.advance_gc_mark(&seed, None).await, "advance");
+        let advance = worker.advance_gc_mark(&seed, None).await;
         let plan = worker.begin_marked_gc_plan(&seed, [], None).await;
-        assert_stale(plan.map(|_| ()), "plan");
+        if same_bytes {
+            assert_stale(advance, "advance");
+            assert_stale(plan.map(|_| ()), "plan");
+        } else {
+            // The loader refuses the pair before the seeds are compared.
+            assert!(advance.is_err() && plan.is_err());
+        }
         let sweep = worker.advance_marked_gc_plan(&mut planning).await;
         assert_stale(sweep.map(|_| ()), "sweep");
+        assert_eq!(epoch_version(&storage).await, epoch);
     }
+}
+
+/// The seed saw no enrollment and no root. A session compares only what its seed recorded, so
+/// it must also look again at what was absent.
+#[tokio::test]
+async fn a_hold_record_that_appears_after_the_dry_run_stops_the_session() {
+    for first in [never_enrolled().remove(0), never_enrolled().remove(1)] {
+        for (path, bytes) in [
+            (ENROLLMENT_PATH, root_vector("enrollment-r2.json")),
+            (HOLD_SET_PATH, root_vector("03-renewed.json")),
+        ] {
+            let case = format!("{}: {path}", first.name);
+            let (_, storage) = Probe::workspace();
+            let worker = marked(&storage).await;
+            first.install(&storage).await;
+            let (_, mut planning) = planned(&worker).await;
+            let epoch = epoch_version(&storage).await;
+            put(&storage, path, bytes).await;
+            let sweep = worker.advance_marked_gc_plan(&mut planning).await;
+            assert_stale(sweep.map(|_| ()), &case);
+            assert_eq!(epoch_version(&storage).await, epoch, "{case}");
+
+            // The same session continues once the record is gone again.
+            storage.delete(path).await.unwrap();
+            worker.advance_marked_gc_plan(&mut planning).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_denied_hold_record_stops_the_session() {
+    for first in [
+        never_enrolled().remove(1),
+        enrolled_r2(root_vector("03-renewed.json")),
+    ] {
+        for name in ["epoch", "enrollment", "root"] {
+            let (backend, storage) = Probe::workspace();
+            let worker = marked(&storage).await;
+            first.install(&storage).await;
+            let (_, mut planning) = planned(&worker).await;
+            backend.deny(Some(name));
+            let sweep = worker.advance_marked_gc_plan(&mut planning).await;
+            let error = sweep
+                .err()
+                .unwrap_or_else(|| panic!("{}: {name}", first.name));
+            assert!(error.to_string().contains("denied"), "{name}: {error}");
+        }
+    }
+}
+
+/// A complete mark and an open plan for its first inventory page.
+async fn planned(worker: &ControlMvpMaintenanceWorker) -> (String, GcMarkedPlan) {
+    let seed = worker.begin_gc_mark_at(Utc::now()).await.unwrap();
+    produce(worker, &seed).await;
+    let planning = worker.begin_marked_gc_plan(&seed, [], None).await.unwrap();
+    (seed, planning)
+}
+
+async fn epoch_version(storage: &ScopedStorage) -> Option<String> {
+    let meta = storage.head_raw(RETENTION_MUTATION_EPOCH_PATH).await;
+    meta.unwrap().map(|meta| meta.version)
 }
 
 /// Section 6 of the format. Every hold-set read needs all four attempts.

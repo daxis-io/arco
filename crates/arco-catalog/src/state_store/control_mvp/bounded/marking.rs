@@ -8,6 +8,7 @@ use super::super::{
     physical, retained, sha256_hex, valid_raw_digest,
 };
 use crate::gc::reachability::RetainedAuthorityRoots;
+use crate::managed_delta_holds::{ENROLLMENT_PATH, HOLD_SET_PATH};
 use crate::retention_coordination::{HoldSetWitness, RetentionMutationEpoch};
 use crate::workspace_io_budget::{RECORD_BYTES, WorkspaceIoBudget};
 use arco_core::WriteResult;
@@ -698,6 +699,17 @@ async fn ensure_fresh_fence(
             return Err(CatalogError::CasFailed {
                 message: "GC protected workspace record changed".into(),
             });
+        }
+    }
+    // The records of a selected set are compared above. A seed without one proves only that
+    // both were absent, so they must still be.
+    if seed.snapshot.hold_set.is_none() && scoped.scope().workspace_id().is_some() {
+        for path in [ENROLLMENT_PATH, HOLD_SET_PATH] {
+            if io.head(scoped, path).await?.is_some() {
+                return Err(CatalogError::CasFailed {
+                    message: "a managed Delta hold record appeared after the GC seed".into(),
+                });
+            }
         }
     }
     let pins = inventory(worker, "retention/pins/", io).await?;

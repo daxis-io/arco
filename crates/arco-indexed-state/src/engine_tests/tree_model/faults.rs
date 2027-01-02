@@ -113,11 +113,15 @@ fn below(child: &Ref, keys: &[String]) -> Vec<String> {
     keys.cloned().collect()
 }
 
-/// Replaces the staged catalog root by one that describes `children`.
-fn stage_root(txn: &mut PointTxn, children: Vec<Ref>) {
+/// Stage a branch with the supplied child references.
+fn stage_branch(txn: &mut PointTxn, children: Vec<Ref>) -> Ref {
     let (page, bytes) = forge(txn.authority.scope(), children, txn.revision).unwrap();
     txn.session.pending.insert(page.digest.clone(), bytes);
-    txn.trees[CATALOG] = page;
+    page
+}
+
+fn stage_root(txn: &mut PointTxn, children: Vec<Ref>) {
+    txn.trees[CATALOG] = stage_branch(txn, children);
 }
 
 /// Trees of two and of three levels: the wrong child is a leaf or a branch.
@@ -244,8 +248,13 @@ async fn children_that_overlap_or_are_out_of_order_are_never_encoded() {
 async fn must_be_refused(backend: &Backend, mut txn: PointTxn, children: Vec<Ref>, reason: &str) {
     stage_root(&mut txn, children);
     backend.counts.reset();
+    let closed = txn.next_command();
     let result = txn.publish().await;
     assert_eq!(backend.counts.snapshot(), [0; 7], "refused before storage");
+    assert!(
+        matches!(closed, Err(Error::Invalid(message)) if message == reason),
+        "{closed:?}"
+    );
     assert!(
         matches!(result, Err(Error::Invalid(message)) if message == reason),
         "{result:?}"
@@ -254,52 +263,151 @@ async fn must_be_refused(backend: &Backend, mut txn: PointTxn, children: Vec<Ref
 
 #[tokio::test]
 async fn a_wrong_range_of_an_older_page_is_refused() {
-    let (backend, _, authority, keys) = catalog(48).await;
-    let mut txn = authority.begin_points().await.unwrap();
-    txn.put(&keys[0], b"new".to_vec()).await.unwrap();
-    let root = txn.trees[CATALOG].clone();
-    let mut children = children_of(&mut txn, &root).await;
-    assert!(children[CHILD].revision < txn.revision);
-    let inside = below(&children[CHILD], &keys);
-    Fault::Narrow.apply(&mut children, &inside);
-    must_be_refused(
-        &backend,
-        txn,
-        children,
-        "reused page differs from its reference",
-    )
-    .await;
+    for (rows, _) in SIZES {
+        let (backend, _, authority, keys) = catalog(rows).await;
+        for fault in FAULTS {
+            if fault == Fault::Omitted {
+                continue;
+            }
+            let mut txn = authority.begin_points().await.unwrap();
+            txn.put(&keys[0], b"new".to_vec()).await.unwrap();
+            let root = txn.trees[CATALOG].clone();
+            let mut children = children_of(&mut txn, &root).await;
+            assert!(children[CHILD].revision < txn.revision);
+            let inside = below(&children[CHILD], &keys);
+            fault.apply(&mut children, &inside);
+            must_be_refused(
+                &backend,
+                txn,
+                children,
+                "reused page differs from its reference",
+            )
+            .await;
+        }
+    }
 }
 
-/// The count of a parent is the sum over the children it lists, so it agrees.
 #[tokio::test]
 async fn a_child_that_was_left_out_is_refused() {
-    let (backend, _, authority, keys) = catalog(48).await;
-    let mut txn = authority.begin_points().await.unwrap();
-    txn.put(&keys[0], b"new".to_vec()).await.unwrap();
-    let root = txn.trees[CATALOG].clone();
-    let mut children = children_of(&mut txn, &root).await;
-    let inside = below(&children[CHILD], &keys);
-    Fault::Omitted.apply(&mut children, &inside);
-    must_be_refused(&backend, txn, children, "tree count differs from changes").await;
+    for (rows, _) in SIZES {
+        let (backend, _, authority, keys) = catalog(rows).await;
+        for omitted in [0, CHILD] {
+            let mut txn = authority.begin_points().await.unwrap();
+            txn.put(&keys[0], b"new".to_vec()).await.unwrap();
+            let root = txn.trees[CATALOG].clone();
+            let mut children = children_of(&mut txn, &root).await;
+            children.remove(omitted);
+            must_be_refused(&backend, txn, children, "tree count differs from changes").await;
+        }
+    }
 }
 
-/// The correct reference is visited first in the staged walk.
 #[tokio::test]
 async fn a_second_reference_to_one_page_with_another_range_is_refused() {
-    let (backend, _, authority, keys) = catalog(48).await;
+    for (rows, _) in SIZES {
+        let (backend, _, authority, keys) = catalog(rows).await;
+        let mut txn = authority.begin_points().await.unwrap();
+        let root = txn.trees[CATALOG].clone();
+        let children = children_of(&mut txn, &root).await;
+        let (hidden, next) = (children[CHILD].clone(), children[CHILD + 1].clone());
+        txn.put(&next.first, b"new".to_vec()).await.unwrap();
+        let root = txn.trees[CATALOG].clone();
+        let mut children = children_of(&mut txn, &root).await;
+        let inside = below(&hidden, &keys);
+        children[CHILD] = Ref {
+            first: hidden.first,
+            last: inside[inside.len() - 2].clone(),
+            ..children[CHILD + 1].clone()
+        };
+        must_be_refused(&backend, txn, children, "page differs from its reference").await;
+    }
+}
+
+#[tokio::test]
+async fn a_balanced_omission_cannot_bring_back_removed_rows() {
+    for (rows, level) in SIZES {
+        let (backend, _, authority, keys) = catalog(rows).await;
+        let mut txn = authority.begin_points().await.unwrap();
+        let root = txn.trees[CATALOG].clone();
+        let mut children = children_of(&mut txn, &root).await;
+        for key in keys[..4].iter().chain(&keys[16..20]) {
+            assert!(txn.remove(key).await.unwrap());
+        }
+        // Restore the two original leaves and drop the eight rows between them.
+        if level == 1 {
+            children.remove(CHILD);
+        } else {
+            let mut leaves = children_of(&mut txn, &children[0]).await;
+            leaves.remove(CHILD);
+            children[0] = stage_branch(&mut txn, leaves);
+        }
+        assert_eq!(
+            children.iter().map(|page| page.count).sum::<u64>(),
+            txn.trees[CATALOG].count
+        );
+        must_be_refused(&backend, txn, children, "replaced page is still referenced").await;
+    }
+}
+
+#[tokio::test]
+async fn an_overwrite_cannot_be_lost_by_reusing_the_original_children() {
+    for (rows, _) in SIZES {
+        let (backend, _, authority, keys) = catalog(rows).await;
+        let mut txn = authority.begin_points().await.unwrap();
+        let root = txn.trees[CATALOG].clone();
+        let children = children_of(&mut txn, &root).await;
+        txn.put(&keys[0], b"new".to_vec()).await.unwrap();
+        must_be_refused(&backend, txn, children, "replaced page is still referenced").await;
+    }
+}
+
+#[tokio::test]
+async fn a_refused_command_can_be_excluded_and_retried() {
+    let (backend, _, authority, keys) = catalog(300).await;
     let mut txn = authority.begin_points().await.unwrap();
+    txn.put("receipt/first", vec![1]).await.unwrap();
+    txn.next_command().unwrap();
     let root = txn.trees[CATALOG].clone();
     let children = children_of(&mut txn, &root).await;
-    let (hidden, next) = (children[CHILD].clone(), children[CHILD + 1].clone());
-    txn.put(&next.first, b"new".to_vec()).await.unwrap();
-    let root = txn.trees[CATALOG].clone();
-    let mut children = children_of(&mut txn, &root).await;
-    let inside = below(&hidden, &keys);
-    children[CHILD] = Ref {
-        first: hidden.first,
-        last: inside[inside.len() - 2].clone(),
-        ..children[CHILD + 1].clone()
-    };
-    must_be_refused(&backend, txn, children, "page differs from its reference").await;
+    txn.remove(&keys[200]).await.unwrap();
+    stage_root(&mut txn, children);
+    backend.counts.reset();
+    assert!(matches!(
+        txn.next_command(),
+        Err(Error::Invalid("replaced page is still referenced"))
+    ));
+    assert_eq!(backend.counts.snapshot(), [0; 7]);
+    txn.exclude_command();
+    assert_eq!(txn.trees[CATALOG], root);
+    txn.put(&keys[200], vec![3]).await.unwrap();
+    let (token, _) = txn.publish().await.unwrap();
+    assert_eq!(
+        read(&authority, &token, "receipt/first").await,
+        Some(vec![1])
+    );
+    assert_eq!(read(&authority, &token, &keys[200]).await, Some(vec![3]));
+}
+
+#[tokio::test]
+async fn cancelling_a_remove_during_the_sibling_read_preserves_the_tree() {
+    for (rows, _) in SIZES {
+        let (backend, _, authority, keys) = catalog(rows).await;
+        let mut txn = authority.cold().begin_points().await.unwrap();
+        for key in &keys[..4] {
+            assert!(txn.remove(key).await.unwrap());
+        }
+        let before = txn.trees.clone();
+        let (reading, _release) = backend.arm("read:/indexed/packs/", false);
+        tokio::select! {
+            _ = reading => {}
+            result = txn.remove(&keys[4]) => panic!("expected a packed sibling read, got {result:?}"),
+        }
+        assert_eq!(txn.trees, before);
+        let (token, _) = txn.publish().await.unwrap();
+        assert_eq!(read(&authority, &token, &keys[3]).await, None);
+        assert_eq!(
+            read(&authority, &token, &keys[4]).await,
+            Some(b"stored".to_vec())
+        );
+    }
 }

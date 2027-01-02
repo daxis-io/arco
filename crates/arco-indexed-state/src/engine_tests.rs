@@ -108,6 +108,31 @@ async fn filling_and_splitting_a_leaf_each_take_one_get_and_one_put() {
 }
 
 #[tokio::test]
+async fn joining_leaves_and_restoring_the_split_each_take_one_get_and_one_put() {
+    let (backend, _, authority) = open().await;
+    let mut txn = authority.begin_points().await.unwrap();
+    for i in 0..format::WIDTH {
+        txn.put(&format!("kv/{i:02}"), vec![1]).await.unwrap();
+    }
+    txn.publish().await.unwrap();
+    let split = put(&authority, "kv/x", "v").await;
+    assert_eq!(split.root.catalog.level, 1);
+    backend.counts.reset();
+    let mut txn = authority.begin_points().await.unwrap();
+    for i in 0..5 {
+        assert!(txn.remove(&format!("kv/{i:02}")).await.unwrap());
+    }
+    let (joined, _) = txn.publish().await.unwrap();
+    assert_eq!(joined.root.catalog.level, 0);
+    assert_eq!(backend.counts.snapshot()[..5], [1, 0, 0, 0, 1]);
+    backend.counts.reset();
+    let txn = authority.begin_restore(&split).await.unwrap();
+    let (restored, _) = txn.publish().await.unwrap();
+    assert_eq!(restored.root.catalog, split.root.catalog);
+    assert_eq!(backend.counts.snapshot()[..5], [1, 0, 0, 0, 1]);
+}
+
+#[tokio::test]
 async fn a_small_commit_is_one_get_and_one_put_and_old_reads_stay_exact() {
     let (backend, _, authority) = open().await;
     let first = put(&authority, "kv/a", "1").await;

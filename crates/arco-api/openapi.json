@@ -10181,7 +10181,7 @@
       },
       "TaskCompletedResponse": {
         "type": "object",
-        "description": "Response body for task-completed callbacks.",
+        "description": "Response body for task-completed callbacks.\n\nReaders must ignore fields they do not know: later versions can add optional ones.",
         "required": [
           "acknowledged",
           "finalState",
@@ -10194,12 +10194,30 @@
           },
           "finalState": {
             "type": "string",
-            "description": "Worker outcome acknowledged by the callback. For retryable failures, the\ndurable orchestration projection may move the task into retry state even\nthough this field remains `FAILED`."
+            "description": "Worker outcome acknowledged by the callback. It says that the report was\naccepted, not what the task came to: see `taskState`. For retryable failures,\nthe durable orchestration projection may move the task into retry state even\nthough this field remains `FAILED`."
+          },
+          "outputVisibilityState": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TaskOutputVisibilityState",
+                "description": "Visibility of this attempt's output in the same observation. Present only with\n`taskState`, when the task records one."
+              }
+            ]
           },
           "serverTime": {
             "type": "string",
             "format": "date-time",
             "description": "Server timestamp."
+          },
+          "taskState": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "State of the task, observed after everything this callback published:\n`SUCCEEDED`, `FAILED`, `CANCELLED`, `SKIPPED` or `RETRY_WAIT`. It is not a record\nof what this report caused; another request can have changed the task since.\nA rejected required output makes it `FAILED` if the run is bound to\nverified-output release; on other runs the task stays `SUCCEEDED`. Absent when\nthe state could not be read in time or does not show how this attempt ended, and\non worker-pull hosts."
           }
         }
       },

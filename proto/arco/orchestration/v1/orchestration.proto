@@ -378,11 +378,20 @@ message WorkerTaskCompletedRequest {
   google.protobuf.Struct partial_progress = 11;
 }
 
-// Response body for task-completed callbacks.
+// Response body for task-completed callbacks. Readers must ignore fields they do
+// not know: later versions can add optional ones.
 message WorkerTaskCompletedResponse {
   bool acknowledged = 1;
+  // Worker outcome acknowledged by the callback.
   string final_state = 2;
   google.protobuf.Timestamp server_time = 3;
+  // Visibility of this attempt's output in the same observation as task_state.
+  optional WorkerOutputVisibilityState output_visibility_state = 4;
+  // State of the task, observed after everything the callback published, when it
+  // shows how this attempt ended. Another request can have changed it since. A
+  // rejected required output makes it FAILED if the run is bound to
+  // verified-output release; on other runs the task stays SUCCEEDED.
+  optional string task_state = 5;
 }
 
 // Error payload returned by callback endpoints.

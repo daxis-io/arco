@@ -49,8 +49,8 @@ use arco_flow::metrics::{labels as metrics_labels, names as metrics_names};
 use arco_flow::orchestration::callbacks::{
     AuthorizedTaskOutput, BoundPublication, CallbackContext, CallbackError, CallbackReceipt,
     CallbackResult, CallbackStorageError, PreparedTaskOutput, ScopedStoragePublicationVerifier,
-    TaskInputError, TaskState as CallbackTaskState, TaskStateLookup, TaskTokenValidator,
-    authorize_task_input_read, authorize_task_output_upload, handle_heartbeat,
+    SelectedTask, TaskInputError, TaskState as CallbackTaskState, TaskStateLookup,
+    TaskTokenValidator, authorize_task_input_read, authorize_task_output_upload, handle_heartbeat,
     handle_task_completed, handle_task_started, prepare_task_output, read_task_input,
     resolve_task_input, store_task_output,
 };
@@ -320,84 +320,9 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         let (attempt, attempt_id) = callback_attempt(&event.data)?;
         let current_attempt = row
             .filter(|row| row.attempt == attempt && row.attempt_id.as_deref() == Some(attempt_id));
-        let claim = match &event.data {
-            OrchestrationEventData::TaskCompletionRecorded {
-                outcome: TaskOutcome::Succeeded,
-                output: Some(output),
-                ..
-            } => output.publication.as_ref(),
-            _ => None,
-        };
-        if let (Some(row), Some(claim)) = (current_attempt, claim)
-            && row.state == FoldTaskState::Succeeded
-            && row
-                .publication
-                .as_ref()
-                .is_some_and(|bound| !bound.same_immutable_claim(claim))
-        {
-            return Ok(CallbackReceipt::ConflictingPublication);
-        }
-        let unapplied = || CallbackReceipt::Unapplied {
-            state: row.map(|row| Box::new(callback_task_state_from_row(&selected.state, row))),
-            expired: current_attempt.is_some_and(|row| {
-                selected
-                    .state
-                    .is_expired_attempt(&row.run_id, &row.task_key, attempt, attempt_id)
-            }),
-        };
-        let Some(receipt) = selected.state.idempotency_keys.get(&event.idempotency_key) else {
-            return Ok(unapplied());
-        };
-        if receipt.tenant_id != event.tenant_id
-            || receipt.workspace_id != event.workspace_id
-            || receipt.idempotency_key != event.idempotency_key
-        {
-            return Err("invalid callback receipt scope or key".into());
-        }
-        let completion = matches!(
-            event.data,
-            OrchestrationEventData::TaskCompletionRecorded { .. }
-        );
-        if !completion
-            && !current_attempt.is_some_and(|row| {
-                matches!(
-                    row.state,
-                    FoldTaskState::Running | FoldTaskState::Dispatched
-                )
-            })
-        {
-            return Ok(unapplied());
-        }
-        if receipt.event_type == event.event_type && receipt.event_id == event.event_id {
-            return Ok(CallbackReceipt::Applied);
-        }
-        let legacy = completion && receipt.event_type == "TaskFinished";
-        if receipt.event_type != event.event_type && !legacy {
-            return Ok(unapplied());
-        }
-        let path = LedgerWriter::event_path_for_id(&receipt.event_id, receipt.recorded_at);
-        let bytes = match storage.get_raw(&path).await {
-            Ok(bytes) => bytes,
-            Err(arco_core::Error::NotFound(_)) => return Ok(unapplied()),
-            Err(error) => return Err(format!("failed to read receipted callback: {error}").into()),
-        };
-        let stored: OrchestrationEvent =
-            serde_json::from_slice(&bytes).map_err(|e| format!("invalid receipted event: {e}"))?;
-        if stored.event_id != receipt.event_id
-            || stored.tenant_id != event.tenant_id
-            || stored.workspace_id != event.workspace_id
-            || stored.event_type != receipt.event_type
-            || stored.data.event_type() != stored.event_type
-            || stored.idempotency_key != receipt.idempotency_key
-            || stored.data.idempotency_key() != receipt.idempotency_key
-        {
-            return Err("receipted event does not match the selected projection".into());
-        }
-
-        Ok(
-            matching_report(&stored, event, current_attempt, claim, !reload)?
-                .unwrap_or_else(unapplied),
-        )
+        let receipt =
+            unjudged_receipt(selected, storage, row, current_attempt, event, reload).await?;
+        Ok(with_verdict(receipt, current_attempt))
     }
 
     async fn get_task_publication(
@@ -449,6 +374,26 @@ impl TaskStateLookup for ParquetTaskStateLookup {
                 BoundPublication::Bound(Box::new(bound))
             }))
     }
+
+    async fn selected_task(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<SelectedTask>, CallbackStorageError> {
+        let Some(storage) = self.storage.clone() else {
+            return Ok(None);
+        };
+        let current = Self::load(storage, self.run_id_scope.clone(), false)
+            .await
+            .map_err(|error| {
+                callback_storage_error(error, |error| {
+                    format!("failed to reload orchestration state: {error:?}")
+                })
+            })?;
+        Ok(current.get_task_row(task_id)?.map(|row| SelectedTask {
+            state: callback_task_state_from_row(&current.state, &row),
+            output_visibility: row.output_visibility_state,
+        }))
+    }
 }
 
 fn callback_attempt(data: &OrchestrationEventData) -> Result<(u32, &str), String> {
@@ -469,6 +414,107 @@ fn callback_attempt(data: &OrchestrationEventData) -> Result<(u32, &str), String
             ..
         } => Ok((*attempt, attempt_id.as_str())),
         _ => Err("unexpected callback event type".into()),
+    }
+}
+
+/// What `selected` proves about `event`. Only [`with_verdict`] looks for a verdict
+/// on the output, so that no way to accept a report can leave it out.
+async fn unjudged_receipt(
+    selected: &ParquetTaskStateLookup,
+    storage: &ScopedStorage,
+    row: Option<&TaskRow>,
+    current_attempt: Option<&TaskRow>,
+    event: &OrchestrationEvent,
+    reload: bool,
+) -> Result<CallbackReceipt, CallbackStorageError> {
+    let (attempt, attempt_id) = callback_attempt(&event.data)?;
+    let claim = match &event.data {
+        OrchestrationEventData::TaskCompletionRecorded {
+            outcome: TaskOutcome::Succeeded,
+            output: Some(output),
+            ..
+        } => output.publication.as_ref(),
+        _ => None,
+    };
+    if let (Some(row), Some(claim)) = (current_attempt, claim)
+        && row.state == FoldTaskState::Succeeded
+        && row
+            .publication
+            .as_ref()
+            .is_some_and(|bound| !bound.same_immutable_claim(claim))
+    {
+        return Ok(CallbackReceipt::ConflictingPublication);
+    }
+    let unapplied = || CallbackReceipt::Unapplied {
+        state: row.map(|row| Box::new(callback_task_state_from_row(&selected.state, row))),
+        expired: current_attempt.is_some_and(|row| {
+            selected
+                .state
+                .is_expired_attempt(&row.run_id, &row.task_key, attempt, attempt_id)
+        }),
+    };
+    let Some(receipt) = selected.state.idempotency_keys.get(&event.idempotency_key) else {
+        return Ok(unapplied());
+    };
+    if receipt.tenant_id != event.tenant_id
+        || receipt.workspace_id != event.workspace_id
+        || receipt.idempotency_key != event.idempotency_key
+    {
+        return Err("invalid callback receipt scope or key".into());
+    }
+    let completion = matches!(
+        event.data,
+        OrchestrationEventData::TaskCompletionRecorded { .. }
+    );
+    if !completion
+        && !current_attempt.is_some_and(|row| {
+            matches!(
+                row.state,
+                FoldTaskState::Running | FoldTaskState::Dispatched
+            )
+        })
+    {
+        return Ok(unapplied());
+    }
+    if receipt.event_type == event.event_type && receipt.event_id == event.event_id {
+        return Ok(CallbackReceipt::Applied);
+    }
+    let legacy = completion && receipt.event_type == "TaskFinished";
+    if receipt.event_type != event.event_type && !legacy {
+        return Ok(unapplied());
+    }
+    let path = LedgerWriter::event_path_for_id(&receipt.event_id, receipt.recorded_at);
+    let bytes = match storage.get_raw(&path).await {
+        Ok(bytes) => bytes,
+        Err(arco_core::Error::NotFound(_)) => return Ok(unapplied()),
+        Err(error) => return Err(format!("failed to read receipted callback: {error}").into()),
+    };
+    let stored: OrchestrationEvent =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid receipted event: {e}"))?;
+    if stored.event_id != receipt.event_id
+        || stored.tenant_id != event.tenant_id
+        || stored.workspace_id != event.workspace_id
+        || stored.event_type != receipt.event_type
+        || stored.data.event_type() != stored.event_type
+        || stored.idempotency_key != receipt.idempotency_key
+        || stored.data.idempotency_key() != receipt.idempotency_key
+    {
+        return Err("receipted event does not match the selected projection".into());
+    }
+
+    let receipt = matching_report(&stored, event, current_attempt, claim, !reload)?;
+    Ok(receipt.unwrap_or_else(unapplied))
+}
+
+/// Notes on an accepted report that its attempt's output already has a verdict.
+fn with_verdict(receipt: CallbackReceipt, attempt: Option<&TaskRow>) -> CallbackReceipt {
+    let visibility = attempt.and_then(|row| row.output_visibility_state);
+    match (receipt, visibility) {
+        (
+            CallbackReceipt::Applied,
+            Some(OutputVisibilityState::Visible | OutputVisibilityState::Failed),
+        ) => CallbackReceipt::AppliedWithVerdict,
+        (receipt, _) => receipt,
     }
 }
 
@@ -1954,6 +2000,88 @@ mod tests {
             Err(CallbackStorageError::MissingManifestPointer(message))
                 if message == "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
         ));
+    }
+
+    /// The selected receipt is this very event. Its attempt can still have a verdict
+    /// that another callback published in the meantime.
+    #[tokio::test]
+    async fn receipt_of_the_same_event_reports_a_verdict_on_its_output() {
+        use OutputVisibilityState::{Failed, Pending, Visible};
+        use arco_flow::orchestration::compactor::fold::IdempotencyKeyRow;
+
+        let event = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::TaskCompletionRecorded {
+                run_id: "run".into(),
+                task_key: "task".into(),
+                attempt: 1,
+                attempt_id: "att-1".into(),
+                worker_id: "worker".into(),
+                outcome: TaskOutcome::Succeeded,
+                materialization_id: None,
+                error_message: None,
+                output: None,
+                error: None,
+                metrics: None,
+                cancelled_during_phase: None,
+                partial_progress_json: None,
+                asset_key: None,
+                partition_key: None,
+                code_version: None,
+                output_visibility: None,
+            },
+        );
+        for (visibility, judged) in [
+            (None, false),
+            (Some(Pending), false),
+            (Some(Visible), true),
+            (Some(Failed), true),
+        ] {
+            let mut row = task_row("run", "task");
+            row.state = FoldTaskState::Succeeded;
+            row.output_visibility_state = visibility;
+            let mut state = FoldState::default();
+            state.tasks.insert(("run".into(), "task".into()), row);
+            state.idempotency_keys.insert(
+                event.idempotency_key.clone(),
+                IdempotencyKeyRow {
+                    tenant_id: event.tenant_id.clone(),
+                    workspace_id: event.workspace_id.clone(),
+                    idempotency_key: event.idempotency_key.clone(),
+                    event_id: event.event_id.clone(),
+                    event_type: event.event_type.clone(),
+                    recorded_at: event.timestamp,
+                    row_version: event.event_id.clone(),
+                },
+            );
+            let storage = ScopedStorage::new(
+                Arc::new(arco_core::MemoryBackend::new()),
+                "tenant",
+                "workspace",
+            )
+            .expect("scope");
+            let lookup = ParquetTaskStateLookup {
+                state: Arc::new(state),
+                run_id_scope: None,
+                storage: Some(storage),
+                manifest: None,
+            };
+            let receipt = lookup
+                .callback_receipt("task", &event, false)
+                .await
+                .expect("receipt");
+            assert_eq!(
+                matches!(receipt, CallbackReceipt::AppliedWithVerdict),
+                judged,
+                "{visibility:?}"
+            );
+            assert_eq!(
+                matches!(receipt, CallbackReceipt::Applied),
+                !judged,
+                "{visibility:?}"
+            );
+        }
     }
 
     #[test]

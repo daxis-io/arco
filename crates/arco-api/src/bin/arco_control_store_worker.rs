@@ -267,6 +267,9 @@ enum EpochOutcome {
     /// A stale non-`ControlGc` epoch nothing can replay: every maintenance
     /// activation and GC page fails closed until an operator settles it.
     StuckEpoch,
+    /// A stale managed Delta hold publication. Its root write may still arrive, so only
+    /// hold recovery can settle it, never the operator override.
+    HoldRecoveryRequired,
 }
 
 fn classify_epoch(
@@ -290,6 +293,9 @@ fn classify_epoch(
         && recoverable_job_ids.contains(&record.operation_id)
     {
         return EpochOutcome::Recoverable;
+    }
+    if record.operation_kind == kind_name(RetentionMutationKind::ManagedDeltaHoldPublish) {
+        return EpochOutcome::HoldRecoveryRequired;
     }
     EpochOutcome::StuckEpoch
 }
@@ -403,6 +409,7 @@ impl EpochOutcome {
             Self::InFlight => "in_flight",
             Self::Recoverable => "recoverable",
             Self::StuckEpoch => "stuck_epoch",
+            Self::HoldRecoveryRequired => "hold_recovery_required",
         }
     }
 }
@@ -1530,12 +1537,24 @@ async fn run_once(
     match inspect_retention_epoch(&storage).await {
         Ok(epoch) => {
             epoch.log();
-            if epoch.outcome == EpochOutcome::StuckEpoch {
+            let remedy = match epoch.outcome {
+                EpochOutcome::StuckEpoch => Some(
+                    "with no persisted job to replay it; settle it with recover_stale_retention_epoch",
+                ),
+                EpochOutcome::HoldRecoveryRequired => Some(
+                    "and its write may still arrive; it requires managed Delta hold recovery, never the operator override",
+                ),
+                EpochOutcome::Absent
+                | EpochOutcome::Idle
+                | EpochOutcome::InFlight
+                | EpochOutcome::Recoverable => None,
+            };
+            if let Some(remedy) = remedy {
                 summary.fail(
                     "epoch",
                     "workspace",
                     &anyhow!(
-                        "retention mutation epoch {} ({} by {}) has been in flight for {}s with no persisted job to replay it; settle it with recover_stale_retention_epoch",
+                        "retention mutation epoch {} ({} by {}) has been in flight for {}s {remedy}",
                         epoch.epoch.unwrap_or_default(),
                         epoch.operation_kind.as_deref().unwrap_or("unknown"),
                         epoch.holder_id.as_deref().unwrap_or("unknown"),
@@ -2693,6 +2712,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_once_reports_hold_recovery_and_never_recommends_the_override() -> Result<()> {
+        // The worker's own decoder only reports, so it also reads the version 4 epoch that
+        // the kernel in this build refuses.
+        let armed = include_bytes!(
+            "../../../arco-catalog/tests/fixtures/managed_delta_holds/v1/epoch-v4-armed-hold.json"
+        );
+        let mut armed: serde_json::Value = serde_json::from_slice(armed)?;
+        let age = Duration::seconds(STALE_RECLAMATION_EPOCH_MIN_AGE_SECS * 2);
+        armed["started_at"] = (Utc::now() - age).to_rfc3339().into();
+        for epoch_bytes in [
+            epoch_record("managed_delta_hold_publish", "batch-1", age)?,
+            Bytes::from(serde_json::to_vec(&armed)?),
+        ] {
+            let storage = test_storage()?;
+            seed_plain_commits(&storage, 1).await?;
+            storage
+                .put_raw(
+                    RETENTION_MUTATION_EPOCH_PATH,
+                    epoch_bytes.clone(),
+                    WritePrecondition::None,
+                )
+                .await?;
+
+            let summary = run(&storage).await?;
+
+            let epoch = summary
+                .epoch
+                .as_ref()
+                .ok_or_else(|| anyhow!("epoch phase missing"))?;
+            assert_eq!(epoch.outcome, EpochOutcome::HoldRecoveryRequired);
+            assert!(
+                summary.exit_error().is_some(),
+                "a stale hold publication must exit non-zero"
+            );
+            assert!(
+                summary.failures[0].contains("managed Delta hold recovery"),
+                "{:?}",
+                summary.failures
+            );
+            assert!(
+                !summary
+                    .failures
+                    .iter()
+                    .any(|failure| failure.contains("recover_stale_retention_epoch")),
+                "{:?}",
+                summary.failures
+            );
+            assert_eq!(
+                storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await?,
+                epoch_bytes
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn run_once_defers_drain_backpressure_and_finishes_the_backlog_across_runs() -> Result<()>
     {
         let storage = test_storage()?;
@@ -3051,6 +3126,24 @@ mod tests {
             EpochOutcome::StuckEpoch,
             "only maintenance-root epochs are replayable by job id"
         );
+        let hold = |id: &str| stale("managed_delta_hold_publish", id);
+        assert_eq!(
+            classify_epoch(Some(&hold("job-1")), &recoverable, now),
+            EpochOutcome::HoldRecoveryRequired,
+            "a persisted job never replays a hold publication"
+        );
+        let mut young_hold = hold("batch-1");
+        young_hold.started_at = now;
+        assert_eq!(
+            classify_epoch(Some(&young_hold), &[], now),
+            EpochOutcome::InFlight
+        );
+        let mut idle_hold = hold("batch-1");
+        idle_hold.state = "IDLE".to_owned();
+        assert_eq!(
+            classify_epoch(Some(&idle_hold), &[], now),
+            EpochOutcome::Idle
+        );
     }
 
     #[test]
@@ -3061,6 +3154,7 @@ mod tests {
             EpochOutcome::InFlight,
             EpochOutcome::Recoverable,
             EpochOutcome::StuckEpoch,
+            EpochOutcome::HoldRecoveryRequired,
         ] {
             assert_eq!(serde_json::to_value(outcome).unwrap(), outcome.as_str());
         }

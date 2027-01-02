@@ -250,6 +250,9 @@ Epoch `outcome` values:
   "a retention mutation epoch is already in flight" until an operator settles
   it; see "Stuck retention epoch" below. The `catalog-audit` sweep is not
   affected: it takes no retention lock and keeps running.
+- `hold_recovery_required`: a stale `managed_delta_hold_publish` epoch. **The run
+  exits non-zero.** Never use the operator override for it; see "Hold recovery
+  required" below.
 
 Maintenance `kind` values (one summary line per job, at most two per domain
 per run):
@@ -423,6 +426,21 @@ Remedy, in order:
    holder still owns it, and logs `arco_retention_epoch_recovered_total` with
    the discarded holder identity.
 4. Re-run the job; the next `epoch` line must report `idle`.
+
+### Hold recovery required
+
+Symptom: `phase="epoch"` reports `outcome="hold_recovery_required"` and the run
+exits non-zero. Maintenance and control-domain GC stay blocked.
+
+Cause: a process died while it published the managed Delta hold set. Its write
+to object storage may still arrive, and no reader can tell from the epoch alone
+whether it did.
+
+Remedy: do **not** call `recover_stale_retention_epoch`. It refuses an armed
+hold publication. Only managed Delta hold recovery can settle this epoch, because
+it first excludes the delayed write. This build has no hold recovery and cannot
+create such an epoch, so this outcome means that a newer build wrote it. Run the
+newer build again, keep the epoch object unchanged and escalate (#910).
 
 ## Known limitations
 

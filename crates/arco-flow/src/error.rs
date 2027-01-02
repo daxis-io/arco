@@ -38,7 +38,8 @@ pub const CONCURRENT_PUBLISH_CODE: &str = "CONCURRENT_PUBLISH";
 /// What the body of a 409 answer from another Arco service says.
 ///
 /// A body that names `code` or `message` twice does not parse. A lenient parser
-/// would keep the last one, and so trust an answer that contradicts itself.
+/// would keep the last one, and so trust an answer that contradicts itself. Use
+/// only [`Self::parse`]: the derived decoder alone also takes an array, by position.
 #[derive(Debug, serde::Deserialize)]
 pub struct ConflictAnswer {
     /// The only response code in the answer.
@@ -49,10 +50,13 @@ pub struct ConflictAnswer {
 }
 
 impl ConflictAnswer {
-    /// Reads the body of a 409. Returns `None` unless it has exactly one code.
-    /// Then the answer is a conflict of an unknown kind.
+    /// Reads the body of a 409. Returns `None` unless it is an object with exactly
+    /// one code. Then the answer is a conflict of an unknown kind.
     #[must_use]
     pub fn parse(body: &[u8]) -> Option<Self> {
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return None;
+        }
         serde_json::from_slice(body).ok()
     }
 }
@@ -563,6 +567,29 @@ mod tests {
     use std::error::Error as StdError;
 
     /// Operators and older callers know the codes as written here.
+    #[test]
+    fn a_conflict_answer_is_an_object_with_one_code() {
+        let answer =
+            ConflictAnswer::parse(b" \r\n\t{\"code\":\"A\",\"message\":\"m\",\"other\":1}")
+                .unwrap();
+        assert_eq!((&*answer.code, answer.message.as_deref()), ("A", Some("m")));
+        for array in [r#"["A","m"]"#, r#" ["A",null]"#] {
+            // The derived decoder takes the fields by position.
+            assert!(serde_json::from_str::<ConflictAnswer>(array).is_ok());
+            assert!(ConflictAnswer::parse(array.as_bytes()).is_none());
+        }
+        for body in [
+            r#"{"code":"A","code":"B"}"#,
+            r#"{"code":"A","message":"m","message":"m"}"#,
+            r#"{"message":"m"}"#,
+            r#"[{"code":"A"}]"#,
+            r#""A""#,
+            "",
+        ] {
+            assert!(ConflictAnswer::parse(body.as_bytes()).is_none(), "{body}");
+        }
+    }
+
     #[test]
     fn each_workspace_refusal_keeps_its_type_through_its_own_code() {
         for (refusal, code) in [

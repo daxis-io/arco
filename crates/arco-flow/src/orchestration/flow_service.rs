@@ -2146,21 +2146,29 @@ mod tests {
         assert_eq!(lock_record(&storage).await, lock);
     }
 
-    /// An answer that contradicts itself must not stop the passes for a minute.
+    /// An answer that contradicts itself, or names no code, must not stop the passes for a minute.
     #[tokio::test]
     #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-    async fn a_refresh_answer_with_two_codes_is_not_remembered() {
+    async fn a_refresh_answer_without_one_code_is_not_remembered() {
         let _slot = REFRESH_SLOT.lock().await;
         let race = crate::error::CONCURRENT_PUBLISH_CODE;
         let damaged = WorkspaceRefusal::Damaged.code();
-        for (first, last) in [(race, damaged), (damaged, race)] {
+        let two = |first: &str, last: &str| {
+            format!(r#"{{"code":"{first}","message":"refused","code":"{last}"}}"#)
+        };
+        for sent in [
+            two(race, damaged),
+            two(damaged, race),
+            format!(r#"["{damaged}","refused"]"#),
+            format!(r#"["{race}","race"]"#),
+        ] {
             let storage = memory_storage();
             let manifest = publish(&storage, "ambiguous-answer").await;
             let compactor =
                 MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(true);
             let requests = Arc::new(AtomicU64::new(0));
             let counter = requests.clone();
-            let body = format!(r#"{{"code":"{first}","message":"refused","code":"{last}"}}"#);
+            let body = sent.clone();
             let app = axum::Router::new().fallback(move || {
                 counter.fetch_add(1, AtomicOrdering::SeqCst);
                 let body = body.clone();
@@ -2173,7 +2181,7 @@ mod tests {
 
             let refreshed =
                 refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest).await;
-            assert!(matches!(refreshed, Ok(None)), "{first} then {last}");
+            assert!(matches!(refreshed, Ok(None)), "{sent}");
             assert_eq!(requests.load(AtomicOrdering::SeqCst), 1);
             let target = ("tenant".to_owned(), "workspace".to_owned(), url);
             assert!(remembered_refusal(&target, Instant::now()).is_none());

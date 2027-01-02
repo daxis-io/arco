@@ -220,7 +220,9 @@ one of the codes below. Two kinds of repetition are different:
 - **Queue redelivery:** a queue or a scheduler can deliver the same task again after
   any unsuccessful answer, whatever its code. How often is the queue's own setting,
   and a queue that you operate can have no limit. Each redelivery is refused again
-  until you repair the workspace.
+  until you repair the workspace. No user code runs while the workspace stays
+  refused. After a repair, a running attempt can execute again under the
+  at-least-once rules.
 
 The code and the start of the message say what to do:
 

@@ -521,9 +521,10 @@ mod tests {
     }
 
     /// A lenient parser keeps the last code, so each order would be trusted for
-    /// another wrong reason: one is retried, the other is a permanent refusal.
+    /// another wrong reason: one is retried, the other is a permanent refusal. An
+    /// array names no code at all.
     #[tokio::test]
-    async fn an_answer_with_two_codes_is_neither_retried_nor_a_refusal() {
+    async fn an_answer_without_one_code_is_neither_retried_nor_a_refusal() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -531,8 +532,18 @@ mod tests {
         let missing = "orchestration manifest pointer is missing; bootstrap refused";
         for refusal in WorkspaceRefusal::ALL {
             let code = refusal.code();
-            for (first, last) in [(race, code), (code, race), (code, code)] {
-                let body = format!(r#"{{"code":"{first}","error":"{missing}","code":"{last}"}}"#);
+            let two = |first: &str, last: &str| {
+                format!(r#"{{"code":"{first}","error":"{missing}","code":"{last}"}}"#)
+            };
+            for sent in [
+                two(race, code),
+                two(code, race),
+                two(code, code),
+                format!(r#"["{race}","race"]"#),
+                format!(r#"["{code}","refused"]"#),
+                format!(r#"["{code}","{missing}"]"#),
+            ] {
+                let body = sent.clone();
                 let served = Arc::new(AtomicUsize::new(0));
                 let seen = served.clone();
                 let app = axum::Router::new().fallback(move || {
@@ -555,7 +566,7 @@ mod tests {
                 .unwrap_err();
                 server.abort();
 
-                assert_eq!(served.load(Ordering::SeqCst), 1, "{first} then {last}");
+                assert_eq!(served.load(Ordering::SeqCst), 1, "{sent}");
                 assert_eq!(error.workspace_refusal_message(), None, "{error:?}");
                 assert!(
                     matches!(

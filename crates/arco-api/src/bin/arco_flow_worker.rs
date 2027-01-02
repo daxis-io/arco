@@ -1666,6 +1666,7 @@ mod tests {
             let body = format!(r#"{{"code":"{first}","message":"refused","code":"{last}"}}"#);
             (StatusCode::CONFLICT, body)
         };
+        let by_position = |code: &str| (StatusCode::CONFLICT, json!([code, missing]).to_string());
         let race = arco_flow::error::CONCURRENT_PUBLISH_CODE;
         let damaged = WorkspaceRefusal::Damaged.code();
         let ended = json!({"error": "attempt_already_completed", "message": "ended"}).to_string();
@@ -1679,6 +1680,9 @@ mod tests {
             (two(race, damaged), None),
             (two(damaged, race), None),
             (two(damaged, damaged), None),
+            // An array names no code.
+            (by_position(damaged), None),
+            (by_position("CONFLICT"), None),
         ];
         for refusal in WorkspaceRefusal::ALL {
             let code = refusal.code();

@@ -40,7 +40,8 @@ use crate::orchestration::events::{
 const PLAN_SIZE_PREFIX: &str = "PlanCreated:";
 
 /// The idempotency key that every plan event of `run_id` derives. The size of the plan
-/// is written, read and removed under this key only.
+/// is written, read and removed under this key only, so a plan with any other key is
+/// refused while runs are recounted.
 fn plan_key(run_id: &str) -> String {
     format!("plan:{run_id}")
 }
@@ -1663,13 +1664,14 @@ impl FoldState {
                 }
             }
             OrchestrationEventData::PlanCreated { run_id, tasks, .. } => {
-                let changed = self.fold_plan_created(
-                    run_id,
-                    tasks,
-                    &event.fold_capabilities,
-                    &event.event_id,
-                    event.timestamp,
-                );
+                let changed = !self.refuses_plan_key(event, run_id)
+                    && self.fold_plan_created(
+                        run_id,
+                        tasks,
+                        &event.fold_capabilities,
+                        &event.event_id,
+                        event.timestamp,
+                    );
                 applied = changed;
                 if changed {
                     self.finish_run_event(event, run_id, None);
@@ -2448,6 +2450,27 @@ impl FoldState {
         )
     }
 
+    /// Returns whether the recount refuses a plan because of its idempotency key,
+    /// and reports it.
+    ///
+    /// The size of such a plan could not be found again. If all its rows were lost,
+    /// its run would look like one without a plan. The event stays in the ledger and
+    /// changes nothing: no row, and no idempotency key. It is folded once like any
+    /// other event without effect, and the events after it are not held up.
+    fn refuses_plan_key(&self, event: &OrchestrationEvent, run_id: &str) -> bool {
+        if !self.recounts_runs() || event.idempotency_key == plan_key(run_id) {
+            return false;
+        }
+        counter!(metrics_names::PLAN_KEY_REFUSED_TOTAL).increment(1);
+        tracing::warn!(
+            run_id,
+            event_id = %event.event_id,
+            idempotency_key = %event.idempotency_key,
+            "refusing a plan whose idempotency key is not that of its run"
+        );
+        true
+    }
+
     /// Keeps the size of a plan that folds before its run, for
     /// [`Self::expected_run_tasks`], until the run row has it.
     ///
@@ -2972,11 +2995,9 @@ impl FoldState {
             return false;
         }
         // Without task rows the run may still have had a plan. Another plan, or
-        // the same one again, must not hide that the rows were lost.
-        if self.task_counts.is_some()
-            && (self.runs.get(run_id).is_some_and(|run| run.tasks_total > 0)
-                || self.waiting_plan_size(run_id).is_some())
-        {
+        // the same one again, must not hide that the rows were lost. Before the
+        // run exists, the idempotency row of the first plan stops a second one.
+        if self.recounts_runs() && self.runs.get(run_id).is_some_and(|run| run.tasks_total > 0) {
             return false;
         }
         // Update run with task count

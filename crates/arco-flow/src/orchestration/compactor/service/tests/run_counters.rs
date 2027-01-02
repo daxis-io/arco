@@ -337,6 +337,45 @@ fn only_a_waiting_plan_row_outlives_the_window_and_only_under_the_recount() {
 }
 
 #[tokio::test]
+async fn a_refused_plan_does_not_hold_up_its_publication_or_later_ones() -> Result<()> {
+    let _admission = test_admission::admit_completion_record();
+    let (compactor, _) = create_emitting_test_compactor().await?;
+    compactor
+        .require_fold_capabilities(&BTreeSet::from([COMPLETION_RECORD_V1.to_owned()]))
+        .await?;
+    let refused = |ms| {
+        let mut plan = event(make_plan_created_event().data, ms);
+        plan.idempotency_key = "custom".into();
+        plan
+    };
+    // Alone it changes no row, but the watermark passes it.
+    let alone = refused(1);
+    publish(&compactor, vec![alone.clone()]).await?;
+    let (manifest, state) = compactor.load_state().await?;
+    assert!(state.tasks.is_empty() && state.idempotency_keys.is_empty());
+    assert_eq!(
+        manifest.watermarks.events_processed_through,
+        Some(alone.event_id)
+    );
+
+    let trigger = event(make_run_triggered_event().data, 3);
+    publish(&compactor, vec![refused(2), trigger]).await?;
+    let (manifest, state) = compactor.load_state().await?;
+    assert_eq!(run_of(&state), (RunState::Triggered, 0, 0));
+    assert!(state.tasks.is_empty());
+    assert!(!state.idempotency_keys.contains_key("custom"));
+    // The publication covers the refused event as well.
+    let witness = manifest.publication_witness.expect("witness");
+    assert_eq!(witness.events.len(), 2);
+
+    publish(&compactor, vec![event(make_plan_created_event().data, 4)]).await?;
+    let (_, state) = compactor.load_state().await?;
+    assert_eq!(run_of(&state), (RunState::Running, 0, 2));
+    let (exact, _) = create_emitting_test_compactor().await?;
+    assert_restores(&compactor, &exact).await
+}
+
+#[tokio::test]
 async fn no_request_event_or_manifest_enables_the_recount_without_admission() -> Result<()> {
     let capability = BTreeSet::from([COMPLETION_RECORD_V1.to_owned()]);
     let (compactor, _) = create_test_compactor().await?;

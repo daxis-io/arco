@@ -34,7 +34,8 @@ const TWIN_LIMIT: usize = 500;
 ///
 /// The recount keeps the size of a plan that folds before its run, which the other fold does
 /// not. The twin gets the size before the trigger, and its row is put back afterwards. A second
-/// plan is not compared if the row of the first looks like one with a size.
+/// plan is not compared if the row of the first looks like one with a size, and neither is a plan
+/// with a key of its own, which only the recount refuses.
 pub(super) fn recounted_twin(
     state: &FoldState,
     event: &OrchestrationEvent,
@@ -57,9 +58,10 @@ pub(super) fn recounted_twin(
         let key = format!("plan:{run_id}");
         plan = state.idempotency_keys.get(&key).cloned();
         if matches!(event.data, OrchestrationEventData::PlanCreated { .. })
-            && plan
-                .as_ref()
-                .is_some_and(|plan| plan.event_type.starts_with(PLAN_SIZE_PREFIX))
+            && (event.idempotency_key != key
+                || plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.event_type.starts_with(PLAN_SIZE_PREFIX)))
         {
             return None;
         }
@@ -126,6 +128,15 @@ pub(super) fn assert_twin(twin: Option<&FoldState>, state: &FoldState, event: &O
 
 /// Folds `events` with the recount and returns how often damage was reported.
 fn fold_recounted(state: &mut FoldState, events: &[OrchestrationEvent]) -> u64 {
+    fold_recounted_and_read(state, events, "arco_flow_run_counter_mismatch_total")
+}
+
+/// Folds `events` with the recount and returns the value of `metric`, which has no labels.
+fn fold_recounted_and_read(
+    state: &mut FoldState,
+    events: &[OrchestrationEvent],
+    metric: &str,
+) -> u64 {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
@@ -139,7 +150,7 @@ fn fold_recounted(state: &mut FoldState, events: &[OrchestrationEvent]) -> u64 {
     handle
         .render()
         .lines()
-        .find_map(|line| line.strip_prefix("arco_flow_run_counter_mismatch_total "))
+        .find_map(|line| line.strip_prefix(metric)?.strip_prefix(' '))
         .map_or(0, |value| value.parse().expect("metric value"))
 }
 
@@ -883,7 +894,7 @@ fn a_second_plan_before_the_trigger_does_not_replace_the_kept_size() {
     before.tasks.clear();
 
     let plan = with_id(plan_created(smaller), 100);
-    // The kept row stops the plan by its key. The size stops a plan with any other key.
+    // The kept row stops the plan by its key. A plan with any other key is refused.
     let mut other_key = plan.clone();
     other_key.idempotency_key = "another key".into();
     for plan in [plan, other_key] {
@@ -894,6 +905,71 @@ fn a_second_plan_before_the_trigger_does_not_replace_the_kept_size() {
         fold_recounted(&mut state, &[trigger]);
         assert_eq!(summary(&state), (RunState::Running, 0, 2));
     }
+}
+
+/// The plan of two tasks from [`plan_before_its_run`], under a key of its own, and the work on it.
+fn plan_with_its_own_key() -> Vec<OrchestrationEvent> {
+    let mut events = plan_before_its_run();
+    events[0].idempotency_key = "custom".into();
+    events
+}
+
+#[test]
+fn a_plan_with_its_own_key_is_refused_before_it_changes_anything() {
+    let events = plan_with_its_own_key();
+    let mut state = FoldState::new();
+    let refused =
+        fold_recounted_and_read(&mut state, &events[..1], "arco_flow_plan_key_refused_total");
+    assert_eq!(refused, 1);
+    assert_eq!(state, FoldState::new());
+
+    // The work on its tasks finds no rows, so there are none to lose.
+    fold_recounted(&mut state, &events[1..]);
+    assert!(state.tasks.is_empty());
+    let trigger = with_id(run_triggered(false, HashMap::new()), 100);
+    assert_eq!(fold_recounted(&mut state, &[trigger]), 0);
+    assert_eq!(summary(&state), (RunState::Triggered, 0, 0));
+
+    // To cancel the run is to cancel one without a plan, and no task is given a result.
+    let mut cancelled = state.clone();
+    fold_recounted(&mut cancelled, &[with_id(cancel(), 101)]);
+    assert_eq!(summary(&cancelled), (RunState::Cancelled, 0, 0));
+    assert!(cancelled.tasks.is_empty());
+
+    // A smaller plan is the first plan of the run. It replaces nothing.
+    let single: &[Task<'_>] = &[("down", &[], false)];
+    let [dispatch, start] = started("down");
+    let replacement = vec![plan_created(single), dispatch, start, succeeded("down", 1)];
+    assert_eq!(fold_recounted(&mut state, &numbered(101, replacement)), 0);
+    assert_eq!(summary(&state), (RunState::Succeeded, 1, 1));
+}
+
+#[test]
+fn a_canonical_plan_is_accepted_after_a_refusal_and_keeps_its_size() {
+    let mut state = FoldState::new();
+    fold_recounted(&mut state, &plan_with_its_own_key()[..1]);
+    fold_recounted(&mut state, &numbered(10, plan_before_its_run()));
+    assert_eq!(state.tasks.len(), 2);
+
+    // Every row is lost. Neither a smaller plan nor a cancellation ends the run.
+    state.tasks.clear();
+    let mut smaller = plan_created(&[("up", &[], false)]);
+    smaller.idempotency_key = "custom".into();
+    let rest = vec![smaller, run_triggered(false, HashMap::new()), cancel()];
+    fold_recounted(&mut state, &numbered(100, rest));
+    assert!(state.runs[RUN].cancel_requested);
+    assert_eq!(summary(&state), (RunState::Running, 0, 2));
+}
+
+#[test]
+fn a_plan_with_its_own_key_is_accepted_without_the_recount() {
+    let mut state = FoldState::new();
+    fold_legacy(&mut state, &plan_with_its_own_key());
+    assert!(state.idempotency_keys.contains_key("custom"));
+    assert_eq!(state.tasks.len(), 2);
+    let trigger = with_id(run_triggered(false, HashMap::new()), 100);
+    fold_legacy(&mut state, &[trigger]);
+    assert_eq!(summary(&state), (RunState::Running, 1, 2));
 }
 
 #[test]

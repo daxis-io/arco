@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock, LockGuard};
@@ -72,6 +72,15 @@ async fn pointer_bytes(storage: &ScopedStorage) -> Bytes {
 async fn ledger_len(storage: &ScopedStorage) -> usize {
     let prefix = FlowPaths::ORCHESTRATION_LEDGER_PREFIX;
     storage.list(prefix).await.unwrap().len()
+}
+
+/// Every object of the bucket, with its version.
+async fn inventory(storage: &ScopedStorage) -> BTreeMap<String, String> {
+    let objects = storage.backend().list("").await.unwrap();
+    objects
+        .into_iter()
+        .map(|object| (object.path, object.version))
+        .collect()
 }
 
 /// Compacts nothing under a fresh lock, with exactly these capabilities named.
@@ -517,10 +526,6 @@ async fn a_compaction_request_must_name_the_protection() {
     ] {
         refused(compact_naming(&storage, &compactor, named).await, missing);
     }
-    refused(
-        compactor.compact_events(Vec::new()).await,
-        COMPLETION_RECORD_V1,
-    );
     assert_eq!(pointer_bytes(&storage).await, pending);
 
     compact_naming(&storage, &compactor, &both).await.unwrap();
@@ -534,6 +539,66 @@ async fn a_compaction_request_must_name_the_protection() {
     compact_naming(&storage, &compactor, &both[..1])
         .await
         .unwrap();
+}
+
+/// Naming the protection is not enough. Without a fence, two publishers could
+/// both decide on the same workspace.
+#[tokio::test]
+async fn nothing_is_published_without_the_compaction_lock() {
+    let _admission = admit_completion_record();
+    let storage = memory();
+    activate(&storage).await;
+    let (compactor, ledger) = protected_component(&storage);
+    let named = protected_capabilities();
+    for selected in [false, true] {
+        if selected {
+            append_events_and_compact(&ledger, None, vec![triggered("run")])
+                .await
+                .unwrap();
+        }
+        let mut before = inventory(&storage).await;
+        for (name, result) in [
+            (
+                "capabilities",
+                compactor.require_fold_capabilities(&named).await,
+            ),
+            (
+                "no capabilities",
+                compactor.require_fold_capabilities(&BTreeSet::new()).await,
+            ),
+            ("events", compactor.compact_events(Vec::new()).await),
+        ] {
+            let error = result.expect_err(name);
+            assert!(
+                matches!(&error, Error::Core(arco_core::Error::Validation { message })
+                    if message.contains("requires the compaction lock")),
+                "{name}, selected {selected}: {error:?}"
+            );
+        }
+        // A fence of an acquisition that is over does not help either.
+        let guard = hold(&storage).await;
+        let stale = guard.fencing_token().sequence();
+        guard.release().await.unwrap();
+        let path = orchestration_compaction_lock_path();
+        let fenced = compactor.require_fold_capabilities_fenced(&named, stale, path);
+        assert!(
+            matches!(fenced.await, Err(Error::FencingLockUnavailable { .. })),
+            "selected {selected}"
+        );
+        let mut after = inventory(&storage).await;
+        before.remove(path);
+        after.remove(path);
+        assert_eq!(after, before, "selected {selected}");
+    }
+
+    // An ordinary component still may publish without the lock.
+    let ordinary = memory();
+    MicroCompactor::provision_workspace(&ordinary)
+        .await
+        .unwrap();
+    let compactor = MicroCompactor::new(ordinary).with_lease_expiry_fold_support(true);
+    let marker = BTreeSet::from([LEASE_EXPIRY_V1.to_owned()]);
+    compactor.require_fold_capabilities(&marker).await.unwrap();
 }
 
 /// No production build lists the capability, so protected mode is unusable there

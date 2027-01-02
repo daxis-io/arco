@@ -655,7 +655,8 @@ impl MicroCompactor {
     /// # Errors
     ///
     /// Returns an error if this build does not implement a capability, the
-    /// visible manifest cannot be validated, or publication fails.
+    /// visible manifest cannot be validated, or publication fails. In protected
+    /// mode it always fails: use [`Self::require_fold_capabilities_fenced`].
     pub async fn require_fold_capabilities(
         &self,
         capabilities: &BTreeSet<String>,
@@ -1957,6 +1958,14 @@ impl MicroCompactor {
         lock_path: Option<&str>,
     ) -> Result<()> {
         let (Some(fencing_token), Some(lock_path)) = (fencing_token, lock_path) else {
+            // Each publication comes through here before its first read and again
+            // before its pointer write.
+            if self.workspace.is_protected() {
+                return Err(Error::Core(arco_core::Error::Validation {
+                    message: "compaction of a protected workspace requires the compaction lock"
+                        .into(),
+                }));
+            }
             return Ok(());
         };
 

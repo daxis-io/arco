@@ -1593,3 +1593,100 @@ fn the_largest_hold_epochs_have_their_documented_sizes() {
         [636, 3317, 5460]
     );
 }
+
+/// The epoch decoder of every binary before PR 1A, copied from commit ed305beec with its
+/// intents as plain JSON. It ignores unknown fields and then checks the version.
+mod released {
+    use chrono::{DateTime, Utc};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Kind {
+        CatalogCheckpointPublish,
+        WorkspaceSnapshotFinalize,
+        WorkspaceSnapshotRetry,
+        WorkspaceExportFinalize,
+        WorkspaceExportRetry,
+        WorkspaceRestoreApply,
+        CatalogGc,
+        ControlGc,
+        IdentityReferencePublish,
+        MaintenanceRootPublish,
+        ManagedDeltaReaderHold,
+        ManagedDeltaReaderHoldReclamation,
+        CatalogRepair,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+    enum State {
+        InFlight,
+        Idle,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct Record {
+        record_type: String,
+        version: u32,
+        epoch: u64,
+        state: State,
+        holder_id: String,
+        operation_kind: Kind,
+        operation_id: String,
+        started_at: DateTime<Utc>,
+        completed_at: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        armed_retained_pointer: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        armed_restore_publication: Option<serde_json::Value>,
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Record, String> {
+        let record: Record = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        let expected = if record.armed_restore_publication.is_some() {
+            2
+        } else {
+            1
+        };
+        if record.record_type != "arco.retention_mutation_epoch" || record.version != expected {
+            return Err("unsupported retention mutation epoch envelope".into());
+        }
+        Ok(record)
+    }
+}
+
+/// Section 1 of the format: what an older kernel does with each epoch.
+#[test]
+fn a_released_kernel_reads_its_own_epochs_and_refuses_version_4() {
+    for (name, outcome) in [
+        ("epoch-v1-claimed.json", None),
+        ("epoch-v1-idle.json", None),
+        ("epoch-v1-armed-pointer.json", None),
+        ("epoch-v2-armed-restore.json", None),
+        ("epoch-v4-idle.json", Some("unsupported")),
+        ("epoch-v4-armed-restore.json", Some("unsupported")),
+        ("epoch-v4-armed-pointer.json", Some("unsupported")),
+        ("epoch-v4-claimed.json", Some("unknown variant")),
+        ("epoch-v4-armed-hold.json", Some("unknown variant")),
+        (
+            "epoch-v4-armed-hold-32-members.json",
+            Some("unknown variant"),
+        ),
+        (
+            "epoch-v4-armed-hold-escaped-etag.json",
+            Some("unknown variant"),
+        ),
+    ] {
+        match (released::decode(&vector(name)), outcome) {
+            // Both directions of a rolling upgrade keep the bytes.
+            (Ok(record), None) => {
+                assert_eq!(serde_jcs::to_vec(&record).unwrap(), vector(name), "{name}");
+            }
+            (Err(error), Some(expected)) => {
+                assert!(error.contains(expected), "{name}: {error}");
+            }
+            (result, _) => panic!("{name}: {result:?}"),
+        }
+    }
+}

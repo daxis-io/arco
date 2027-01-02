@@ -28,10 +28,10 @@ use utoipa::ToSchema;
 
 use arco_catalog::idempotency::{
     CatalogOperation, IdempotencyCheck, IdempotencyStore, IdempotencyStoreImpl,
-    calculate_retry_after, canonical_request_hash, check_idempotency_bound,
+    calculate_retry_after, canonical_request_hash, check_idempotency_bound, replay_target_changed,
 };
 use arco_catalog::manifest::SnapshotInfo;
-use arco_catalog::{CatalogAuthorityKind, CatalogReader};
+use arco_catalog::{CatalogAuthorityKind, CatalogError, CatalogReader};
 use arco_core::TableFormat;
 use arco_uc::catalog_access::CatalogAccess;
 
@@ -58,6 +58,113 @@ fn uses_control_v1(state: &AppState, ctx: &RequestContext) -> bool {
         .catalog_authority_bindings()
         .resolve(&ctx.tenant, &ctx.workspace)
         == CatalogAuthorityKind::ControlV1
+}
+
+/// The catalog that a replayed create made, under the name it has now.
+async fn replayed_catalog(
+    state: &AppState,
+    ctx: &RequestContext,
+    id: &str,
+) -> Result<CatalogResponse, ApiError> {
+    let catalog = catalog_authority::resolve_read(state, ctx)
+        .await?
+        .list_catalogs()
+        .await
+        .map_err(ApiError::from)?
+        .into_iter()
+        .find(|catalog| catalog.id == id)
+        .ok_or_else(|| ApiError::from(replay_target_changed("catalog")))?;
+    Ok(CatalogResponse {
+        id: catalog.id,
+        name: catalog.name,
+        description: catalog.description,
+        created_at: format_timestamp(catalog.created_at),
+        updated_at: format_timestamp(catalog.updated_at),
+    })
+}
+
+/// The schema that a replayed create made, under the name it has now. It is
+/// looked for only in the catalog that the request names and was authorized on.
+async fn replayed_schema(
+    state: &AppState,
+    ctx: &RequestContext,
+    catalog: String,
+    id: &str,
+) -> Result<SchemaResponse, ApiError> {
+    let schemas = catalog_authority::resolve_read(state, ctx)
+        .await?
+        .list_schemas(&catalog)
+        .await;
+    let schema = absent_if_not_found(schemas)?
+        .into_iter()
+        .flatten()
+        .find(|schema| schema.id == id)
+        .ok_or_else(|| ApiError::from(replay_target_changed("schema")))?;
+    Ok(SchemaResponse {
+        id: schema.id,
+        catalog,
+        name: schema.name,
+        description: schema.description,
+        created_at: format_timestamp(schema.created_at),
+        updated_at: format_timestamp(schema.updated_at),
+    })
+}
+
+/// The table that a replayed registration made.
+///
+/// When the recorded names no longer lead to it, it is looked up by ID. Its
+/// current names are then news to the caller, who must be allowed to see the
+/// table. A hidden table answers like a deleted one.
+async fn replayed_table(
+    state: &AppState,
+    ctx: &RequestContext,
+    (catalog, schema, name): (String, String, String),
+    id: &str,
+) -> Result<SchemaTableResponse, ApiError> {
+    let changed = || ApiError::from(replay_target_changed("table"));
+    let reader = catalog_authority::resolve_read(state, ctx).await?;
+    let named = absent_if_not_found(reader.get_table(&catalog, &schema, &name).await)?
+        .flatten()
+        .filter(|table| table.id == id);
+    let (table, catalog, schema) = if let Some(table) = named {
+        (table, catalog, schema)
+    } else {
+        let table = reader
+            .get_table_by_id(id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(changed)?;
+        let (catalog, schema) = reader
+            .table_parents(id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(changed)?;
+        let view = catalog_authz::TableReadView::resolve(state, ctx).await?;
+        if !view.table_visible(&catalog, &schema, id) {
+            return Err(changed());
+        }
+        (table, catalog, schema)
+    };
+    Ok(SchemaTableResponse {
+        id: table.id,
+        catalog,
+        schema,
+        name: table.name,
+        description: table.description,
+        location: table.location,
+        format: effective_table_format(table.format.as_deref())?,
+        created_at: format_timestamp(table.created_at),
+        updated_at: format_timestamp(table.updated_at),
+    })
+}
+
+/// A lookup under a parent that no longer exists finds nothing.
+fn absent_if_not_found<T>(found: Result<T, CatalogError>) -> Result<Option<T>, ApiError> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(CatalogError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(ApiError::from(error)),
+    }
 }
 
 /// Request to create a catalog.
@@ -441,23 +548,8 @@ pub(crate) async fn create_catalog(
                 "request with Idempotency-Key is still in progress",
             ));
         }
-        IdempotencyCheck::Replay {
-            entity_id,
-            entity_name,
-        } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
-            let catalog = reader
-                .get_catalog(&entity_name)
-                .await
-                .map_err(ApiError::from)?
-                .ok_or_else(|| ApiError::internal("Cached catalog not found"))?;
-            let response = CatalogResponse {
-                id: entity_id,
-                name: catalog.name,
-                description: catalog.description,
-                created_at: format_timestamp(catalog.created_at),
-                updated_at: format_timestamp(catalog.updated_at),
-            };
+        IdempotencyCheck::Replay { entity_id, .. } => {
+            let response = replayed_catalog(&state, &ctx, &entity_id).await?;
             return Ok((StatusCode::CREATED, Json(response)));
         }
         IdempotencyCheck::Conflict => {
@@ -761,26 +853,8 @@ pub(crate) async fn create_schema(
                 "request with Idempotency-Key is still in progress",
             ));
         }
-        IdempotencyCheck::Replay {
-            entity_id,
-            entity_name,
-        } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
-            let schema = reader
-                .list_schemas(&catalog)
-                .await
-                .map_err(ApiError::from)?
-                .into_iter()
-                .find(|s| s.name == entity_name)
-                .ok_or_else(|| ApiError::internal("Cached schema not found"))?;
-            let response = SchemaResponse {
-                id: entity_id,
-                catalog,
-                name: schema.name,
-                description: schema.description,
-                created_at: format_timestamp(schema.created_at),
-                updated_at: format_timestamp(schema.updated_at),
-            };
+        IdempotencyCheck::Replay { entity_id, .. } => {
+            let response = replayed_schema(&state, &ctx, catalog, &entity_id).await?;
             return Ok((StatusCode::CREATED, Json(response)));
         }
         IdempotencyCheck::Conflict => {
@@ -1100,23 +1174,8 @@ pub(crate) async fn register_table_in_schema(
             entity_id,
             entity_name,
         } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
-            let table = reader
-                .get_table(&catalog, &schema, &entity_name)
-                .await
-                .map_err(ApiError::from)?
-                .ok_or_else(|| ApiError::internal("Cached table not found"))?;
-            let response = SchemaTableResponse {
-                id: entity_id,
-                catalog,
-                schema,
-                name: table.name,
-                description: table.description,
-                location: table.location,
-                format: effective_table_format(table.format.as_deref())?,
-                created_at: format_timestamp(table.created_at),
-                updated_at: format_timestamp(table.updated_at),
-            };
+            let response =
+                replayed_table(&state, &ctx, (catalog, schema, entity_name), &entity_id).await?;
             return Ok((StatusCode::CREATED, Json(response)));
         }
         IdempotencyCheck::Conflict => {

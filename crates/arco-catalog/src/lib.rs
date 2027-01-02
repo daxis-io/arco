@@ -80,6 +80,7 @@ pub mod analytical_publication;
 pub mod asset;
 pub mod audit;
 pub mod authz;
+mod boxed;
 pub mod catalog_authority;
 pub mod column_identity;
 pub mod compactor;

@@ -23,39 +23,79 @@ const UP_DOWN_SPARE: &[Task<'_>] = &[
     ("down", &["up"], true),
     (SPARE, &[], false),
 ];
+/// Two tasks that do not depend on each other. Only `one` has a required output.
+const SIBLINGS: &[Task<'_>] = &[("one", &[], true), ("two", &[], false)];
 /// Above this size a second fold would make other tests slow.
 const TWIN_LIMIT: usize = 500;
 
 /// Folds `event` with the recount from the state before it.
 ///
 /// Returns `None` if the run was already damaged, because the results then differ on purpose.
+///
+/// The recount keeps the size of a plan that folds before its run, which the other fold does
+/// not. The twin gets the size before the trigger, and its row is put back afterwards.
 pub(super) fn recounted_twin(
     state: &FoldState,
     event: &OrchestrationEvent,
     rivers_retry: bool,
 ) -> Option<FoldState> {
-    if state.recount_runs
+    if state.task_counts.is_some()
         || state.tasks.len() > TWIN_LIMIT
         || state.idempotency_keys.len() > TWIN_LIMIT
     {
         return None;
     }
-    let damaged = event
-        .data
-        .run_id()
-        .and_then(|run_id| state.runs.get(run_id))
-        .is_some_and(|run| !state.count_run_tasks(&run.run_id).agree_with(run));
-    if damaged {
-        return None;
-    }
     let mut twin = state.clone();
-    twin.recount_runs = true;
+    let mut plan = None;
+    if let Some(run_id) = event.data.run_id() {
+        let counts = state.count_run_tasks(run_id);
+        let run = state.runs.get(run_id);
+        if run.is_some_and(|run| !counts.agree_with(run)) {
+            return None;
+        }
+        let key = format!("plan:{run_id}");
+        plan = state.idempotency_keys.get(&key).cloned();
+        if run.is_none() && counts.rows > 0 {
+            let row = twin.idempotency_keys.get_mut(&key)?;
+            row.event_type = format!("{PLAN_SIZE_PREFIX}{}", counts.rows);
+        }
+    }
+    twin.begin_recount();
     // A test that counts metrics must see each event once.
     metrics::with_local_recorder(&metrics::NoopRecorder, || {
         twin.fold_event_with_rivers_retry(event, rivers_retry);
     });
-    twin.recount_runs = false;
-    Some(twin)
+    assert_counts_follow_rows(&twin, event);
+    twin.end_recount();
+    if let Some(plan) = plan {
+        twin.idempotency_keys
+            .insert(plan.idempotency_key.clone(), plan);
+        Some(twin)
+    } else {
+        Some(without_plan_sizes(&twin))
+    }
+}
+
+/// The counts that the fold keeps current must be those of the rows.
+fn assert_counts_follow_rows(state: &FoldState, event: &OrchestrationEvent) {
+    assert_eq!(
+        state.task_counts,
+        Some(WorkspaceTaskCounts::of_rows(state.tasks.values())),
+        "{} {}",
+        event.event_type,
+        event.event_id
+    );
+}
+
+/// The projection as a fold without the recount leaves it.
+fn without_plan_sizes(state: &FoldState) -> FoldState {
+    let mut plain = state.clone();
+    for row in plain.idempotency_keys.values_mut() {
+        if row.event_type.starts_with(PLAN_SIZE_PREFIX) {
+            row.event_type = "PlanCreated".into();
+        }
+    }
+    plain
 }
 
 pub(super) fn assert_twin(twin: Option<&FoldState>, state: &FoldState, event: &OrchestrationEvent) {
@@ -79,11 +119,12 @@ fn fold_recounted(state: &mut FoldState, events: &[OrchestrationEvent]) -> u64 {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
-        state.recount_runs = true;
+        state.begin_recount();
         for event in events {
             state.fold_event(event);
+            assert_counts_follow_rows(state, event);
         }
-        state.recount_runs = false;
+        state.end_recount();
     });
     handle
         .render()
@@ -191,6 +232,16 @@ fn started(task_key: &str) -> [OrchestrationEvent; 2] {
     start_events(task_key, 1)
 }
 
+/// `two` of [`SIBLINGS`] fails, and the verdict on `one` arrives before `one` completes.
+fn held_after_a_failure(verdict: OutputVisibilityState) -> Vec<OrchestrationEvent> {
+    started("two")
+        .into_iter()
+        .chain([failed("two")])
+        .chain(started("one"))
+        .chain([verification_event("one", 1, verdict)])
+        .collect()
+}
+
 fn summary(state: &FoldState) -> (RunState, u32, u32) {
     let run = &state.runs[RUN];
     (run.state, run.tasks_completed, run.tasks_total)
@@ -244,7 +295,7 @@ fn healthy_histories() -> Vec<Healthy> {
     ];
     let pair: &[Task<'_>] = &[("up", &[], false), ("down", &["up"], false)];
     let leaf: &[Task<'_>] = &[("leaf", &[], true)];
-    let siblings: &[Task<'_>] = &[("one", &[], true), ("two", &[], false)];
+    let siblings = SIBLINGS;
     let [dispatch, start] = started("up");
     let observed = with_id(start.clone(), 4).event_id;
     vec![
@@ -386,6 +437,28 @@ fn healthy_histories() -> Vec<Healthy> {
             (RunState::Failed, 2, 2),
         ),
         healthy(
+            "verification held after another task failed",
+            history(
+                true,
+                siblings,
+                held_after_a_failure(visible)
+                    .into_iter()
+                    .chain([pending("one")]),
+            ),
+            (RunState::Failed, 2, 2),
+        ),
+        healthy(
+            "rejection held after another task failed",
+            history(
+                true,
+                siblings,
+                held_after_a_failure(rejected)
+                    .into_iter()
+                    .chain([pending("one")]),
+            ),
+            (RunState::Failed, 2, 2),
+        ),
+        healthy(
             "retry after a failure",
             history(
                 false,
@@ -456,7 +529,12 @@ fn undamaged_histories_fold_to_the_same_projection() {
             fold_legacy(&mut legacy, std::slice::from_ref(event));
             let reported = fold_recounted(&mut recounted, std::slice::from_ref(event));
             assert_eq!(reported, 0, "{name}: {}", event.event_type);
-            assert_eq!(legacy, recounted, "{name}: {}", event.event_type);
+            assert_eq!(
+                legacy,
+                without_plan_sizes(&recounted),
+                "{name}: {}",
+                event.event_type
+            );
         }
         assert_eq!(summary(&recounted), end, "{name}");
         assert_eq!(
@@ -652,6 +730,104 @@ fn a_raised_counter_does_not_make_a_bound_run_refuse_its_cancellation() {
     assert_eq!(fold_recounted(&mut state, &[cancel]), 1);
     assert_eq!(task_state(&state, "down"), TaskState::Cancelled);
     assert_eq!(summary(&state), (RunState::Cancelled, 2, 2));
+}
+
+#[test]
+fn a_held_rejection_is_counted_when_the_run_was_damaged_before_its_completion() {
+    let events = held_after_a_failure(OutputVisibilityState::Failed);
+    let events = history(true, SIBLINGS, events);
+    let held = events.last().expect("the held rejection").event_id.clone();
+    let mut undamaged = FoldState::new();
+    fold_legacy(&mut undamaged, &events);
+    assert_eq!(summary(&undamaged), (RunState::Running, 1, 2));
+    let mut state = undamaged.clone();
+    damage(&mut state, Damage::RaisedCounter, "one");
+
+    let completion = with_id(pending("one"), 100);
+    fold_legacy(&mut undamaged, std::slice::from_ref(&completion));
+    assert_eq!(fold_recounted(&mut state, &[completion]), 1);
+
+    let run = &state.runs[RUN];
+    assert_eq!(summary(&state), (RunState::Failed, 2, 2));
+    assert_eq!((run.tasks_succeeded, run.tasks_failed), (0, 2));
+    assert_eq!(run.row_version, held);
+    // Nothing is left of the damage: the projection is that of the undamaged history.
+    assert_eq!(state, undamaged);
+}
+
+/// A plan of two tasks that folds before its run, and the success of one of them.
+fn plan_before_its_run() -> Vec<OrchestrationEvent> {
+    let tasks: &[Task<'_>] = &[("up", &[], false), (SPARE, &[], false)];
+    let mut events = vec![plan_created(tasks)];
+    events.extend(started("up"));
+    events.push(succeeded("up", 1));
+    numbered(1, events)
+}
+
+#[test]
+fn a_late_trigger_does_not_finish_a_run_whose_plan_lost_a_task() {
+    let trigger = with_id(run_triggered(false, HashMap::new()), 100);
+    let key = (RUN.to_string(), SPARE.to_string());
+
+    let mut legacy = FoldState::new();
+    fold_legacy(&mut legacy, &plan_before_its_run());
+    legacy.tasks.remove(&key).expect("the row to lose");
+    fold_legacy(&mut legacy, std::slice::from_ref(&trigger));
+    assert_eq!(summary(&legacy), (RunState::Succeeded, 1, 1));
+
+    let mut state = FoldState::new();
+    assert_eq!(fold_recounted(&mut state, &plan_before_its_run()), 0);
+    state.tasks.remove(&key).expect("the row to lose");
+    assert_eq!(fold_recounted(&mut state, &[trigger]), 1);
+    assert_eq!(summary(&state), (RunState::Running, 1, 2));
+    assert_eq!(state.runs[RUN].completed_at, None);
+    assert_eq!(state.tasks.len(), 1);
+    assert_catalog_follows(&state, "late trigger");
+
+    // A cancellation does not finish it either.
+    assert_eq!(fold_recounted(&mut state, &[with_id(cancel(), 101)]), 1);
+    assert_eq!(summary(&state), (RunState::Running, 1, 2));
+}
+
+#[test]
+fn a_late_trigger_finds_the_size_of_a_plan_that_lost_every_task() {
+    let mut state = FoldState::new();
+    fold_recounted(&mut state, &plan_before_its_run());
+    state.tasks.clear();
+    let trigger = with_id(run_triggered(false, HashMap::new()), 100);
+    assert_eq!(fold_recounted(&mut state, &[trigger]), 1);
+    assert_eq!(summary(&state), (RunState::Running, 0, 2));
+}
+
+#[test]
+fn a_late_trigger_keeps_a_run_open_when_the_size_of_its_plan_is_not_known() {
+    // The plan folded before the capability was recorded.
+    let mut state = FoldState::new();
+    fold_legacy(&mut state, &plan_before_its_run());
+    fold_legacy(
+        &mut state,
+        &numbered(
+            10,
+            started(SPARE)
+                .into_iter()
+                .chain([succeeded(SPARE, 1)])
+                .collect(),
+        ),
+    );
+    let trigger = with_id(run_triggered(false, HashMap::new()), 100);
+    assert_eq!(fold_recounted(&mut state, &[trigger]), 1);
+    assert_eq!(summary(&state), (RunState::Running, 2, 3));
+}
+
+#[test]
+fn retention_drops_the_counts_of_the_runs_it_removes() {
+    let mut state = FoldState::new();
+    fold_legacy(&mut state, &history(false, UP_DOWN, [cancel()]));
+    state.begin_recount();
+    assert_eq!(state.count_run_tasks(RUN).rows, 2);
+    state.tasks.clear();
+    state.forget_task_counts(&BTreeSet::from([RUN.to_string()]));
+    assert_eq!(state.task_counts, Some(WorkspaceTaskCounts::default()));
 }
 
 /// `extract` succeeded and was counted, and its row went back to `RUNNING`.
@@ -903,7 +1079,11 @@ fn random_undamaged_histories_fold_to_the_same_projection() {
             fold_legacy(&mut legacy, std::slice::from_ref(&event));
             let reported = fold_recounted(&mut recounted, std::slice::from_ref(&event));
             assert_eq!(reported, 0, "seed {seed}, step {step}: {event:?}");
-            assert_eq!(legacy, recounted, "seed {seed}, step {step}: {event:?}");
+            assert_eq!(
+                legacy,
+                without_plan_sizes(&recounted),
+                "seed {seed}, step {step}: {event:?}"
+            );
         }
         if let Some(run) = recounted.runs.get(RUN) {
             *ends.entry(format!("{:?}", run.state)).or_default() += 1;
@@ -915,7 +1095,10 @@ fn random_undamaged_histories_fold_to_the_same_projection() {
     }
 }
 
-/// Run with `--ignored --nocapture`. It prints the time per event without and with the recount.
+/// Run with `--ignored --nocapture`. It prints the time per event without and with the recount,
+/// for a run with 10,000 tasks that is alone in its workspace, and with five more such runs.
+///
+/// The recount counts all rows once per publication, which is printed separately.
 #[test]
 #[ignore = "a measurement, not a check"]
 #[allow(clippy::print_stderr)]
@@ -928,22 +1111,36 @@ fn measure_one_event_in_a_run_with_ten_thousand_tasks() {
         .iter()
         .map(|key| (key.as_str(), no_upstreams, false))
         .collect();
-    let mut before = FoldState::new();
-    let mut events = vec![run_triggered(false, HashMap::new()), plan_created(&tasks)];
-    events.extend(keys[..ROUNDS].iter().flat_map(|key| started(key)));
-    fold_legacy(&mut before, &numbered(1, events));
+    for other_runs in [0, 5] {
+        let mut events = vec![run_triggered(false, HashMap::new()), plan_created(&tasks)];
+        events.extend(keys[..ROUNDS].iter().flat_map(|key| started(key)));
+        for other in 0..other_runs {
+            let other = format!("other-{other}");
+            events.push(for_run(run_triggered(false, HashMap::new()), &other));
+            events.push(for_run(plan_created(&tasks), &other));
+        }
+        let mut before = FoldState::new();
+        fold_legacy(&mut before, &numbered(1, events));
 
-    let heartbeats: Vec<_> = keys[..ROUNDS].iter().map(|key| heartbeat(key)).collect();
-    let completions: Vec<_> = keys[..ROUNDS].iter().map(|key| succeeded(key, 1)).collect();
-    for (name, events) in [("heartbeat", heartbeats), ("completion", completions)] {
-        let events = numbered(1_000, events);
-        for recount in [false, true, false, true] {
-            let mut state = before.clone();
-            state.recount_runs = recount;
-            let start = Instant::now();
-            fold_legacy(&mut state, &events);
-            let each = start.elapsed() / u32::try_from(ROUNDS).expect("rounds");
-            eprintln!("{name}, recount {recount}: {each:?} per event");
+        let heartbeats: Vec<_> = keys[..ROUNDS].iter().map(|key| heartbeat(key)).collect();
+        let completions: Vec<_> = keys[..ROUNDS].iter().map(|key| succeeded(key, 1)).collect();
+        for (name, events) in [("heartbeat", heartbeats), ("completion", completions)] {
+            let events = numbered(1_000, events);
+            for recount in [false, true, false, true] {
+                let mut state = before.clone();
+                let begin = Instant::now();
+                if recount {
+                    state.begin_recount();
+                }
+                let begin = begin.elapsed();
+                let start = Instant::now();
+                fold_legacy(&mut state, &events);
+                let each = start.elapsed() / u32::try_from(ROUNDS).expect("rounds");
+                eprintln!(
+                    "{name}, {other_runs} other runs, recount {recount}: \
+                     {each:?} per event, {begin:?} per publication"
+                );
+            }
         }
     }
 }

@@ -1220,8 +1220,11 @@ impl MicroCompactor {
             // What this publication records decides, never a setting or the build,
             // so a history replays to its recorded result.
             let completion_record = fold_capabilities::COMPLETION_RECORD_V1;
-            state.recount_runs = manifest.fold_capabilities.contains(completion_record)
-                || required_capabilities.contains(completion_record);
+            if manifest.fold_capabilities.contains(completion_record)
+                || required_capabilities.contains(completion_record)
+            {
+                state.begin_recount();
+            }
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -1275,7 +1278,7 @@ impl MicroCompactor {
                 }
             }
             state.partition_materialization_order = false;
-            state.recount_runs = false;
+            state.end_recount();
             if replay.is_some()
                 && let Some(timer_id) = state.clock_timer()
             {
@@ -3775,6 +3778,7 @@ fn prune_terminal_runs(state: &mut FoldState, expired: &BTreeSet<String>) {
     state
         .tasks
         .retain(|(run_id, _), _| !expired.contains(run_id));
+    state.forget_task_counts(expired);
     state
         .catalog_run_index
         .retain(|(_, _, run_id, _), _| !expired.contains(run_id));

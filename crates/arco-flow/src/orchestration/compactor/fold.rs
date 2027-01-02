@@ -32,6 +32,9 @@ use crate::orchestration::events::{
     TickStatus, TimerType as EventTimerType, TriggerSource,
 };
 
+/// Event type, up to the size, in the idempotency row of a plan that folded before its run.
+const PLAN_SIZE_PREFIX: &str = "PlanCreated:";
+
 /// Task state machine states.
 ///
 /// States have a rank for monotonic ordering - higher rank = more terminal.
@@ -1267,7 +1270,7 @@ impl IdempotencyKeyRow {
 }
 
 /// The task rows of one run, counted by state.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RunTaskCounts {
     rows: u32,
     completed: u32,
@@ -1278,6 +1281,41 @@ struct RunTaskCounts {
 }
 
 impl RunTaskCounts {
+    /// The counter of a terminal state.
+    fn of_state(&mut self, state: TaskState) -> Option<&mut u32> {
+        match state {
+            TaskState::Succeeded => Some(&mut self.succeeded),
+            TaskState::Failed => Some(&mut self.failed),
+            TaskState::Skipped => Some(&mut self.skipped),
+            TaskState::Cancelled => Some(&mut self.cancelled),
+            TaskState::Planned
+            | TaskState::Blocked
+            | TaskState::Ready
+            | TaskState::Dispatched
+            | TaskState::Running
+            | TaskState::RetryWait => None,
+        }
+    }
+
+    fn add_row(&mut self, state: TaskState) {
+        self.rows = self.rows.saturating_add(1);
+        if let Some(counter) = self.of_state(state) {
+            *counter = counter.saturating_add(1);
+            self.completed = self.completed.saturating_add(1);
+        }
+    }
+
+    fn change_state(&mut self, from: TaskState, to: TaskState) {
+        if let Some(counter) = self.of_state(from) {
+            *counter = counter.saturating_sub(1);
+            self.completed = self.completed.saturating_sub(1);
+        }
+        if let Some(counter) = self.of_state(to) {
+            *counter = counter.saturating_add(1);
+            self.completed = self.completed.saturating_add(1);
+        }
+    }
+
     const fn agree_with(self, run: &RunRow) -> bool {
         self.rows == run.tasks_total
             && self.completed == run.tasks_completed
@@ -1300,6 +1338,54 @@ impl RunTaskCounts {
             ..run.clone()
         }
     }
+}
+
+/// The task rows of every run, counted once when a publication is folded and
+/// kept current with each change to a row.
+///
+/// An event then costs as much as the rows it changes, not as all rows of the
+/// workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WorkspaceTaskCounts(HashMap<String, RunTaskCounts>);
+
+impl WorkspaceTaskCounts {
+    fn of_rows<'a>(tasks: impl IntoIterator<Item = &'a TaskRow>) -> Self {
+        let mut counts = Self::default();
+        for task in tasks {
+            counts.add_row(&task.run_id, task.state);
+        }
+        counts
+    }
+
+    fn of_run(&self, run_id: &str) -> RunTaskCounts {
+        self.0.get(run_id).copied().unwrap_or_default()
+    }
+
+    fn add_row(&mut self, run_id: &str, state: TaskState) {
+        if let Some(counts) = self.0.get_mut(run_id) {
+            counts.add_row(state);
+        } else {
+            let mut counts = RunTaskCounts::default();
+            counts.add_row(state);
+            self.0.insert(run_id.to_string(), counts);
+        }
+    }
+
+    fn change_state(&mut self, run_id: &str, from: TaskState, to: TaskState) {
+        if let Some(counts) = self.0.get_mut(run_id) {
+            counts.change_state(from, to);
+        }
+    }
+}
+
+/// The held verification fact that decided how a task ended.
+///
+/// The fact was accepted before the completion it waited for, under its own ID.
+/// A run that changes because of it takes that ID as its row version.
+struct HeldVerdict {
+    event_id: String,
+    timestamp: DateTime<Utc>,
+    rejected: bool,
 }
 
 /// Fold state accumulator.
@@ -1392,13 +1478,13 @@ pub struct FoldState {
     pub(crate) partition_materialization_order: bool,
 
     /// Transient fold mode selected by `completion_record.v1` as the folded publication records it.
-    /// A run's counters are then counted from its task rows once an event is folded completely,
-    /// instead of being raised with each task change.
-    pub(crate) recount_runs: bool,
+    /// If set, a run's counters are taken from these counts of its task rows once an event is
+    /// folded completely, instead of being raised with each task change.
+    task_counts: Option<WorkspaceTaskCounts>,
 
-    /// Whether the run of the event being folded already disagreed with its task rows before that
-    /// event. Set only under [`Self::recount_runs`], and only while an event is folded.
-    run_counters_disagreed: bool,
+    /// Whether the run of the event being folded had already finished before that event, with
+    /// counters that disagreed with its task rows. Set only while an event is folded.
+    finished_run_was_damaged: bool,
 
     /// Tenant secret for HMAC-based `run_id` generation.
     /// Default is empty (for testing); should be set in production.
@@ -1451,6 +1537,25 @@ impl FoldState {
         }
     }
 
+    /// Counts runs from their task rows until [`Self::end_recount`].
+    ///
+    /// Until then, task rows change only through the fold and
+    /// [`Self::forget_task_counts`].
+    pub(crate) fn begin_recount(&mut self) {
+        self.task_counts = Some(WorkspaceTaskCounts::of_rows(self.tasks.values()));
+    }
+
+    pub(crate) fn end_recount(&mut self) {
+        self.task_counts = None;
+    }
+
+    /// Drops the counts of runs whose task rows the retention window removed.
+    pub(crate) fn forget_task_counts(&mut self, runs: &BTreeSet<String>) {
+        if let Some(counts) = self.task_counts.as_mut() {
+            counts.0.retain(|run_id, _| !runs.contains(run_id));
+        }
+    }
+
     /// Processes an orchestration event and updates state.
     pub fn fold_event(&mut self, event: &OrchestrationEvent) {
         self.fold_event_with_rivers_retry(event, false);
@@ -1464,7 +1569,7 @@ impl FoldState {
         #[cfg(test)]
         let twin = run_counter_tests::recounted_twin(self, event, rivers_retry);
         self.fold_one_event(event, rivers_retry);
-        self.run_counters_disagreed = false;
+        self.finished_run_was_damaged = false;
         #[cfg(test)]
         run_counter_tests::assert_twin(twin.as_ref(), self, event);
     }
@@ -1528,7 +1633,7 @@ impl FoldState {
                 );
                 applied = changed;
                 if changed {
-                    self.finish_run_event(event, run_id);
+                    self.finish_run_event(event, run_id, None);
                 }
             }
             OrchestrationEventData::PlanCreated { run_id, tasks, .. } => {
@@ -1541,7 +1646,7 @@ impl FoldState {
                 );
                 applied = changed;
                 if changed {
-                    self.finish_run_event(event, run_id);
+                    self.finish_run_event(event, run_id, None);
                 }
             }
             OrchestrationEventData::TaskStarted {
@@ -1561,7 +1666,7 @@ impl FoldState {
                 );
                 applied = changed;
                 if changed {
-                    self.finish_run_event(event, run_id);
+                    self.finish_run_event(event, run_id, None);
                 }
             }
             OrchestrationEventData::TaskHeartbeat {
@@ -1578,7 +1683,7 @@ impl FoldState {
                     self.fold_task_heartbeat(run_id, task_key, *attempt, attempt_id, ts, event);
                 applied = changed;
                 if changed {
-                    self.finish_run_event(event, run_id);
+                    self.finish_run_event(event, run_id, None);
                 }
             }
             OrchestrationEventData::TaskLeaseExpired { .. } => {
@@ -1618,8 +1723,9 @@ impl FoldState {
                     &event.workspace_id,
                     false,
                 );
+                applied = changed;
                 if changed {
-                    self.apply_held_output_visibility(
+                    let verdict = self.apply_held_output_visibility(
                         run_id,
                         task_key,
                         *attempt,
@@ -1627,10 +1733,7 @@ impl FoldState {
                         *outcome == TaskOutcome::Succeeded,
                         event,
                     );
-                }
-                applied = changed;
-                if changed {
-                    self.finish_run_event(event, run_id);
+                    self.finish_run_event(event, run_id, verdict.as_ref());
                 }
             }
             OrchestrationEventData::TaskCompletionRecorded {
@@ -1689,7 +1792,7 @@ impl FoldState {
                 } else {
                     false
                 };
-                if completion_applied {
+                let verdict = if completion_applied {
                     self.apply_held_output_visibility(
                         run_id,
                         task_key,
@@ -1697,11 +1800,13 @@ impl FoldState {
                         attempt_id,
                         *outcome == TaskOutcome::Succeeded,
                         event,
-                    );
-                }
+                    )
+                } else {
+                    None
+                };
                 applied = completion_applied || visibility_applied;
                 if completion_applied || visibility_applied {
-                    self.finish_run_event(event, run_id);
+                    self.finish_run_event(event, run_id, verdict.as_ref());
                 }
             }
             OrchestrationEventData::TaskOutputVisibilityChanged {
@@ -1730,7 +1835,7 @@ impl FoldState {
                 );
                 applied = changed;
                 if changed {
-                    self.finish_run_event(event, run_id);
+                    self.finish_run_event(event, run_id, None);
                 }
             }
             OrchestrationEventData::DispatchRequested {
@@ -1753,7 +1858,7 @@ impl FoldState {
                 );
                 applied = changed;
                 if changed {
-                    self.finish_run_event(event, run_id);
+                    self.finish_run_event(event, run_id, None);
                 }
             }
             OrchestrationEventData::DispatchEnqueued {
@@ -1828,7 +1933,7 @@ impl FoldState {
                     self.fold_run_cancel_requested(run_id, &event.event_id, event.timestamp);
                 applied = changed;
                 if changed {
-                    self.finish_run_event(event, run_id);
+                    self.finish_run_event(event, run_id, None);
                 }
             }
 
@@ -2147,6 +2252,7 @@ impl FoldState {
             {
                 row.event_type = format!("RunRequestRejected:{reason}");
             }
+            self.remember_plan_size(event);
             let chunk_id = match &event.data {
                 OrchestrationEventData::RunRequestRejected { run_key, .. } => {
                     Self::partitioned_chunk_id(run_key)
@@ -2207,6 +2313,8 @@ impl FoldState {
     /// Applies the visibility facts held for `attempt` once its completion has
     /// folded, in event-ID order, and discards facts for that attempt or
     /// earlier ones. A completion that did not succeed discards them all.
+    ///
+    /// Returns the fact that decided the task, if the run follows from it.
     #[allow(clippy::too_many_arguments)]
     fn apply_held_output_visibility(
         &mut self,
@@ -2216,49 +2324,56 @@ impl FoldState {
         attempt_id: &str,
         succeeded: bool,
         event: &OrchestrationEvent,
-    ) -> bool {
+    ) -> Option<HeldVerdict> {
         let key = (run_id.to_string(), task_key.to_string());
-        let Some(task) = self.tasks.get_mut(&key) else {
-            return false;
-        };
+        let task = self.tasks.get_mut(&key)?;
         if task.held_output_visibility.is_empty() {
-            return false;
+            return None;
         }
         let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut task.held_output_visibility)
             .into_iter()
             .partition(|held| held.attempt <= attempt);
         task.held_output_visibility = later;
-        if succeeded {
-            let due: Vec<_> = due
-                .into_iter()
-                .filter(|held| held.attempt == attempt && held.attempt_id == attempt_id)
-                .collect();
-            // A held fact is an earlier event with its own ID. What the
-            // completion did to the run is settled before the fact applies.
-            if !due.is_empty() {
-                self.settle_recounted_run(run_id, &event.event_id, event.timestamp);
-            }
-            for held in due {
-                let applied = self.fold_task_output_visibility_changed(
-                    run_id,
-                    task_key,
-                    held.attempt,
-                    &held.attempt_id,
-                    held.visibility_state,
-                    held.published_at,
-                    held.publish_error.as_deref(),
-                    held.publication.as_ref(),
-                    &held.event_id,
-                    held.timestamp,
-                    &event.tenant_id,
-                    &event.workspace_id,
-                );
-                if applied {
-                    self.settle_recounted_run(run_id, &held.event_id, held.timestamp);
-                }
+        if !succeeded {
+            return None;
+        }
+        let binding = self.releases_on_verified_output(run_id);
+        let mut verdict = None;
+        for held in due
+            .into_iter()
+            .filter(|held| held.attempt == attempt && held.attempt_id == attempt_id)
+        {
+            let was_visible = self.tasks.get(&key).is_some_and(|task| {
+                task.output_visibility_state == Some(OutputVisibilityState::Visible)
+            });
+            let applied = self.fold_task_output_visibility_changed(
+                run_id,
+                task_key,
+                held.attempt,
+                &held.attempt_id,
+                held.visibility_state,
+                held.published_at,
+                held.publish_error.as_deref(),
+                held.publication.as_ref(),
+                &held.event_id,
+                held.timestamp,
+                &event.tenant_id,
+                &event.workspace_id,
+            );
+            let decides = match held.visibility_state {
+                OutputVisibilityState::Visible => !was_visible,
+                OutputVisibilityState::Failed => true,
+                OutputVisibilityState::Pending => false,
+            };
+            if binding && applied && decides {
+                verdict = Some(HeldVerdict {
+                    event_id: held.event_id,
+                    timestamp: held.timestamp,
+                    rejected: held.visibility_state == OutputVisibilityState::Failed,
+                });
             }
         }
-        true
+        verdict
     }
 
     /// Returns whether a run is held open only by owner verification of its
@@ -2294,63 +2409,105 @@ impl FoldState {
         })
     }
 
+    /// Counts the task rows of a run, from the running counts while there are any.
     fn count_run_tasks(&self, run_id: &str) -> RunTaskCounts {
-        let mut counts = RunTaskCounts::default();
-        for task in self.tasks.values().filter(|task| task.run_id == run_id) {
-            counts.rows = counts.rows.saturating_add(1);
-            let by_state = match task.state {
-                TaskState::Succeeded => &mut counts.succeeded,
-                TaskState::Failed => &mut counts.failed,
-                TaskState::Skipped => &mut counts.skipped,
-                TaskState::Cancelled => &mut counts.cancelled,
-                TaskState::Planned
-                | TaskState::Blocked
-                | TaskState::Ready
-                | TaskState::Dispatched
-                | TaskState::Running
-                | TaskState::RetryWait => continue,
-            };
-            *by_state = by_state.saturating_add(1);
-            counts.completed = counts.completed.saturating_add(1);
+        self.task_counts.as_ref().map_or_else(
+            || {
+                WorkspaceTaskCounts::of_rows(
+                    self.tasks.values().filter(|task| task.run_id == run_id),
+                )
+                .of_run(run_id)
+            },
+            |counts| counts.of_run(run_id),
+        )
+    }
+
+    /// Keeps the size of a plan that folds before its run, for
+    /// [`Self::expected_run_tasks`].
+    ///
+    /// Without a run row no other row says how many tasks the plan has, so the
+    /// loss of a task row would go unseen. The size is appended to the event type
+    /// of the plan's idempotency row, as the reason of a rejected run request is.
+    fn remember_plan_size(&mut self, event: &OrchestrationEvent) {
+        if self.task_counts.is_none() {
+            return;
         }
-        counts
+        if let OrchestrationEventData::PlanCreated { run_id, .. } = &event.data
+            && !self.runs.contains_key(run_id)
+        {
+            let size = self.count_run_tasks(run_id).rows;
+            if let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key) {
+                row.event_type = format!("{PLAN_SIZE_PREFIX}{size}");
+            }
+        }
+    }
+
+    /// How many tasks a run without a run row must have, given its task rows.
+    ///
+    /// If the size of the plan is not known, a lost row cannot be excluded. One
+    /// more task than there are rows is then expected, so the run stays open.
+    fn expected_run_tasks(&self, run_id: &str, rows: u32) -> u32 {
+        let plan = self.idempotency_keys.get(&format!("plan:{run_id}"));
+        let size = plan
+            .and_then(|plan| plan.event_type.strip_prefix(PLAN_SIZE_PREFIX))
+            .and_then(|size| size.parse::<u32>().ok());
+        match size {
+            Some(size) => size.max(rows),
+            None if plan.is_none() && rows == 0 => 0,
+            None => rows.saturating_add(1),
+        }
     }
 
     /// Reports a run whose stored counters disagree with its task rows, or that
-    /// has fewer rows than its plan had tasks.
+    /// has fewer rows than its plan had tasks. A run whose trigger folds only now
+    /// is compared with its plan.
     ///
     /// This runs before the event is folded. Afterwards the event has changed
     /// the rows, so a healthy run would look damaged, and the recount would hide
     /// real damage.
     fn check_run_counters(&mut self, event: &OrchestrationEvent) {
-        if !self.recount_runs {
+        if self.task_counts.is_none() {
             return;
         }
-        let Some(run) = event.data.run_id().and_then(|run_id| self.runs.get(run_id)) else {
+        let Some(run_id) = event.data.run_id() else {
             return;
         };
-        let counts = self.count_run_tasks(&run.run_id);
-        if counts.agree_with(run) {
+        let counts = self.count_run_tasks(run_id);
+        let run = self.runs.get(run_id);
+        let (expected, damaged) = match run {
+            Some(run) => (run.tasks_total, !counts.agree_with(run)),
+            None if matches!(event.data, OrchestrationEventData::RunTriggered { .. }) => {
+                let expected = self.expected_run_tasks(run_id, counts.rows);
+                (expected, expected != counts.rows)
+            }
+            None => return,
+        };
+        if !damaged {
             return;
         }
         counter!(metrics_names::RUN_COUNTER_MISMATCH_TOTAL).increment(1);
         tracing::warn!(
-            run_id = %run.run_id,
+            run_id,
             event_id = %event.event_id,
             event_type = %event.event_type,
-            tasks_total = run.tasks_total,
+            tasks_total = expected,
             task_rows = counts.rows,
-            tasks_completed = run.tasks_completed,
+            tasks_completed = run.map(|run| run.tasks_completed),
             completed_task_rows = counts.completed,
             "run counters disagree with the task rows of the run"
         );
-        self.run_counters_disagreed = true;
+        self.finished_run_was_damaged = run.is_some_and(|run| run.state.is_terminal());
     }
 
     /// Settles the run that `event` changed, and only then refreshes the catalog
     /// index, which copies the run's state.
-    fn finish_run_event(&mut self, event: &OrchestrationEvent, run_id: &str) {
-        self.settle_recounted_run(run_id, &event.event_id, event.timestamp);
+    fn finish_run_event(
+        &mut self,
+        event: &OrchestrationEvent,
+        run_id: &str,
+        verdict: Option<&HeldVerdict>,
+    ) {
+        self.settle_recounted_run(run_id, event, verdict);
         self.refresh_catalog_run_index_for_run(
             &event.tenant_id,
             &event.workspace_id,
@@ -2370,7 +2527,7 @@ impl FoldState {
                 | OrchestrationEventData::TimerEnqueued { .. }
                 | OrchestrationEventData::TimerFired { .. }
         ) && let Some(run_id) = event.data.run_id()
-            && self.settle_recounted_run(run_id, &event.event_id, event.timestamp)
+            && self.settle_recounted_run(run_id, event, None)
         {
             self.refresh_catalog_run_index_for_run(
                 &event.tenant_id,
@@ -2384,24 +2541,25 @@ impl FoldState {
     /// Counts a run from its task rows and settles its state, completion time
     /// and row version. Returns whether the run row changed.
     ///
-    /// Only under [`Self::recount_runs`]; otherwise each task change has already
-    /// raised the counters. A missing task row counts as not finished, so a
-    /// damaged run stays open. A finished run keeps its state and completion
-    /// time, and one that was already damaged is left as it is.
+    /// Only while runs are recounted; otherwise each task change has already
+    /// raised the counters. This runs once per event, after all facts that were
+    /// held for it. A missing task row counts as not finished, so a damaged run
+    /// stays open. A run that had finished before the event keeps its state and
+    /// completion time, and is left as it is if it was already damaged then.
     fn settle_recounted_run(
         &mut self,
         run_id: &str,
-        event_id: &str,
-        timestamp: DateTime<Utc>,
+        event: &OrchestrationEvent,
+        verdict: Option<&HeldVerdict>,
     ) -> bool {
-        if !self.recount_runs {
+        if self.task_counts.is_none() {
             return false;
         }
         let Some(run) = self.runs.get(run_id) else {
             return false;
         };
         let finished = run.state.is_terminal();
-        if finished && self.run_counters_disagreed {
+        if finished && self.finished_run_was_damaged {
             return false;
         }
         let mut settled = self.count_run_tasks(run_id).applied_to(run);
@@ -2409,20 +2567,26 @@ impl FoldState {
         // the cancellation of such a run set it themselves.
         if !finished && settled.tasks_total > 0 {
             settled.state = self.settled_run_state(&settled);
-            if settled.state.is_terminal() {
-                settled.completed_at =
-                    Some(if dependency_release::releases_on_verified_output(run) {
-                        self.verified_output_run_completed_at(run_id, settled.state)
-                            .unwrap_or(timestamp)
-                    } else {
-                        timestamp
-                    });
-            }
+        }
+        // A rejection changes the counters. A verification changes the run only
+        // if it was the last thing the run waited for.
+        let (version, timestamp) = verdict
+            .filter(|held| held.rejected || (!finished && settled.state == RunState::Succeeded))
+            .map_or((&event.event_id, event.timestamp), |held| {
+                (&held.event_id, held.timestamp)
+            });
+        if !finished && settled.state.is_terminal() {
+            settled.completed_at = Some(if dependency_release::releases_on_verified_output(run) {
+                self.verified_output_run_completed_at(run_id, settled.state)
+                    .unwrap_or(timestamp)
+            } else {
+                timestamp
+            });
         }
         if settled == *run {
             return false;
         }
-        settled.row_version = event_id.to_string();
+        settled.row_version.clone_from(version);
         self.runs.insert(run_id.to_string(), settled);
         true
     }
@@ -2572,7 +2736,7 @@ impl FoldState {
         let run_is_terminal = self.runs.get(run_id).is_some_and(|r| r.state.is_terminal());
         // A bound run that only awaits owner verification has stopped
         // executing: like a terminal run, it is not cancelled.
-        let awaits_publication = if self.recount_runs {
+        let awaits_publication = if self.task_counts.is_some() {
             self.runs.get(run_id).is_some_and(|run| {
                 self.awaits_publication(&self.count_run_tasks(run_id).applied_to(run))
             })
@@ -2611,6 +2775,9 @@ impl FoldState {
         // Cancel each task and update run counters
         for task_key in tasks_to_cancel {
             if let Some(task) = self.tasks.get_mut(&task_key) {
+                if let Some(counts) = self.task_counts.as_mut() {
+                    counts.change_state(run_id, task.state, TaskState::Cancelled);
+                }
                 task.state = TaskState::Cancelled;
                 task.held_output_visibility.clear();
                 if verified_output_release {
@@ -2620,7 +2787,7 @@ impl FoldState {
                 changed = true;
             }
 
-            if !self.recount_runs
+            if self.task_counts.is_none()
                 && let Some(run) = self.runs.get_mut(run_id)
             {
                 run.tasks_cancelled += 1;
@@ -2639,8 +2806,8 @@ impl FoldState {
         // A recounted run is settled from its rows after the event. Only a run
         // without tasks is finished here, because it has no row to settle from.
         let completes = self.runs.get(run_id).is_some_and(|run| {
-            if self.recount_runs {
-                run.tasks_total == 0 && !self.tasks.values().any(|task| task.run_id == run_id)
+            if self.task_counts.is_some() {
+                run.tasks_total == 0 && self.count_run_tasks(run_id).rows == 0
             } else {
                 run.tasks_completed == run.tasks_total
             }
@@ -2695,6 +2862,10 @@ impl FoldState {
                     (current, None) => current,
                 };
             }
+        }
+
+        if self.task_counts.is_some() {
+            tasks_total = self.expected_run_tasks(run_id, tasks_total);
         }
 
         // Task rows can fold before their run when the trigger's event ID
@@ -2818,8 +2989,14 @@ impl FoldState {
                 row_version: event_id.to_string(),
             };
 
-            self.tasks
+            let replaced = self
+                .tasks
                 .insert((run_id.to_string(), task_def.key.clone()), task_row);
+            if replaced.is_none()
+                && let Some(counts) = self.task_counts.as_mut()
+            {
+                counts.add_row(run_id, initial_state);
+            }
             changed = true;
 
             // Create dependency satisfaction edges
@@ -2901,7 +3078,7 @@ impl FoldState {
                     .checked_add_signed(chrono::Duration::seconds(jitter))
                     .or(Some(deadline));
             }
-            self.finish_run_event(event, run_id);
+            self.finish_run_event(event, run_id, None);
         } else {
             counter!(metrics_names::LEASE_EXPIRY_PRECONDITION_FAILED_TOTAL).increment(1);
         }
@@ -3141,6 +3318,9 @@ impl FoldState {
                 TaskOutcome::Cancelled => TaskState::Cancelled,
             };
 
+            if let Some(counts) = self.task_counts.as_mut() {
+                counts.change_state(run_id, task.state, new_state);
+            }
             task.state = new_state;
             task.row_version = event_id.to_string();
             if task.asset_key.is_none() {
@@ -3202,7 +3382,7 @@ impl FoldState {
 
             // Update run counters
             if new_state.is_terminal()
-                && !self.recount_runs
+                && self.task_counts.is_none()
                 && let Some(run) = self.runs.get_mut(run_id)
             {
                 run.tasks_completed += 1;
@@ -3493,7 +3673,7 @@ impl FoldState {
         timestamp: DateTime<Utc>,
     ) {
         // A recounted run is settled once, after the whole event.
-        if self.recount_runs {
+        if self.task_counts.is_some() {
             return;
         }
         let Some(run) = self.runs.get(run_id) else {
@@ -3534,6 +3714,9 @@ impl FoldState {
         let Some(task) = self.tasks.get_mut(&key) else {
             return;
         };
+        if let Some(counts) = self.task_counts.as_mut() {
+            counts.change_state(run_id, task.state, TaskState::Failed);
+        }
         task.state = TaskState::Failed;
         task.error_message = Some(format!(
             "output verification failed: {}",
@@ -3550,7 +3733,7 @@ impl FoldState {
             .materialization_event_id
             .clone()
             .unwrap_or_else(|| event_id.to_string());
-        if !self.recount_runs
+        if self.task_counts.is_none()
             && let Some(run) = self.runs.get_mut(run_id)
         {
             run.tasks_succeeded = run.tasks_succeeded.saturating_sub(1);
@@ -5041,12 +5224,15 @@ impl FoldState {
                         _ => (TaskState::Skipped, DepResolution::Skipped),
                     };
 
+                    if let Some(counts) = self.task_counts.as_mut() {
+                        counts.change_state(run_id, downstream_task.state, new_state);
+                    }
                     downstream_task.state = new_state;
                     downstream_task.row_version = event_id.to_string();
                     to_propagate.push_back((downstream_key, next_resolution));
 
                     // Update run counters
-                    if !self.recount_runs
+                    if self.task_counts.is_none()
                         && let Some(run) = self.runs.get_mut(run_id)
                     {
                         run.tasks_completed += 1;

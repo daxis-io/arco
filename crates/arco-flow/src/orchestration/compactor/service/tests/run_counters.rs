@@ -6,6 +6,7 @@ use super::recorded_settings::{heartbeat, publish};
 use super::selected_history::{assert_restores, event, expiry, finish};
 use super::*;
 use crate::orchestration::compactor::fold::RunState;
+use crate::orchestration::compactor::manifest::next_manifest_id;
 use crate::orchestration::fold_capabilities::{
     COMPLETION_RECORD_V1, DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, test_admission,
 };
@@ -119,6 +120,85 @@ async fn the_recorded_capability_decides_how_a_counted_task_is_retried() -> Resu
             // publications before the capability fold without the recount, those after it with it.
             let (exact, _) = create_test_compactor().await?;
             assert_restores(&live, &exact).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Publishes the selected projection again without the row of `task_key`.
+async fn lose_task_row(compactor: &MicroCompactor, task_key: &str) -> Result<()> {
+    let (previous, version, pointer, pointer_bytes) = compactor
+        .read_manifest_with_version(ReadPointer::LegacyWrite)
+        .await?;
+    let (_, mut state) = compactor.load_state().await?;
+    let key = ("run_01".to_string(), task_key.to_string());
+    assert!(state.tasks.remove(&key).is_some());
+    let snapshot_id = Ulid::new().to_string();
+    let mut manifest = previous.clone();
+    manifest.manifest_id = next_manifest_id(&previous.manifest_id).unwrap();
+    manifest.revision_ulid = Ulid::new().to_string();
+    manifest.base_snapshot.tables = compactor
+        .write_base_snapshot_parquet(&snapshot_id, &state)
+        .await?;
+    manifest.base_snapshot.snapshot_id = Some(snapshot_id);
+    manifest.l0_deltas.clear();
+    manifest.l0_count = 0;
+    let outcome = compactor
+        .publish_manifest(
+            &manifest,
+            Some(&previous),
+            &version,
+            pointer.as_ref(),
+            pointer_bytes.as_ref(),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    assert!(matches!(outcome, PublishOutcome::Visible { .. }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_trigger_knows_the_size_of_a_plan_from_an_earlier_publication() -> Result<()> {
+    let _admission = test_admission::admit_completion_record();
+    for lost in [false, true] {
+        let (compactor, _) = create_test_compactor().await?;
+        compactor
+            .require_fold_capabilities(&BTreeSet::from([COMPLETION_RECORD_V1.to_owned()]))
+            .await?;
+        let mut start = make_task_started_event("attempt1").data;
+        if let OrchestrationEventData::TaskStarted { task_key, .. } = &mut start {
+            *task_key = "transform".into();
+        }
+        for accepted in [
+            event(make_plan_created_event().data, 2),
+            event(make_task_started_event("attempt1").data, 10),
+            finished("extract", 1, 20),
+            event(start, 30),
+            finished("transform", 1, 40),
+        ] {
+            publish(&compactor, vec![accepted]).await?;
+        }
+        if lost {
+            lose_task_row(&compactor, "transform").await?;
+        }
+        let (_, state) = compactor.load_state().await?;
+        assert!(state.runs.is_empty());
+        assert_eq!(state.tasks.len(), if lost { 1 } else { 2 });
+
+        publish(&compactor, vec![event(make_run_triggered_event().data, 50)]).await?;
+        let (_, state) = compactor.load_state().await?;
+        let expected = if lost {
+            (RunState::Running, 1, 2)
+        } else {
+            (RunState::Succeeded, 2, 2)
+        };
+        assert_eq!(run_of(&state), expected, "lost {lost}");
+        assert_eq!(state.runs["run_01"].completed_at.is_none(), lost);
+        if !lost {
+            let (exact, _) = create_test_compactor().await?;
+            assert_restores(&compactor, &exact).await?;
         }
     }
     Ok(())

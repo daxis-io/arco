@@ -542,6 +542,10 @@ impl MicroCompactor {
             fold_capabilities::WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1 => {
                 self.wake_acknowledgement_ready
             }
+            #[cfg(test)]
+            fold_capabilities::COMPLETION_RECORD_V1 => {
+                fold_capabilities::test_admission::is_admitted()
+            }
             _ => false,
         }
     }
@@ -1214,6 +1218,14 @@ impl MicroCompactor {
                 || !required_capabilities.is_empty();
             state.partition_materialization_order =
                 manifest.fold_capabilities.contains(po) || required_capabilities.contains(po);
+            // What this publication records decides, never a setting or the build,
+            // so a history replays to its recorded result.
+            let completion_record = fold_capabilities::COMPLETION_RECORD_V1;
+            if manifest.fold_capabilities.contains(completion_record)
+                || required_capabilities.contains(completion_record)
+            {
+                state.begin_recount();
+            }
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -1267,6 +1279,7 @@ impl MicroCompactor {
                 }
             }
             state.partition_materialization_order = false;
+            state.end_recount();
             if replay.is_some()
                 && let Some(timer_id) = state.clock_timer()
             {
@@ -3678,12 +3691,20 @@ fn prune_sensor_evals(state: &mut FoldState, retention_now: DateTime<Utc>) {
 /// chain written before emission was enabled still needs a ledger rebuild.
 /// Row timestamps are producer-supplied; only the reference time is
 /// server-derived.
+///
+/// A row that carries the size of a plan is kept until the run of that plan has
+/// folded, because the run cannot be settled without it. That holds only while a
+/// publication that records `completion_record.v1` is folded. In any other, a row
+/// with such an event type expires like the rest.
 fn prune_idempotency_keys(state: &mut FoldState, retention_now: DateTime<Utc>) {
     let cutoff = retention_now - chrono::Duration::days(IDEMPOTENCY_KEY_RETENTION_DAYS);
     let mut task_versions: Option<BTreeSet<&str>> = None;
     let tasks = &state.tasks;
+    let runs = &state.runs;
+    let recounts_runs = state.recounts_runs();
     state.idempotency_keys.retain(|_, row| {
         row.recorded_at >= cutoff
+            || (recounts_runs && row.keeps_waiting_plan_size(runs))
             || (row.event_type == "TaskLeaseExpired"
                 && task_versions
                     .get_or_insert_with(|| {
@@ -3765,6 +3786,7 @@ fn prune_terminal_runs(state: &mut FoldState, expired: &BTreeSet<String>) {
     state
         .tasks
         .retain(|(run_id, _), _| !expired.contains(run_id));
+    state.forget_task_counts(expired);
     state
         .catalog_run_index
         .retain(|(_, _, run_id, _), _| !expired.contains(run_id));
@@ -3942,6 +3964,7 @@ mod tests {
     mod push_pointer_takeover;
     mod push_publish_recovery;
     mod recorded_settings;
+    mod run_counters;
     mod selected_history;
     use super::super::manifest::{MANIFEST_SCHEMA_VERSION_LEGACY, parse_manifest_id};
     use super::super::reconciler::OrchestrationReconciler;

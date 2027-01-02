@@ -27,7 +27,7 @@ fn setup(start_time: i64) -> Vec<OrchestrationEvent> {
     ]
 }
 
-fn expiry(start: &OrchestrationEvent, ms: i64) -> OrchestrationEvent {
+pub(super) fn expiry(start: &OrchestrationEvent, ms: i64) -> OrchestrationEvent {
     event(
         OrchestrationEventData::TaskLeaseExpired {
             run_id: "run_01".into(),
@@ -42,7 +42,7 @@ fn expiry(start: &OrchestrationEvent, ms: i64) -> OrchestrationEvent {
     )
 }
 
-fn finish(key: &str, attempt: &str, ms: i64) -> OrchestrationEvent {
+pub(super) fn finish(key: &str, attempt: &str, ms: i64) -> OrchestrationEvent {
     let mut data = make_completed_run_events("run_01", at(ms), 0)
         .pop()
         .unwrap()

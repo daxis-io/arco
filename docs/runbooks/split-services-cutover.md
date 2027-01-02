@@ -247,6 +247,26 @@ does not record a required capability, do not add the capability to it: that wou
 only relabel a history that was made without it. Recovery then needs a protected
 cut that was verified separately.
 
+`/internal/reconcile` only reports orphans of a protected workspace, and never deletes
+one. It makes the report first, also for a request with `repair`. If the report fails,
+the answer is the error of the report. Otherwise a request with `repair` gets 409
+`PROTECTED_WORKSPACE`. Use the dry-run mode of repair automation, because enforcement
+fails in each run that finds an orphan. The report reads the complete history first. There is no report if
+the workspace is refused, if a manifest is missing or damaged, if the history has more
+than 65,536 manifests, or if the pointer changes meanwhile. A longer history is not
+damaged. A reported path is a candidate only, because a running publication has
+written objects that no manifest refers to yet.
+
+**Do not delete a reported path by hand.** Two conditions must be met before any
+deletion is enabled. The age of a report replaces neither:
+
+1. Every outstanding right to publish can be ended, and no publication can run during
+   the deletion. Without this, a publisher that pauses before its pointer write can
+   resume after the deletion and select objects that no longer exist.
+2. Each deletion is bound to the version of the object that was judged. Manifest IDs
+   are reused. Without this, a second cleanup with the same report can delete a
+   manifest that was published again under the same path.
+
 ### After activation
 
 The capability schema causes older compactors to halt on rollback. Other older

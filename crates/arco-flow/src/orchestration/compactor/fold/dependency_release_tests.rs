@@ -1713,7 +1713,7 @@ mod exact_recovery {
         let legacy = MicroCompactor::new(storage.clone());
         assert_eq!(&legacy.load_state().await?.1, restored);
         validate_selected_orchestration_publication(
-            storage,
+            &legacy,
             &pending_head.manifest_id,
             &pending_head.revision_ulid,
             pending_head.epoch,

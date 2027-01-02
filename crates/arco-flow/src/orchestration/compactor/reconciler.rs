@@ -11,6 +11,10 @@
 //! 2. Each deletion is bound to the version of the object that was judged,
 //!    because manifest ids are reused.
 //!
+//! This describes ordinary workspaces. A component that serves protected ones has
+//! another walk, which reads the complete history or fails, and never deletes. The
+//! file `reconciler/protected.rs` describes it.
+//!
 //! # Manifest chain walk
 //!
 //! Every check and repair walks the manifest chain from the snapshot that the
@@ -84,6 +88,8 @@ use crate::paths::{
 use super::manifest::{OrchestrationManifest, parse_manifest_id};
 use super::pointer::{self, LogicalPointer, ReadPointer};
 use super::protection;
+
+mod protected;
 
 const ORCHESTRATION_BASE_PREFIX: &str = "state/orchestration/base";
 const ORCHESTRATION_L0_PREFIX: &str = "state/orchestration/l0";
@@ -643,6 +649,8 @@ impl ListedObject {
 pub struct OrchestrationReconciler {
     storage: ScopedStorage,
     policy: OrchestrationReconciliationPolicy,
+    /// Set by a component that serves protected workspaces.
+    protected: Option<protected::ProtectedWalk>,
 }
 
 impl OrchestrationReconciler {
@@ -668,7 +676,11 @@ impl OrchestrationReconciler {
             policy.minimum_report_age_before_delete = Duration::zero();
         }
 
-        Self { storage, policy }
+        Self {
+            storage,
+            policy,
+            protected: None,
+        }
     }
 
     /// Detects orphan immutable manifest snapshots and data directories.
@@ -773,12 +785,18 @@ impl OrchestrationReconciler {
     /// that lists any orphan, if the manifest chain revisits a
     /// manifest, or if it ends at the legacy root while the report lists an
     /// older snapshot outside it (see [`Self::check`]).
+    ///
+    /// A component that serves protected workspaces always gets
+    /// [`Error::ProtectedWorkspace`], before anything is read.
     #[allow(clippy::too_many_lines)]
     pub async fn repair_with_scope(
         &self,
         report: &OrchestrationReconciliationReport,
         scope: OrchestrationRepairScope,
     ) -> Result<OrchestrationRepairResult> {
+        if let Some(walk) = &self.protected {
+            walk.refuse_repair()?;
+        }
         let protected = self.current_references(ReadPointer::LegacyEffects).await?;
         protected.ensure_legacy_root_ends_the_chain(
             report.orphan_manifest_snapshots.iter().map(String::as_str),
@@ -902,6 +920,9 @@ impl OrchestrationReconciler {
     /// Walks the manifest chain; the module documentation describes the
     /// legacy root and cycle handling.
     async fn current_references(&self, mode: ReadPointer) -> Result<ProtectedReferences> {
+        if let Some(walk) = &self.protected {
+            return Box::pin(walk.references()).await;
+        }
         let mut protected = ProtectedReferences::default();
         let Some((current_manifest_path, mut manifest)) = self.read_current_manifest(mode).await?
         else {

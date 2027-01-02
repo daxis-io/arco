@@ -97,6 +97,7 @@ use durable_push::DurableAdmission;
 pub(in crate::orchestration) use durable_push::refuse_durable_push_journal;
 pub use push_recovery::ClaimedPushAcknowledgment;
 use push_recovery::{OriginalPushPut, PushCapture, PushCaptureTarget};
+pub(super) use replay::bound_artifacts;
 
 #[derive(Clone, Copy)]
 enum PublicationMode<'a> {
@@ -864,10 +865,11 @@ impl MicroCompactor {
         )
         .with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())
         .with_acquisition_identity();
-        if let Some(floor) = prepare_lock_floor_checked(&self.storage, async |logical| {
-            self.validate_push_predecessor(logical).await.map(|_| ())
-        })
-        .await?
+        if let Some(floor) =
+            prepare_lock_floor_checked(&self.storage, self.workspace, async |pointer| {
+                self.validate_push_predecessor(pointer).await.map(|_| ())
+            })
+            .await?
         {
             return lock
                 .try_acquire_after(DEFAULT_LOCK_TTL, floor)
@@ -919,7 +921,9 @@ impl MicroCompactor {
         self.validate_claimed_push_mode()?;
         validate_requested_compaction_capabilities(capabilities)?;
         let durable = matches!(capture, Some(PushCaptureTarget::Durable(_)));
-        if !durable {
+        if durable {
+            self.require_unprotected_mode(durable_push::DURABLE_PUSH)?;
+        } else {
             refuse_durable_push_journal(&self.storage).await?;
         }
         let events = self
@@ -929,17 +933,21 @@ impl MicroCompactor {
                 durable.then_some(durable_push::MAX_EVENT_BYTES),
             )
             .await?;
-        let claim = ClaimedPointer::acquire_checked(&self.storage, lease, async |logical| {
-            let manifest = self.validate_push_predecessor(logical).await?;
-            self.compaction_requirements(&manifest, &events, capabilities)?;
-            if durable {
-                self.check_durable_predecessor(logical, &events).await?;
-            } else {
-                refuse_durable_push_journal(&self.storage).await?;
-            }
-            Ok(())
-        })
-        .await?;
+        let workspace = self.workspace;
+        let claim =
+            ClaimedPointer::acquire_checked(&self.storage, workspace, lease, async |pointer| {
+                let manifest = self.validate_push_predecessor(pointer).await?;
+                let first = matches!(pointer.logical, LogicalPointer::Pending);
+                self.require_protection_named(capabilities, first)?;
+                self.compaction_requirements(&manifest, &events, capabilities)?;
+                if durable {
+                    self.check_durable_predecessor(pointer, &events).await?;
+                } else {
+                    refuse_durable_push_journal(&self.storage).await?;
+                }
+                Ok(())
+            })
+            .await?;
         Box::pin(self.compact_events_internal(
             event_paths,
             Some(lease.sequence()),
@@ -1031,8 +1039,12 @@ impl MicroCompactor {
                 previous_pointer_bytes,
                 predecessor_snapshot,
             ) = if let Some(claim) = claim {
-                self.manifest_with_pointer_version(&claim.decoded, claim.version.clone())
-                    .await?
+                let selected = self
+                    .manifest_with_pointer_version(&claim.decoded, claim.version.clone())
+                    .await?;
+                // The claim was taken after an admission. This judges what is published from.
+                let _admission = self.admit(&claim.decoded, &selected.0).await?;
+                selected
             } else {
                 let (manifest, version, pointer, logical_bytes) = self
                     .read_manifest_with_version(ReadPointer::LegacyWrite)
@@ -1744,7 +1756,6 @@ impl MicroCompactor {
     }
 
     fn validate_claimed_push_mode(&self) -> Result<()> {
-        self.require_unprotected_mode("claimed or durable push")?;
         if self.durability_mode != DurabilityMode::Visible {
             return Err(Error::configuration(
                 "claimed push compaction requires visible durability",
@@ -1753,11 +1764,15 @@ impl MicroCompactor {
         Ok(())
     }
 
+    /// Judges the predecessor of a claimed push, before anything is written.
     async fn validate_push_predecessor(
         &self,
-        logical: &LogicalPointer,
+        pointer: &DecodedPointer,
     ) -> Result<OrchestrationManifest> {
-        let manifest = self.manifest_for_pointer(logical).await?;
+        let (manifest, _) = self
+            .manifest_and_snapshot(&pointer.logical, pointer.protected)
+            .await?;
+        let _admission = self.admit(pointer, &manifest).await?;
         self.validate_compaction_manifest(&manifest)?;
         if manifest.uses_worker_pull() {
             return Err(Error::configuration(
@@ -2138,7 +2153,16 @@ impl MicroCompactor {
             return Ok((manifest, None));
         };
 
-        let manifest_data = self.storage.get_raw(&pointer.manifest_path).await?;
+        let manifest_data = match self.storage.get_raw(&pointer.manifest_path).await {
+            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. })
+                if protected.is_some() =>
+            {
+                return Err(protection::damaged_state(
+                    "the manifest that its pointer selects is missing",
+                ));
+            }
+            read => read?,
+        };
         let mut manifest = match protected {
             Some(ids) => {
                 parse_protected_manifest(&manifest_data, ids.origin_id, &pointer.manifest_id)?
@@ -2147,6 +2171,14 @@ impl MicroCompactor {
                 Error::serialization(format!("failed to parse manifest: {e}"))
             })?,
         };
+
+        // One publication writes both with one epoch, and a claim keeps the pointer that
+        // it wraps. The lower of two epochs would become the floor of the next lease.
+        if protected.is_some() && manifest.epoch != pointer.epoch {
+            return Err(protection::damaged_state(
+                "its manifest does not have the epoch of its pointer",
+            ));
+        }
 
         if manifest.uses_worker_pull()
             && (manifest.manifest_id != pointer.manifest_id
@@ -2845,7 +2877,12 @@ impl MicroCompactor {
         lock_path: Option<&str>,
         authority: Option<PublicationAuthority<'_>>,
     ) -> std::result::Result<PublishOutcome, PublishManifestError> {
-        let protected = Box::pin(self.predecessor_ids(current_pointer_version)).await?;
+        let claim = match authority {
+            Some(PublicationAuthority::Pull(update)) => update.pointer_claim,
+            Some(PublicationAuthority::ClaimedPush { claim, .. }) => Some(claim),
+            None => None,
+        };
+        let protected = Box::pin(self.predecessor_ids(current_pointer_version, claim)).await?;
         // The first manifest takes the origin. Every later one already has it.
         let first = protected.filter(|_| previous_pointer.is_none());
         let first = first.map(|ids| OrchestrationManifest {
@@ -2891,11 +2928,6 @@ impl MicroCompactor {
                 message: format!("failed to serialize manifest pointer: {e}"),
             })?,
         });
-        let claim = match authority {
-            Some(PublicationAuthority::Pull(update)) => update.pointer_claim,
-            Some(PublicationAuthority::ClaimedPush { claim, .. }) => Some(claim),
-            None => None,
-        };
         self.validate_publication_lock(fencing_token, lock_path, claim)
             .await?;
 

@@ -4,6 +4,7 @@ use arco_core::control_plane_transactions::ControlPlaneDurableAppend;
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock, LockGuard};
 use arco_core::storage::StorageBackend;
 use arco_core::{ScopedStorage, VisibilityStatus};
+use chrono::{DateTime, Utc};
 use std::collections::BTreeSet;
 
 use arco_flow::error::{Error as FlowError, WorkspaceRefusal};
@@ -14,6 +15,9 @@ use arco_flow::orchestration::events::OrchestrationEvent;
 use arco_flow::orchestration::flow_service::{AdmittedWorkspace, admit_workspace};
 use arco_flow::orchestration::fold_capabilities;
 use arco_flow::orchestration::ledger::LedgerWriter;
+use arco_flow::orchestration::state::{
+    OrchestrationPublicationWitness, validate_selected_orchestration_publication,
+};
 use arco_flow::orchestration_compaction_lock_path;
 use arco_proto::arco::orchestration::v1::{
     OrchestrationEventEnvelope, orchestration_event_envelope::Event as ProtoEvent,
@@ -358,6 +362,32 @@ impl CompactionLease<'_> {
             );
         }
     }
+}
+
+/// Proves that a commit of this API belongs to the selected history, and returns
+/// when it was published.
+///
+/// It uses the same kind of compactor as the commit itself, so both serve the same
+/// workspaces.
+///
+/// # Errors
+///
+/// Returns an error if the workspace is refused, or if the selected history does not
+/// contain the commit with exactly this event batch.
+pub async fn validate_selected_commit(
+    storage: ScopedStorage,
+    commit: &OrchestrationCommitOutcome,
+    witness: &OrchestrationPublicationWitness,
+) -> arco_flow::error::Result<DateTime<Utc>> {
+    validate_selected_orchestration_publication(
+        &MicroCompactor::new(storage),
+        &commit.manifest_id,
+        &commit.manifest_revision,
+        commit.fencing_token,
+        commit.delta_id.as_deref(),
+        witness,
+    )
+    .await
 }
 
 /// Compacts already-appended orchestration event paths and returns commit metadata.

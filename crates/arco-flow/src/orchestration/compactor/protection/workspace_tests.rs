@@ -16,6 +16,10 @@ use super::fixtures::{
     RESERVATION_PATH, activate, overwrite, protected_component, reservation, stored_ids,
 };
 use super::*;
+
+mod claimed;
+mod cleanup;
+
 use crate::orchestration::LedgerWriter;
 use crate::orchestration::compactor::manifest::{
     LedgerRebuildManifest, MANIFEST_SCHEMA_VERSION_WORKER_PULL, manifest_supports,
@@ -211,10 +215,13 @@ enum Broken {
     ReservationOfAnotherOrigin,
     ReservationOfAnotherWorkspace,
     PendingWithLegacyManifest,
+    ManifestMissing,
     ManifestWithoutOrigin,
     ManifestOfAnotherOrigin,
     ManifestWithoutCapability,
     ManifestOfAnotherId,
+    /// The pointer has the lower epoch, which would become the floor of a lease.
+    ManifestOfAnotherEpoch,
     /// The last of two origins is the right one, which a lenient parser keeps.
     ManifestWithTwoOrigins,
     /// The same for what admission decides on: the last one is the right one.
@@ -226,7 +233,7 @@ enum Broken {
 }
 
 impl Broken {
-    const ALL: [(Self, Advice, &'static str); 18] = [
+    const ALL: [(Self, Advice, &'static str); 20] = [
         (
             Self::OrdinaryPending,
             Advice::Recreate,
@@ -268,6 +275,11 @@ impl Broken {
             "legacy manifest",
         ),
         (
+            Self::ManifestMissing,
+            Advice::CheckRecovery,
+            "the manifest that its pointer selects is missing",
+        ),
+        (
             Self::ManifestWithoutOrigin,
             Advice::CheckRecovery,
             "does not have the origin",
@@ -286,6 +298,11 @@ impl Broken {
             Self::ManifestOfAnotherId,
             Advice::CheckRecovery,
             "does not have the ID",
+        ),
+        (
+            Self::ManifestOfAnotherEpoch,
+            Advice::CheckRecovery,
+            "does not have the epoch of its pointer",
         ),
         (
             Self::ManifestWithTwoOrigins,
@@ -376,6 +393,17 @@ impl Broken {
                 let other = ScopedStorage::new(storage.backend().clone(), "tenant", "other");
                 let other = reservation(&other.unwrap(), ids.origin_id);
                 overwrite(&storage, RESERVATION_PATH, other).await;
+            }
+            Self::ManifestMissing => {
+                let stored = ProtectedPointer::decode(&pointer_bytes(&storage).await).unwrap();
+                storage.delete(&stored.pointer.manifest_path).await.unwrap();
+            }
+            Self::ManifestOfAnotherEpoch => {
+                edit_selected_manifest(&storage, |stored| {
+                    let epoch = stored["epoch"].as_u64().unwrap();
+                    stored["epoch"] = json!(epoch + 40);
+                })
+                .await;
             }
             Self::ManifestWithoutOrigin => {
                 edit_selected_manifest(&storage, |stored| {
@@ -1004,39 +1032,11 @@ async fn operations_outside_this_mode_refuse_every_workspace() {
         let none = BTreeSet::new();
         let path = orchestration_compaction_lock_path();
         let rebuild = LedgerRebuildManifest::default;
-        let claim = || async {
-            lock(&storage)
-                .with_acquisition_identity()
-                .acquire(DEFAULT_LOCK_TTL, 1)
-                .await
-                .unwrap()
-        };
-        let guard = claim().await;
-        let claimed = compactor
-            .compact_events_claimed_requiring(Vec::new(), &none, &guard)
-            .await;
-        guard.release().await.unwrap();
-        // These two release the lease themselves.
-        let guard = claim().await;
-        let renewing = compactor
-            .compact_events_claimed_renewing_requiring(Vec::new(), &none, guard)
-            .await;
-        let guard = claim().await;
-        let recovering = compactor
-            .compact_events_claimed_recovering_requiring(Vec::new(), &none, guard)
-            .await;
         let operation = Ulid::new();
         let started = compactor
             .start_durable_claimed_push(operation, Vec::new(), &none)
             .await;
         for (name, result) in [
-            (
-                "lease",
-                compactor.acquire_push_compaction_lease().await.map(drop),
-            ),
-            ("claimed", claimed.map(drop)),
-            ("renewing", renewing.map(drop)),
-            ("recovering", recovering.map(drop)),
             ("durable start", started.map(drop)),
             (
                 "durable recovery",

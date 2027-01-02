@@ -21,6 +21,8 @@ use crate::orchestration::compactor::pointer::{DecodedPointer, claim};
 use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_snapshot_path};
 
 pub(super) const JOURNAL_PATH: &str = "state/orchestration/push-attempt.json";
+/// Names the operation in the refusal of protected mode.
+pub(super) const DURABLE_PUSH: &str = "durable push";
 const JOURNAL_LIMIT: usize = 256 * 1024;
 const MAX_SEAL_CLAIMS: usize = 64;
 pub(super) const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
@@ -216,6 +218,8 @@ impl MicroCompactor {
     }
 
     fn validate_durable_push_mode(&self) -> Result<()> {
+        // The journal has no place for the IDs of a protected workspace.
+        self.require_unprotected_mode(DURABLE_PUSH)?;
         self.validate_claimed_push_mode()?;
         if !durable_backend(&self.storage) {
             return Err(Error::configuration(
@@ -237,7 +241,10 @@ impl MicroCompactor {
         .with_workspace_appends(self.storage.tenant_id(), self.storage.workspace_id())
         .with_acquisition_identity();
         if let Some(floor) =
-            claim::prepare_lock_floor_at_least(&self.storage, floor, async |_| Ok(())).await?
+            claim::prepare_lock_floor_at_least(&self.storage, self.workspace, floor, async |_| {
+                Ok(())
+            })
+            .await?
         {
             return lock
                 .try_acquire_after(DEFAULT_LOCK_TTL, floor)
@@ -288,11 +295,9 @@ impl MicroCompactor {
             .load_compaction_events_with_limit(&event_paths, None, Some(MAX_EVENT_BYTES))
             .await
             .map_err(not_started)?;
-        self.check_durable_predecessor(&observed.decoded.logical, &events)
+        self.check_durable_predecessor(&observed.decoded, &events)
             .await?;
-        let manifest = self
-            .validate_push_predecessor(&observed.decoded.logical)
-            .await?;
+        let manifest = self.validate_push_predecessor(&observed.decoded).await?;
         self.compaction_requirements(&manifest, &events, capabilities)
             .map_err(not_started)?;
         let record = Journal {
@@ -331,10 +336,10 @@ impl MicroCompactor {
 
     pub(super) async fn check_durable_predecessor(
         &self,
-        logical: &LogicalPointer,
+        predecessor: &DecodedPointer,
         events: &[(String, OrchestrationEvent)],
     ) -> Result<()> {
-        match logical {
+        match &predecessor.logical {
             LogicalPointer::Pending => {
                 if self
                     .storage
@@ -345,12 +350,13 @@ impl MicroCompactor {
                     return Err(refused("durable push requires an independent bootstrap"));
                 }
             }
-            LogicalPointer::Selected(pointer) => {
+            LogicalPointer::Selected(_) => {
                 let ids = events
                     .iter()
                     .map(|(_, event)| event.event_id.clone())
                     .collect();
-                self.prove_batch_fresh(pointer, None, &ids, true).await?;
+                self.prove_batch_fresh(predecessor, None, &ids, true)
+                    .await?;
             }
         }
         Ok(())
@@ -458,9 +464,14 @@ impl MicroCompactor {
         let batch = self.verify_durable_witness(&candidate).await?;
         let predecessor = match &observed.decoded.logical {
             LogicalPointer::Pending => None,
-            LogicalPointer::Selected(pointer) => Some(
-                self.prove_batch_fresh(pointer, predecessor_snapshot.as_ref(), &batch, true)
-                    .await?,
+            LogicalPointer::Selected(_) => Some(
+                self.prove_batch_fresh(
+                    &observed.decoded,
+                    predecessor_snapshot.as_ref(),
+                    &batch,
+                    true,
+                )
+                .await?,
             ),
         };
         let (sequence, acquisition) = observed
@@ -504,7 +515,9 @@ impl MicroCompactor {
             JournalWrite::Confirm,
         )
         .await?;
-        let claim = ClaimedPointer::acquire_for_recovery(&self.storage, lease, observed).await?;
+        let claim =
+            ClaimedPointer::acquire_for_recovery(&self.storage, self.workspace, lease, observed)
+                .await?;
         if claim.version == attempted_version {
             return Err(refused("fresh claim did not seal the attempted condition"));
         }
@@ -590,8 +603,7 @@ impl MicroCompactor {
             ));
         }
         let Some(snapshot) = &put.predecessor_snapshot else {
-            self.check_durable_predecessor(&observed.logical, &[])
-                .await?;
+            self.check_durable_predecessor(observed, &[]).await?;
             return Ok(None);
         };
         let selected = observed.selected()?;

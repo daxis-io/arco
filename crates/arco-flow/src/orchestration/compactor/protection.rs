@@ -76,7 +76,7 @@ impl WorkspaceMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::orchestration) struct ProtectedIds {
     /// Equal to the origin in the reservation and in every manifest.
-    pub(super) origin_id: Ulid,
+    pub(in crate::orchestration) origin_id: Ulid,
     /// Only in the pointer. A restore of a lost pointer changes it.
     pub(super) history_id: Ulid,
 }
@@ -452,7 +452,7 @@ impl<'de> Visitor<'de> for RepeatedKeyVisitor {
 /// Refuses a manifest that cannot be parsed, that lacks the origin of that
 /// pointer, that has another ID than the pointer names, or that has any key twice
 /// in one object. No refusal copies text from the manifest.
-pub(super) fn parse_protected_manifest(
+pub(in crate::orchestration) fn parse_protected_manifest(
     bytes: &[u8],
     origin_id: Ulid,
     manifest_id: &str,
@@ -527,7 +527,7 @@ pub(super) fn requires_recreation(why: impl std::fmt::Display) -> Error {
 /// refuses a scope whose reservation is foreign, has another origin, or is missing
 /// while the scope holds data. So this asks the operator to check, and never to
 /// create a new workspace.
-pub(super) fn damaged_state(why: impl std::fmt::Display) -> Error {
+pub(in crate::orchestration) fn damaged_state(why: impl std::fmt::Display) -> Error {
     Error::ProtectedWorkspaceDamaged {
         message: format!("{PROTECTED_STATE_DAMAGED}: {why}"),
     }

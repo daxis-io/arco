@@ -342,6 +342,10 @@ fn group_error(error: &CatalogError) -> CatalogError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "test-utils")]
+    use crate::catalog_authority::indexed_schema::tests::{
+        caller, catalog_creator, key_of, open_catalog,
+    };
 
     #[test]
     fn seal_only_the_first_fitting_prefix_and_keep_the_original_deadline() {
@@ -390,34 +394,93 @@ mod tests {
         assert_eq!(state.active, 0);
     }
 
+    #[cfg(feature = "test-utils")]
+    fn batch(labels: &[&str]) -> (Vec<Entry>, Vec<oneshot::Receiver<Reply>>) {
+        labels
+            .iter()
+            .map(|label| {
+                let (reply, answer) = oneshot::channel();
+                let entry = Entry {
+                    name: (*label).into(),
+                    key: key_of(label),
+                    caller: caller("alice"),
+                    bytes: 0,
+                    deadline: Instant::now(),
+                    reply,
+                };
+                (entry, answer)
+            })
+            .unzip()
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn group_storage_reason_is_logged_once_without_member_or_provider_secrets() {
+        use std::io::{Read, Seek};
+
+        let (backend, catalog) = Box::pin(open_catalog()).await;
+        let queue = IndexedCatalogQueue {
+            catalog: Arc::new(catalog),
+            loader: Box::new(|| {
+                Box::new(|_, _| {
+                    let message = "provider denied GET https://storage.example/object?sig=signature-sentinel Authorization: Bearer header-sentinel";
+                    Box::pin(std::future::ready(Err(CatalogError::Storage {
+                        message: message.into(),
+                    })))
+                })
+            }),
+            state: Mutex::default(),
+            wake: Notify::new(),
+        };
+        let mut file = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(file.try_clone().unwrap())
+            .without_time()
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (mut entries, answers) = batch(&["private_sales", "private_orders"]);
+        entries.last_mut().unwrap().caller = caller("bob");
+        backend.counts.reset();
+        queue
+            .publish(&queue.catalog.publisher(), entries)
+            .await
+            .unwrap();
+        assert_eq!(backend.counts.snapshot()[4], 0);
+        for mut answer in answers {
+            assert!(
+                matches!(answer.try_recv().unwrap(), Err(CatalogError::Storage { message }) if message == "indexed group publication failed")
+            );
+        }
+        let mut logs = String::new();
+        file.rewind().unwrap();
+        file.read_to_string(&mut logs).unwrap();
+        for secret in [
+            "alice",
+            "bob",
+            "private_sales",
+            "private_orders",
+            &key_of("private_sales"),
+            &key_of("private_orders"),
+            "signature-sentinel",
+            "header-sentinel",
+        ] {
+            assert!(!logs.contains(secret));
+        }
+        assert_eq!(
+            logs.matches("provider denied GET").count(),
+            1,
+            "missing or repeated group storage reason"
+        );
+    }
+
     /// The worker never seals more than `MEMBERS`, and small creates do not fill
     /// a revision. A longer batch splits at the publisher's limit of 64 results.
     /// The replies then take the same path as after a split on a full revision.
     #[cfg(feature = "test-utils")]
     #[tokio::test]
     async fn an_unknown_second_part_keeps_the_first_results_and_the_next_batch_recovers() {
-        use crate::catalog_authority::indexed_schema::tests::{
-            caller, catalog_creator, key_of, open_catalog,
-        };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let batch = |labels: &[&str]| -> (Vec<Entry>, Vec<oneshot::Receiver<Reply>>) {
-            labels
-                .iter()
-                .map(|label| {
-                    let (reply, answer) = oneshot::channel();
-                    let entry = Entry {
-                        name: (*label).into(),
-                        key: key_of(label),
-                        caller: caller("alice"),
-                        bytes: 0,
-                        deadline: Instant::now(),
-                        reply,
-                    };
-                    (entry, answer)
-                })
-                .unzip()
-        };
         let (backend, catalog) = Box::pin(open_catalog()).await;
         let catalog = Arc::new(catalog);
         let loads = Arc::new(AtomicUsize::new(0));

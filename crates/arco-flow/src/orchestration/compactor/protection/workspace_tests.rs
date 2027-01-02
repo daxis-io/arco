@@ -34,6 +34,10 @@ fn memory() -> ScopedStorage {
 }
 
 fn triggered(run_id: &str) -> OrchestrationEvent {
+    triggered_in("workspace", run_id)
+}
+
+fn triggered_in(workspace: &str, run_id: &str) -> OrchestrationEvent {
     OrchestrationEvent::new(
         "tenant",
         "workspace",
@@ -656,7 +660,7 @@ async fn an_admission_appends_only_to_the_workspace_it_judged() {
     // The guarded append has one destination as well: lock, events and pointer.
     let before = ledger_len(&admitted).await;
     let pointer = pointer_bytes(&admitted).await;
-    let guarded = vec![triggered("guarded")];
+    let guarded = vec![triggered_in("sibling", "guarded")];
     let (other, _) = protected_component(&sibling);
     let published = publish_unless_hiding(&other, None, guarded, Vec::new(), |_| true);
     assert!(published.await.unwrap());

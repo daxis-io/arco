@@ -95,8 +95,6 @@ pub mod idempotency;
 pub mod identity;
 pub mod lock;
 pub mod managed_delta;
-// Record formats only. The readers that arrive with epoch version 4 remove this gate.
-#[cfg(test)]
 mod managed_delta_holds;
 pub mod managed_delta_snapshot;
 pub mod manifest;

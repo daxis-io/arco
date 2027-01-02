@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. This ADR sets one identity rule for every named object. Most of the rule already holds for catalogs, schemas and tables. The gaps are listed below.
+Accepted on 2027-01-01. This ADR sets one identity rule for every named object. Most of the rule already holds for catalogs, schemas and tables. The gaps are listed below. Accepting this ADR adopts the restore rules in section 7 of ADR-049. It does not accept the rest of ADR-049, which is still proposed.
 
 ## Decision
 
@@ -88,7 +88,7 @@ Gaps 1 and 2 are correctness problems in current code, so they come first and do
 
 ## Owner decisions
 
-| Question | Recommendation |
+| Question | Decision |
 |---|---|
 | Are IDs ever reused? | Never |
 | Which restore rules apply? | ADR-049, which keeps current protections and retry receipts |

@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Nothing here is implemented, except that reader tests are approved and under way. An earlier version of this ADR kept a second record of columns in the catalog. This version uses the table format's own history.
+Accepted on 2027-01-01. Nothing here is implemented yet. Step 1, the reader tests, is under way. Each later step needs its own approval. An earlier version of this ADR kept a second record of columns in the catalog. This version uses the table format's own history.
 
 ## Context
 

@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. An earlier version of this ADR made Arco's own column UUIDs the identity of a column. This version gives that role to the table format.
+Accepted on 2027-01-01. An earlier version of this ADR made Arco's own column UUIDs the identity of a column. This version gives that role to the table format.
 
 ## Decision
 

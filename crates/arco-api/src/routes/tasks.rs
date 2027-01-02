@@ -57,6 +57,7 @@ use arco_flow::orchestration::callbacks::{
 use arco_flow::orchestration::compactor::{
     FoldState, MicroCompactor, TaskRow, TaskState as FoldTaskState,
 };
+use arco_flow::orchestration::completion_record::{ReportMatch, compare_reports};
 use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, TaskOutcome,
 };
@@ -478,70 +479,29 @@ fn matching_report(
     claim: Option<&PublicationDescriptor>,
     reconcile_publication: bool,
 ) -> Result<Option<CallbackReceipt>, String> {
-    let actual = completion_report(&stored.data, false)?;
-    let expected = completion_report(&event.data, false)?;
-    let exact = stored.event_type == event.event_type && actual == expected;
+    let report = compare_reports(stored, event)?;
     if let (Some(row), Some(claim)) = (current_attempt, claim) {
         if row.state == FoldTaskState::Failed
             && row.output_visibility_state == Some(OutputVisibilityState::Failed)
         {
             return Ok(None);
         }
-        if row.state == FoldTaskState::Succeeded && reconcile_publication {
-            let late = !exact
-                && actual
-                    .get("output")
-                    .and_then(|output| output.get("publication"))
-                    .is_none()
-                && completion_report(&stored.data, true)? == completion_report(&event.data, true)?;
-            if exact || late {
-                if row.output_visibility_state == Some(OutputVisibilityState::Visible)
-                    && row
-                        .publication
-                        .as_ref()
-                        .is_some_and(|bound| bound.same_immutable_claim(claim))
-                {
-                    return Ok(Some(CallbackReceipt::Applied));
-                }
-                return Ok(Some(CallbackReceipt::PublicationOnly));
-            }
-        }
-    }
-    Ok(exact.then_some(CallbackReceipt::Applied))
-}
-
-/// Compare persisted worker fields independently of state-derived enrichment.
-fn completion_report(
-    data: &OrchestrationEventData,
-    without_claim: bool,
-) -> Result<serde_json::Value, String> {
-    let mut report = serde_json::to_value(data).map_err(|e| e.to_string())?;
-    let fields = report
-        .as_object_mut()
-        .ok_or("invalid callback event data")?;
-    for key in [
-        "asset_key",
-        "partition_key",
-        "code_version",
-        "output_visibility",
-    ] {
-        fields.remove(key);
-    }
-    if without_claim {
-        // A legacy TaskFinished can also be the source of a late publication.
-        fields.remove("type");
-        if let Some(output) = fields
-            .get_mut("output")
-            .and_then(serde_json::Value::as_object_mut)
+        if row.state == FoldTaskState::Succeeded
+            && reconcile_publication
+            && report != ReportMatch::Different
         {
-            output.remove("publication");
-            output.remove("outputVisibilityState");
-            if output.is_empty() {
-                fields.remove("output");
+            if row.output_visibility_state == Some(OutputVisibilityState::Visible)
+                && row
+                    .publication
+                    .as_ref()
+                    .is_some_and(|bound| bound.same_immutable_claim(claim))
+            {
+                return Ok(Some(CallbackReceipt::Applied));
             }
+            return Ok(Some(CallbackReceipt::PublicationOnly));
         }
     }
-    Ok(report)
+    Ok((report == ReportMatch::Same).then_some(CallbackReceipt::Applied))
 }
 
 fn callback_task_state_from_row(state: &FoldState, row: &TaskRow) -> CallbackTaskState {

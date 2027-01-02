@@ -116,6 +116,8 @@ pub(super) struct Publisher<'a> {
     deferred_roots: bool,
 }
 
+const AUTHORIZATION_UNAVAILABLE: &str = "enforcing authorization is unavailable";
+
 fn unknown() -> CatalogError {
     CatalogError::AmbiguousAuthorityOutcome {
         message: "the indexed outcome cannot be established for this caller".into(),
@@ -544,7 +546,7 @@ impl<'a> Publisher<'a> {
                 Err(error) if matches!(first.create, Create::Catalog(_)) => {
                     tracing::warn!(%error, "enforcing authorization is unavailable");
                     return Err(CatalogError::Storage {
-                        message: "enforcing authorization is unavailable".into(),
+                        message: AUTHORIZATION_UNAVAILABLE.into(),
                     });
                 }
                 Err(error) => return Err(error),

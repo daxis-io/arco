@@ -28,6 +28,9 @@ use super::{
 use crate::catalog_authority::validate_name;
 use crate::idempotency::validate_uuidv7;
 
+#[path = "../../diagnostic.rs"]
+mod diagnostic;
+
 const CAPACITY: usize = 64;
 const MEMBERS: usize = 16;
 const GROUP_BYTES: usize = 16 * 1024;
@@ -303,6 +306,15 @@ impl IndexedCatalogQueue {
                     commands = group.not_taken;
                 }
                 Err(error) => {
+                    if let CatalogError::Storage { message } = &error
+                        && message != super::AUTHORIZATION_UNAVAILABLE
+                    {
+                        // Storage sources may include signed URLs. Omit the entire URL here.
+                        tracing::warn!(
+                            internal_error = %diagnostic::redact_diagnostic(message, |_| None),
+                            "catalog storage error"
+                        );
+                    }
                     for reply in senders {
                         let _ = reply.send(Err(group_error(&error)));
                     }

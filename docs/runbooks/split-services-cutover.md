@@ -213,9 +213,16 @@ wait one minute before you judge the result, or restart the process.
 No released build serves protected workspaces yet. A component that does serve
 them refuses every other workspace. The compactor, the API, the dispatcher, the
 sweeper, timer ingest, the automation reconciler and worker pull answer 409 with
-one of the codes below. No Arco caller retries because of the code. A queue or a
-scheduler looks only at the status: it repeats a 409 within its own limits, and
-each repeat is refused again. The code and the start of the message say what to do:
+one of the codes below. Two kinds of repetition are different:
+
+- **Application retries:** no Arco service sends the same request again because of
+  such an answer.
+- **Queue redelivery:** a queue or a scheduler can deliver the same task again after
+  any unsuccessful answer, whatever its code. How often is the queue's own setting,
+  and a queue that you operate can have no limit. Each redelivery is refused again
+  until you repair the workspace.
+
+The code and the start of the message say what to do:
 
 - `WORKSPACE_REQUIRES_RECREATION`, `orchestration workspace requires recreation`:
   the workspace was not protected from its start. Nothing can add the protection

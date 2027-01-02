@@ -277,8 +277,13 @@ impl CompactionLease<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the workspace is refused, and then it appended nothing.
-    /// Also returns an error if the append, the compaction or its visibility fails.
+    /// Returns an error if the workspace is refused at admission, and then it
+    /// appended nothing. Also returns an error if the append, the compaction or its
+    /// visibility fails. Then the ledger can hold events that no manifest selects.
+    ///
+    /// That includes a lease that ends after the admission. The append is not
+    /// fenced, but the publication is: it cannot select the events under a lease
+    /// that another holder has taken over.
     pub async fn append_and_compact(
         &mut self,
         events: Vec<OrchestrationEvent>,

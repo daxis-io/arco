@@ -35,6 +35,28 @@ const MAX_RECEIVED_REFUSAL_BYTES: usize = 1024;
 /// Response code of a compactor conflict caused by [`Error::ConcurrentPublish`].
 pub const CONCURRENT_PUBLISH_CODE: &str = "CONCURRENT_PUBLISH";
 
+/// What the body of a 409 answer from another Arco service says.
+///
+/// A body that names `code` or `message` twice does not parse. A lenient parser
+/// would keep the last one, and so trust an answer that contradicts itself.
+#[derive(Debug, serde::Deserialize)]
+pub struct ConflictAnswer {
+    /// The only response code in the answer.
+    pub code: String,
+    /// What the other service says about it.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl ConflictAnswer {
+    /// Reads the body of a 409. Returns `None` unless it has exactly one code.
+    /// Then the answer is a conflict of an unknown kind.
+    #[must_use]
+    pub fn parse(body: &[u8]) -> Option<Self> {
+        serde_json::from_slice(body).ok()
+    }
+}
+
 /// Why a whole workspace is refused. Each reason has its own response code, which
 /// services send with a 409 and read back.
 ///

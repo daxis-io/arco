@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-use crate::error::WorkspaceRefusal;
+use crate::error::{ConflictAnswer, WorkspaceRefusal};
 use crate::error::{Error, Result};
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 use crate::orchestration::flow_service::{LEASE_EXPIRY_REFRESH_HEADER, LeaseExpiryRefresh};
@@ -344,14 +344,22 @@ fn shared_http_client() -> Result<&'static reqwest::Client> {
     }
 }
 
-/// The code of a 409 answer. Another status never has a meaning by its code.
+/// The code of a 409 answer. Another status never has a meaning by its code, and
+/// neither has an answer that does not have exactly one.
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 fn conflict_code(status: reqwest::StatusCode, body: &str) -> Option<String> {
-    if status != reqwest::StatusCode::CONFLICT {
-        return None;
-    }
-    let body: serde_json::Value = serde_json::from_str(body).ok()?;
-    Some(body.get("code")?.as_str()?.to_owned())
+    (status == reqwest::StatusCode::CONFLICT)
+        .then(|| ConflictAnswer::parse(body.as_bytes()))
+        .flatten()
+        .map(|answer| answer.code)
+}
+
+/// Whether a body has a code that [`conflict_code`] could not read.
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+fn has_ambiguous_code(body: &str) -> bool {
+    ConflictAnswer::parse(body.as_bytes()).is_none()
+        && serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|body| body.get("code").is_some())
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
@@ -377,6 +385,10 @@ fn map_http_error(status: reqwest::StatusCode, body: &str) -> Error {
     match status.as_u16() {
         400 | 422 => Error::Core(arco_core::Error::InvalidInput(message)),
         404 => Error::Core(arco_core::Error::NotFound(message)),
+        // Some conflicts are known by their text. This one says two things.
+        409 if has_ambiguous_code(body) => Error::Core(arco_core::Error::PreconditionFailed {
+            message: "the remote service answered 409 without a single code".into(),
+        }),
         409 => Error::Core(arco_core::Error::PreconditionFailed { message }),
         401 | 403 => Error::dispatch(format!(
             "orchestration compaction authorization failed (status={status}): {message}"
@@ -506,6 +518,54 @@ mod tests {
             map(409, "CONFLICT"),
             Error::Core(arco_core::Error::PreconditionFailed { .. })
         ));
+    }
+
+    /// A lenient parser keeps the last code, so each order would be trusted for
+    /// another wrong reason: one is retried, the other is a permanent refusal.
+    #[tokio::test]
+    async fn an_answer_with_two_codes_is_neither_retried_nor_a_refusal() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let race = crate::error::CONCURRENT_PUBLISH_CODE;
+        let missing = "orchestration manifest pointer is missing; bootstrap refused";
+        for refusal in WorkspaceRefusal::ALL {
+            let code = refusal.code();
+            for (first, last) in [(race, code), (code, race), (code, code)] {
+                let body = format!(r#"{{"code":"{first}","error":"{missing}","code":"{last}"}}"#);
+                let served = Arc::new(AtomicUsize::new(0));
+                let seen = served.clone();
+                let app = axum::Router::new().fallback(move || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let body = body.clone();
+                    async move { (axum::http::StatusCode::CONFLICT, body) }
+                });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let error = publish_fenced_compaction(
+                    &url,
+                    &[],
+                    7,
+                    crate::orchestration_compaction_lock_path(),
+                    None,
+                    &std::collections::BTreeSet::new(),
+                )
+                .await
+                .unwrap_err();
+                server.abort();
+
+                assert_eq!(served.load(Ordering::SeqCst), 1, "{first} then {last}");
+                assert_eq!(error.workspace_refusal_message(), None, "{error:?}");
+                assert!(
+                    matches!(
+                        error,
+                        Error::Core(arco_core::Error::PreconditionFailed { .. })
+                    ),
+                    "{error:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

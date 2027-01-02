@@ -2110,7 +2110,9 @@ mod tests {
         let counter = requests.clone();
         let app = axum::Router::new().fallback(move || {
             counter.fetch_add(1, AtomicOrdering::SeqCst);
-            async { crate::service::flow_conflict_response_with_code(refusal.code(), SENTINEL) }
+            async move {
+                crate::service::flow_conflict_response_with_code(refusal.code(), SENTINEL)
+            }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2142,6 +2144,41 @@ mod tests {
         assert!(remembered_refusal(&target, asked + REFUSED_REFRESH_WAIT).is_none());
         server.abort();
         assert_eq!(lock_record(&storage).await, lock);
+    }
+
+    /// An answer that contradicts itself must not stop the passes for a minute.
+    #[tokio::test]
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    async fn a_refresh_answer_with_two_codes_is_not_remembered() {
+        let _slot = REFRESH_SLOT.lock().await;
+        let race = crate::error::CONCURRENT_PUBLISH_CODE;
+        let damaged = WorkspaceRefusal::Damaged.code();
+        for (first, last) in [(race, damaged), (damaged, race)] {
+            let storage = memory_storage();
+            let manifest = publish(&storage, "ambiguous-answer").await;
+            let compactor =
+                MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(true);
+            let requests = Arc::new(AtomicU64::new(0));
+            let counter = requests.clone();
+            let body = format!(r#"{{"code":"{first}","message":"refused","code":"{last}"}}"#);
+            let app = axum::Router::new().fallback(move || {
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+                let body = body.clone();
+                async move { (axum::http::StatusCode::CONFLICT, body) }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
+
+            let refreshed =
+                refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest).await;
+            assert!(matches!(refreshed, Ok(None)), "{first} then {last}");
+            assert_eq!(requests.load(AtomicOrdering::SeqCst), 1);
+            let target = ("tenant".to_owned(), "workspace".to_owned(), url);
+            assert!(remembered_refusal(&target, Instant::now()).is_none());
+            server.abort();
+        }
     }
 
     /// A redirect target is chosen by the remote side too.

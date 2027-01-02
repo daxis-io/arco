@@ -26,7 +26,6 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use arco_api::config::Config;
-use arco_catalog::authz::object_access::schema_object_id;
 use arco_catalog::metastore::events::{
     CatalogObjectRecord, ExternalLocationRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
     StorageCredentialRecord, WorkspaceBindingRecord,
@@ -47,8 +46,8 @@ use arco_proto::arco::controlplane::v1::{
 mod support;
 
 use support::catalog_grants::{
-    catalog_writer, grant, revoke, seed_metastore_admin, seed_owner, seed_principal,
-    seed_securable, store_cut,
+    self, catalog_writer, grant_named as grant, revoke_named as revoke, seed_metastore_admin,
+    seed_named_securable as seed_securable, seed_owner, seed_principal, store_cut,
 };
 use support::{TENANT, WORKSPACE};
 
@@ -1195,6 +1194,7 @@ async fn a_committed_registration_replays_after_its_location_lost_governance() -
 #[tokio::test]
 async fn an_owner_of_record_manages_its_catalog() -> Result<()> {
     let fixture = Fixture::new().await?;
+    let spare = arco_test_utils::object_id(&fixture.storage, "spare").await;
     let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE)?;
     let ledger = MetastoreLedger::new(fixture.storage.clone())?;
     let sequence = ledger
@@ -1207,7 +1207,7 @@ async fn an_owner_of_record_manages_its_catalog() -> Result<()> {
             "transfer_spare",
             sequence,
             MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
-                object_id: "spare".to_string(),
+                object_id: spare,
                 object_type: "CATALOG".to_string(),
                 qualified_name: "spare".to_string(),
                 owner: OTHER.to_string(),
@@ -1838,31 +1838,35 @@ async fn concurrent_registrations_of_one_location_cannot_both_pass() -> Result<(
 }
 
 /// Names may hold a dot, so `a` + `b.c` and `a.b` + `c` are two schemas. A
-/// grant on one is not a grant on the other, and a grant recorded under the
-/// plain joined name is on neither.
+/// grant on one is not a grant on the other, and a grant recorded under a name,
+/// plain or escaped, is on neither.
 #[tokio::test]
 async fn a_grant_on_a_dotted_name_covers_only_its_own_schema() -> Result<()> {
-    let own = schema_object_id("a.b", "c");
-    for (granted, expected) in [
-        (own.as_str(), StatusCode::CREATED),
-        ("a.b.c", StatusCode::FORBIDDEN),
+    for (by_name, expected) in [
+        (None, StatusCode::CREATED),
+        (Some("a~1b~~c"), StatusCode::FORBIDDEN),
+        (Some("a.b.c"), StatusCode::FORBIDDEN),
     ] {
         let fixture = Fixture::new().await?;
         let storage = &fixture.storage;
         let writer = catalog_writer(storage).await?;
+        let mut granted = String::new();
         for (catalog, schema) in [("a", "b.c"), ("a.b", "c")] {
-            writer
+            let id = writer
                 .create_catalog(catalog, None, WriteOptions::default())
-                .await?;
-            writer
+                .await?
+                .id;
+            granted = writer
                 .create_schema(catalog, schema, None, WriteOptions::default())
-                .await?;
-            seed_securable(storage, "CATALOG", catalog).await?;
-            grant(storage, OTHER, "USE_CATALOG", ("CATALOG", catalog)).await?;
+                .await?
+                .id;
+            catalog_grants::seed_securable(storage, "CATALOG", &id).await?;
+            catalog_grants::grant(storage, OTHER, "USE_CATALOG", ("CATALOG", &id)).await?;
         }
-        seed_securable(storage, "SCHEMA", granted).await?;
+        let granted = by_name.unwrap_or(&granted);
+        catalog_grants::seed_securable(storage, "SCHEMA", granted).await?;
         for privilege in ["USE_SCHEMA", "CREATE_TABLE"] {
-            grant(storage, OTHER, privilege, ("SCHEMA", granted)).await?;
+            catalog_grants::grant(storage, OTHER, privilege, ("SCHEMA", granted)).await?;
         }
         for (path, status) in [
             ("catalogs/a/schemas/b.c", StatusCode::FORBIDDEN),
@@ -1880,8 +1884,8 @@ async fn a_grant_on_a_dotted_name_covers_only_its_own_schema() -> Result<()> {
     Ok(())
 }
 
-/// Grants follow the name of a catalog or schema, so a rename also takes the
-/// right to create the new name.
+/// A rename takes a name as a creation does, so it also takes the right to
+/// create the new name.
 #[tokio::test]
 async fn a_rename_needs_the_right_to_create_the_new_name() -> Result<()> {
     let fixture = Fixture::new().await?;

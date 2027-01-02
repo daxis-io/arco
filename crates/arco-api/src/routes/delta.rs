@@ -18,7 +18,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use arco_catalog::CatalogAuthority;
-use arco_catalog::authz::object_access::CatalogAccess;
+use arco_catalog::authz::object_access::{CatalogAccess, ObjectPath};
 use arco_catalog::authz::ownership::request_replay_bindings;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::delta_replay_index::{
@@ -103,7 +103,8 @@ pub(crate) async fn probe_managed_delta_storage(
         .ok()
         .filter(|id| id.get_version_num() == 7)
         .ok_or_else(|| ApiError::bad_request("operation_id must be a UUIDv7"))?;
-    require_managed_delta_create_table(&state, &ctx).await?;
+    let schema = managed_delta_schema(&state, &ctx).await?;
+    require_managed_delta_create_table(&state, &ctx, &schema).await?;
     let root = state.managed_delta_storage.as_ref().ok_or_else(|| {
         ApiError::from_status_and_message(503, "managed_delta_storage_unavailable")
     })?;
@@ -180,7 +181,8 @@ pub(crate) async fn ensure_managed_delta(
             "managed_delta_owner_must_match_principal",
         ));
     }
-    require_managed_delta_create_table(&state, &ctx).await?;
+    let schema = managed_delta_schema(&state, &ctx).await?;
+    require_managed_delta_create_table(&state, &ctx, &schema).await?;
     let CatalogAuthority::Legacy { writer, .. } = catalog_authority::resolve(&state, &ctx).await?
     else {
         return Err(ApiError::catalog_table_commit_disabled());
@@ -191,10 +193,11 @@ pub(crate) async fn ensure_managed_delta(
             &intent,
             crate::context::catalog_write_options(&state, &ctx)
                 .with_actor(&intent.owner)
-                .with_request_id(&ctx.request_id),
+                .with_request_id(&ctx.request_id)
+                .with_expected_path(schema.clone()),
         )
         .await?;
-    require_managed_delta_create_table(&state, &ctx).await?;
+    require_managed_delta_create_table(&state, &ctx, &schema).await?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
@@ -727,19 +730,37 @@ async fn require_delta_modify(
     let required = || ApiError::forbidden("delta_modify_required");
     catalog_authz::require_principal(ctx, "commit_table_denied").map_err(|_| required())?;
     let table_id = table_id.to_string();
-    let parents = authority.table_parents(&table_id).await?;
-    let parents = parents.as_ref().map(|(c, s)| (c.as_str(), s.as_str()));
-    let access = CatalogAccess::table_by_id(parents, &table_id, Privilege::Modify);
+    let path = authority.table_path(&table_id).await?;
+    let access = CatalogAccess::table_by_id(path.as_ref(), &table_id, Privilege::Modify);
     catalog_authz::require(state, ctx, &access, "commit_table_denied")
         .await
         .map_err(|_| required())
 }
 
+/// The schema that holds the managed Delta table, for
+/// [`require_managed_delta_create_table`].
+async fn managed_delta_schema(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> Result<ObjectPath, ApiError> {
+    catalog_authz::require_principal(ctx, "create_table_denied")
+        .map_err(|_| ApiError::forbidden("managed_delta_create_table_required"))?;
+    catalog_authz::resolve_path(
+        state,
+        ctx,
+        managed_delta::CATALOG,
+        Some(managed_delta::SCHEMA),
+        "create_table_denied",
+    )
+    .await
+}
+
 async fn require_managed_delta_create_table(
     state: &AppState,
     ctx: &RequestContext,
+    schema: &ObjectPath,
 ) -> Result<(), ApiError> {
-    let access = CatalogAccess::create_table(managed_delta::CATALOG, managed_delta::SCHEMA);
+    let access = CatalogAccess::create_table(schema);
     catalog_authz::require(state, ctx, &access, "create_table_denied")
         .await
         .map_err(|_| ApiError::forbidden("managed_delta_create_table_required"))

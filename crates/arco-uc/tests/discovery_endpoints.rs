@@ -32,6 +32,8 @@ use uuid::Uuid;
 
 #[path = "support/delta_commit.rs"]
 mod delta_commit;
+#[path = "support/object_ids.rs"]
+mod object_ids;
 
 const GONE_TABLE: &str = "018f8c4b-a1de-7d57-b0d8-d98f1ef2443a";
 
@@ -106,6 +108,8 @@ async fn seeded_router() -> SeededRouter {
         .expect("register table");
     let catalog_snapshot_version = publish_empty_storage_governance_projection(&scoped).await;
 
+    let (catalog_id, schema_id) =
+        object_ids::catalog_and_schema(&scoped, "analytics", "sales").await;
     let state =
         UnityCatalogState::new(backend).with_compiled_permissions(CompiledPermissionSet::new(
             catalog_snapshot_version,
@@ -113,8 +117,8 @@ async fn seeded_router() -> SeededRouter {
             true,
             vec![
                 // Table access requires parent usage (USE_CATALOG and USE_SCHEMA).
-                permission_row("analytics", "CATALOG", Privilege::UseCatalog),
-                permission_row("analytics.sales", "SCHEMA", Privilege::UseSchema),
+                permission_row(&catalog_id, "CATALOG", Privilege::UseCatalog),
+                permission_row(&schema_id, "SCHEMA", Privilege::UseSchema),
                 permission_row(&table.id, "TABLE", Privilege::Manage),
                 permission_row(&table.id, "TABLE", Privilege::Select),
                 permission_row(&table.id, "TABLE", Privilege::Modify),

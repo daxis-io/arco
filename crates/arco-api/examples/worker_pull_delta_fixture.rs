@@ -206,7 +206,8 @@ async fn prepare_native_authorization(
     storage: &ScopedStorage,
     directory: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    let schema = format!("{}.{}", managed_delta::CATALOG, managed_delta::SCHEMA);
+    // The catalog and schema do not exist yet, so nothing can be granted on them.
+    // The principal creates them as the metastore's administrator.
     publish(
         storage,
         1,
@@ -214,16 +215,6 @@ async fn prepare_native_authorization(
             principal(),
             object(WORKSPACE, "METASTORE", WORKSPACE),
             grant("native-root-manage", WORKSPACE, "METASTORE", "MANAGE"),
-            object(&schema, "SCHEMA", &schema),
-            grant("native-create-table", &schema, "SCHEMA", "CREATE_TABLE"),
-            grant("native-use-schema", &schema, "SCHEMA", "USE_SCHEMA"),
-            object(managed_delta::CATALOG, "CATALOG", managed_delta::CATALOG),
-            grant(
-                "native-use-catalog",
-                managed_delta::CATALOG,
-                "CATALOG",
-                "USE_CATALOG",
-            ),
         ],
     )
     .await?;
@@ -258,6 +249,21 @@ async fn grant_native_table(storage: &ScopedStorage, table_id: &str) -> Result<(
         ],
     )
     .await
+}
+
+/// The stable IDs of a catalog and its schema, which grants are on.
+async fn object_ids(
+    storage: &ScopedStorage,
+    catalog: &str,
+    schema: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    let path = CatalogReader::new(storage.clone())
+        .resolve_path(catalog, Some(schema))
+        .await?;
+    let (Some(catalog_id), Some(schema_id)) = (path.catalog_id(), path.schema_id()) else {
+        return Err(format!("{catalog}.{schema} does not exist").into());
+    };
+    Ok((catalog_id.to_string(), schema_id.to_string()))
 }
 
 async fn seed_placement(
@@ -312,20 +318,17 @@ async fn seed_placement(
     let table_id = placement.table_id.to_string();
     let schema = format!("{}.{}", managed_delta::CATALOG, managed_delta::SCHEMA);
     let table_name = format!("{schema}.{}", managed_delta::TABLE);
+    let (catalog_id, schema_id) =
+        object_ids(storage, managed_delta::CATALOG, managed_delta::SCHEMA).await?;
     publish(
         storage,
         5,
         [
             object(&table_id, "TABLE", &table_name),
-            object(&schema, "SCHEMA", &schema),
-            grant("native-use-schema", &schema, "SCHEMA", "USE_SCHEMA"),
-            object(managed_delta::CATALOG, "CATALOG", managed_delta::CATALOG),
-            grant(
-                "native-use-catalog",
-                managed_delta::CATALOG,
-                "CATALOG",
-                "USE_CATALOG",
-            ),
+            object(&schema_id, "SCHEMA", &schema),
+            grant("native-use-schema", &schema_id, "SCHEMA", "USE_SCHEMA"),
+            object(&catalog_id, "CATALOG", managed_delta::CATALOG),
+            grant("native-use-catalog", &catalog_id, "CATALOG", "USE_CATALOG"),
             grant("native-output-modify", &table_id, "TABLE", "MODIFY"),
         ],
     )
@@ -375,21 +378,17 @@ async fn seed_legacy_table(
             WriteOptions::default(),
         )
         .await?;
+    let (catalog_id, schema_id) = object_ids(storage, "default", "analytics").await?;
     publish(
         storage,
         1,
         [
             principal(),
             object(&table.id, "TABLE", "analytics.native_output"),
-            object("default.analytics", "SCHEMA", "default.analytics"),
-            grant(
-                "native-use-schema",
-                "default.analytics",
-                "SCHEMA",
-                "USE_SCHEMA",
-            ),
-            object("default", "CATALOG", "default"),
-            grant("native-use-catalog", "default", "CATALOG", "USE_CATALOG"),
+            object(&schema_id, "SCHEMA", "default.analytics"),
+            grant("native-use-schema", &schema_id, "SCHEMA", "USE_SCHEMA"),
+            object(&catalog_id, "CATALOG", "default"),
+            grant("native-use-catalog", &catalog_id, "CATALOG", "USE_CATALOG"),
             grant("native-output-modify", &table.id, "TABLE", "MODIFY"),
         ],
     )

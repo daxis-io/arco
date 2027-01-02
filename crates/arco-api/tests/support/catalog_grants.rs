@@ -8,14 +8,19 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use arco_catalog::authz::compiler::CompiledPermissionSet;
+use arco_catalog::authz::formats::{
+    FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+};
 use arco_catalog::metastore::events::{
     CatalogObjectRecord, GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
     PrincipalKind, PrincipalRecord,
 };
 use arco_catalog::metastore::ledger::MetastoreLedger;
-use arco_catalog::{CatalogWriter, RegisterTableInSchemaRequest, Tier1Compactor, WriteOptions};
+use arco_catalog::{
+    CatalogReader, CatalogWriter, RegisterTableInSchemaRequest, Tier1Compactor, WriteOptions,
+};
 use arco_core::storage::StorageBackend;
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use arco_uc::permissions::{CompiledPermissionSource, MetastorePermissionSource};
@@ -154,6 +159,64 @@ pub async fn grant_again(
     .await
 }
 
+/// The ID of an object that a fixture gives as `(type, name)`. A catalog or
+/// schema is looked up, and a table or metastore is given by its ID.
+async fn named<'a>(
+    storage: &ScopedStorage,
+    (object_type, object): (&'a str, &str),
+) -> Result<(&'a str, String)> {
+    let id = match object_type {
+        "CATALOG" | "SCHEMA" => object_id(storage, object).await?,
+        _ => object.to_string(),
+    };
+    Ok((object_type, id))
+}
+
+/// [`seed_securable`] for a catalog, `"catalog"`, or schema, `"catalog.schema"`,
+/// given by name.
+pub async fn seed_named_securable(
+    storage: &ScopedStorage,
+    object_type: &str,
+    object: &str,
+) -> Result<()> {
+    let (object_type, id) = named(storage, (object_type, object)).await?;
+    seed_securable(storage, object_type, &id).await
+}
+
+/// [`grant`] on a catalog or schema given by name.
+pub async fn grant_named(
+    storage: &ScopedStorage,
+    principal: &str,
+    privilege: &str,
+    object: (&str, &str),
+) -> Result<()> {
+    let (object_type, id) = named(storage, object).await?;
+    grant(storage, principal, privilege, (object_type, &id)).await
+}
+
+/// [`grant_again`] on a catalog or schema given by name.
+pub async fn grant_named_again(
+    storage: &ScopedStorage,
+    principal: &str,
+    privilege: &str,
+    object: (&str, &str),
+    event: &str,
+) -> Result<()> {
+    let (object_type, id) = named(storage, object).await?;
+    grant_again(storage, principal, privilege, (object_type, &id), event).await
+}
+
+/// [`revoke`] on a catalog or schema given by name.
+pub async fn revoke_named(
+    storage: &ScopedStorage,
+    principal: &str,
+    privilege: &str,
+    object: (&str, &str),
+) -> Result<()> {
+    let (object_type, id) = named(storage, object).await?;
+    revoke(storage, principal, privilege, (object_type, &id)).await
+}
+
 /// Revokes a grant made by [`grant`].
 pub async fn revoke(
     storage: &ScopedStorage,
@@ -182,6 +245,18 @@ pub async fn revoke_again(
         event,
     )
     .await
+}
+
+/// Publishes the scope's format-capability marker. Later receipts name their caller.
+pub async fn publish_marker(storage: &ScopedStorage) -> Result<()> {
+    let attestation = MarkerAttestation {
+        attested_by: "operator".into(),
+        drain_attestation: "drained".into(),
+        attested_at_ms: 1,
+    };
+    let marker = FormatCapabilityMarkerV1::new(storage.scope(), attestation)?;
+    publish_format_marker(storage, &marker).await?;
+    Ok(())
 }
 
 /// Registers `principal` and grants it `MANAGE` on the metastore, which
@@ -216,6 +291,24 @@ pub async fn seed_schema(storage: &ScopedStorage, schema: &str) -> Result<()> {
     Ok(())
 }
 
+/// The stable ID of a catalog, `"catalog"`, or of a schema, `"catalog.schema"`,
+/// in the legacy catalog.
+pub async fn object_id(storage: &ScopedStorage, name: &str) -> Result<String> {
+    let (catalog, schema) = match name.split_once('.') {
+        Some((catalog, schema)) => (catalog, Some(schema)),
+        None => (name, None),
+    };
+    let path = CatalogReader::new(storage.clone())
+        .resolve_path(catalog, schema)
+        .await?;
+    let id = match schema {
+        Some(_) => path.schema_id(),
+        None => path.catalog_id(),
+    };
+    id.map(str::to_string)
+        .with_context(|| format!("no catalog object named {name}"))
+}
+
 /// Creates `default.{schema}` and a principal that may use it, but holds no
 /// privilege on a table and may not create one.
 pub async fn seed_table_fixture(
@@ -226,10 +319,11 @@ pub async fn seed_table_fixture(
     seed_schema(storage, schema).await?;
     seed_owner(storage).await?;
     seed_principal(storage, principal).await?;
-    let schema_id = format!("default.{schema}");
-    seed_securable(storage, "CATALOG", "default").await?;
+    let catalog_id = object_id(storage, "default").await?;
+    let schema_id = object_id(storage, &format!("default.{schema}")).await?;
+    seed_securable(storage, "CATALOG", &catalog_id).await?;
     seed_securable(storage, "SCHEMA", &schema_id).await?;
-    grant(storage, principal, "USE_CATALOG", ("CATALOG", "default")).await?;
+    grant(storage, principal, "USE_CATALOG", ("CATALOG", &catalog_id)).await?;
     grant(storage, principal, "USE_SCHEMA", ("SCHEMA", &schema_id)).await
 }
 

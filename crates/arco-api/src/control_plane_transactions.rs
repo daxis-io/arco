@@ -1121,9 +1121,12 @@ impl<'a> ControlPlaneTransactionService<'a> {
             return Err(error);
         }
         let recorder = Arc::new(TransactionAppendRecorder::new(self.storage.clone(), &tx_id));
-        let options = self
+        let mut options = self
             .catalog_write_options(meta)
             .with_append_recorder(recorder.clone());
+        if let Some(path) = mutation.path() {
+            options = options.with_expected_path(path);
+        }
         let commit = match command
             .apply(&writer, &mutation.target(), options)
             .await

@@ -80,9 +80,10 @@ pub fn freeze_schema_commit(
         || options.decision_sink.is_some()
         || options.if_match.is_some()
         || options.transaction_identity.is_some()
+        || options.expected_path.is_some()
     {
         return Err(CatalogError::UnsupportedAuthorityFormat {
-            message: "indexed class-B audit, decision sinks, snapshot preconditions and participant writes are not qualified".into(),
+            message: "indexed class-B audit, decision sinks, snapshot and identity preconditions and participant writes are not qualified".into(),
         });
     }
     let frozen_command = FrozenCommand::CreateSchema {

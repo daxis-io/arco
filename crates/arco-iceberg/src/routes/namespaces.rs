@@ -19,12 +19,12 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use tracing::instrument;
 
-use arco_catalog::SchemaPatch;
 use arco_catalog::authz::object_access::CatalogAccess;
+use arco_catalog::{CatalogError, SchemaPatch};
 
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
-use crate::routes::authority::{self, NATIVE_CATALOG};
+use crate::routes::authority;
 use crate::routes::utils::{
     catalog_list_request, ensure_prefix, join_namespace, paginate, parse_namespace,
 };
@@ -234,20 +234,30 @@ pub(crate) async fn create_namespace(
     let namespace_name = join_namespace(&req.namespace, &separator)?;
     let description = req.properties.get("comment").cloned();
 
+    authority::require_principal(&state, &ctx, "create_schema_denied")?;
+    let reader = authority::read_for_write(&state, &ctx).await?;
+    let path = authority::resolve_path(&reader, None).await?;
     authority::require(
         &state,
         &ctx,
-        &CatalogAccess::create_schema(NATIVE_CATALOG),
+        &CatalogAccess::create_schema(&path),
         "create_schema_denied",
     )
     .await?;
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = authority::write_options(&state, &ctx);
+    let mut options = authority::write_options(&state, &ctx).with_expected_path(path.clone());
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
     }
+    options = authority::with_receipt_access(&state, &ctx, options).await;
+    let recorded = catalog
+        .recorded_native_namespace(&namespace_name, description.as_deref(), &options)
+        .await
+        .map_err(IcebergError::from)?;
+    authority::require_recorded_namespace_read(&state, &ctx, &path, &namespace_name, recorded)
+        .await?;
 
     let ns = catalog
         .create_native_namespace(&namespace_name, description.as_deref(), options)
@@ -401,25 +411,30 @@ pub(crate) async fn delete_namespace(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
-    authority::require(
-        &state,
-        &ctx,
-        &CatalogAccess::manage_schema(NATIVE_CATALOG, &namespace_name),
-        "delete_schema_denied",
-    )
-    .await?;
-    let catalog = authority::write(&state, &ctx).await?;
-
+    authority::require_principal(&state, &ctx, "delete_schema_denied")?;
+    let reader = authority::read_for_write(&state, &ctx).await?;
     let mut options = authority::write_options(&state, &ctx);
-
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
     }
-
-    catalog
-        .delete_native_namespace(&namespace_name, options)
-        .await
-        .map_err(IcebergError::from)?;
+    options = authority::with_receipt_access(&state, &ctx, options).await;
+    if !authority::finished_namespace_drop(&state, &ctx, &reader, &namespace_name, &options).await?
+    {
+        let path = authority::resolve_path(&reader, Some(&namespace_name)).await?;
+        authority::require(
+            &state,
+            &ctx,
+            &CatalogAccess::manage_schema(&path),
+            "delete_schema_denied",
+        )
+        .await?;
+        let options = options.with_expected_path(path);
+        authority::write(&state, &ctx)
+            .await?
+            .delete_native_namespace(&namespace_name, options)
+            .await
+            .map_err(IcebergError::from)?;
+    }
 
     Response::builder()
         .status(StatusCode::NO_CONTENT)
@@ -476,20 +491,29 @@ pub(crate) async fn update_namespace_properties(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
+    authority::require_principal(&state, &ctx, "update_schema_denied")?;
+    let reader = authority::read_for_write(&state, &ctx).await?;
+    let path = authority::resolve_path(&reader, Some(&namespace_name)).await?;
     authority::require(
         &state,
         &ctx,
-        &CatalogAccess::manage_schema(NATIVE_CATALOG, &namespace_name),
+        &CatalogAccess::manage_schema(&path),
         "update_schema_denied",
     )
     .await?;
-    let catalog = authority::read_for_write(&state, &ctx).await?;
 
-    let ns = catalog
+    let ns = reader
         .get_native_namespace(&namespace_name)
         .await
         .map_err(IcebergError::from)?
         .ok_or_else(|| IcebergError::namespace_not_found(&namespace_name))?;
+    // The name may lead to another namespace than the one that was authorized. An
+    // administrator may be authorized on a name that led to nothing.
+    if path.schema_id().is_some_and(|id| id != ns.id) {
+        return Err(IcebergError::from(CatalogError::PreconditionFailed {
+            message: "schema identity changed after authorization".to_string(),
+        }));
+    }
 
     let current_comment = ns.description.as_deref();
 
@@ -536,10 +560,11 @@ pub(crate) async fn update_namespace_properties(
         };
 
         let catalog = authority::write(&state, &ctx).await?;
-        let mut opts = authority::write_options(&state, &ctx);
+        let mut opts = authority::write_options(&state, &ctx).with_expected_path(path);
         if let Some(ref key) = ctx.idempotency_key {
             opts = opts.with_idempotency_key(key);
         }
+        opts = authority::with_receipt_access(&state, &ctx, opts).await;
         catalog
             .patch_native_namespace(
                 &namespace_name,

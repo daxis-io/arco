@@ -241,7 +241,8 @@ async fn managed_orders_harness(privileges: &[Privilege]) -> Result<(Harness, Uu
     )
     .await?;
     let table_id = Uuid::parse_str(&table.id).map_err(|err| format!("parse table id: {err}"))?;
-    let router = delta_preview::router_with_table_privileges(&storage, &[&table.id], privileges);
+    let router =
+        delta_preview::router_with_table_privileges(&storage, &[&table.id], privileges).await;
     Ok((Harness { router, storage }, table_id))
 }
 
@@ -402,13 +403,15 @@ async fn preview_routes_reject_a_catalog_location_that_disagrees_with_the_bound_
 #[tokio::test]
 async fn uc_delta_preview_rejects_unknown_table_before_existing_state() -> Result<(), String> {
     let mut harness = make_harness();
+    initialize_catalog(&harness.storage).await?;
     let table_id = Uuid::now_v7();
     // Only a holder of a grant on the ID learns that no table has it.
     harness.router = delta_preview::router_with_table_privileges(
         &harness.storage,
         &[&table_id.to_string()],
         &[Privilege::Select, Privilege::Modify],
-    );
+    )
+    .await;
     harness
         .storage
         .put_raw(
@@ -523,7 +526,8 @@ async fn uc_delta_preview_rejects_non_delta_and_unmanaged_tables_without_side_ef
         &harness.storage,
         &[&non_delta.id, &external_delta.id],
         &[Privilege::Modify],
-    );
+    )
+    .await;
     for (table, request_id) in [
         (&non_delta, "req-non-delta"),
         (&external_delta, "req-external-delta"),
@@ -569,7 +573,8 @@ async fn uc_delta_preview_rejects_table_uri_mismatch_against_catalog_location() 
         &harness.storage,
         &[&table.id],
         &[Privilege::Modify],
-    );
+    )
+    .await;
     let response = uc_request(
         &router,
         Method::POST,

@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
+use arco_catalog::CompletedChanges;
 use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest};
+use arco_catalog::authz::object_access::{CallerView, ObjectPath};
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::publish::publish_storage_governance_projection as publish_governance;
@@ -16,8 +18,10 @@ use arco_core::{CatalogPaths, ControlPlaneScope, ScopedStorage};
 use serde::{Deserialize, Deserializer};
 
 use crate::context::UnityCatalogRequestContext;
+use axum::Json;
 use axum::extract::OriginalUri;
 use axum::http::{Method, Uri};
+use axum::response::{IntoResponse, Response};
 
 use crate::error::UnityCatalogError;
 use crate::state::UnityCatalogState;
@@ -411,6 +415,28 @@ pub(crate) fn require_principal(
     Ok(())
 }
 
+/// Resolves the catalog, and the schema in it, that a change is authorized on.
+///
+/// The caller decides on the stable IDs in the path and passes the same path to
+/// the change, with [`WriteOptions::with_expected_path`]. Without a principal
+/// nothing is read. In a workspace without a catalog nothing resolves.
+pub(crate) async fn resolve_path(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    catalog: &str,
+    schema: Option<&str>,
+    message_prefix: &str,
+) -> Result<ObjectPath, UnityCatalogError> {
+    require_principal(ctx, message_prefix)?;
+    let Some(reader) = authoritative_catalog_reader(state, ctx).await? else {
+        return Ok(ObjectPath::unresolved(catalog, schema));
+    };
+    reader
+        .resolve_path(catalog, schema)
+        .await
+        .map_err(map_catalog_error)
+}
+
 /// Authorizes a catalog, schema or table DDL operation against the request
 /// scope's compiled permission view.
 ///
@@ -456,11 +482,69 @@ pub(crate) async fn require_catalog_access(
         })
 }
 
+/// What the caller finished earlier with the key of this request, if the scope
+/// keeps receipts that name their caller.
+///
+/// A retry asks this before anything else. The names in it may lead to nothing
+/// now, or to another object, so they cannot authorize it.
+pub(crate) async fn completed_changes(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+) -> Result<Option<CompletedChanges>, UnityCatalogError> {
+    if ctx.idempotency_key.is_none()
+        || ctx.user_id.as_deref().is_none_or(str::is_empty)
+        || !uses_control_v1_catalog_authority(state, ctx)
+    {
+        return Ok(None);
+    }
+    Ok(catalog_authority(state, ctx)
+        .await?
+        .into_completed_changes())
+}
+
+/// Lets a metastore administrator retry with a receipt that does not name its
+/// principal or its object. Everyone else is refused it (ADR-045 section 7.5).
+pub(crate) async fn with_receipt_access(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    options: WriteOptions,
+) -> WriteOptions {
+    if ctx.idempotency_key.is_none() || !uses_control_v1_catalog_authority(state, ctx) {
+        return options;
+    }
+    match DetailView::resolve(state, ctx, true).await {
+        Ok(view) if view.0.as_ref().is_some_and(CallerView::is_administrator) => {
+            options.with_unattributed_receipts()
+        }
+        _ => options,
+    }
+}
+
+/// The view that decides what the answer to a finished change may show. `None`
+/// for a caller without any right, or when the view is unavailable or stale: the
+/// request is then refused like a new one.
+pub(crate) async fn completed_change_view(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+) -> Result<Option<DetailView>, UnityCatalogError> {
+    let view = DetailView::resolve(state, ctx, true).await?;
+    Ok(Some(view).filter(|view| view.0.as_ref().is_some_and(CallerView::is_admitted)))
+}
+
+/// The answer to a finished change. Without current read access to the recorded
+/// object it is the status only (ADR-045 section 7.3).
+pub(crate) fn completed_response<T: serde::Serialize>(content: Option<T>) -> Response {
+    content.map_or_else(
+        || Json(serde_json::json!({"status": "committed", "replayed": true})).into_response(),
+        |content| Json(content).into_response(),
+    )
+}
+
 /// Which catalogs and schemas a read may show in full.
 ///
 /// Properties and storage roots are shown only to a caller that may manage the
 /// object. Everyone else gets the fields of the native catalog reads.
-pub(crate) struct DetailView(Option<crate::catalog_access::CallerView>);
+pub(crate) struct DetailView(Option<CallerView>);
 
 impl DetailView {
     /// Resolves the view, unless `needed` says there is nothing to withhold.
@@ -482,7 +566,7 @@ impl DetailView {
                 .await
                 .filter(|permissions| permissions.fresh)
                 .map(|permissions| {
-                    crate::catalog_access::CallerView::new(
+                    CallerView::new(
                         permissions,
                         principal_id,
                         scope.metastore_id(),
@@ -495,6 +579,11 @@ impl DetailView {
     /// Whether the caller meets `access`, the right to manage the object.
     pub(crate) fn shows(&self, access: &crate::catalog_access::CatalogAccess) -> bool {
         self.0.as_ref().is_some_and(|view| view.allows(access))
+    }
+
+    /// What the caller may see, if the view was resolved.
+    pub(crate) fn visibility(&self) -> Option<crate::catalog_access::TableVisibility<'_>> {
+        self.0.as_ref().map(CallerView::tables)
     }
 }
 

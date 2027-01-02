@@ -54,7 +54,8 @@ async fn make_harness_with_backend(
         &storage,
         &[&table_id.to_string()],
         &[Privilege::Select, Privilege::Modify],
-    );
+    )
+    .await;
     Ok((Harness { router, storage }, table_id))
 }
 

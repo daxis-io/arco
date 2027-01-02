@@ -555,6 +555,7 @@ mod access {
     };
     use arco_catalog::authz::privileges::Privilege;
     use arco_core::ControlPlaneScope;
+    use arco_test_utils::object_id;
     use arco_uc::permissions::CompiledPermissionSource;
 
     use super::*;
@@ -588,15 +589,6 @@ mod access {
         fn revoke(&self, privilege: Privilege) {
             let mut rows = self.rows.lock().expect("rows");
             rows.retain(|row| row.2 != privilege);
-        }
-
-        /// Records the grants on a catalog and its schemas under its new name.
-        fn follow_rename(&self, from: &str, to: &str) {
-            for (_, id, _) in self.rows.lock().expect("rows").iter_mut() {
-                if id == from || id.starts_with(&format!("{from}.")) {
-                    id.replace_range(..from.len(), to);
-                }
-            }
         }
     }
 
@@ -685,6 +677,8 @@ mod access {
             if bound {
                 publish_marker(&fixture.storage).await;
             }
+            let catalog = object_id(&fixture.storage, CATALOG).await;
+            let schema = object_id(&fixture.storage, SCHEMA).await;
             let permissions = Arc::new(Permissions {
                 rows: Mutex::default(),
                 reads: AtomicUsize::new(usize::MAX),
@@ -696,13 +690,13 @@ mod access {
                     permissions.grant("METASTORE", scope.metastore_id(), Privilege::CreateCatalog);
                 }
                 Kind::Schema => {
-                    permissions.grant("CATALOG", CATALOG, Privilege::UseCatalog);
-                    permissions.grant("CATALOG", CATALOG, Privilege::CreateSchema);
+                    permissions.grant("CATALOG", &catalog, Privilege::UseCatalog);
+                    permissions.grant("CATALOG", &catalog, Privilege::CreateSchema);
                 }
                 Kind::Table => {
-                    permissions.grant("CATALOG", CATALOG, Privilege::UseCatalog);
-                    permissions.grant("SCHEMA", SCHEMA, Privilege::UseSchema);
-                    permissions.grant("SCHEMA", SCHEMA, Privilege::CreateTable);
+                    permissions.grant("CATALOG", &catalog, Privilege::UseCatalog);
+                    permissions.grant("SCHEMA", &schema, Privilege::UseSchema);
+                    permissions.grant("SCHEMA", &schema, Privilege::CreateTable);
                 }
             }
             let config = Config {
@@ -746,10 +740,8 @@ mod access {
         fn grant(&self, privilege: Privilege) {
             let id = self.first["id"].as_str().expect("ID");
             match self.kind {
-                Kind::Catalog => self.permissions.grant("CATALOG", "target", privilege),
-                Kind::Schema => self
-                    .permissions
-                    .grant("SCHEMA", "default.target", privilege),
+                Kind::Catalog => self.permissions.grant("CATALOG", id, privilege),
+                Kind::Schema => self.permissions.grant("SCHEMA", id, privilege),
                 Kind::Table => self.permissions.grant("TABLE", id, privilege),
             }
         }
@@ -873,9 +865,9 @@ mod access {
         for bound in [false, true] {
             let created = Created::new_in(Kind::Catalog, None, bound).await;
             let permissions = &created.permissions;
-            permissions.grant("CATALOG", "target", Privilege::UseCatalog);
-            permissions.grant("CATALOG", "target", Privilege::CreateSchema);
-            permissions.grant("SCHEMA", "target.child", Privilege::UseSchema);
+            let catalog = created.first["id"].as_str().expect("ID");
+            permissions.grant("CATALOG", catalog, Privilege::UseCatalog);
+            permissions.grant("CATALOG", catalog, Privilege::CreateSchema);
             let key = new_key();
             let uri = "/api/v1/catalogs/target/schemas";
             let create = async || {
@@ -884,13 +876,11 @@ mod access {
             };
             let first = create().await;
             assert_eq!(first.0, StatusCode::CREATED, "{}", first.1);
+            let schema = first.1["id"].as_str().expect("ID");
+            permissions.grant("SCHEMA", schema, Privilege::UseSchema);
             assert_eq!(create().await, first);
 
             created.fixture.rename_target(Kind::Catalog, "moved").await;
-            // Grants are matched by name, so at first they stay with the old one:
-            // they admit the request but do not show the schema.
-            assert_target_changed(Kind::Schema, &create().await);
-            permissions.follow_rename("target", "moved");
             for name_taken in [false, true] {
                 if name_taken {
                     let other = Kind::Catalog.body("target", "second");
@@ -945,9 +935,10 @@ mod access {
         let location = format!("gs://bucket/tenant={TENANT}/workspace={WORKSPACE}/data/target");
         let created = Created::new(Kind::Table, Some(&location)).await;
         assert_eq!(created.first["location"], json!(location));
+        let catalog = object_id(&created.fixture.storage, CATALOG).await;
         created
             .permissions
-            .grant("CATALOG", CATALOG, Privilege::Browse);
+            .grant("CATALOG", &catalog, Privilege::Browse);
         let (status, mut replay) = created.replay().await;
         assert_eq!(status, StatusCode::CREATED, "{replay}");
         assert!(!replay.to_string().contains("data/target"), "{replay}");

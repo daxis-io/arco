@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query as AxumQuery, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,7 @@ use arco_catalog::idempotency::{
 use arco_catalog::manifest::SnapshotInfo;
 use arco_catalog::{CatalogAuthorityKind, CatalogReader};
 use arco_core::TableFormat;
-use arco_uc::catalog_access::CatalogAccess;
+use arco_uc::catalog_access::{CatalogAccess, ObjectPath};
 
 use super::tables::ColumnDefinition;
 use crate::context::RequestContext;
@@ -144,7 +144,10 @@ impl Replay {
         let catalog = self
             .snapshot
             .catalog_by_id(id)
-            .filter(|catalog| self.view.catalog_visible(&catalog.name))
+            .filter(|catalog| {
+                let path = ObjectPath::catalog(&catalog.name, Some(catalog.id.clone()));
+                self.view.catalog_visible(&path)
+            })
             .ok_or_else(|| ApiError::from(replay_target_unavailable()))?;
         Ok(CatalogResponse {
             id: catalog.id.clone(),
@@ -156,14 +159,14 @@ impl Replay {
     }
 
     fn schema(&self, id: &str) -> Result<SchemaResponse, ApiError> {
-        let (catalog, schema) = self
+        let (path, schema) = self
             .snapshot
             .schema_by_id(id)
-            .filter(|(catalog, schema)| self.view.schema_visible(catalog, &schema.name))
+            .filter(|(path, _)| self.view.schema_visible(path))
             .ok_or_else(|| ApiError::from(replay_target_unavailable()))?;
         Ok(SchemaResponse {
             id: schema.id.clone(),
-            catalog: catalog.to_string(),
+            catalog: path.catalog_name().to_string(),
             name: schema.name.clone(),
             description: schema.description.clone(),
             created_at: format_timestamp(schema.created_at),
@@ -174,17 +177,17 @@ impl Replay {
     /// The location is a storage field: a caller that may only browse the table
     /// gets the answer without it.
     fn table(&self, id: &str) -> Result<SchemaTableResponse, ApiError> {
-        let (catalog, schema, table) = self
+        let (path, table) = self
             .snapshot
             .table_by_id(id)
             .map_err(ApiError::from)?
-            .filter(|(catalog, schema, _)| self.view.table_visible(catalog, &schema.name, id))
+            .filter(|(path, table)| self.view.table_visible(path, table))
             .ok_or_else(|| ApiError::from(replay_target_unavailable()))?;
-        let loadable = self.view.table_loadable(catalog, &schema.name, id);
+        let loadable = self.view.table_loadable(&path, table);
         Ok(SchemaTableResponse {
             id: table.id.clone(),
-            catalog: catalog.to_string(),
-            schema: schema.name.clone(),
+            catalog: path.catalog_name().to_string(),
+            schema: path.schema_name().unwrap_or_default().to_string(),
             name: table.name.clone(),
             description: table.description.clone(),
             location: table.location.clone().filter(|_| loadable),
@@ -218,6 +221,18 @@ pub struct CatalogResponse {
     pub created_at: String,
     /// Last update timestamp (ISO 8601).
     pub updated_at: String,
+}
+
+impl From<arco_catalog::writer::Catalog> for CatalogResponse {
+    fn from(catalog: arco_catalog::writer::Catalog) -> Self {
+        Self {
+            id: catalog.id,
+            name: catalog.name,
+            description: catalog.description,
+            created_at: format_timestamp(catalog.created_at),
+            updated_at: format_timestamp(catalog.updated_at),
+        }
+    }
 }
 
 /// List catalogs response.
@@ -257,6 +272,19 @@ pub struct SchemaResponse {
     pub updated_at: String,
 }
 
+impl SchemaResponse {
+    fn new(catalog: String, schema: arco_catalog::writer::Schema) -> Self {
+        Self {
+            id: schema.id,
+            catalog,
+            name: schema.name,
+            description: schema.description,
+            created_at: format_timestamp(schema.created_at),
+            updated_at: format_timestamp(schema.updated_at),
+        }
+    }
+}
+
 /// List schemas response.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ListSchemasResponse {
@@ -280,6 +308,33 @@ pub struct RegisterSchemaTableRequest {
     pub format: Option<String>,
     /// Column definitions.
     pub columns: Vec<ColumnDefinition>,
+}
+
+impl RegisterSchemaTableRequest {
+    fn authority_request(
+        &self,
+        format: String,
+    ) -> Result<arco_catalog::RegisterTableInSchemaRequest, ApiError> {
+        let columns = self.columns.iter().enumerate().map(|(ordinal, column)| {
+            Ok(arco_catalog::ColumnDefinition {
+                name: column.name.clone(),
+                data_type: column.data_type.clone(),
+                is_nullable: column.nullable,
+                ordinal: i32::try_from(ordinal)
+                    .map_err(|_| ApiError::bad_request("table has too many columns"))?,
+                description: column.description.clone(),
+            })
+        });
+        Ok(arco_catalog::RegisterTableInSchemaRequest {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            location: self.location.clone(),
+            format: Some(format),
+            table_type: None,
+            properties: None,
+            columns: columns.collect::<Result<_, ApiError>>()?,
+        })
+    }
 }
 
 impl RegisterSchemaTableRequest {
@@ -320,6 +375,26 @@ pub struct SchemaTableResponse {
     pub created_at: String,
     /// Last update timestamp (ISO 8601).
     pub updated_at: String,
+}
+
+impl SchemaTableResponse {
+    fn new(
+        catalog: String,
+        schema: String,
+        table: arco_catalog::writer::Table,
+    ) -> Result<Self, ApiError> {
+        Ok(Self {
+            id: table.id,
+            catalog,
+            schema,
+            name: table.name,
+            description: table.description,
+            location: table.location,
+            format: effective_table_format(table.format.as_deref())?,
+            created_at: format_timestamp(table.created_at),
+            updated_at: format_timestamp(table.updated_at),
+        })
+    }
 }
 
 /// List tables response.
@@ -503,7 +578,7 @@ pub(crate) async fn create_catalog(
     ctx: RequestContext,
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateCatalogRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     tracing::info!(
         tenant = %ctx.tenant,
         workspace = %ctx.workspace,
@@ -517,6 +592,25 @@ pub(crate) async fn create_catalog(
     // durable effect, including the idempotency claim below: a scope this
     // binary cannot write is refused without leaving a claim behind.
     catalog_authority::require_format_writes(&state, &ctx).await?;
+    if let Some(changes) = catalog_authz::completed_changes(&state, &ctx).await?
+        && let Some(catalog) = changes
+            .create_catalog_with_metadata(
+                &req.name,
+                req.description.as_deref(),
+                None,
+                None,
+                authority_write_options(&state, &ctx),
+            )
+            .await
+            .map_err(ApiError::from)?
+        && let Some(view) = catalog_authz::completed_change_view(&state, &ctx).await
+    {
+        let path = ObjectPath::catalog(&catalog.name, Some(catalog.id.clone()));
+        let visible = view.tables().catalog_visible(&path);
+        return Ok(catalog_authz::completed_create(
+            visible.then(|| CatalogResponse::from(catalog)),
+        ));
+    }
     let request_json = serde_json::json!({
         "name": &req.name,
         "description": &req.description
@@ -530,7 +624,7 @@ pub(crate) async fn create_catalog(
                 let (replay, id) = Replay::of_own_create(&state, &ctx, operation, &request_json)
                     .await
                     .ok_or(denial)?;
-                return Ok((StatusCode::CREATED, Json(replay.catalog(&id)?)));
+                return Ok((StatusCode::CREATED, Json(replay.catalog(&id)?)).into_response());
             }
         };
 
@@ -551,18 +645,17 @@ pub(crate) async fn create_catalog(
                 req.description.as_deref(),
                 None,
                 None,
-                authority_write_options(&state, &ctx),
+                catalog_authz::with_receipt_access(
+                    &state,
+                    &ctx,
+                    authority_write_options(&state, &ctx),
+                )
+                .await,
             )
             .await
             .map_err(ApiError::from)?;
-        let response = CatalogResponse {
-            id: catalog.id,
-            name: catalog.name,
-            description: catalog.description,
-            created_at: format_timestamp(catalog.created_at),
-            updated_at: format_timestamp(catalog.updated_at),
-        };
-        return Ok((StatusCode::CREATED, Json(response)));
+        let response = CatalogResponse::from(catalog);
+        return Ok((StatusCode::CREATED, Json(response)).into_response());
     }
 
     let request_hash = canonical_request_hash(&request_json)
@@ -600,7 +693,7 @@ pub(crate) async fn create_catalog(
             let response = Replay::resolve(view, &state, &ctx)
                 .await?
                 .catalog(&entity_id)?;
-            return Ok((StatusCode::CREATED, Json(response)));
+            return Ok((StatusCode::CREATED, Json(response)).into_response());
         }
         IdempotencyCheck::Conflict => {
             return Err(ApiError::conflict(
@@ -674,7 +767,8 @@ pub(crate) async fn create_catalog(
             created_at: format_timestamp(created.created_at),
             updated_at: format_timestamp(created.updated_at),
         }),
-    ))
+    )
+        .into_response())
 }
 
 /// List catalogs.
@@ -820,7 +914,7 @@ pub(crate) async fn create_schema(
     State(state): State<Arc<AppState>>,
     Path(catalog): Path<String>,
     Json(req): Json<CreateSchemaRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     tracing::info!(
         tenant = %ctx.tenant,
         workspace = %ctx.workspace,
@@ -835,12 +929,35 @@ pub(crate) async fn create_schema(
     // durable effect, including the idempotency claim below: a scope this
     // binary cannot write is refused without leaving a claim behind.
     catalog_authority::require_format_writes(&state, &ctx).await?;
+    if let Some(changes) = catalog_authz::completed_changes(&state, &ctx).await?
+        && let Some(schema) = changes
+            .create_schema_with_metadata(
+                &catalog,
+                &req.name,
+                req.description.as_deref(),
+                None,
+                None,
+                authority_write_options(&state, &ctx),
+            )
+            .await
+            .map_err(ApiError::from)?
+        && let Some(view) = catalog_authz::completed_change_view(&state, &ctx).await
+    {
+        let path = ObjectPath::catalog(&catalog, schema.catalog_id.clone())
+            .with_schema(&schema.name, Some(schema.id.clone()));
+        let visible = view.tables().schema_visible(&path);
+        return Ok(catalog_authz::completed_create(
+            visible.then(|| SchemaResponse::new(catalog, schema)),
+        ));
+    }
+    let path =
+        catalog_authz::resolve_path(&state, &ctx, &catalog, None, "create_schema_denied").await?;
     let request_json = serde_json::json!({
         "catalog": &catalog,
         "name": &req.name,
         "description": &req.description
     });
-    let access = CatalogAccess::create_schema(&catalog);
+    let access = CatalogAccess::create_schema(&path);
     let view =
         match catalog_authz::require_view(&state, &ctx, &access, "create_schema_denied").await {
             Ok(view) => view,
@@ -849,7 +966,7 @@ pub(crate) async fn create_schema(
                 let (replay, id) = Replay::of_own_create(&state, &ctx, operation, &request_json)
                     .await
                     .ok_or(denial)?;
-                return Ok((StatusCode::CREATED, Json(replay.schema(&id)?)));
+                return Ok((StatusCode::CREATED, Json(replay.schema(&id)?)).into_response());
             }
         };
 
@@ -862,19 +979,17 @@ pub(crate) async fn create_schema(
                 req.description.as_deref(),
                 None,
                 None,
-                authority_write_options(&state, &ctx),
+                catalog_authz::with_receipt_access(
+                    &state,
+                    &ctx,
+                    authority_write_options(&state, &ctx).with_expected_path(path),
+                )
+                .await,
             )
             .await
             .map_err(ApiError::from)?;
-        let response = SchemaResponse {
-            id: schema_record.id,
-            catalog,
-            name: schema_record.name,
-            description: schema_record.description,
-            created_at: format_timestamp(schema_record.created_at),
-            updated_at: format_timestamp(schema_record.updated_at),
-        };
-        return Ok((StatusCode::CREATED, Json(response)));
+        let response = SchemaResponse::new(catalog, schema_record);
+        return Ok((StatusCode::CREATED, Json(response)).into_response());
     }
 
     let request_hash = canonical_request_hash(&request_json)
@@ -912,7 +1027,7 @@ pub(crate) async fn create_schema(
             let response = Replay::resolve(view, &state, &ctx)
                 .await?
                 .schema(&entity_id)?;
-            return Ok((StatusCode::CREATED, Json(response)));
+            return Ok((StatusCode::CREATED, Json(response)).into_response());
         }
         IdempotencyCheck::Conflict => {
             return Err(ApiError::conflict(
@@ -936,7 +1051,8 @@ pub(crate) async fn create_schema(
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+        .with_request_id(&ctx.request_id)
+        .with_expected_path(path);
 
     let create_result = authority
         .create_schema_with_metadata(
@@ -994,7 +1110,8 @@ pub(crate) async fn create_schema(
             created_at: format_timestamp(created.created_at),
             updated_at: format_timestamp(created.updated_at),
         }),
-    ))
+    )
+        .into_response())
 }
 
 /// List schemas in a catalog.
@@ -1099,7 +1216,7 @@ pub(crate) async fn register_table_in_schema(
     State(state): State<Arc<AppState>>,
     Path((catalog, schema)): Path<(String, String)>,
     Json(req): Json<RegisterSchemaTableRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     tracing::info!(
         tenant = %ctx.tenant,
         workspace = %ctx.workspace,
@@ -1109,7 +1226,36 @@ pub(crate) async fn register_table_in_schema(
         "Registering table in schema"
     );
 
-    let access = CatalogAccess::create_table(&catalog, &schema);
+    if let Ok(format) = normalize_requested_format(req.format.as_deref())
+        && let Some(changes) = catalog_authz::completed_changes(&state, &ctx).await?
+        && let Some((mut table, path)) = changes
+            .register_table(
+                &catalog,
+                &schema,
+                req.authority_request(format)?,
+                authority_write_options(&state, &ctx),
+            )
+            .await
+            .map_err(ApiError::from)?
+        && let Some(view) = catalog_authz::completed_change_view(&state, &ctx).await
+    {
+        let path = path.filter(|path| view.tables().table_visible(path, &table));
+        let content = match path {
+            Some(path) => {
+                if !view.tables().table_loadable(&path, &table) {
+                    table.location = None;
+                }
+                Some(SchemaTableResponse::new(catalog, schema, table)?)
+            }
+            None => None,
+        };
+        return Ok(catalog_authz::completed_create(content));
+    }
+
+    let path =
+        catalog_authz::resolve_path(&state, &ctx, &catalog, Some(&schema), "create_table_denied")
+            .await?;
+    let access = CatalogAccess::create_table(&path);
     let view = match catalog_authz::require_view(&state, &ctx, &access, "create_table_denied").await
     {
         Ok(view) => view,
@@ -1122,7 +1268,7 @@ pub(crate) async fn register_table_in_schema(
             let (replay, id) = Replay::of_own_create(&state, &ctx, operation, &request)
                 .await
                 .ok_or(denial)?;
-            return Ok((StatusCode::CREATED, Json(replay.table(&id)?)));
+            return Ok((StatusCode::CREATED, Json(replay.table(&id)?)).into_response());
         }
     };
 
@@ -1149,51 +1295,23 @@ pub(crate) async fn register_table_in_schema(
     }
 
     if uses_control_v1(&state, &ctx) {
-        let columns = req
-            .columns
-            .into_iter()
-            .enumerate()
-            .map(|(ordinal, column)| {
-                Ok(arco_catalog::ColumnDefinition {
-                    name: column.name,
-                    data_type: column.data_type,
-                    is_nullable: column.nullable,
-                    ordinal: i32::try_from(ordinal)
-                        .map_err(|_| ApiError::bad_request("table has too many columns"))?,
-                    description: column.description,
-                })
-            })
-            .collect::<Result<Vec<_>, ApiError>>()?;
         let table = catalog_authority::resolve(&state, &ctx)
             .await?
             .register_table(
                 &catalog,
                 &schema,
-                arco_catalog::RegisterTableInSchemaRequest {
-                    name: req.name,
-                    description: req.description,
-                    location: req.location,
-                    format: Some(requested_format),
-                    table_type: None,
-                    properties: None,
-                    columns,
-                },
-                authority_write_options(&state, &ctx),
+                req.authority_request(requested_format)?,
+                catalog_authz::with_receipt_access(
+                    &state,
+                    &ctx,
+                    authority_write_options(&state, &ctx).with_expected_path(path),
+                )
+                .await,
             )
             .await
             .map_err(ApiError::from)?;
-        let response = SchemaTableResponse {
-            id: table.id,
-            catalog,
-            schema,
-            name: table.name,
-            description: table.description,
-            location: table.location,
-            format: effective_table_format(table.format.as_deref())?,
-            created_at: format_timestamp(table.created_at),
-            updated_at: format_timestamp(table.updated_at),
-        };
-        return Ok((StatusCode::CREATED, Json(response)));
+        let response = SchemaTableResponse::new(catalog, schema, table)?;
+        return Ok((StatusCode::CREATED, Json(response)).into_response());
     }
 
     let request_json = req.request_json(&catalog, &schema, &requested_format);
@@ -1232,7 +1350,7 @@ pub(crate) async fn register_table_in_schema(
             let response = Replay::resolve(view, &state, &ctx)
                 .await?
                 .table(&entity_id)?;
-            return Ok((StatusCode::CREATED, Json(response)));
+            return Ok((StatusCode::CREATED, Json(response)).into_response());
         }
         IdempotencyCheck::Conflict => {
             return Err(ApiError::conflict(
@@ -1256,7 +1374,8 @@ pub(crate) async fn register_table_in_schema(
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+        .with_request_id(&ctx.request_id)
+        .with_expected_path(path);
 
     let columns = req
         .columns
@@ -1336,7 +1455,8 @@ pub(crate) async fn register_table_in_schema(
             created_at: format_timestamp(created.created_at),
             updated_at: format_timestamp(created.updated_at),
         }),
-    ))
+    )
+        .into_response())
 }
 
 /// List tables in a schema.
@@ -1378,30 +1498,33 @@ pub(crate) async fn list_tables_in_schema(
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
-
-    let (page_tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
-        page_by_key(
-            reader
-                .list_tables(&catalog, &schema)
-                .await
+    let snapshot = reader
+        .legacy_table_snapshot()
+        .await
+        .map_err(ApiError::from)?;
+    let (page_tables, next_cursor, path) = if let Some(snapshot) = snapshot {
+        let (items, next) = page_by_key(
+            snapshot
+                .list_tables_in_schema(&catalog, &schema)
                 .map_err(ApiError::from)?,
             &query,
             |table| &table.name,
-        )?
+        )?;
+        (items, next, snapshot.resolve_path(&catalog, Some(&schema)))
     } else {
-        let page = reader
-            .list_tables_page(&catalog, &schema, catalog_list_request(&query)?)
+        let (page, path) = reader
+            .list_tables_page_with_path(&catalog, &schema, catalog_list_request(&query)?)
             .await
             .map_err(ApiError::from)?;
         let next = page.next_page_token().map(str::to_string);
-        (page.into_items(), next)
+        (page.into_items(), next, path)
     };
-    if !view.may_list(&catalog, &schema) {
+    if !view.may_list(&path) {
         return Err(catalog_authz::schema_not_found(&catalog, &schema));
     }
     let page_tables = page_tables
         .into_iter()
-        .filter(|table| view.table_visible(&catalog, &schema, &table.id))
+        .filter(|table| view.table_visible(&path, table))
         .collect::<Vec<_>>();
     let mut tables = Vec::new();
     for table in page_tables {
@@ -1461,16 +1584,15 @@ pub(crate) async fn get_table_in_schema(
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
-
-    let table = reader
-        .get_table(&catalog, &schema, &name)
+    let (table, path) = reader
+        .get_table_with_path(&catalog, &schema, &name)
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| {
             ApiError::not_found(format!("Table not found: {catalog}.{schema}.{name}"))
         })?;
     // A hidden table answers the same not-found as a missing one.
-    if !view.table_visible(&catalog, &schema, &table.id) {
+    if !view.table_visible(&path, &table) {
         return Err(ApiError::not_found(format!(
             "Table not found: {catalog}.{schema}.{name}"
         )));

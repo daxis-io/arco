@@ -4,7 +4,11 @@
 //! permission view and table model as the Unity Catalog facade, through
 //! `AppState::catalog_permissions` and [`arco_uc::catalog_access`]. The native
 //! API addresses schemas as namespaces of the implicit [`NATIVE_CATALOG`]
-//! catalog, so a native namespace `ns` is the schema securable `default.ns`.
+//! catalog, so a native namespace `ns` is the schema `ns` of that catalog.
+//!
+//! A route resolves the names in its request to an [`ObjectPath`] once
+//! ([`resolve_path`]), decides on the stable IDs in it, and binds the same path
+//! to the change it commits.
 //!
 //! The control-plane transaction service authorizes its catalog operations with
 //! the same [`require`], over HTTP, gRPC and root transactions, and so do the
@@ -12,19 +16,25 @@
 
 use std::sync::Arc;
 
+use arco_catalog::writer::Table;
 use arco_catalog::{
-    CatalogAuthority, CatalogError, KeyedTableReplay, MutationTarget, TableExpectation,
+    CatalogAuthority, CatalogAuthorityKind, CatalogError, CompletedChanges, KeyedTableReplay,
+    MutationTarget, TableExpectation, WriteOptions,
 };
 use arco_core::ControlPlaneScope;
 use arco_iceberg::context::IcebergRequestContext;
 use arco_iceberg::error::{IcebergError, IcebergResult};
 use arco_iceberg::state::ObjectAuthorizer;
-use arco_uc::catalog_access::{CallerView, CatalogAccess};
+use arco_uc::catalog_access::{CallerView, CatalogAccess, ObjectPath};
+use axum::Json;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::server::AppState;
+
+use super::catalog_authority;
 
 /// Catalog that native namespaces belong to.
 pub const NATIVE_CATALOG: &str = "default";
@@ -43,6 +53,31 @@ pub fn require_principal<'a>(
         .as_deref()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| ApiError::forbidden(format!("{operation}:unauthenticated_principal")))
+}
+
+/// Resolves the catalog, and the schema in it, that `operation` is decided on.
+///
+/// The caller also passes the path to the change, with
+/// [`WriteOptions::with_expected_path`](arco_catalog::WriteOptions::with_expected_path).
+///
+/// # Errors
+///
+/// Returns `403` when the request has no principal, before anything is read,
+/// and catalog read errors. A name that does not resolve is not an error:
+/// [`require`] then refuses everyone but a metastore administrator.
+pub async fn resolve_path(
+    state: &AppState,
+    ctx: &RequestContext,
+    catalog: &str,
+    schema: Option<&str>,
+    operation: &str,
+) -> Result<ObjectPath, ApiError> {
+    require_principal(ctx, operation)?;
+    catalog_authority::resolve_read(state, ctx)
+        .await?
+        .resolve_path(catalog, schema)
+        .await
+        .map_err(ApiError::from)
 }
 
 /// Authorizes `access` for the request principal, fail-closed.
@@ -148,20 +183,20 @@ impl TableReadView {
 
     /// Whether the caller may list tables in the schema.
     #[must_use]
-    pub fn may_list(&self, catalog: &str, schema: &str) -> bool {
-        self.0.tables().may_list(catalog, schema)
+    pub fn may_list(&self, schema: &ObjectPath) -> bool {
+        self.0.tables().may_list(schema)
     }
 
     /// Whether the caller may see the catalog.
     #[must_use]
-    pub fn catalog_visible(&self, catalog: &str) -> bool {
-        self.0.tables().catalog_visible(catalog)
+    pub fn catalog_visible(&self, path: &ObjectPath) -> bool {
+        self.0.tables().catalog_visible(path)
     }
 
     /// Whether the caller may see the schema.
     #[must_use]
-    pub fn schema_visible(&self, catalog: &str, schema: &str) -> bool {
-        self.0.tables().schema_visible(catalog, schema)
+    pub fn schema_visible(&self, path: &ObjectPath) -> bool {
+        self.0.tables().schema_visible(path)
     }
 
     /// Whether the caller still has any right in the workspace.
@@ -172,15 +207,79 @@ impl TableReadView {
 
     /// Whether the caller may see the table's storage fields too.
     #[must_use]
-    pub fn table_loadable(&self, catalog: &str, schema: &str, table_id: &str) -> bool {
-        self.0.tables().table_loadable(catalog, schema, table_id)
+    pub fn table_loadable(&self, schema: &ObjectPath, table: &Table) -> bool {
+        self.0.tables().table_loadable(schema, table)
     }
 
     /// Whether the caller may see the table on a point read or listing.
     #[must_use]
-    pub fn table_visible(&self, catalog: &str, schema: &str, table_id: &str) -> bool {
-        self.0.tables().table_visible(catalog, schema, table_id)
+    pub fn table_visible(&self, schema: &ObjectPath, table: &Table) -> bool {
+        self.0.tables().table_visible(schema, table)
     }
+}
+
+/// What the caller finished earlier with the key of this request, if the scope
+/// keeps receipts that name their caller.
+///
+/// A retry asks this before anything else. The names in it may lead to nothing
+/// now, or to another object, so they cannot authorize it.
+pub async fn completed_changes(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> Result<Option<CompletedChanges>, ApiError> {
+    let kind = state
+        .catalog_authority_bindings()
+        .resolve(&ctx.tenant, &ctx.workspace);
+    if ctx.idempotency_key.is_none()
+        || ctx.user_id.as_deref().is_none_or(str::is_empty)
+        || kind != CatalogAuthorityKind::ControlV1
+    {
+        return Ok(None);
+    }
+    // Only the create itself can read the head format of this fixture, and it
+    // answers from the receipt there.
+    #[cfg(feature = "test-utils")]
+    if state.inline_catalog_fixture.is_some() {
+        return Ok(None);
+    }
+    let authority = catalog_authority::resolve(state, ctx).await?;
+    Ok(authority.into_completed_changes())
+}
+
+/// Lets a metastore administrator retry with a receipt that does not name its
+/// principal or its object. Everyone else is refused it (ADR-045 section 7.5).
+pub async fn with_receipt_access(
+    state: &AppState,
+    ctx: &RequestContext,
+    options: WriteOptions,
+) -> WriteOptions {
+    let kind = state
+        .catalog_authority_bindings()
+        .resolve(&ctx.tenant, &ctx.workspace);
+    if ctx.idempotency_key.is_none() || kind != CatalogAuthorityKind::ControlV1 {
+        return options;
+    }
+    match TableReadView::resolve(state, ctx).await {
+        Ok(view) if view.0.is_administrator() => options.with_unattributed_receipts(),
+        _ => options,
+    }
+}
+
+/// The view that decides what the answer to a finished change may show. `None`
+/// for a caller without any right, or when the view is unavailable or stale: the
+/// request is then refused like a new one.
+pub async fn completed_change_view(state: &AppState, ctx: &RequestContext) -> Option<CallerView> {
+    let view = TableReadView::resolve(state, ctx).await.ok()?;
+    Some(view.0).filter(CallerView::is_admitted)
+}
+
+/// The answer to a finished create. Without current read access to the recorded
+/// object it is the status only (ADR-045 section 7.3).
+pub fn completed_create<T: serde::Serialize>(content: Option<T>) -> Response {
+    content.map_or_else(
+        || Json(serde_json::json!({"status": "committed", "replayed": true})).into_response(),
+        |content| (StatusCode::CREATED, Json(content)).into_response(),
+    )
 }
 
 /// Decides the Iceberg REST routes with the same rules and permission view as
@@ -223,6 +322,16 @@ impl ObjectAuthorizer for IcebergAuthorizer {
             .map_err(|error| iceberg_error(&error))
     }
 
+    fn require_principal(
+        &self,
+        ctx: &IcebergRequestContext,
+        operation: &'static str,
+    ) -> IcebergResult<()> {
+        require_principal(&native_context(ctx), operation)
+            .map(|_| ())
+            .map_err(|error| iceberg_error(&error))
+    }
+
     async fn read_view(&self, ctx: &IcebergRequestContext) -> IcebergResult<CallerView> {
         TableReadView::resolve(&self.0, &native_context(ctx))
             .await
@@ -236,14 +345,14 @@ impl ObjectAuthorizer for IcebergAuthorizer {
 ///
 /// `replay` is the read-only receipt probe for this request's key. When it
 /// finds a receipt that admits the caller, the target is the table that
-/// receipt recorded, not whatever the name resolves to now. A receipt that
-/// records no table is authorized at the schema, which covers any table the
-/// name resolved to. Without a receipt the target is the table the name
+/// receipt recorded, in the schema that held it, not whatever the names resolve
+/// to now. A receipt that does not record them admits only a metastore
+/// administrator. Without a receipt the target is the table the name
 /// resolves to, and an absent name is authorized at its schema, so the
 /// authority's not-found outcome is only reachable by a principal that could
-/// manage the schema. The returned expectation carries that decision into the
-/// mutation, which admits only that live identity, and only a receipt the
-/// decision covers.
+/// manage the schema. The returned expectation and schema path carry that
+/// decision into the mutation, which admits only those live identities, and only
+/// a receipt the decision covers.
 ///
 /// The mutation looks the receipt up again. One committed after the probe may
 /// need a different decision than the one made here; the mutation then refuses
@@ -260,15 +369,20 @@ pub async fn authorize_table_mutation(
     schema: &str,
     table: &str,
     operation: &str,
-) -> Result<TableExpectation, ApiError> {
+) -> Result<(TableExpectation, ObjectPath), ApiError> {
+    let path = reader
+        .resolve_path(NATIVE_CATALOG, Some(schema))
+        .await
+        .map_err(ApiError::from)?;
     let current = current_table_id(reader, schema, table).await?;
-    let target = MutationTarget::resolve(current, replay.await);
+    let target = MutationTarget::resolve(path, current, replay.await);
+    let path = target.path().clone();
     let access = target.table_id().map_or_else(
-        || CatalogAccess::manage_schema(NATIVE_CATALOG, schema),
-        |id| CatalogAccess::manage_table(NATIVE_CATALOG, schema, id),
+        || CatalogAccess::manage_schema(&path),
+        |id| CatalogAccess::manage_table(&path, id),
     );
     require(state, ctx, &access, operation).await?;
-    target.admit().map_err(ApiError::from)
+    Ok((target.admit().map_err(ApiError::from)?, path))
 }
 
 /// The stable ID a native table name resolves to now, or `None` when it does

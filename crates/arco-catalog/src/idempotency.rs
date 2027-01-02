@@ -881,13 +881,13 @@ impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
     ) -> Result<Option<(CatalogIdempotencyMarker, ObjectVersion)>> {
         let path = CatalogIdempotencyMarker::storage_path(operation, idempotency_key_hash);
 
-        let meta =
-            self.storage
-                .head(&path)
-                .await
-                .map_err(|e| CatalogError::InvariantViolation {
-                    message: format!("Failed to check idempotency marker existence: {e}"),
-                })?;
+        let meta = self
+            .storage
+            .head(&path)
+            .await
+            .map_err(|e| CatalogError::Storage {
+                message: format!("Failed to check idempotency marker existence: {e}"),
+            })?;
 
         let Some(meta) = meta else {
             return Ok(None);
@@ -900,7 +900,7 @@ impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
             // version, as the backend's own conditional write does.
             Err(arco_core::Error::NotFound(_)) => return Ok(None),
             Err(e) => {
-                return Err(CatalogError::InvariantViolation {
+                return Err(CatalogError::Storage {
                     message: format!("Failed to read idempotency marker: {e}"),
                 });
             }

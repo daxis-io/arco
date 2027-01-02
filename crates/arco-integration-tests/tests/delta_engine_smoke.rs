@@ -372,13 +372,6 @@ async fn run_engine_flow(engine: &str) {
         .expect("catalog-qualified schema id");
     let creator_storage =
         ScopedStorage::new(backend.clone(), tenant, workspace).expect("scoped storage");
-    arco_test_utils::seed_table_creator(
-        &creator_storage,
-        catalog_name,
-        schema_name,
-        SMOKE_PRINCIPAL,
-    )
-    .await;
     let server = ServerBuilder::new()
         .config(test_config())
         .storage_backend(backend.clone())
@@ -413,6 +406,13 @@ async fn run_engine_flow(engine: &str) {
     )
     .await;
     assert_eq!(create_schema, StatusCode::OK);
+    arco_test_utils::seed_table_creator(
+        &creator_storage,
+        catalog_name,
+        schema_name,
+        SMOKE_PRINCIPAL,
+    )
+    .await;
 
     let create_table = send_json(
         &router,
@@ -514,13 +514,6 @@ async fn run_engine_flow(engine: &str) {
     .await;
 
     let native_namespace = format!("{engine}_ns");
-    arco_test_utils::seed_table_creator(
-        &catalog_storage,
-        "default",
-        &native_namespace,
-        SMOKE_PRINCIPAL,
-    )
-    .await;
     let native_create_namespace = create_as_admin(
         &router,
         &catalog_storage,
@@ -531,6 +524,13 @@ async fn run_engine_flow(engine: &str) {
     )
     .await;
     assert_eq!(native_create_namespace, StatusCode::CREATED);
+    arco_test_utils::seed_table_creator(
+        &catalog_storage,
+        "default",
+        &native_namespace,
+        SMOKE_PRINCIPAL,
+    )
+    .await;
 
     let native_table_name = format!("{engine}_native_events");
     let native_create_table = send_json(

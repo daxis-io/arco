@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query as AxumQuery, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -163,7 +163,7 @@ pub(crate) async fn register_table(
     State(state): State<Arc<AppState>>,
     Path(namespace): Path<String>,
     Json(req): Json<RegisterTableRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     tracing::info!(
         tenant = %ctx.tenant,
         workspace = %ctx.workspace,
@@ -171,16 +171,6 @@ pub(crate) async fn register_table(
         table = %req.name,
         "Registering table"
     );
-
-    catalog_authz::require(
-        &state,
-        &ctx,
-        &CatalogAccess::create_table(catalog_authz::NATIVE_CATALOG, &namespace),
-        "create_table_denied",
-    )
-    .await?;
-
-    let requested_format = normalize_requested_format(req.format.as_deref())?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
@@ -191,6 +181,7 @@ pub(crate) async fn register_table(
     } else {
         options
     };
+    let options = catalog_authz::with_receipt_access(&state, &ctx, options).await;
 
     let columns: Vec<arco_catalog::ColumnDefinition> = req
         .columns
@@ -205,24 +196,76 @@ pub(crate) async fn register_table(
         })
         .collect();
 
+    let request = |format| arco_catalog::RegisterTableInSchemaRequest {
+        name: req.name.clone(),
+        description: req.description.clone(),
+        location: None,
+        format: Some(format),
+        table_type: None,
+        properties: None,
+        columns: columns.clone(),
+    };
+    if let Ok(format) = normalize_requested_format(req.format.as_deref())
+        && let Some(changes) = catalog_authz::completed_changes(&state, &ctx).await?
+        && let Some((table, path)) = changes
+            .register_table(
+                catalog_authz::NATIVE_CATALOG,
+                &namespace,
+                request(format),
+                options.clone(),
+            )
+            .await
+            .map_err(ApiError::from)?
+        && let Some(view) = catalog_authz::completed_change_view(&state, &ctx).await
+    {
+        let visible = path.is_some_and(|path| view.tables().table_visible(&path, &table));
+        let content = if visible {
+            let authority = catalog_authority::resolve_read(&state, &ctx).await?;
+            Some(registered_table(&authority, namespace, table).await?)
+        } else {
+            None
+        };
+        return Ok(catalog_authz::completed_create(content));
+    }
+
+    let path = catalog_authz::resolve_path(
+        &state,
+        &ctx,
+        catalog_authz::NATIVE_CATALOG,
+        Some(&namespace),
+        "create_table_denied",
+    )
+    .await?;
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_table(&path),
+        "create_table_denied",
+    )
+    .await?;
+
+    let requested_format = normalize_requested_format(req.format.as_deref())?;
+
     let authority = catalog_authority::resolve(&state, &ctx).await?;
     let table = authority
         .register_native_table(
             &namespace,
-            arco_catalog::RegisterTableInSchemaRequest {
-                name: req.name.clone(),
-                description: req.description.clone(),
-                location: None,
-                format: Some(requested_format.clone()),
-                table_type: None,
-                properties: None,
-                columns,
-            },
-            options,
+            request(requested_format),
+            options.with_expected_path(path),
         )
         .await
         .map_err(ApiError::from)?;
 
+    let response = registered_table(&authority, namespace, table).await?;
+    Ok((StatusCode::CREATED, Json(response)).into_response())
+}
+
+/// A registered table with its columns.
+async fn registered_table(
+    authority: &arco_catalog::CatalogAuthority,
+    namespace: String,
+    table: arco_catalog::writer::Table,
+) -> Result<TableResponse, ApiError> {
     let cols = authority
         .get_columns(&table.id)
         .await
@@ -249,7 +292,7 @@ pub(crate) async fn register_table(
         updated_at: format_timestamp(table.updated_at),
     };
 
-    Ok((StatusCode::CREATED, Json(response)))
+    Ok(response)
 }
 
 /// List tables in a namespace.
@@ -292,30 +335,30 @@ pub(crate) async fn list_tables(
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
-
     let snapshot = reader
         .legacy_table_snapshot()
         .await
         .map_err(ApiError::from)?;
 
-    let (tables, next_cursor, columns) = if let Some(snapshot) = snapshot {
+    let (tables, next_cursor, path, columns) = if let Some(snapshot) = snapshot {
         // Keep the legacy name cursor format. Control cursors carry their own revision.
         let (items, next) = page_by_key(
             snapshot.list_tables(&namespace).map_err(ApiError::from)?,
             &query,
             |table| &table.name,
         )?;
-        (items, next, snapshot.into())
+        let path = snapshot.resolve_path(catalog_authz::NATIVE_CATALOG, Some(&namespace));
+        (items, next, path, snapshot.into())
     } else {
-        let (page, columns) = reader
+        let (page, path, columns) = reader
             .list_native_tables_page_with_reader(&namespace, catalog_list_request(&query)?)
             .await
             .map_err(ApiError::from)?;
         let next = page.next_page_token().map(str::to_string);
-        (page.into_items(), next, columns)
+        (page.into_items(), next, path, columns)
     };
 
-    if !view.may_list(catalog_authz::NATIVE_CATALOG, &namespace) {
+    if !view.may_list(&path) {
         return Err(catalog_authz::schema_not_found(
             catalog_authz::NATIVE_CATALOG,
             &namespace,
@@ -323,7 +366,7 @@ pub(crate) async fn list_tables(
     }
     let tables = tables
         .into_iter()
-        .filter(|table| view.table_visible(catalog_authz::NATIVE_CATALOG, &namespace, &table.id))
+        .filter(|table| view.table_visible(&path, table))
         .collect::<Vec<_>>();
 
     let mut responses = Vec::new();
@@ -400,14 +443,13 @@ pub(crate) async fn get_table(
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
-
-    let (table, columns) = reader
+    let (table, path, columns) = reader
         .get_native_table_with_reader(&namespace, &name)
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Table not found: {namespace}.{name}")))?;
     // A hidden table answers the same not-found as a missing one.
-    if !view.table_visible(catalog_authz::NATIVE_CATALOG, &namespace, &table.id) {
+    if !view.table_visible(&path, &table) {
         return Err(ApiError::not_found(format!(
             "Table not found: {namespace}.{name}"
         )));
@@ -491,13 +533,14 @@ pub(crate) async fn update_table(
     } else {
         options
     };
+    let options = catalog_authz::with_receipt_access(&state, &ctx, options).await;
 
     let patch = arco_catalog::TablePatch {
         description: req.description.map(Some),
         ..Default::default()
     };
 
-    let expect = catalog_authz::authorize_table_mutation(
+    let (expect, schema_path) = catalog_authz::authorize_table_mutation(
         &state,
         &ctx,
         &reader,
@@ -510,7 +553,13 @@ pub(crate) async fn update_table(
 
     let authority = catalog_authority::resolve(&state, &ctx).await?;
     let table = authority
-        .update_native_table_expecting(&namespace, &name, patch, expect, options)
+        .update_native_table_expecting(
+            &namespace,
+            &name,
+            patch,
+            expect,
+            options.with_expected_path(schema_path),
+        )
         .await
         .map_err(ApiError::from)?;
 
@@ -588,8 +637,9 @@ pub(crate) async fn drop_table(
     } else {
         options
     };
+    let options = catalog_authz::with_receipt_access(&state, &ctx, options).await;
 
-    let expect = catalog_authz::authorize_table_mutation(
+    let (expect, schema_path) = catalog_authz::authorize_table_mutation(
         &state,
         &ctx,
         &reader,
@@ -608,7 +658,12 @@ pub(crate) async fn drop_table(
 
     catalog_authority::resolve(&state, &ctx)
         .await?
-        .drop_native_table_expecting(&namespace, &name, expect, options)
+        .drop_native_table_expecting(
+            &namespace,
+            &name,
+            expect,
+            options.with_expected_path(schema_path),
+        )
         .await
         .map_err(ApiError::from)?;
 

@@ -131,9 +131,11 @@ Probes receive no admin grants. A starter grant names one declared principal,
 the stable ID of an active native catalog or schema, and one of
 `USE_CATALOG`, `CREATE_SCHEMA`, `USE_SCHEMA`, or `CREATE_TABLE`, on the
 corresponding securable type. It does not imply parent usage or create
-catalog objects. Today's routes look catalog and schema grants up by name and
-do not read `CREATE_SCHEMA`, so a starter grant is recorded but has no effect on
-them. Do not put credentials or tokens in the file.
+catalog objects. Today's routes do not read `CREATE_SCHEMA`, and read the others
+only when the ledger also has an active record of the object with the same type
+and ID. No route or command writes such a record for a catalog or schema yet, so
+a starter grant is recorded but has no effect on them. Do not put credentials or
+tokens in the file.
 
 ```json
 {
@@ -279,6 +281,95 @@ log then names the key and this permission.
 The caller's identity always comes from a signed token, in debug mode too.
 The server needs both `ARCO_JWT_ISSUER` and `ARCO_JWT_AUDIENCE`. For local use,
 sign a test token. The metastore ID must equal the workspace ID.
+
+## Grants recorded on a catalog or schema name
+
+Releases before ADR-054 looked up catalog and schema grants by name: `lake` for a
+catalog and `lake.sales` for a schema. They applied to whatever had the name.
+Grants are now looked up by the stable ID only. Rows on a name match nothing, and
+they are not converted: a name does not show which object a grant was meant for.
+Metastore grants and table grants are not affected.
+
+After the upgrade, a principal that had access through such a row is refused
+until the access is granted again:
+
+1. Before the upgrade, list the active grants in the metastore ledger whose type
+   is `CATALOG` or `SCHEMA` and whose object ID is a name.
+2. For each one, choose between two different decisions, and record which one you
+   made and why:
+   - **Recover the old grant.** You have evidence of the object that had the name
+     when the grant was made, such as its ID and creation time in a catalog
+     snapshot or audit record from that time. Use that ID. If that object was
+     dropped since, there is nothing to recover.
+   - **Make a new grant.** Without such evidence, someone with the authority to
+     grant access decides that the principal should have it on an object that
+     exists today. Use the ID of that object.
+
+   Looking up today's name does not show which object an old grant was about:
+   another object may have taken the name since. So it can support a new grant, but
+   it is no evidence for recovering an old one. For a new grant, the native
+   `GET /api/v1/catalogs` and `GET /api/v1/catalogs/{catalog}/schemas` return the
+   ID as `id`.
+3. Record the object and the grant in the ledger again under that ID, in the way
+   that the old rows were recorded. Arco has no route for it.
+4. Revoke the old rows. They have no effect, so this is for tidiness.
+
+Until then a principal with `MANAGE` on the metastore can do the work.
+
+The following also changes:
+
+- Only a metastore administrator can use a catalog or schema name that leads to no
+  object. That includes `default` in a workspace whose legacy catalog has schemas
+  but no catalog record yet.
+- On the `control/v1` authority, a create, update, rename or delete that succeeded
+  and is sent again by the same principal with the same `Idempotency-Key` is
+  answered from its receipt, whatever its names lead to now. The answer shows the
+  object only to a caller who may read it now, and is otherwise
+  `{"status": "committed", "replayed": true}`. A delete needs the right to manage
+  the recorded object.
+  Only receipts written after the scope's format marker, and for deletes by this
+  release or later, can do this. An older receipt does not say who made the change,
+  or which object was deleted, so it answers only a metastore administrator. Anyone
+  else who sends such a request again is refused, also right after it succeeded in a
+  scope without the marker. Publish the marker before clients depend on keyed
+  retries.
+- A retry of an update, rename or delete of a table is authorized on the schema that
+  held the table, not on a schema that has its name now.
+- The Iceberg creates, registrations and property updates, and the native and
+  Iceberg creates of a namespace, are authorized like a new request. A retry of an
+  Iceberg create or registration also needs read access to the object that it made,
+  and is refused with `403` and `completed_read_access_required` without it, whether
+  or not the object still exists. A retry of the native create of a namespace is then
+  answered with the status only, or with `409` on the legacy authority.
+- The key of an Iceberg registration covers the table name, the
+  `metadata-location`, and the table location and properties in that metadata file.
+  It does not cover the rest of the file, or `overwrite`, which a retry may change.
+  - If the file cannot be read for a moment, the retry of the recorded caller gets
+    `503`. Send it again with the same key to finish the table.
+  - If the file was removed after the registration, the server cannot repeat it. The
+    retry is then treated as a new request: it gets `AlreadyExistsException` while
+    the table exists, or `400` with `overwrite`. Keep the file until the registration
+    has succeeded.
+- On the legacy authority, a native create of a schema or table is refused with `412`
+  when its catalog or schema was replaced during the request. The refusal is recorded
+  for its `Idempotency-Key`, like every other `4xx`. A retry with that key gets the
+  same `412`, so it cannot create the object in the replacement. Use a new key for a
+  create that is meant for the replacement.
+- A transaction claim from the last releases before the upgrade recorded the
+  catalog and schema names without their IDs. Only a metastore administrator can
+  read the outcome of such a transaction or retry it.
+
+### Rolling back
+
+On the `control/v1` authority, a release from before this change cannot read the
+receipts that this release writes for a delete of a catalog, schema or table in a
+scope with its format marker. After a rollback, a retry of such a delete with its
+`Idempotency-Key`, and every tool of the older release that decodes that receipt,
+fails. The delete itself stays done. The catalog loads, and other requests and
+receipts are not affected. Go back to this release to retry or inspect those deletes.
+
+An older release also looks up grants by name again, so grants on an ID have no
+effect there, and rows on a name that were not revoked do.
 
 ## Forward-only orphan exception
 
@@ -479,8 +570,8 @@ reason. Control/v1 timestamp regression takes precedence for every
 time-based mapping. An older gap can leave a recent catalog address provable.
 
 A grant on a schema with a dot in its name or its catalog's always needs an exact
-approval. Its [object ID](./catalog-privilege-matrix.md#principles), such as
-`a~~b~1c`, can also be the name of a namespace from before catalogs had IDs, and
+approval. The object ID that such a grant had, such as
+`a~~b~1c` for schema `b.c` of catalog `a`, can also be the name of a namespace from before catalogs had IDs, and
 no history tells which one the grant meant. The planner reports
 `ambiguous_historical_name` for every schema grant whose ID contains `~~` and no
 dot, and for every table grant whose name starts with such a schema.

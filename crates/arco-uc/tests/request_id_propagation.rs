@@ -25,32 +25,12 @@ fn test_router() -> axum::Router {
 ///
 /// `POST /tables` requires `CREATE_TABLE` on the target schema, so every
 /// request the harness sends carries a trusted principal and the state carries
-/// a compiled view granting that principal the privilege on the schemas these
-/// tests use. Requests without both are denied 403 — that is the fail-closed
+/// a compiled view that makes that principal the metastore administrator. Requests without both are denied 403 — that is the fail-closed
 /// posture under test, not harness noise.
 const TEST_PRINCIPAL: &str = "user_test";
 
 fn create_table_permissions() -> CompiledPermissionSet {
-    let mut rows = Vec::new();
-    for catalog in ["main", "main2"] {
-        for schema in ["analytics", "default"] {
-            let object_id = format!("{catalog}.{schema}");
-            rows.push(CompiledPermissionRow {
-                principal_id: TEST_PRINCIPAL.to_string(),
-                object_id: object_id.clone(),
-                object_type: "SCHEMA".to_string(),
-                privilege: Privilege::CreateTable,
-                source: "grant".to_string(),
-                source_grant_id: Some(format!("grant_{catalog}_{schema}")),
-                source_principal_id: TEST_PRINCIPAL.to_string(),
-                source_object_id: object_id.clone(),
-                inheritance_path: object_id,
-                grant_option: false,
-                group_snapshot_version: "groups-test".to_string(),
-            });
-        }
-    }
-    rows.push(metastore_admin_row("tenant1", "workspace1"));
+    let rows = vec![metastore_admin_row("tenant1", "workspace1")];
     CompiledPermissionSet::new("event_test", "groups-test", true, rows)
 }
 

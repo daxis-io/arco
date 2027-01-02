@@ -11,13 +11,14 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-use crate::catalog_access::{CatalogAccess, TableVisibility};
+use crate::catalog_access::{CatalogAccess, ObjectPath, TableVisibility};
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogErrorResponse, UnityCatalogResult};
 use crate::routes::{common, preview};
@@ -267,25 +268,23 @@ pub(crate) async fn get_tables(
         scope.metastore_id(),
         &ctx.request_id,
     );
-    let schema_visible = visibility.may_list(&catalog_name, &schema_name);
-
     let reader = common::authoritative_catalog_reader(&state, &ctx)
         .await?
         .ok_or_else(|| UnityCatalogError::NotFound {
             message: format!("catalog not found: {catalog_name}"),
         })?;
-    let page = reader
-        .list_tables_page(&catalog_name, &schema_name, pagination)
+    let (page, path) = reader
+        .list_tables_page_with_path(&catalog_name, &schema_name, pagination)
         .await
         .map_err(common::map_catalog_error)?;
-    if !schema_visible {
+    if !visibility.may_list(&path) {
         return Err(schema_not_found(&catalog_name, &schema_name));
     }
     let next_page_token = page.next_page_token().map(str::to_string);
     let tables = page
         .into_items()
         .into_iter()
-        .filter(|table| visibility.table_visible(&catalog_name, &schema_name, &table.id))
+        .filter(|table| visibility.table_visible(&path, table))
         .map(|table| table_info_base(&catalog_name, &schema_name, table))
         .collect::<Vec<_>>();
     tracing::debug!(
@@ -326,11 +325,12 @@ pub(crate) async fn get_tables(
         (status = 500, description = "Internal server error.", body = UnityCatalogErrorResponse),
     )
 )]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn post_tables(
     State(state): State<UnityCatalogState>,
     Extension(ctx): Extension<UnityCatalogRequestContext>,
     payload: Json<CreateTablePayload>,
-) -> UnityCatalogResult<Json<TableInfo>> {
+) -> UnityCatalogResult<Response> {
     let Json(payload) = payload;
     let _ = payload.extra;
 
@@ -362,6 +362,42 @@ pub(crate) async fn post_tables(
         "unity catalog create table on authoritative catalog state"
     );
 
+    let request = RegisterTableInSchemaRequest {
+        name: name.clone(),
+        description: payload.comment.clone(),
+        location: Some(storage_location.clone()),
+        format: Some(data_source_format.to_ascii_lowercase()),
+        table_type: Some(table_type.clone()),
+        properties: payload.properties.clone(),
+        columns: column_definitions(&columns)?,
+    };
+    if let Some(changes) = common::completed_changes(&state, &ctx).await?
+        && let Some((table, path)) = changes
+            .register_table(
+                &catalog_name,
+                &schema_name,
+                request.clone(),
+                common::writer_options(&state, &ctx),
+            )
+            .await
+            .map_err(common::map_catalog_error)?
+        && let Some(view) = common::completed_change_view(&state, &ctx).await?
+    {
+        let shown = view.visibility().zip(path).and_then(|(view, path)| {
+            view.table_visible(&path, &table)
+                .then(|| view.table_loadable(&path, &table))
+        });
+        return Ok(common::completed_response(shown.map(|loadable| {
+            let mut info = table_info_base(&catalog_name, &schema_name, table);
+            info.columns = Some(columns);
+            if !loadable {
+                info.storage_location = None;
+                info.properties = None;
+            }
+            info
+        })));
+    }
+
     // #358 sibling-route closure: the client-supplied storage_location is a
     // governed-location channel. When a storage-governance projection exists
     // for this scope it must resolve to a bound path authority
@@ -377,10 +413,18 @@ pub(crate) async fn post_tables(
     // idempotency mutation.
     // UC semantics also require parent usage: USE_CATALOG on the catalog and
     // USE_SCHEMA on the schema, in addition to CREATE_TABLE on the schema.
+    let path = common::resolve_path(
+        &state,
+        &ctx,
+        &catalog_name,
+        Some(&schema_name),
+        "create_table_denied",
+    )
+    .await?;
     common::require_catalog_access(
         &state,
         &ctx,
-        &CatalogAccess::create_table(&catalog_name, &schema_name),
+        &CatalogAccess::create_table(&path),
         "create_table_denied",
     )
     .await?;
@@ -412,22 +456,18 @@ pub(crate) async fn post_tables(
     .await
     .map_err(common::map_catalog_error)?;
 
-    let authoritative_columns = column_definitions(&columns)?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     let table = authority
         .register_table(
             &catalog_name,
             &schema_name,
-            RegisterTableInSchemaRequest {
-                name: name.clone(),
-                description: payload.comment.clone(),
-                location: Some(storage_location.clone()),
-                format: Some(data_source_format.to_ascii_lowercase()),
-                table_type: Some(table_type.clone()),
-                properties: payload.properties.clone(),
-                columns: authoritative_columns,
-            },
-            common::writer_options(&state, &ctx),
+            request,
+            common::with_receipt_access(
+                &state,
+                &ctx,
+                common::writer_options(&state, &ctx).with_expected_path(path),
+            )
+            .await,
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -444,7 +484,7 @@ pub(crate) async fn post_tables(
 
     let mut response = table_info_base(&catalog_name, &schema_name, table);
     response.columns = Some(columns);
-    Ok(Json(response))
+    Ok(Json(response).into_response())
 }
 
 /// Gets a table by full name (`catalog.schema.table`).
@@ -496,13 +536,13 @@ pub(crate) async fn get_table(
     let reader = common::authoritative_catalog_reader(&state, &ctx)
         .await?
         .ok_or_else(|| table_not_found(&catalog_name, &schema_name, &table_name))?;
-    let (table, columns) = reader
+    let (table, columns, path) = reader
         .get_table_with_columns(&catalog_name, &schema_name, &table_name)
         .await
         .map_err(common::map_catalog_error)?
         .ok_or_else(|| table_not_found(&catalog_name, &schema_name, &table_name))?;
     // A hidden table answers the same not-found as a missing one.
-    if !visibility.table_visible(&catalog_name, &schema_name, &table.id) {
+    if !visibility.table_visible(&path, &table) {
         return Err(table_not_found(&catalog_name, &schema_name, &table_name));
     }
     let mut info = table_info_base(&catalog_name, &schema_name, table);
@@ -549,9 +589,14 @@ pub(crate) async fn delete_table(
     // the table is authorized on that table, through its receipt. A name without
     // either is authorized at its schema, so the not-found below is reachable
     // only by a principal that could manage the schema.
-    let options = common::writer_options(&state, &ctx);
-    let (current, replay) = match common::authoritative_catalog_reader(&state, &ctx).await? {
+    let options =
+        common::with_receipt_access(&state, &ctx, common::writer_options(&state, &ctx)).await;
+    let (path, current, replay) = match common::authoritative_catalog_reader(&state, &ctx).await? {
         Some(reader) => {
+            let path = reader
+                .resolve_path(&catalog_name, Some(&schema_name))
+                .await
+                .map_err(common::map_catalog_error)?;
             let current = match reader
                 .get_table(&catalog_name, &schema_name, &table_name)
                 .await
@@ -569,17 +614,22 @@ pub(crate) async fn delete_table(
                     options.clone(),
                 )
                 .await;
-            (current, replay)
+            (path, current, replay)
         }
-        None => (None, Ok(None)),
+        None => (
+            ObjectPath::unresolved(&catalog_name, Some(&schema_name)),
+            None,
+            Ok(None),
+        ),
     };
     let other_format = current
         .as_ref()
         .is_some_and(|table| !is_iceberg_table(table.format.as_deref()));
-    let target = MutationTarget::resolve(current.map(|table| table.id), replay);
+    let target = MutationTarget::resolve(path, current.map(|table| table.id), replay);
+    let path = target.path().clone();
     let access = target.table_id().map_or_else(
-        || CatalogAccess::manage_schema(&catalog_name, &schema_name),
-        |id| CatalogAccess::manage_table(&catalog_name, &schema_name, id),
+        || CatalogAccess::manage_schema(&path),
+        |id| CatalogAccess::manage_table(&path, id),
     );
     common::require_catalog_access(&state, &ctx, &access, "delete_table_denied").await?;
     let replayed = target.replayed();
@@ -596,7 +646,13 @@ pub(crate) async fn delete_table(
     // the table this delete dropped.
     let authority = common::catalog_authority(&state, &ctx).await?;
     authority
-        .drop_table_expecting(&catalog_name, &schema_name, &table_name, expect, options)
+        .drop_table_expecting(
+            &catalog_name,
+            &schema_name,
+            &table_name,
+            expect,
+            options.with_expected_path(path),
+        )
         .await
         .map_err(common::map_catalog_error)?;
 
@@ -762,6 +818,10 @@ mod tests {
         );
 
         // The dropping principal owns the table and holds its parents' usage.
+        let parents = arco_catalog::CatalogReader::new(scoped_storage.clone())
+            .resolve_path("main", Some("sales"))
+            .await
+            .expect("read the fixture catalog");
         let owned = |object_id: &str, object_type: &str, privilege| {
             arco_catalog::authz::compiler::CompiledPermissionRow {
                 principal_id: "user_owner".to_string(),
@@ -783,12 +843,12 @@ mod tests {
             true,
             vec![
                 owned(
-                    "main",
+                    parents.catalog_id().expect("fixture catalog"),
                     "CATALOG",
                     arco_catalog::authz::privileges::Privilege::UseCatalog,
                 ),
                 owned(
-                    "main.sales",
+                    parents.schema_id().expect("fixture schema"),
                     "SCHEMA",
                     arco_catalog::authz::privileges::Privilege::UseSchema,
                 ),

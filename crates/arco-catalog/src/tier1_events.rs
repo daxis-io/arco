@@ -252,6 +252,22 @@ impl CatalogDdlEvent {
             | Self::TableRegistered { .. } => None,
         }
     }
+
+    /// The ID of the schema that this event changes, or that holds its table.
+    #[must_use]
+    pub fn schema_id(&self) -> &str {
+        match self {
+            Self::NamespaceCreated { namespace } | Self::NamespaceUpdated { namespace } => {
+                &namespace.id
+            }
+            Self::TableRegistered { table, .. } | Self::TableUpdated { table } => {
+                &table.namespace_id
+            }
+            Self::NamespaceDeleted { namespace_id, .. }
+            | Self::TableDropped { namespace_id, .. }
+            | Self::TableRenamed { namespace_id, .. } => namespace_id,
+        }
+    }
 }
 
 impl CatalogEventPayload for CatalogDdlEvent {

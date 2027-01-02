@@ -3,9 +3,13 @@
 use std::sync::Arc;
 
 use arco_catalog::authz::formats::{FormatAccess, load_legacy_format_gate};
-use arco_catalog::authz::object_access::{CallerView, CatalogAccess};
+use arco_catalog::authz::object_access::{CallerView, CatalogAccess, ObjectPath};
 use arco_catalog::metastore::ledger::MetastoreLedger;
-use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
+use arco_catalog::write_options::WriteOptions;
+use arco_catalog::writer::Table;
+use arco_catalog::{
+    CatalogAuthority, CatalogAuthorityKind, RecordedCreate, StateScope, Tier1Compactor,
+};
 
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
@@ -17,11 +21,8 @@ use crate::state::IcebergState;
 /// (ADR-045 phase P2): the write records it as actor and, after the scope's
 /// format-capability marker, as the owner of a create, and binds the receipt.
 /// They change no allow or deny decision: [`require`] makes it first.
-pub(super) fn write_options(
-    state: &IcebergState,
-    ctx: &IcebergRequestContext,
-) -> arco_catalog::write_options::WriteOptions {
-    let mut options = arco_catalog::write_options::WriteOptions::default()
+pub(super) fn write_options(state: &IcebergState, ctx: &IcebergRequestContext) -> WriteOptions {
+    let mut options = WriteOptions::default()
         .with_actor(format!("iceberg-api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
     if let Some(caller) = caller(ctx) {
@@ -49,6 +50,21 @@ pub(super) fn caller(
 /// The catalog whose schemas are the Iceberg namespaces.
 pub(super) const NATIVE_CATALOG: &str = "default";
 
+/// Resolves the catalog of the Iceberg namespaces, and the schema of one, to
+/// the stable IDs that a request is authorized on. A change binds the same path,
+/// with [`WriteOptions::with_expected_path`].
+///
+/// [`WriteOptions::with_expected_path`]: arco_catalog::write_options::WriteOptions::with_expected_path
+pub(super) async fn resolve_path(
+    catalog: &CatalogAuthority,
+    namespace: Option<&str>,
+) -> IcebergResult<ObjectPath> {
+    catalog
+        .resolve_path(NATIVE_CATALOG, namespace)
+        .await
+        .map_err(IcebergError::from)
+}
+
 /// Requires `access` for a change by the request's principal.
 pub(super) async fn require(
     state: &IcebergState,
@@ -62,20 +78,147 @@ pub(super) async fn require(
         .await
 }
 
+/// Refuses a change without a principal before the catalog is read, so that the
+/// answer does not depend on the state of the workspace.
+pub(super) fn require_principal(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    operation: &'static str,
+) -> IcebergResult<()> {
+    state.object_authorizer.require_principal(ctx, operation)
+}
+
+/// Lets a metastore administrator retry with a receipt that does not name its
+/// principal or its object. Everyone else is refused it (ADR-045 section 7.5).
+pub(super) async fn with_receipt_access(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    options: WriteOptions,
+) -> WriteOptions {
+    if ctx.idempotency_key.is_none() || !is_control_v1(state, ctx) {
+        return options;
+    }
+    match read_view(state, ctx).await {
+        Ok(view) if view.is_administrator() => options.with_unattributed_receipts(),
+        _ => options,
+    }
+}
+
+/// Requires that the caller may read the table that an earlier attempt of its
+/// create or registration made, before the answer shows it (ADR-045 section 7.3).
+pub(super) async fn require_replay_read(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    schema: &ObjectPath,
+    table: &Table,
+) -> IcebergResult<()> {
+    let view = read_view(state, ctx).await?;
+    if view.tables().table_loadable(schema, table) {
+        return Ok(());
+    }
+    Err(read_access_required())
+}
+
+/// What a retry of a finished create or registration is told instead of a refusal
+/// that depends on whether the table still exists.
+#[derive(Default)]
+pub(super) struct ReplayDenial(Option<IcebergError>);
+
+impl ReplayDenial {
+    /// Decides on the recorded table ID, whether or not the table still exists.
+    pub(super) async fn of(
+        state: &IcebergState,
+        ctx: &IcebergRequestContext,
+        schema: &ObjectPath,
+        recorded: Option<&RecordedCreate>,
+    ) -> IcebergResult<Self> {
+        let Some(recorded) = recorded.filter(|recorded| recorded.committed) else {
+            return Ok(Self(None));
+        };
+        let view = read_view(state, ctx).await?;
+        let readable = view.tables().table_id_loadable(schema, &recorded.id);
+        Ok(Self((!readable).then(read_access_required)))
+    }
+
+    /// Replaces the refusal of a step by the one for a caller without read access. A
+    /// server error stays: the retry can still have a publication to finish, and its
+    /// client has to send it again.
+    pub(super) fn instead_of<T>(&mut self, outcome: IcebergResult<T>) -> IcebergResult<T> {
+        match outcome {
+            Err(error) if !error.status_code().is_server_error() => {
+                Err(self.0.take().unwrap_or(error))
+            }
+            outcome => outcome,
+        }
+    }
+}
+
+/// Requires that the caller may see the namespace that an earlier attempt of its
+/// create made, whether or not it still exists.
+pub(super) async fn require_recorded_namespace_read(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    path: &ObjectPath,
+    namespace: &str,
+    recorded: Option<RecordedCreate>,
+) -> IcebergResult<()> {
+    let Some(recorded) = recorded.filter(|recorded| recorded.committed) else {
+        return Ok(());
+    };
+    let schema = path.clone().with_schema(namespace, Some(recorded.id));
+    let view = read_view(state, ctx).await?;
+    if view.tables().schema_visible(&schema) {
+        return Ok(());
+    }
+    Err(read_access_required())
+}
+
+fn read_access_required() -> IcebergError {
+    IcebergError::Forbidden {
+        message: "completed_read_access_required".to_string(),
+    }
+}
+
 /// Requires `MODIFY` on the table a commit is for. An absent table is decided
 /// at its schema, so only a principal that manages the schema learns that it
 /// is absent.
 pub(super) async fn require_commit(
     state: &IcebergState,
     ctx: &IcebergRequestContext,
-    namespace: &str,
+    schema: &ObjectPath,
     table_id: Option<&str>,
 ) -> IcebergResult<()> {
     let access = table_id.map_or_else(
-        || CatalogAccess::manage_schema(NATIVE_CATALOG, namespace),
-        |id| CatalogAccess::commit_table(NATIVE_CATALOG, namespace, id),
+        || CatalogAccess::manage_schema(schema),
+        |id| CatalogAccess::commit_table(schema, id),
     );
     require(state, ctx, &access, "commit_table_denied").await
+}
+
+/// Whether the caller already dropped the namespace with the key in `options`, and
+/// still manages the schema that the receipt recorded. Its name may lead to nothing
+/// now, or to another schema.
+pub(super) async fn finished_namespace_drop(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    catalog: &CatalogAuthority,
+    namespace: &str,
+    options: &WriteOptions,
+) -> IcebergResult<bool> {
+    let Some(changes) = catalog.clone().into_completed_changes() else {
+        return Ok(false);
+    };
+    let dropped = changes
+        .dropped_schema(NATIVE_CATALOG, namespace, false, options.clone())
+        .await
+        .map_err(IcebergError::from)?;
+    let Some(dropped) = dropped else {
+        return Ok(false);
+    };
+    let Ok(view) = read_view(state, ctx).await else {
+        return Ok(false);
+    };
+    Ok(view.is_admitted() && view.allows(&CatalogAccess::manage_schema(&dropped)))
 }
 
 /// The view that this request's table reads are filtered by.

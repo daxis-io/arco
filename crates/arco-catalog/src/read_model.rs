@@ -1,9 +1,10 @@
 //! Immutable catalog read models pinned to published snapshot identity.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use arco_core::ScopedStorage;
 
+use crate::authz::object_access::ObjectPath;
 use crate::catalog_authority::table_without_parents;
 use crate::error::{CatalogError, Result};
 use crate::manifest::CatalogDomainManifest;
@@ -49,6 +50,33 @@ pub struct CatalogReadModel {
     columns_by_table_id: HashMap<String, Vec<Column>>,
 }
 
+/// Refuses a snapshot in which a name leads to two catalogs, or to two schemas of
+/// one catalog. The lookups here could then disagree about the object, so a change
+/// could be authorized on one and made to the other.
+///
+/// The writer refuses such a name, so only a damaged snapshot has one.
+fn require_unique_names(catalogs: &[Catalog], schemas: &[Schema]) -> Result<()> {
+    let duplicate = |entity: &str, name: &str| CatalogError::InvariantViolation {
+        message: format!("catalog snapshot has two {entity} named '{name}'"),
+    };
+    let mut ids = HashMap::new();
+    for catalog in catalogs {
+        if ids.insert(catalog.name.as_str(), &catalog.id).is_some() {
+            return Err(duplicate("catalogs", &catalog.name));
+        }
+    }
+    let default = ids.get("default").copied();
+    let mut names = HashSet::new();
+    for schema in schemas {
+        // A schema from before catalogs had records belongs to `default`.
+        let parent = schema.catalog_id.as_ref().or(default);
+        if !names.insert((parent, schema.name.as_str())) {
+            return Err(duplicate("schemas", &schema.name));
+        }
+    }
+    Ok(())
+}
+
 impl CatalogReadModel {
     /// Loads and decodes all catalog snapshot files for one manifest.
     pub async fn load(storage: &ScopedStorage, manifest: &CatalogDomainManifest) -> Result<Self> {
@@ -89,6 +117,7 @@ impl CatalogReadModel {
             .map(Column::from)
             .collect::<Vec<_>>();
 
+        require_unique_names(&catalogs, &namespaces)?;
         Ok(Self::from_parts(
             version, catalogs, namespaces, &tables, columns,
         ))
@@ -291,39 +320,65 @@ impl CatalogReadModel {
         self.tables_by_id.get(table_id).cloned()
     }
 
-    /// The names of the catalog and schema that hold a table. A table whose
-    /// schema or catalog is missing is an error: nothing could authorize its use.
-    pub(crate) fn table_parents(&self, table_id: &str) -> Result<Option<(String, String)>> {
-        let found = self.table_by_id(table_id)?;
-        Ok(found.map(|(catalog, schema, _)| (catalog.to_string(), schema.name.clone())))
-    }
-
     /// The catalog with an ID.
     pub(crate) fn catalog_by_id(&self, id: &str) -> Option<&Catalog> {
         self.catalogs.iter().find(|catalog| catalog.id == id)
     }
 
-    /// The schema with an ID, after the name of its catalog.
-    pub(crate) fn schema_by_id(&self, id: &str) -> Option<(&str, &Schema)> {
+    /// The schema with an ID, after its path.
+    pub(crate) fn schema_by_id(&self, id: &str) -> Option<(ObjectPath, &Schema)> {
         let schema = self.namespaces.iter().find(|schema| schema.id == id)?;
-        let catalog = match &schema.catalog_id {
-            Some(id) => self.catalog_by_id(id)?.name.as_str(),
+        let path = match &schema.catalog_id {
+            Some(id) => {
+                let catalog = self.catalog_by_id(id)?;
+                ObjectPath::catalog(&catalog.name, Some(catalog.id.clone()))
+            }
             // A schema from before catalogs had records.
-            None => "default",
+            None => self.resolve_path("default", None),
         };
-        Some((catalog, schema))
+        Some((
+            path.with_schema(&schema.name, Some(schema.id.clone())),
+            schema,
+        ))
     }
 
-    /// The table with an ID, after the name of its catalog and its schema. A
-    /// table whose schema or catalog is missing is an error.
-    pub(crate) fn table_by_id(&self, id: &str) -> Result<Option<(&str, &Schema, &Table)>> {
+    /// The table with an ID, after the path of its schema. A table whose schema or
+    /// catalog is missing is an error: nothing could authorize its use.
+    pub(crate) fn table_by_id(&self, id: &str) -> Result<Option<(ObjectPath, &Table)>> {
         let Some(table) = self.tables_by_id.get(id) else {
             return Ok(None);
         };
-        let (catalog, schema) = self
+        let (path, _) = self
             .schema_by_id(&table.namespace_id)
             .ok_or_else(table_without_parents)?;
-        Ok(Some((catalog, schema, table)))
+        Ok(Some((path, table)))
+    }
+
+    /// Resolves a catalog name, and a schema name in it, to their stable IDs.
+    pub(crate) fn resolve_path(&self, catalog: &str, schema: Option<&str>) -> ObjectPath {
+        ObjectPath::resolve(
+            (catalog, schema),
+            self.catalogs
+                .iter()
+                .map(|catalog| (catalog.name.as_str(), catalog.id.as_str())),
+            self.namespaces.iter().map(|schema| {
+                (
+                    schema.name.as_str(),
+                    schema.id.as_str(),
+                    schema.catalog_id.as_deref(),
+                )
+            }),
+        )
+    }
+
+    /// The catalog and schema that hold a table.
+    pub(crate) fn table_path(&self, table_id: &str) -> Result<Option<ObjectPath>> {
+        Ok(self.table_by_id(table_id)?.map(|(path, _)| path))
+    }
+
+    /// The path of the schema with an ID, or `None` when it or its catalog is missing.
+    pub(crate) fn schema_path(&self, schema_id: &str) -> Option<ObjectPath> {
+        self.schema_by_id(schema_id).map(|(path, _)| path)
     }
 
     pub(crate) fn explicit_table_catalog_id(
@@ -358,4 +413,57 @@ impl CatalogReadModel {
 
 fn join_snapshot_path(dir: &str, file: &str) -> String {
     format!("{}/{file}", dir.trim_end_matches('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog(id: &str, name: &str) -> Catalog {
+        Catalog {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            properties: None,
+            storage_root: None,
+            created_at: 0,
+            updated_at: 0,
+            owner_principal_id: None,
+        }
+    }
+
+    fn schema(id: &str, catalog_id: Option<&str>, name: &str) -> Schema {
+        Schema {
+            id: id.into(),
+            catalog_id: catalog_id.map(str::to_string),
+            name: name.into(),
+            description: None,
+            properties: None,
+            storage_root: None,
+            created_at: 0,
+            updated_at: 0,
+            owner_principal_id: None,
+        }
+    }
+
+    #[test]
+    fn a_snapshot_in_which_a_name_leads_to_two_objects_is_refused() {
+        let catalogs = [catalog("c1", "default"), catalog("c2", "lake")];
+        let same_name_elsewhere = [
+            schema("s1", Some("c1"), "sales"),
+            schema("s2", Some("c2"), "sales"),
+        ];
+        assert!(require_unique_names(&catalogs, &same_name_elsewhere).is_ok());
+
+        let twice = [catalog("c1", "lake"), catalog("c2", "lake")];
+        assert!(require_unique_names(&twice, &[]).is_err());
+        // A schema without a catalog ID belongs to `default`.
+        for parent in [Some("c1"), None] {
+            let twice = [
+                schema("s1", Some("c1"), "sales"),
+                schema("s2", parent, "sales"),
+            ];
+            assert!(require_unique_names(&catalogs, &twice).is_err());
+        }
+    }
 }

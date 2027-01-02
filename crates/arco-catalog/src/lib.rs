@@ -133,10 +133,10 @@ pub use catalog_authority::{
     AuditRetentionReport, CATALOG_AUDIT_PROJECTION_PREFIX, CATALOG_AUDIT_RETENTION_DAYS,
     CATALOG_PARQUET_PROJECTION_CONSUMER_ID, CATALOG_RECEIPT_RETENTION_MS, CatalogAuthority,
     CatalogAuthorityBinding, CatalogAuthorityBindings, CatalogAuthorityKind, CatalogListPage,
-    CatalogListRequest, CatalogProjectionMaterializer, CatalogProjectionNotifier,
-    ControlCatalogAuthority, KeyedTableReplay, MutationTarget, TableExpectation, TableRegistration,
-    catalog_audit_artifact_path, catalog_audit_partition, catalog_restore_key_policy,
-    catalog_restore_participant,
+    CatalogListRequest, CatalogProjectionMaterializer, CatalogProjectionNotifier, CompletedChanges,
+    ControlCatalogAuthority, KeyedRegistration, KeyedTableReplay, MutationTarget, RecordedCreate,
+    TableExpectation, TableRegistration, catalog_audit_artifact_path, catalog_audit_partition,
+    catalog_restore_key_policy, catalog_restore_participant,
 };
 pub use compactor::{CompactionResult, Compactor, MaterializationRecord};
 pub use error::{CatalogError, Result};

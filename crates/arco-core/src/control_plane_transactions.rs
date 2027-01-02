@@ -1085,6 +1085,11 @@ pub struct ControlPlaneIdempotencyRecord {
 }
 
 /// The catalog object that authorizes the catalog operation of a claim.
+///
+/// The names are as the request gave them. The IDs are what they led to when the
+/// operation was authorized, and decide who may learn about the claim. A claim
+/// from before they were recorded, or one on a name that did not resolve, has
+/// none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -1100,27 +1105,48 @@ pub enum ClaimCatalogScope {
     NewSchema {
         /// Catalog name.
         catalog: String,
+        /// Stable catalog ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog_id: Option<String>,
     },
     /// A table registered in this schema.
     NewTable {
         /// Catalog name.
         catalog: String,
+        /// Stable catalog ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog_id: Option<String>,
         /// Schema name.
         schema: String,
+        /// Stable schema ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_id: Option<String>,
     },
     /// An update, rename or drop whose name did not resolve in this schema.
     Schema {
         /// Catalog name.
         catalog: String,
+        /// Stable catalog ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog_id: Option<String>,
         /// Schema name.
         schema: String,
+        /// Stable schema ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_id: Option<String>,
     },
     /// An update, rename or drop of this table.
     Table {
         /// Catalog name.
         catalog: String,
+        /// Stable catalog ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog_id: Option<String>,
         /// Schema name.
         schema: String,
+        /// Stable schema ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_id: Option<String>,
         /// Stable table ID.
         table_id: String,
     },

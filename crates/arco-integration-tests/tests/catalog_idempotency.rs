@@ -185,7 +185,6 @@ async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
     let storage =
         arco_core::ScopedStorage::new(state.storage_backend().expect("backend"), tenant, workspace)
             .expect("scoped storage");
-    arco_test_utils::seed_table_creator(&storage, "analytics", "sales", "user_writer").await;
 
     let create_catalog = Request::builder()
         .method("POST")
@@ -214,6 +213,7 @@ async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
         .unwrap();
     let schema_resp = app.clone().oneshot(create_schema).await.unwrap();
     assert_eq!(schema_resp.status(), StatusCode::CREATED);
+    arco_test_utils::seed_table_creator(&storage, "analytics", "sales", "user_writer").await;
 
     let idempotency_key = Uuid::now_v7().to_string();
     let body = serde_json::to_vec(&serde_json::json!({

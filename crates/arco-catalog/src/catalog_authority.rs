@@ -18,6 +18,7 @@ use arco_core::{AuthorityRoot, ScopedStorage, TableFormat, WritePrecondition, Wr
 
 use crate::authz::enforce::CatalogCaller;
 use crate::authz::formats::{FormatAccess, FormatCapabilityMarkerV1, FormatGate, load_format_gate};
+use crate::authz::object_access::ObjectPath;
 use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
 use crate::error::{CatalogError, Result};
 use crate::idempotency::validate_uuidv7;
@@ -44,6 +45,9 @@ use crate::writer::{
     RegisterTableInSchemaRequest, Schema, SchemaPatch, Table, TablePatch,
 };
 use crate::{CatalogReader, SyncCompactor};
+
+mod completed_change;
+pub use completed_change::CompletedChanges;
 
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod projection_measurement;
@@ -899,6 +903,25 @@ enum MutationResponseV1 {
     /// keyed replay is authorized against that table and nothing else. It is a
     /// new format: only a bound receipt persists it (see [`old_format_response`]).
     TableDropped(String),
+    /// A table drop with the stable IDs of its catalog and schema too, so that a
+    /// keyed replay is authorized where the table was. It replaces `TableDropped` in
+    /// new receipts.
+    #[serde(rename_all = "camelCase")]
+    TableDroppedFrom {
+        catalog_id: String,
+        schema_id: String,
+        id: String,
+    },
+    /// A catalog drop with the stable ID of the catalog, for the same reason and
+    /// in the same receipts.
+    CatalogDropped(String),
+    /// A schema drop with the stable IDs of the schema and of its catalog, for the
+    /// same reason and in the same receipts.
+    #[serde(rename_all = "camelCase")]
+    SchemaDropped {
+        catalog_id: String,
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1116,6 +1139,11 @@ struct FrozenMutation {
     caller: Option<CatalogCaller>,
     /// Sink for the mutation's best-effort shadow records.
     decision_sink: Option<DecisionSink>,
+    /// The catalog and schema that the mutation was authorized on. It is not in
+    /// the digest: a receipt answers whatever the names lead to now.
+    expected_path: Option<ObjectPath>,
+    /// See [`WriteOptions::with_unattributed_receipts`].
+    unattributed_receipts: bool,
     command: FrozenCommand,
 }
 
@@ -2641,10 +2669,12 @@ fn table_identity_changed() -> CatalogError {
 ///
 /// Returned only when a receipt for the operation's idempotency key exists and
 /// admits the probing caller. It names the table the original mutation
-/// committed, so the caller authorizes the replay on that table.
+/// committed and the schema it was in, so the caller authorizes the replay there,
+/// whatever the names lead to now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyedTableReplay {
     table_id: Option<String>,
+    path: ObjectPath,
 }
 
 impl KeyedTableReplay {
@@ -2668,30 +2698,46 @@ pub(crate) fn table_without_parents() -> CatalogError {
 /// a receipt that cannot be read is not reported to a caller without authority.
 #[derive(Debug)]
 pub struct MutationTarget {
+    path: ObjectPath,
     table_id: Option<String>,
     replayed: bool,
     unreadable: Option<CatalogError>,
 }
 
 impl MutationTarget {
-    /// Chooses the table. `current` is what the name resolves to, read before
-    /// `probe`, the result of looking up the request's receipt.
+    /// Chooses the table and its path. `path` and `current` are what the names
+    /// resolve to, read before `probe`, the result of looking up the request's
+    /// receipt.
     ///
     /// A receipt that admits the caller decides, also when it names no table. A
     /// receipt that does not admit them is not disclosed here: the mutation
     /// meets it after authorization and reports the conflict.
     #[must_use]
-    pub fn resolve(current: Option<String>, probe: Result<Option<KeyedTableReplay>>) -> Self {
-        let (table_id, replayed, unreadable) = match probe {
-            Ok(Some(replay)) => (replay.table_id, true, None),
-            Ok(None) | Err(CatalogError::PreconditionFailed { .. }) => (current, false, None),
-            Err(error) => (current, false, Some(error)),
+    pub fn resolve(
+        path: ObjectPath,
+        current: Option<String>,
+        probe: Result<Option<KeyedTableReplay>>,
+    ) -> Self {
+        let (path, table_id, replayed, unreadable) = match probe {
+            Ok(Some(replay)) => (replay.path, replay.table_id, true, None),
+            Ok(None) | Err(CatalogError::PreconditionFailed { .. }) => (path, current, false, None),
+            Err(error) => (path, current, false, Some(error)),
         };
         Self {
+            path,
             table_id,
             replayed,
             unreadable,
         }
+    }
+
+    /// The catalog and schema to authorize, and to bind with
+    /// [`WriteOptions::with_expected_path`]. A replay has those that its receipt
+    /// recorded. A receipt that did not record them, or whose schema is gone,
+    /// leaves them unresolved, which admits only a metastore administrator.
+    #[must_use]
+    pub const fn path(&self) -> &ObjectPath {
+        &self.path
     }
 
     /// The table to authorize. Without one, the schema is authorized, which
@@ -2737,22 +2783,52 @@ pub struct TableRegistration {
     pub key_recorded: bool,
 }
 
+/// The registration that an idempotency key was used for. It may have been another
+/// request than the current one.
+#[derive(Debug, Clone)]
+pub struct KeyedRegistration {
+    /// The ID of the registered or reserved table.
+    pub table_id: String,
+    /// The record names its caller, who is then the current one. Otherwise nobody can
+    /// show that it is theirs.
+    pub attributed: bool,
+    /// The table as it was registered. `None` on the legacy authority, which records
+    /// only a hash of the request.
+    pub registered: Option<Table>,
+}
+
+/// What an earlier attempt of the same create, by the same caller, recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedCreate {
+    /// The ID of the created object, which may have been dropped since.
+    pub id: String,
+    /// The attempt finished. Otherwise it only reserved the ID.
+    pub committed: bool,
+}
+
 /// The table ID a stored table-mutation response names, if it names one.
 fn response_table_id(response: &MutationResponseV1) -> Option<&str> {
     match response {
         MutationResponseV1::Table(record) => Some(record.id.as_str()),
-        MutationResponseV1::TableDropped(id) => Some(id.as_str()),
+        MutationResponseV1::TableDropped(id) | MutationResponseV1::TableDroppedFrom { id, .. } => {
+            Some(id.as_str())
+        }
         MutationResponseV1::Catalog(_)
         | MutationResponseV1::Schema(_)
+        | MutationResponseV1::CatalogDropped(_)
+        | MutationResponseV1::SchemaDropped { .. }
         | MutationResponseV1::Deleted => None,
     }
 }
 
 /// The response as the formats before the scope's marker record it (ADR-045
-/// section 14.3): a drop names no table there.
+/// section 14.3): a drop does not name its object there.
 fn old_format_response(response: &MutationResponseV1) -> MutationResponseV1 {
     match response {
-        MutationResponseV1::TableDropped(_) => MutationResponseV1::Deleted,
+        MutationResponseV1::TableDropped(_)
+        | MutationResponseV1::TableDroppedFrom { .. }
+        | MutationResponseV1::CatalogDropped(_)
+        | MutationResponseV1::SchemaDropped { .. } => MutationResponseV1::Deleted,
         other => other.clone(),
     }
 }
@@ -3108,7 +3184,7 @@ impl ControlCatalogAuthority {
         schema: &str,
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Table>> {
-        let (page, _) = self
+        let (page, _, _) = self
             .list_tables_page_with_reader(catalog, schema, request)
             .await?;
         Ok(page)
@@ -3119,7 +3195,7 @@ impl ControlCatalogAuthority {
         catalog: &str,
         schema: &str,
         request: CatalogListRequest,
-    ) -> Result<(CatalogListPage<Table>, Box<dyn ArcoStateReader>)> {
+    ) -> Result<(CatalogListPage<Table>, ObjectPath, Box<dyn ArcoStateReader>)> {
         let continuation = self.decode_scan_continuation(&request, None)?;
         let store = &self.store;
         // Keep the qualification fixture's format gate and use the same
@@ -3167,9 +3243,9 @@ impl ControlCatalogAuthority {
             self.resolve_table_page(&reader, catalog, schema, &request, continuation.as_ref())
                 .await?
         };
-        let (page, token) = page.ok_or_else(missing)?;
+        let (page, path, token) = page.ok_or_else(missing)?;
         store.recheck_page_token(&token).await?;
-        Ok((page, Box::new(reader)))
+        Ok((page, path, Box::new(reader)))
     }
 
     async fn resolve_table_page(
@@ -3179,7 +3255,7 @@ impl ControlCatalogAuthority {
         schema: &str,
         request: &CatalogListRequest,
         continuation: Option<&ScanContinuation>,
-    ) -> Result<Option<(CatalogListPage<Table>, StateToken)>> {
+    ) -> Result<Option<(CatalogListPage<Table>, ObjectPath, StateToken)>> {
         let Some(parent) = get_schema_from_reader(reader, catalog, schema).await? else {
             return Ok(None);
         };
@@ -3213,7 +3289,7 @@ impl ControlCatalogAuthority {
             items,
             next_page_token: encode_scan_page_token(&page, &self.continuation_key, None)?,
         };
-        Ok(Some((tables, token)))
+        Ok(Some((tables, schema_object_path(catalog, parent), token)))
     }
 
     async fn scan_name_index_page(
@@ -3324,6 +3400,30 @@ impl ControlCatalogAuthority {
             .map(|value| value.map(Schema::from))
     }
 
+    /// Resolves a catalog name, and a schema name in it, to their stable IDs on
+    /// one authority view.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for corrupt or unavailable authority state.
+    pub async fn resolve_path(&self, catalog: &str, schema: Option<&str>) -> Result<ObjectPath> {
+        let reader = self.store.read_current().await?;
+        let mut catalog_id = None;
+        let mut schema_id = None;
+        if let Some(reader) = &reader {
+            catalog_id = lookup_name_from_reader(reader, CATALOG_KIND, None, catalog).await?;
+            if let (Some(catalog_id), Some(schema)) = (&catalog_id, schema) {
+                schema_id =
+                    lookup_name_from_reader(reader, SCHEMA_KIND, Some(catalog_id), schema).await?;
+            }
+        }
+        let path = ObjectPath::catalog(catalog, catalog_id);
+        Ok(match schema {
+            Some(schema) => path.with_schema(schema, schema_id),
+            None => path,
+        })
+    }
+
     /// Lists schemas under one catalog stable ID.
     ///
     /// # Errors
@@ -3365,7 +3465,7 @@ impl ControlCatalogAuthority {
         Ok(self
             .get_table_with_reader(catalog, schema, table)
             .await?
-            .map(|(table, _)| table))
+            .map(|(table, _, _)| table))
     }
 
     async fn get_table_with_reader<'a>(
@@ -3373,7 +3473,7 @@ impl ControlCatalogAuthority {
         catalog: &str,
         schema: &str,
         table: &str,
-    ) -> Result<Option<(Table, impl ArcoStateReader + use<'a>)>> {
+    ) -> Result<Option<(Table, ObjectPath, impl ArcoStateReader + use<'a>)>> {
         let Some(lookup) = self.store.begin_compound_read().await? else {
             return Ok(None);
         };
@@ -3384,7 +3484,7 @@ impl ControlCatalogAuthority {
         } else {
             Self::resolve_table(&reader, catalog, schema, table).await?
         };
-        let Some(record) = record else {
+        let Some((record, path)) = record else {
             return Ok(None);
         };
         #[cfg(feature = "test-utils")]
@@ -3392,7 +3492,7 @@ impl ControlCatalogAuthority {
             let _ = resolved.send(record.id.clone());
             let _ = resume.await;
         }
-        Ok(Some((Table::from(record), reader)))
+        Ok(Some((Table::from(record), path, reader)))
     }
 
     async fn resolve_table(
@@ -3400,7 +3500,7 @@ impl ControlCatalogAuthority {
         catalog: &str,
         schema: &str,
         table: &str,
-    ) -> Result<Option<TableRecordV1>> {
+    ) -> Result<Option<(TableRecordV1, ObjectPath)>> {
         let Some(schema) = get_schema_from_reader(reader, catalog, schema).await? else {
             return Ok(None);
         };
@@ -3422,7 +3522,7 @@ impl ControlCatalogAuthority {
                 message: format!("table name index does not match its object {id}"),
             });
         }
-        Ok(Some(record))
+        Ok(Some((record, schema_object_path(catalog, schema))))
     }
 
     /// Lists tables under one exact catalog/schema pair.
@@ -3616,7 +3716,7 @@ impl LegacyTableSnapshot {
 
     /// The schema with a stable ID, after the current name of its catalog.
     #[must_use]
-    pub fn schema_by_id(&self, id: &str) -> Option<(&str, &Schema)> {
+    pub fn schema_by_id(&self, id: &str) -> Option<(ObjectPath, &Schema)> {
         self.model.schema_by_id(id)
     }
 
@@ -3626,8 +3726,23 @@ impl LegacyTableSnapshot {
     /// # Errors
     ///
     /// Returns an error for a table whose schema or catalog is missing.
-    pub fn table_by_id(&self, id: &str) -> Result<Option<(&str, &Schema, &Table)>> {
+    pub fn table_by_id(&self, id: &str) -> Result<Option<(ObjectPath, &Table)>> {
         self.model.table_by_id(id)
+    }
+
+    /// Resolves a catalog name, and a schema name in it, to their stable IDs.
+    #[must_use]
+    pub fn resolve_path(&self, catalog: &str, schema: Option<&str>) -> ObjectPath {
+        self.model.resolve_path(catalog, schema)
+    }
+
+    /// Lists the tables of a schema in a catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns a not-found error when the catalog or schema is absent.
+    pub fn list_tables_in_schema(&self, catalog: &str, schema: &str) -> Result<Vec<Table>> {
+        self.model.list_tables_in_schema(catalog, schema)
     }
 
     /// Lists the tables in a native namespace.
@@ -3925,7 +4040,61 @@ impl CatalogAuthority {
         }
     }
 
-    /// Gets a named table and its ordered columns. `ControlV1` reads both at one revision.
+    /// Gets a named table and the path it was found under, from one authority
+    /// view.
+    ///
+    /// # Errors
+    ///
+    /// Returns authority read errors.
+    pub async fn get_table_with_path(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<(Table, ObjectPath)>> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                let model = reader.current_catalog_snapshot().await?;
+                let found = model.get_table_in_schema(catalog, schema, table)?;
+                Ok(found.map(|table| (table, model.resolve_path(catalog, Some(schema)))))
+            }
+            Self::ControlV1(authority) => Ok(authority
+                .get_table_with_reader(catalog, schema, table)
+                .await?
+                .map(|(table, path, _)| (table, path))),
+        }
+    }
+
+    /// Lists one bounded table page and the path of its schema, from one
+    /// authority view. For a continuation that is the retained view.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, missing-parent, or authority read errors.
+    pub async fn list_tables_page_with_path(
+        &self,
+        catalog: &str,
+        schema: &str,
+        request: CatalogListRequest,
+    ) -> Result<(CatalogListPage<Table>, ObjectPath)> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                let model = reader.current_catalog_snapshot().await?;
+                let items = model.list_tables_in_schema(catalog, schema)?;
+                let page = legacy_catalog_page(items, &request, |item| &item.name)?;
+                Ok((page, model.resolve_path(catalog, Some(schema))))
+            }
+            Self::ControlV1(authority) => {
+                let (page, path, _) = authority
+                    .list_tables_page_with_reader(catalog, schema, request)
+                    .await?;
+                Ok((page, path))
+            }
+        }
+    }
+
+    /// Gets a named table, its ordered columns and the path it was found under,
+    /// from one authority view.
     ///
     /// # Errors
     ///
@@ -3935,24 +4104,25 @@ impl CatalogAuthority {
         catalog: &str,
         schema: &str,
         name: &str,
-    ) -> Result<Option<(Table, Vec<Column>)>> {
+    ) -> Result<Option<(Table, Vec<Column>, ObjectPath)>> {
         let result = match self {
             Self::Legacy { reader, .. } => {
-                let Some(table) = reader.get_table_in_schema(catalog, schema, name).await? else {
+                let model = reader.current_catalog_snapshot().await?;
+                let Some(table) = model.get_table_in_schema(catalog, schema, name)? else {
                     return Ok(None);
                 };
-                let columns = reader.get_columns(&table.id).await?;
-                (table, columns)
+                let columns = model.get_columns(&table.id);
+                (table, columns, model.resolve_path(catalog, Some(schema)))
             }
             Self::ControlV1(authority) => {
-                let Some((table, reader)) = authority
+                let Some((table, path, reader)) = authority
                     .get_table_with_reader(catalog, schema, name)
                     .await?
                 else {
                     return Ok(None);
                 };
                 let columns = get_columns_from_reader(&reader, &table.id).await?;
-                (table, columns)
+                (table, columns, path)
             }
         };
         Ok(Some(result))
@@ -4008,20 +4178,37 @@ impl CatalogAuthority {
         }
     }
 
-    /// The names of the catalog and schema that hold a table, from one authority
-    /// view, or `None` when no table has the ID.
+    /// Resolves a catalog name, and a schema name in it, to their stable IDs on
+    /// one authority view. Authorization decides on these IDs (ADR-054).
+    ///
+    /// # Errors
+    ///
+    /// Returns selected-authority read errors. A name that does not resolve is
+    /// not an error: the path then has no ID for it.
+    pub async fn resolve_path(&self, catalog: &str, schema: Option<&str>) -> Result<ObjectPath> {
+        match self {
+            Self::Legacy { reader, .. } => reader.resolve_path(catalog, schema).await,
+            Self::ControlV1(authority) => authority.resolve_path(catalog, schema).await,
+        }
+    }
+
+    /// The catalog and schema that hold a table, from one authority view, or
+    /// `None` when no table has the ID.
     ///
     /// # Errors
     ///
     /// Returns selected-authority read or integrity errors, also for a table
     /// whose schema or catalog is missing.
-    pub async fn table_parents(&self, table_id: &str) -> Result<Option<(String, String)>> {
+    pub async fn table_path(&self, table_id: &str) -> Result<Option<ObjectPath>> {
         match self {
-            Self::Legacy { reader, .. } => reader.table_parents(table_id).await,
+            Self::Legacy { reader, .. } => reader.table_path(table_id).await,
             Self::ControlV1(authority) => match authority.table_ancestry(table_id).await? {
                 None => Ok(None),
                 Some((_, None)) => Err(table_without_parents()),
-                Some((_, Some((schema, catalog)))) => Ok(Some((catalog.name, schema.name))),
+                Some((_, Some((schema, catalog)))) => Ok(Some(
+                    ObjectPath::catalog(catalog.name, Some(catalog.id))
+                        .with_schema(schema.name, Some(schema.id)),
+                )),
             },
         }
     }
@@ -4175,13 +4362,14 @@ impl CatalogAuthority {
         namespace: &str,
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Table>> {
-        let (page, _) = self
+        let (page, _, _) = self
             .list_native_tables_page_with_reader(namespace, request)
             .await?;
         Ok(page)
     }
 
-    /// Lists a native page and retains its revision for authorized column reads.
+    /// Lists a native page with the path of its schema, and retains its revision
+    /// for authorized column reads.
     ///
     /// # Errors
     ///
@@ -4190,7 +4378,7 @@ impl CatalogAuthority {
         &self,
         namespace: &str,
         request: CatalogListRequest,
-    ) -> Result<(CatalogListPage<Table>, NativeTableColumns<'_>)> {
+    ) -> Result<(CatalogListPage<Table>, ObjectPath, NativeTableColumns<'_>)> {
         match self {
             Self::Legacy { reader, .. } => {
                 let snapshot = LegacyTableSnapshot {
@@ -4198,21 +4386,24 @@ impl CatalogAuthority {
                 };
                 let page =
                     legacy_catalog_page(snapshot.list_tables(namespace)?, &request, |t| &t.name)?;
-                Ok((page, snapshot.into()))
+                let path = snapshot.resolve_path("default", Some(namespace));
+                Ok((page, path, snapshot.into()))
             }
             Self::ControlV1(authority) => {
-                let (page, reader) = authority
+                let (page, path, reader) = authority
                     .list_tables_page_with_reader("default", namespace, request)
                     .await?;
                 Ok((
                     page,
+                    path,
                     NativeTableColumns(TableColumnSource::ControlV1(reader)),
                 ))
             }
         }
     }
 
-    /// Gets a native table and retains its revision for authorized column reads.
+    /// Gets a native table with the path it was found under, and retains its
+    /// revision for authorized column reads.
     ///
     /// # Errors
     ///
@@ -4221,18 +4412,19 @@ impl CatalogAuthority {
         &self,
         namespace: &str,
         name: &str,
-    ) -> Result<Option<(Table, NativeTableColumns<'_>)>> {
+    ) -> Result<Option<(Table, ObjectPath, NativeTableColumns<'_>)>> {
         match self {
             Self::Legacy { reader, .. } => {
                 let snapshot = LegacyTableSnapshot {
                     model: reader.current_catalog_snapshot().await?,
                 };
+                let path = snapshot.resolve_path("default", Some(namespace));
                 Ok(snapshot
                     .get_table(namespace, name)?
-                    .map(|table| (table, snapshot.into())))
+                    .map(|table| (table, path, snapshot.into())))
             }
             Self::ControlV1(authority) => {
-                let Some((table, reader)) = authority
+                let Some((table, path, reader)) = authority
                     .get_table_with_reader("default", namespace, name)
                     .await?
                 else {
@@ -4240,6 +4432,7 @@ impl CatalogAuthority {
                 };
                 Ok(Some((
                     table,
+                    path,
                     NativeTableColumns(TableColumnSource::ControlV1(Box::new(reader))),
                 )))
             }
@@ -4374,6 +4567,12 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { writer, reader } => {
                 if reader.get_catalog("default").await?.is_none() {
+                    // A caller who was authorized on an existing `default` may not
+                    // create one. Only a path without it, which admits only a
+                    // metastore administrator, lets the catalog be created.
+                    if let Some(expected) = &opts.expected_path {
+                        expected.require_current(&ObjectPath::unresolved("default", None))?;
+                    }
                     // The implicit `default` catalog is created for the
                     // request's caller: it is owned by the caller after the
                     // marker, and an anonymous bootstrap records `would_deny`
@@ -4639,17 +4838,77 @@ impl CatalogAuthority {
     }
 
     /// The table that an earlier native registration with the idempotency key in
-    /// `opts` registered or reserved an ID for, without writing anything. The
-    /// request is not compared with the recorded one. `None` also when that
-    /// attempt failed or belongs to another caller.
+    /// `opts` registered or reserved an ID for, without writing anything. `None`
+    /// also when that attempt failed, belongs to another caller, or names no caller
+    /// and this one may not use such a receipt.
+    ///
+    /// The request is not compared with the recorded one, so the result alone does not
+    /// answer it. [`Self::recorded_native_registration`] compares them.
     ///
     /// # Errors
     ///
     /// Returns record decoding and storage errors.
-    pub async fn keyed_native_registration(&self, opts: &WriteOptions) -> Result<Option<String>> {
+    pub async fn keyed_native_registration(
+        &self,
+        opts: &WriteOptions,
+    ) -> Result<Option<KeyedRegistration>> {
         match self {
             Self::Legacy { writer, .. } => writer.keyed_registration(opts).await,
             Self::ControlV1(authority) => authority.keyed_registration(opts).await,
+        }
+    }
+
+    /// The table that an earlier attempt of exactly this registration, by this
+    /// caller, made or reserved an ID for. Writes nothing. `None` also when the key
+    /// is for another request or caller, which the registration itself refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns record decoding and storage errors.
+    pub async fn recorded_native_registration(
+        &self,
+        namespace: &str,
+        request: &RegisterTableInSchemaRequest,
+        opts: &WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        match self {
+            Self::Legacy { writer, .. } => {
+                writer
+                    .recorded_registration("default", namespace, request, opts)
+                    .await
+            }
+            Self::ControlV1(authority) => {
+                authority
+                    .recorded_registration(namespace, request, opts.clone())
+                    .await
+            }
+        }
+    }
+
+    /// The schema that an earlier attempt of exactly this
+    /// [`Self::create_native_namespace`], by this caller, made or reserved an ID for.
+    /// Writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns record decoding and storage errors.
+    pub async fn recorded_native_namespace(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        opts: &WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        match self {
+            Self::Legacy { writer, .. } => {
+                writer
+                    .recorded_schema("default", name, description, opts)
+                    .await
+            }
+            Self::ControlV1(authority) => {
+                authority
+                    .recorded_namespace(name, description, opts.clone())
+                    .await
+            }
         }
     }
 
@@ -5126,7 +5385,11 @@ fn response_table(response: MutationResponseV1) -> Result<Table> {
 
 fn response_deleted(response: &MutationResponseV1) -> Result<()> {
     match response {
-        MutationResponseV1::Deleted | MutationResponseV1::TableDropped(_) => Ok(()),
+        MutationResponseV1::Deleted
+        | MutationResponseV1::TableDropped(_)
+        | MutationResponseV1::TableDroppedFrom { .. }
+        | MutationResponseV1::CatalogDropped(_)
+        | MutationResponseV1::SchemaDropped { .. } => Ok(()),
         _ => Err(response_kind_mismatch("deleted")),
     }
 }
@@ -5209,6 +5472,8 @@ fn freeze_mutation(
         decision_audit: opts.decision_audit,
         caller: opts.caller,
         decision_sink: opts.decision_sink,
+        expected_path: opts.expected_path,
+        unattributed_receipts: opts.unattributed_receipts,
         command: command.clone(),
     })
 }
@@ -5785,7 +6050,7 @@ async fn delete_catalog(
     }
     txn.delete(&index_key).await?;
     txn.delete(&object_key(CATALOG_KIND, &record.id)).await?;
-    Ok(MutationResponseV1::Deleted)
+    Ok(MutationResponseV1::CatalogDropped(record.id))
 }
 
 #[allow(
@@ -5906,8 +6171,12 @@ async fn delete_schema(
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let (_index, record) = resolve_schema(txn, &catalog_record.id, name).await?;
     let key = object_key(SCHEMA_KIND, &record.id);
+    let dropped = MutationResponseV1::SchemaDropped {
+        catalog_id: record.catalog_id.clone(),
+        id: record.id.clone(),
+    };
     delete_schema_record(txn, key, record, force).await?;
-    Ok(MutationResponseV1::Deleted)
+    Ok(dropped)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6066,9 +6335,13 @@ async fn drop_table(
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let (_, schema_record) = resolve_schema(txn, &catalog_record.id, schema).await?;
     let (index_key, record) = resolve_table_expecting(txn, &schema_record.id, name, expect).await?;
-    let dropped_id = record.id.clone();
+    let dropped = MutationResponseV1::TableDroppedFrom {
+        catalog_id: catalog_record.id,
+        schema_id: schema_record.id,
+        id: record.id.clone(),
+    };
     delete_table_record(txn, index_key, record).await?;
-    Ok(MutationResponseV1::TableDropped(dropped_id))
+    Ok(dropped)
 }
 
 async fn delete_schema_record(
@@ -6111,6 +6384,30 @@ async fn delete_table_record(
     }
     txn.delete(&index_key).await?;
     txn.delete(&object_key(TABLE_KIND, &table.id)).await
+}
+
+/// Requires that the names of `expected` lead to the same objects in `txn`, whose
+/// commit fails if that changes.
+async fn require_expected_path(
+    txn: &mut ControlMvpTxn,
+    expected: Option<&ObjectPath>,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let (catalog, schema) = expected.names();
+    let catalog_id = lookup_index(txn, &name_index_key(CATALOG_KIND, None, catalog)).await?;
+    let schema_id = match (&catalog_id, schema) {
+        (Some(catalog_id), Some(schema)) => {
+            lookup_index(txn, &name_index_key(SCHEMA_KIND, Some(catalog_id), schema)).await?
+        }
+        _ => None,
+    };
+    let mut current = ObjectPath::catalog(catalog, catalog_id);
+    if let Some(schema) = schema {
+        current = current.with_schema(schema, schema_id);
+    }
+    expected.require_current(&current)
 }
 
 async fn resolve_catalog(
@@ -6165,16 +6462,24 @@ async fn resolve_table_expecting(
     Ok((index_key, record))
 }
 
+async fn lookup_index(
+    txn: &mut (impl SchemaPointTxn + ?Sized),
+    key: &[u8],
+) -> Result<Option<String>> {
+    txn.point_get(key)
+        .await?
+        .map(|value| decode_index_id(value.bytes()))
+        .transpose()
+}
+
 async fn require_index(
     txn: &mut (impl SchemaPointTxn + ?Sized),
     key: &[u8],
     entity: &str,
     name: &str,
 ) -> Result<String> {
-    txn.point_get(key)
+    lookup_index(txn, key)
         .await?
-        .map(|value| decode_index_id(value.bytes()))
-        .transpose()?
         .ok_or_else(|| CatalogError::NotFound {
             entity: entity.to_string(),
             name: name.to_string(),
@@ -6621,6 +6926,11 @@ async fn get_catalog_from_reader(
         .transpose()
 }
 
+/// The path of `schema`, which was read under the catalog name `catalog`.
+fn schema_object_path(catalog: &str, schema: Schema) -> ObjectPath {
+    ObjectPath::catalog(catalog, schema.catalog_id).with_schema(schema.name, Some(schema.id))
+}
+
 async fn get_schema_from_reader(
     reader: &dyn ArcoStateReader,
     catalog: &str,
@@ -6764,7 +7074,11 @@ fn created_securable(response: &MutationResponseV1) -> Option<String> {
         MutationResponseV1::Catalog(record) => Some(format!("CATALOG:{}", record.id)),
         MutationResponseV1::Schema(record) => Some(format!("SCHEMA:{}", record.id)),
         MutationResponseV1::Table(record) => Some(format!("TABLE:{}", record.id)),
-        MutationResponseV1::Deleted | MutationResponseV1::TableDropped(_) => None,
+        MutationResponseV1::Deleted
+        | MutationResponseV1::TableDropped(_)
+        | MutationResponseV1::TableDroppedFrom { .. }
+        | MutationResponseV1::CatalogDropped(_)
+        | MutationResponseV1::SchemaDropped { .. } => None,
     }
 }
 
@@ -7334,14 +7648,54 @@ impl ControlCatalogAuthority {
         let Some(bytes) = self.store.get(&frozen.receipt_key).await? else {
             return Ok(None);
         };
-        let response = StoredReceipt::decode(&bytes)?.replay(
-            frozen.family,
-            &frozen.digest,
-            request_binding.as_ref(),
-        )?;
+        let receipt = StoredReceipt::decode(&bytes)?;
+        completed_change::require_receipt_access(&frozen, &receipt)?;
+        let response = receipt.replay(frozen.family, &frozen.digest, request_binding.as_ref())?;
         Ok(Some(KeyedTableReplay {
             table_id: response_table_id(&response).map(str::to_string),
+            path: self.recorded_table_path(command, &response).await?,
         }))
+    }
+
+    /// Where the table of a receipt was, under the names of the request. The path is
+    /// unresolved when the receipt does not tell, or when the schema is gone.
+    async fn recorded_table_path(
+        &self,
+        command: &FrozenCommand,
+        response: &MutationResponseV1,
+    ) -> Result<ObjectPath> {
+        let (FrozenCommand::UpdateTable {
+            catalog, schema, ..
+        }
+        | FrozenCommand::RenameTable {
+            catalog, schema, ..
+        }
+        | FrozenCommand::DropTable {
+            catalog, schema, ..
+        }) = command
+        else {
+            return Err(response_kind_mismatch("table"));
+        };
+        let (catalog_id, schema_id) = match response {
+            MutationResponseV1::TableDroppedFrom {
+                catalog_id,
+                schema_id,
+                ..
+            } => (catalog_id.clone(), schema_id.clone()),
+            MutationResponseV1::Table(table) => {
+                let record = self
+                    .store
+                    .get(&object_key(SCHEMA_KIND, &table.schema_id))
+                    .await?;
+                let Some(record) = record else {
+                    return Ok(ObjectPath::unresolved(catalog, Some(schema)));
+                };
+                let record = decode_schema(&record)?;
+                (record.catalog_id, record.id)
+            }
+            _ => return Ok(ObjectPath::unresolved(catalog, Some(schema))),
+        };
+        Ok(ObjectPath::catalog(catalog, Some(catalog_id)).with_schema(schema, Some(schema_id)))
     }
 
     /// A receipt is written in the transaction that registers the table, so a key
@@ -7355,7 +7709,7 @@ impl ControlCatalogAuthority {
         Ok(self.store.get(&key).await?.is_none())
     }
 
-    async fn keyed_registration(&self, opts: &WriteOptions) -> Result<Option<String>> {
+    async fn keyed_registration(&self, opts: &WriteOptions) -> Result<Option<KeyedRegistration>> {
         const FAMILY: &str = "register_table";
         let Some(key) = &opts.idempotency_key else {
             return Ok(None);
@@ -7365,6 +7719,14 @@ impl ControlCatalogAuthority {
             return Ok(None);
         };
         let receipt = StoredReceipt::decode(&bytes)?;
+        if !completed_change::may_use_receipt(
+            &receipt,
+            opts.caller.is_some(),
+            opts.unattributed_receipts,
+        ) {
+            return Ok(None);
+        }
+        let attributed = matches!(receipt, StoredReceipt::Bound(_));
         let digest = receipt.request_digest().to_string();
         let gate = self.write_format_gate().await?;
         let identity =
@@ -7374,11 +7736,15 @@ impl ControlCatalogAuthority {
             .await?;
         let binding = identity.request_binding(FAMILY, &digest)?;
         // Only a receipt of another caller does not admit its own digest.
-        let response = receipt.replay(FAMILY, &digest, binding.as_ref()).ok();
-        Ok(response
-            .as_ref()
-            .and_then(response_table_id)
-            .map(str::to_string))
+        let Ok(response) = receipt.replay(FAMILY, &digest, binding.as_ref()) else {
+            return Ok(None);
+        };
+        let table = response_table(response)?;
+        Ok(Some(KeyedRegistration {
+            table_id: table.id.clone(),
+            attributed,
+            registered: Some(table),
+        }))
     }
 
     fn execute(&self, frozen: FrozenMutation) -> impl Future<Output = Result<MutationResponseV1>> {
@@ -7507,11 +7873,13 @@ impl ControlCatalogAuthority {
                 Err(error) => return Err(error),
             };
             if let Some(receipt) = load_receipt(&mut txn, &frozen.receipt_key).await? {
+                completed_change::require_receipt_access(&frozen, &receipt)?;
                 let response =
                     receipt.replay(frozen.family, &frozen.digest, request_binding.as_ref())?;
                 if let Some(expect) = table_expectation(&frozen.command) {
                     expect.admit_replay(response_table_id(&response))?;
                 }
+                completed_change::require_recorded_path(&frozen, &response)?;
                 return Ok(response);
             }
 
@@ -7524,6 +7892,7 @@ impl ControlCatalogAuthority {
             let occurred_at_ms = Utc::now().timestamp_millis();
             #[cfg(feature = "test-utils")]
             let occurred_at_ms = fixture_schema_time.unwrap_or(occurred_at_ms);
+            require_expected_path(&mut txn, frozen.expected_path.as_ref()).await?;
             let response = apply_command(
                 &mut txn,
                 &frozen.command,
@@ -7646,9 +8015,11 @@ impl ControlCatalogAuthority {
                 if let Some(expect) = table_expectation(&frozen.command) {
                     expect.admit_replay(response_table_id(&receipt.response))?;
                 }
+                completed_change::require_recorded_path(&frozen, &receipt.response)?;
                 return Ok(receipt.response);
             }
 
+            require_expected_path(&mut txn, frozen.expected_path.as_ref()).await?;
             let response = apply_command(
                 &mut txn,
                 &frozen.command,
@@ -7759,6 +8130,8 @@ pub fn bounded_capacity_v2_record_pair(ordinal: u64) -> Result<BoundedCapacityV2
         decision_audit: None,
         caller: None,
         decision_sink: None,
+        expected_path: None,
+        unattributed_receipts: false,
         command: FrozenCommand::DeleteCatalog {
             name: "capacity".into(),
             force: false,
@@ -7817,6 +8190,8 @@ mod bounded_record_tests {
             decision_audit: None,
             caller: None,
             decision_sink: None,
+            expected_path: None,
+            unattributed_receipts: false,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -7903,6 +8278,8 @@ mod receipt_expiry_tests {
             decision_audit: None,
             caller: None,
             decision_sink: None,
+            expected_path: None,
+            unattributed_receipts: false,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -8214,6 +8591,8 @@ mod audit_projection_tests {
             decision_audit: None,
             caller: None,
             decision_sink: None,
+            expected_path: None,
+            unattributed_receipts: false,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -9113,6 +9492,15 @@ mod adr045_writer_tests {
             .with_caller(caller(principal))
     }
 
+    /// A retry that a receipt admits: one that is not `bound` needs an administrator.
+    fn retry_by_alice(bound: bool) -> WriteOptions {
+        let options = as_("alice", KEY_A);
+        if bound {
+            return options;
+        }
+        options.with_unattributed_receipts()
+    }
+
     fn table_request(name: &str) -> RegisterTableInSchemaRequest {
         RegisterTableInSchemaRequest {
             name: name.into(),
@@ -9396,9 +9784,14 @@ mod adr045_writer_tests {
                 message: "another caller".into(),
             })
         };
+        let path = |schema: &str| {
+            ObjectPath::catalog("sales", Some("catalog".into()))
+                .with_schema("raw", Some(schema.to_string()))
+        };
         let replay = |table: Option<&str>| {
             Ok(Some(KeyedTableReplay {
                 table_id: table.map(str::to_string),
+                path: path("recorded"),
             }))
         };
         let existing = |id: &str| TableExpectation::Existing(id.to_string());
@@ -9414,15 +9807,18 @@ mod adr045_writer_tests {
             ),
             (replay(None), None, true, Some(TableExpectation::Absent)),
         ] {
-            let target = MutationTarget::resolve(current(), probe);
+            let target = MutationTarget::resolve(path("now"), current(), probe);
+            let schema = if replayed { "recorded" } else { "now" };
+            assert_eq!(target.path(), &path(schema));
             assert_eq!(target.table_id(), authorize);
             assert_eq!(target.replayed(), replayed);
             assert_eq!(target.admit().ok(), admitted);
         }
     }
 
-    /// A drop receipt names the table it dropped only in the bound format. The
-    /// format before the marker stays readable by every older binary.
+    /// A drop receipt names the table it dropped, and where that was, only in the
+    /// bound format. The format before the marker stays readable by every older
+    /// binary, and answers only a metastore administrator.
     #[tokio::test]
     async fn only_a_bound_drop_receipt_records_the_dropped_table() {
         for marker in [false, true] {
@@ -9432,11 +9828,11 @@ mod adr045_writer_tests {
             }
             let authority = authority(&storage);
             let options = WriteOptions::default;
-            authority
+            let catalog = authority
                 .create_catalog("sales", None, options())
                 .await
                 .unwrap();
-            authority
+            let schema = authority
                 .create_schema("sales", "emea", None, options())
                 .await
                 .unwrap();
@@ -9477,16 +9873,30 @@ mod adr045_writer_tests {
                 .unwrap();
             let response = recorded.as_ref().map_or_else(
                 || serde_json::json!({"kind": "deleted"}),
-                |id| serde_json::json!({"kind": "tableDropped", "value": id}),
+                |id| {
+                    let value = serde_json::json!({
+                        "catalogId": catalog.id, "schemaId": schema.id, "id": id,
+                    });
+                    serde_json::json!({"kind": "tableDroppedFrom", "value": value})
+                },
             );
             assert_eq!(receipt["response"], response);
 
-            let replay = authority
-                .keyed_drop_replay("sales", "emea", "orders", None, as_("alice", KEY_A))
+            let probe =
+                |options| authority.keyed_drop_replay("sales", "emea", "orders", None, options);
+            let own = probe(as_("alice", KEY_A)).await;
+            assert_eq!(own.is_ok(), marker);
+            let replay = probe(as_("alice", KEY_A).with_unattributed_receipts())
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(replay.table_id(), recorded.as_deref());
+            let path = if marker {
+                ObjectPath::catalog("sales", Some(catalog.id)).with_schema("emea", Some(schema.id))
+            } else {
+                ObjectPath::unresolved("sales", Some("emea"))
+            };
+            assert_eq!(replay.path, path);
         }
     }
 
@@ -9563,7 +9973,17 @@ mod adr045_writer_tests {
                 publish_marker(&storage).await;
             }
 
+            // A receipt without a principal answers only a metastore administrator.
+            let alice = || retry_by_alice(bound);
             let before = authority.store.current_state_token().await.unwrap();
+            if !bound {
+                let unchecked = || TableExpectation::Unchecked;
+                let conflict = idempotency_conflict().to_string();
+                let error = update(unchecked(), as_("alice", KEY_A)).await.unwrap_err();
+                assert_eq!(error.to_string(), conflict);
+                let error = drop(unchecked(), as_("alice", KEY_A)).await.unwrap_err();
+                assert_eq!(error.to_string(), conflict);
+            }
             for (expect, update_replays, drop_replays) in [
                 (original.clone(), true, bound),
                 (replacement, false, false),
@@ -9571,14 +9991,12 @@ mod adr045_writer_tests {
                 (TableExpectation::Unchecked, true, true),
             ] {
                 let what = format!("bound={bound} upgraded={upgraded} {expect:?}");
-                let updated = update(expect.clone(), as_("alice", KEY_A)).await;
+                let updated = update(expect.clone(), alice()).await;
                 assert_eq!(admitted(updated), update_replays, "{what} update");
-                let dropped = drop(expect, as_("alice", KEY_A)).await;
+                let dropped = drop(expect, alice()).await;
                 assert_eq!(admitted(dropped), drop_replays, "{what} drop");
             }
-            let error = drop(original_with_format, as_("alice", KEY_A))
-                .await
-                .unwrap_err();
+            let error = drop(original_with_format, alice()).await.unwrap_err();
             assert_eq!(error.to_string(), idempotency_conflict().to_string());
             if bound {
                 // A receipt that does not admit the caller stays the key
@@ -9611,12 +10029,21 @@ mod adr045_writer_tests {
         let receipts = values(&authority, vec![IDEMPOTENCY_KEY_TAG]).await;
         assert_eq!(receipts[0]["version"], 1);
         assert!(receipts[0].get("binding").is_none());
-        // A pre-marker receipt is unbound and replays as before, whoever asks.
-        let replay = authority
-            .create_catalog("sales", None, as_("bob", KEY_A))
-            .await
-            .unwrap();
-        assert_eq!(replay.id, catalog.id);
+        // A pre-marker receipt does not say whose it is, so it answers only a
+        // metastore administrator.
+        let conflict = idempotency_conflict().to_string();
+        for caller in ["alice", "bob"] {
+            let options = as_(caller, KEY_A);
+            let refused = authority
+                .create_catalog("sales", None, options.clone())
+                .await;
+            assert_eq!(refused.unwrap_err().to_string(), conflict, "{caller}");
+            let replay = authority
+                .create_catalog("sales", None, options.with_unattributed_receipts())
+                .await
+                .unwrap();
+            assert_eq!(replay.id, catalog.id, "{caller}");
+        }
     }
 
     /// Contract item 4: after the marker a replay by a different principal,

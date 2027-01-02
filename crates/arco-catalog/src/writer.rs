@@ -46,8 +46,9 @@ use arco_core::{
     ControlPlaneTxRecord, ControlPlaneTxStatus, DeltaPaths, EventId, ScopedStorage, TableFormat,
 };
 
+use crate::authz::object_access::ObjectPath;
 use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
-use crate::catalog_authority::TableExpectation;
+use crate::catalog_authority::{KeyedRegistration, RecordedCreate, TableExpectation};
 use crate::error::{CatalogError, Result};
 use crate::event_writer::EventWriter;
 use crate::idempotency::{
@@ -60,7 +61,7 @@ use crate::lock::DistributedLock;
 use crate::managed_delta::{
     self, ManagedDeltaAllocation, ManagedDeltaPlacement, ManagedDeltaStorage, ManagedDeltaTarget,
 };
-use crate::manifest::SnapshotInfo;
+use crate::manifest::{CatalogManifest, SnapshotInfo};
 use crate::metastore::events::{MetastoreEvent, MetastoreMutation, TableSecurableRecord};
 use crate::metastore::ledger::MetastoreLedger;
 use crate::parquet_util::{
@@ -3430,6 +3431,54 @@ impl CatalogWriter {
         })
     }
 
+    /// Loads the state that a change commits on, after its lock was taken, and
+    /// refuses the change when the names it was authorized on lead to another
+    /// object by now. On an error the caller's lock guard is dropped, which
+    /// releases the lock.
+    async fn load_expected_state(
+        &self,
+        manifest: &CatalogManifest,
+        opts: &WriteOptions,
+    ) -> Result<CatalogState> {
+        let state =
+            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        if let Some(expected) = &opts.expected_path {
+            expected.require_current(&ObjectPath::resolve(
+                expected.names(),
+                state
+                    .catalogs
+                    .iter()
+                    .map(|catalog| (catalog.name.as_str(), catalog.id.as_str())),
+                state.namespaces.iter().map(|schema| {
+                    (
+                        schema.name.as_str(),
+                        schema.id.as_str(),
+                        schema.catalog_id.as_deref(),
+                    )
+                }),
+            ))?;
+        }
+        Ok(state)
+    }
+
+    /// Refuses a change of a table in the implicit `default` catalog whose identity
+    /// `expect` does not admit. It runs before the catalog is bootstrapped, so a
+    /// refused change writes nothing.
+    fn admit_default_table(
+        state: &CatalogState,
+        namespace: &str,
+        table: &str,
+        expect: &TableExpectation,
+        not_found: impl FnOnce() -> CatalogError,
+    ) -> Result<()> {
+        let namespace = Self::find_default_namespace(state, namespace).ok_or_else(not_found)?;
+        let observed = state
+            .tables
+            .iter()
+            .find(|row| row.namespace_id == namespace.id && row.name == table);
+        expect.admit(observed.map(|row| (row.id.as_str(), row.format.as_deref())))
+    }
+
     fn default_catalog_id(state: &CatalogState) -> Option<&str> {
         state
             .catalogs
@@ -3706,9 +3755,7 @@ impl CatalogWriter {
                     ),
                 });
             }
-            let state =
-                tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
-                    .await?;
+            let state = self.load_expected_state(&manifest, &opts).await?;
 
             // Check for duplicate
             if state.catalogs.iter().any(|c| c.name == name) {
@@ -3852,8 +3899,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         if state.catalogs.iter().any(|existing| existing.name == name) {
             guard.release().await?;
@@ -3965,8 +4011,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let existing = state
             .catalogs
@@ -4116,8 +4161,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let target_catalog = state
             .catalogs
@@ -4283,14 +4327,14 @@ impl CatalogWriter {
         opts: WriteOptions,
     ) -> Result<Schema> {
         opts.reject_legacy_decision()?;
-        let request_hash = Self::idempotency_request_hash(&serde_json::json!({
-            "catalog": catalog,
-            "schema": schema,
-            "description": description,
-            "properties": properties,
-            "storage_root": storage_root,
-            "if_match": opts.if_match.map(|version| version.as_u64()),
-        }))?;
+        let request_hash = Self::idempotency_request_hash(&Self::create_schema_request(
+            catalog,
+            schema,
+            description,
+            properties.as_ref(),
+            storage_root,
+            &opts,
+        ))?;
         // What the create records about its caller (ADR-045 sections 4.1,
         // 7.1 and 14.3). It changes no allow or deny decision.
         let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
@@ -4390,9 +4434,7 @@ impl CatalogWriter {
                     ),
                 });
             }
-            let state =
-                tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
-                    .await?;
+            let state = self.load_expected_state(&manifest, &opts).await?;
 
             let Some(catalog_record) = state.catalogs.iter().find(|c| c.name == catalog) else {
                 guard.release().await?;
@@ -4558,8 +4600,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let Some(catalog_record) = state.catalogs.iter().find(|record| record.name == catalog)
         else {
@@ -4689,8 +4730,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         if Self::find_default_namespace(&state, name).is_some() {
             guard.release().await?;
@@ -4800,8 +4840,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         if Self::find_default_namespace(&state, name).is_some() {
             guard.release().await?;
@@ -4947,8 +4986,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let target_catalog = if catalog == "default" {
             match self
@@ -5130,8 +5168,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let (catalog_id, default_catalog_id) = if catalog == "default" {
             let default_catalog = match self
@@ -5292,8 +5329,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let default_catalog = match self
             .ensure_default_catalog_locked(&guard, &state, compactor, &opts)
@@ -5402,8 +5438,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let default_catalog = match self
             .ensure_default_catalog_locked(&guard, &state, compactor, &opts)
@@ -5522,8 +5557,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, &req.namespace) {
             Some(namespace) => namespace,
@@ -5687,8 +5721,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, &req.namespace) {
             Some(namespace) => namespace,
@@ -5929,17 +5962,95 @@ impl CatalogWriter {
 
     /// The table that an earlier attempt with the key in `opts` registered or
     /// reserved an ID for, if this caller may learn of it. Reads only.
-    pub(crate) async fn keyed_registration(&self, opts: &WriteOptions) -> Result<Option<String>> {
+    pub(crate) async fn keyed_registration(
+        &self,
+        opts: &WriteOptions,
+    ) -> Result<Option<KeyedRegistration>> {
         let Some(marker) = self.registration_marker(opts).await? else {
             return Ok(None);
         };
         let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         let family = CatalogOperation::RegisterTableInSchema.as_str();
         let binding = identity.request_binding(family, &marker.request_hash)?;
-        Ok(marker
-            .admits(&marker.request_hash, binding.as_ref())
-            .then_some(marker.entity_id)
-            .flatten())
+        if !marker.admits(&marker.request_hash, binding.as_ref()) {
+            return Ok(None);
+        }
+        let attributed = marker.binding().is_some();
+        Ok(marker.entity_id.map(|table_id| KeyedRegistration {
+            table_id,
+            attributed,
+            registered: None,
+        }))
+    }
+
+    /// The table that an earlier attempt of exactly this registration, by this
+    /// caller, made or reserved an ID for. Reads only.
+    pub(crate) async fn recorded_registration(
+        &self,
+        catalog: &str,
+        schema: &str,
+        req: &RegisterTableInSchemaRequest,
+        opts: &WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        let request = Self::registration_request(catalog, schema, req, opts);
+        self.recorded_create(CatalogOperation::RegisterTableInSchema, &request, opts)
+            .await
+    }
+
+    /// The schema that an earlier attempt of exactly this create, by this caller,
+    /// made or reserved an ID for. Reads only.
+    pub(crate) async fn recorded_schema(
+        &self,
+        catalog: &str,
+        schema: &str,
+        description: Option<&str>,
+        opts: &WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        let request = Self::create_schema_request(catalog, schema, description, None, None, opts);
+        self.recorded_create(CatalogOperation::CreateSchema, &request, opts)
+            .await
+    }
+
+    async fn recorded_create(
+        &self,
+        operation: CatalogOperation,
+        request: &serde_json::Value,
+        opts: &WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        let Some(key) = &opts.idempotency_key else {
+            return Ok(None);
+        };
+        let key = CatalogIdempotencyMarker::hash_key(key.as_str());
+        let Some((marker, _)) = self.idempotency_store().load(operation, &key).await? else {
+            return Ok(None);
+        };
+        let hash = Self::idempotency_request_hash(request)?;
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
+        let binding = identity.request_binding(operation.as_str(), &hash)?;
+        if !marker.admits(&hash, binding.as_ref()) {
+            return Ok(None);
+        }
+        let committed = marker.status == IdempotencyStatus::Committed;
+        Ok(marker.entity_id.map(|id| RecordedCreate { id, committed }))
+    }
+
+    /// The fields that bind the key of a schema create.
+    fn create_schema_request(
+        catalog: &str,
+        schema: &str,
+        description: Option<&str>,
+        properties: Option<&BTreeMap<String, String>>,
+        storage_root: Option<&str>,
+        opts: &WriteOptions,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "catalog": catalog,
+            "schema": schema,
+            "description": description,
+            "properties": properties,
+            "storage_root": storage_root,
+            "if_match": opts.if_match.map(|version| version.as_u64()),
+        })
     }
 
     /// Whether this registration would claim its key and register a table,
@@ -6183,9 +6294,7 @@ impl CatalogWriter {
                     ),
                 });
             }
-            let state =
-                tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
-                    .await?;
+            let state = self.load_expected_state(&manifest, &opts).await?;
 
             // Published history keeps an absent incarnation from being allocated again.
             if recovering_managed_reservation
@@ -6448,8 +6557,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let (namespace_id, default_catalog_repair_pending) = if catalog == "default" {
             let namespace = match Self::find_default_namespace(&state, schema) {
@@ -6683,8 +6791,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, namespace) {
             Some(namespace) => namespace,
@@ -6872,8 +6979,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, namespace) {
             Some(namespace) => namespace,
@@ -7086,8 +7192,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let (namespace_id, default_catalog_repair_pending) = if catalog == "default" {
             let namespace = match Self::find_default_namespace(&state, schema) {
@@ -7321,8 +7426,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, namespace) {
             Some(namespace) => namespace,
@@ -7453,8 +7557,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, namespace) {
             Some(namespace) => namespace,
@@ -7611,8 +7714,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let (namespace_id, dropped_table, default_catalog_repair_pending) = if catalog == "default"
         {
@@ -7834,10 +7936,19 @@ impl CatalogWriter {
                 });
             }
 
-            let state =
-                tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
-                    .await?;
+            let state = self.load_expected_state(&manifest, &opts).await?;
 
+            if let Err(error) =
+                Self::admit_default_table(&state, source_namespace, source_name, expect, || {
+                    CatalogError::NotFound {
+                        entity: "namespace".into(),
+                        name: source_namespace.to_string(),
+                    }
+                })
+            {
+                guard.release().await?;
+                return Err(error);
+            }
             let default_catalog = match self
                 .ensure_default_catalog_locked(&guard, &state, compactor, &opts)
                 .await
@@ -7918,9 +8029,19 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
+        if let Err(error) =
+            Self::admit_default_table(&state, source_namespace, source_name, expect, || {
+                CatalogError::NotFound {
+                    entity: "namespace".into(),
+                    name: source_namespace.to_string(),
+                }
+            })
+        {
+            guard.release().await?;
+            return Err(error);
+        }
         let default_catalog = match self
             .ensure_default_catalog_locked(&guard, &state, compactor, &opts)
             .await
@@ -8119,10 +8240,19 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let (catalog_id, repair_pending) = if catalog == "default" {
+            let admitted = Self::admit_default_table(&state, schema, old_name, expect, || {
+                CatalogError::NotFound {
+                    entity: "schema".into(),
+                    name: format!("{catalog}.{schema}"),
+                }
+            });
+            if let Err(error) = admitted {
+                guard.release().await?;
+                return Err(error);
+            }
             match self
                 .ensure_default_catalog_locked_with_result(&guard, &state, compactor, &opts)
                 .await
@@ -10751,6 +10881,40 @@ mod tests {
                 "{catalog}"
             );
         }
+    }
+
+    /// A rename that is refused does not bootstrap the `default` catalog first.
+    #[tokio::test]
+    async fn a_refused_rename_creates_no_default_catalog() {
+        let writer = setup();
+        writer.initialize().await.expect("initialize");
+        let expect = TableExpectation::Existing("authorized-table".to_string());
+        let options = WriteOptions::default;
+        let refused = [
+            writer
+                .rename_table_expecting("sales", "events", "sales", "moved", &expect, options())
+                .await
+                .map(drop),
+            writer
+                .rename_table_in_schema_transaction_expecting(
+                    "default",
+                    "sales",
+                    "events",
+                    "moved",
+                    &expect,
+                    options(),
+                )
+                .await
+                .map(drop),
+        ];
+        for refused in refused {
+            assert!(
+                matches!(refused, Err(CatalogError::NotFound { .. })),
+                "{refused:?}"
+            );
+        }
+        let reader = CatalogReader::new(writer.storage.clone());
+        assert!(reader.list_catalogs().await.expect("catalogs").is_empty());
     }
 
     /// Tables that shared files before the catalog refused that stay usable.

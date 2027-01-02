@@ -18,7 +18,7 @@ use ulid::Ulid;
 use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::{ScopedStorage, WritePrecondition, WriteResult};
 
-use super::compactor::protection::{Admission, WorkspaceMode};
+use super::compactor::protection::WorkspaceMode;
 use super::events::OrchestrationEvent;
 use crate::error::{Error, Result};
 use crate::paths::orchestration_event_path;
@@ -267,31 +267,6 @@ impl LedgerWriter {
                 async move { writer.append(event).await }
             })
             .await
-    }
-
-    /// Appends a batch that was admitted under the compaction lock.
-    ///
-    /// This is the only way to append to a protected workspace.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first error encountered while writing the batch. Refuses an
-    /// admission by a component that serves the other kind of workspace.
-    pub(in crate::orchestration) async fn append_admitted(
-        &self,
-        events: Vec<OrchestrationEvent>,
-        admission: &Admission,
-    ) -> Result<()> {
-        if admission.workspace() != self.workspace {
-            return Err(Error::configuration(
-                "the ledger writer and the compactor serve different kinds of workspace",
-            ));
-        }
-        let admitted = Self {
-            storage: self.storage.clone(),
-            workspace: WorkspaceMode::UNPROTECTED,
-        };
-        admitted.append_all(events).await
     }
 
     /// Returns the path where an event would be written.

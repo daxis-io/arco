@@ -499,7 +499,7 @@ pub(super) async fn append_checked_events_and_compact(
         }
     };
     let count = events.len();
-    append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
+    append_with_guard(&compactor, orch_compactor_url, events, guard).await?;
     Ok(count)
 }
 
@@ -521,7 +521,7 @@ pub async fn append_events_at_epoch(
         return Ok(false);
     };
     let compactor = compactor_for(ledger);
-    append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
+    append_with_guard(&compactor, orch_compactor_url, events, guard).await?;
     Ok(true)
 }
 
@@ -639,15 +639,13 @@ pub(super) async fn load_repaired_cut(
 /// happens only when an epoch is already open or no fenced publish has happened,
 /// so it never makes a current workspace stale.
 pub(super) async fn publish_unless_hiding(
-    ledger: &LedgerWriter,
     compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
     repairs: Vec<OrchestrationEvent>,
     guarded: Vec<OrchestrationEvent>,
     may_hide: impl Fn(&FoldState) -> bool + Send + Sync,
 ) -> Result<bool> {
-    let storage = ledger.storage();
-    let guard = orchestration_compaction_lock(&storage)
+    let guard = orchestration_compaction_lock(compactor.scoped_storage())
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
     let fence = guard.fencing_token().sequence();
@@ -679,7 +677,7 @@ pub(super) async fn publish_unless_hiding(
             tracing::warn!(%error, "failed to release compaction lock after declining to publish");
         }
     } else {
-        append_with_guard(ledger, orch_compactor_url, events, guard, compactor).await?;
+        append_with_guard(compactor, orch_compactor_url, events, guard).await?;
     }
     admitted
 }
@@ -697,15 +695,17 @@ fn repairable_unpublished_cut(
 
 /// Appends and compacts one batch under `guard`.
 ///
+/// The workspace is the one of `local_compactor`. There is no second writer that
+/// could point to another one.
+///
 /// Every append of this module passes here. In protected mode the workspace is
 /// admitted first, and a refusal appends nothing. An ordinary component appends
 /// without reading the pointer, as it always did.
 async fn append_with_guard(
-    ledger: &LedgerWriter,
+    local_compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
     events: Vec<OrchestrationEvent>,
     guard: arco_core::lock::LockGuard<dyn StorageBackend>,
-    local_compactor: &MicroCompactor,
 ) -> Result<()> {
     let admission = match Box::pin(local_compactor.admit_effects()).await {
         Ok(admission) => admission,
@@ -722,7 +722,7 @@ async fn append_with_guard(
     required_fold_capabilities.extend(protection.iter().cloned());
     let lock_path = orchestration_compaction_lock_path();
     let result: Result<bool> = async {
-        ledger.append_admitted(events, &admission).await?;
+        admission.append(events).await?;
         if let Some(url) = orch_compactor_url {
             let response = publish_fenced_compaction(
                 url,
@@ -1615,7 +1615,6 @@ mod tests {
         let paths = events.each_ref().map(LedgerWriter::event_path);
         let [repair, guarded] = events;
         let outcome = publish_unless_hiding(
-            &LedgerWriter::new(storage.clone()),
             &MicroCompactor::new(storage.clone()),
             None,
             vec![repair],
@@ -1701,7 +1700,6 @@ mod tests {
         assert_eq!(load_manifest(&storage).await.epoch, 0);
 
         let admitted = publish_unless_hiding(
-            &LedgerWriter::new(storage.clone()),
             &compactor,
             None,
             Vec::new(),

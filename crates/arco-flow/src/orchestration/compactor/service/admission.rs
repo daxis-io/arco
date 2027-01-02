@@ -5,6 +5,8 @@
 
 use std::collections::BTreeSet;
 
+use arco_core::ScopedStorage;
+
 use super::{
     DecodedPointer, Error, LogicalPointer, MicroCompactor, OrchestrationManifest,
     PublishManifestError, ReadPointer, Result, fold_capabilities, pointer,
@@ -34,9 +36,9 @@ impl MicroCompactor {
         self
     }
 
-    /// Returns which workspaces this compactor serves.
-    pub(in crate::orchestration) const fn workspace_mode(&self) -> WorkspaceMode {
-        self.workspace
+    /// Returns the storage of the one workspace that this compactor serves.
+    pub(in crate::orchestration) const fn scoped_storage(&self) -> &ScopedStorage {
+        &self.storage
     }
 
     /// Decides whether this component may cause effects in its workspace.
@@ -53,7 +55,7 @@ impl MicroCompactor {
     /// [`Error::ProtectedWorkspaceDamaged`] for anything else that is wrong.
     pub(in crate::orchestration) async fn admit_effects(&self) -> Result<Admission> {
         if !self.workspace.is_protected() {
-            return Ok(Admission::new(self.workspace));
+            return Ok(Admission::new(self.workspace, self.storage.clone()));
         }
         let mode = ReadPointer::Manifest {
             legacy_effects: true,
@@ -72,7 +74,7 @@ impl MicroCompactor {
         manifest: &OrchestrationManifest,
     ) -> Result<Admission> {
         if !self.workspace.is_protected() {
-            return Ok(Admission::new(self.workspace));
+            return Ok(Admission::new(self.workspace, self.storage.clone()));
         }
         let required = protected_capabilities();
         if let Some(capability) = fold_capabilities::first_unsupported(&required) {
@@ -109,7 +111,7 @@ impl MicroCompactor {
                 )));
             }
         }
-        Ok(Admission::new(self.workspace))
+        Ok(Admission::new(self.workspace, self.storage.clone()))
     }
 
     /// Requires that a request to compact a protected workspace names what its

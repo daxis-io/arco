@@ -336,7 +336,7 @@ async fn an_acquisition_that_appends_nothing_restores_the_entry() {
     // The acquisition above left the epoch behind, so a guarded publish declines.
     let compactor = MicroCompactor::new(storage.clone());
     let guarded = vec![sample_event("guarded")];
-    let admitted = publish_unless_hiding(&ledger, &compactor, None, Vec::new(), guarded, |_| false);
+    let admitted = publish_unless_hiding(&compactor, None, Vec::new(), guarded, |_| false);
     assert!(!admitted.await.expect("decline"));
     assert_eq!(entry(&storage).await, Some((1, true)));
 }

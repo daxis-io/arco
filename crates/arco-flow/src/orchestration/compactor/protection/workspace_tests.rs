@@ -392,8 +392,7 @@ async fn a_workspace_that_is_not_protected_throughout_gets_no_effect() {
             append_events_and_compact(&ledger, None, event()).await,
             "append",
         );
-        let guarded =
-            publish_unless_hiding(&ledger, &compactor, None, event(), event(), |_| true).await;
+        let guarded = publish_unless_hiding(&compactor, None, event(), event(), |_| true).await;
         check(guarded.map(drop), "guarded append");
         let none = BTreeSet::new();
         check(
@@ -476,8 +475,7 @@ async fn nothing_is_appended_or_selected_before_the_reservation_is_read() {
                 .unwrap(),
             _ => {
                 let event = vec![triggered("two")];
-                let admitted =
-                    publish_unless_hiding(&ledger, &compactor, None, event, Vec::new(), |_| true);
+                let admitted = publish_unless_hiding(&compactor, None, event, Vec::new(), |_| true);
                 assert!(admitted.await.unwrap());
             }
         }
@@ -556,23 +554,51 @@ async fn a_build_without_the_capability_refuses_before_the_append() {
 }
 
 #[tokio::test]
-async fn a_protected_ledger_writer_appends_only_what_was_admitted() {
+async fn a_protected_ledger_writer_appends_nothing_by_itself() {
     let _admission = admit_completion_record();
     let storage = memory();
     activate(&storage).await;
     let (compactor, ledger) = protected_component(&storage);
-    let ordinary = MicroCompactor::new(storage.clone());
     assert!(ledger.append(triggered("one")).await.is_err());
     assert!(ledger.append_all(vec![triggered("two")]).await.is_err());
-    let other = ordinary.admit_effects().await.unwrap();
-    let appended = ledger.append_admitted(vec![triggered("three")], &other);
-    assert!(appended.await.is_err());
     assert_eq!(ledger_len(&storage).await, 0);
 
     let admission = compactor.admit_effects().await.unwrap();
-    let appended = ledger.append_admitted(vec![triggered("four")], &admission);
-    appended.await.unwrap();
+    admission.append(vec![triggered("three")]).await.unwrap();
     assert_eq!(ledger_len(&storage).await, 1);
+}
+
+/// An admission has its own destination and accepts no other. Here the other
+/// workspace is protected too, and differs in the workspace ID or the bucket.
+#[tokio::test]
+async fn an_admission_appends_only_to_the_workspace_it_judged() {
+    let _admission = admit_completion_record();
+    let admitted = memory();
+    let sibling = ScopedStorage::new(admitted.backend().clone(), "tenant", "sibling").unwrap();
+    let other_bucket = memory();
+    for storage in [&admitted, &sibling, &other_bucket] {
+        activate(storage).await;
+    }
+    let (compactor, _) = protected_component(&admitted);
+    let admission = compactor.admit_effects().await.unwrap();
+    for other in [&sibling, &other_bucket] {
+        let before = (pointer_bytes(other).await, ledger_len(&admitted).await);
+        admission.append(vec![triggered("run")]).await.unwrap();
+        assert_eq!(ledger_len(&admitted).await, before.1 + 1);
+        assert_eq!(ledger_len(other).await, 0);
+        assert_eq!(pointer_bytes(other).await, before.0);
+    }
+    // The guarded append has one destination as well: lock, events and pointer.
+    let before = ledger_len(&admitted).await;
+    let pointer = pointer_bytes(&admitted).await;
+    let guarded = vec![triggered("guarded")];
+    let (other, _) = protected_component(&sibling);
+    let published = publish_unless_hiding(&other, None, guarded, Vec::new(), |_| true);
+    assert!(published.await.unwrap());
+    assert_eq!(ledger_len(&sibling).await, 1);
+    assert_ne!(stored_ids(&sibling).await, stored_ids(&admitted).await);
+    assert_eq!(ledger_len(&admitted).await, before);
+    assert_eq!(pointer_bytes(&admitted).await, pointer);
 }
 
 /// The configuration of every released build. It reads no pointer before its
@@ -833,8 +859,8 @@ fn built_writers(source: &str) -> usize {
 fn every_product_writer_of_the_ledger_is_known() {
     // (file, writers it builds, direct appends)
     const KNOWN: &[(&str, usize, usize)] = &[
-        // It builds none. Its one append needs an admission.
-        ("arco-flow/src/orchestration/flow_service.rs", 0, 1),
+        // The admission builds its writer from the storage that it judged.
+        ("arco-flow/src/orchestration/compactor/protection.rs", 1, 1),
         // These pass their writer to the functions of `flow_service`.
         ("arco-flow/src/bin/arco_flow_automation_reconciler.rs", 1, 0),
         ("arco-flow/src/bin/arco_flow_timer_ingest.rs", 1, 0),

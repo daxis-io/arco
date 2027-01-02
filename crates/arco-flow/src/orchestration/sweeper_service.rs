@@ -597,15 +597,11 @@ async fn run_handler(
     } else {
         // The other repairs are recorded even if the cancellations must wait.
         let requested = requests.len();
-        let admitted = publish_unless_hiding(
-            &state.ledger,
-            &state.compactor,
-            compactor_url,
-            events,
-            requests,
-            |fold| can_settle_on_stale_ledger(fold, lease_expiry_supported),
-        )
-        .await?;
+        let admitted =
+            publish_unless_hiding(&state.compactor, compactor_url, events, requests, |fold| {
+                can_settle_on_stale_ledger(fold, lease_expiry_supported)
+            })
+            .await?;
         if admitted {
             repairs_created += requested;
         } else {

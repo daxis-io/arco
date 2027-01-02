@@ -83,21 +83,36 @@ pub(in crate::orchestration) struct ProtectedIds {
 
 /// Proof that a component may cause effects in its workspace.
 ///
+/// It holds the storage that was judged, and appends only there. So no caller
+/// can use it for another workspace, root or bucket.
+///
 /// For an ordinary workspace it proves nothing, as before: taking it reads no
 /// storage.
-#[derive(Debug)]
 #[must_use]
 pub(in crate::orchestration) struct Admission {
     workspace: WorkspaceMode,
+    storage: ScopedStorage,
 }
 
 impl Admission {
-    pub(super) const fn new(workspace: WorkspaceMode) -> Self {
-        Self { workspace }
+    pub(super) const fn new(workspace: WorkspaceMode, storage: ScopedStorage) -> Self {
+        Self { workspace, storage }
     }
 
-    pub(in crate::orchestration) const fn workspace(&self) -> WorkspaceMode {
-        self.workspace
+    /// Appends a batch to the workspace that was admitted. The caller still holds
+    /// the compaction lock under which it took this admission.
+    ///
+    /// This is the only way to append to a protected workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error encountered while writing the batch.
+    pub(in crate::orchestration) async fn append(
+        &self,
+        events: Vec<OrchestrationEvent>,
+    ) -> Result<()> {
+        let ledger = LedgerWriter::new(self.storage.clone());
+        ledger.append_all(events).await
     }
 
     /// The capabilities that each compaction request must name.

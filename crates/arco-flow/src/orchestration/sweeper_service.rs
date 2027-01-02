@@ -1017,22 +1017,25 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let queue = Arc::new(RecordingQueue::default());
         state.compactor = state.compactor.with_lease_expiry_fold_support(true);
-        state.orch_compactor_url = Some(url.into());
+        state.orch_compactor_url = Some(url.clone().into());
         state.task_queue = queue.clone();
         let state = at(&state, Utc::now() + chrono::Duration::hours(1));
         let appended = read_ledger_events(&state.storage).await.len();
 
-        // The second pass starts within the minute between two refreshes.
-        for pass in 1..=2 {
+        // The second pass starts within the minute that the refusal counts for.
+        for _ in 1..=2 {
             let (status, body) = post_run_summary(state.clone()).await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            assert_eq!(requests.load(Ordering::SeqCst), pass);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
             assert_eq!(queue.envelopes.lock().expect("queue lock").len(), 0);
             assert_eq!(read_ledger_events(&state.storage).await.len(), appended);
         }
 
-        // The same pass has work to do. Its compaction then fails here.
+        // The same pass has work to do. Its compaction then fails here. The
+        // refusal does not count for another address.
         protected.store(false, Ordering::SeqCst);
+        let mut state = state;
+        state.orch_compactor_url = Some(format!("{url}/").into());
         let (status, body) = post_run_summary(state.clone()).await;
         assert_ne!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(queue.envelopes.lock().expect("queue lock").len(), 1);

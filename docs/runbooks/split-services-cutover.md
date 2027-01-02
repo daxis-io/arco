@@ -201,7 +201,8 @@ a contended lock as a timeout.
 One answer stops the activation: a 409 whose body has the code
 `PROTECTED_WORKSPACE`. The caller then appends and enqueues nothing, answers 409
 itself, logs `lease expiry refresh refused; stopping this pass`, and increments
-the same counter. The next activation asks again at once.
+the same counter. For the next minute, each process answers its other activations
+with the same 409 and sends no request.
 
 ### After activation
 

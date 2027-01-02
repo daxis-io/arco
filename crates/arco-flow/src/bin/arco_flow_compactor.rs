@@ -32,7 +32,7 @@ use arco_core::orchestration_compaction::{
 };
 use arco_core::repair_backlog::RepairBacklogEntry;
 use arco_core::{InternalOidcConfig, InternalOidcError, InternalOidcVerifier, ScopedStorage};
-use arco_flow::error::{CONCURRENT_PUBLISH_CODE, Error, PROTECTED_WORKSPACE_CODE, Result};
+use arco_flow::error::{CONCURRENT_PUBLISH_CODE, Error, Result};
 use arco_flow::metrics::{
     record_orch_compactor_contract_rejection, record_orch_repair_automation_findings,
     record_orch_repair_automation_run, record_orch_repair_completion_latency,
@@ -216,6 +216,8 @@ impl From<Error> for ApiError {
             | Error::FencingLockUnavailable { .. }
             | Error::ConcurrentPublish
             | Error::ProtectedWorkspace { .. }
+            | Error::WorkspaceRequiresRecreation { .. }
+            | Error::ProtectedWorkspaceDamaged { .. }
             | Error::Core(arco_core::Error::PreconditionFailed { .. }) => StatusCode::CONFLICT,
             Error::Core(
                 arco_core::Error::InvalidInput(_)
@@ -232,8 +234,7 @@ impl From<Error> for ApiError {
             message: error.to_string(),
             conflict_code: match error {
                 Error::ConcurrentPublish => CONCURRENT_PUBLISH_CODE,
-                Error::ProtectedWorkspace { .. } => PROTECTED_WORKSPACE_CODE,
-                _ => "CONFLICT",
+                _ => error.workspace_conflict_code(),
             },
         }
     }
@@ -1538,6 +1539,20 @@ mod tests {
         assert_eq!(storage.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    #[tokio::test]
+    async fn every_workspace_refusal_is_a_conflict_with_its_own_code() {
+        for refusal in arco_flow::error::WorkspaceRefusal::ALL {
+            let response = ApiError::from(refusal.received("refused".into())).into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let bytes = to_bytes(response.into_body(), 4096)
+                .await
+                .expect("read body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("parse body");
+            assert_eq!(body["code"], refusal.code());
+            assert_eq!(body["message"], "refused");
+        }
+    }
+
     #[test]
     fn api_error_maps_core_invalid_input_to_bad_request() {
         let error = Error::Core(CoreError::InvalidInput("invalid lock_path".to_string()));
@@ -2291,7 +2306,7 @@ mod tests {
 
     fn assert_protected_conflict(status: StatusCode, body: &serde_json::Value) {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], PROTECTED_WORKSPACE_CODE);
+        assert_eq!(body["code"], arco_flow::error::PROTECTED_WORKSPACE_CODE);
         assert_eq!(
             body["message"],
             "this build does not support protected orchestration workspaces: refused its manifest"

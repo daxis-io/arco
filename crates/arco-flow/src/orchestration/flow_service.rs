@@ -21,15 +21,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arco_core::ScopedStorage;
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
+use arco_core::orchestration_compaction::OrchestrationCompactionResponse;
 use arco_core::storage::StorageBackend;
 
 use crate::compaction_client::{
     compact_orchestration_events_fenced_requiring, publish_fenced_compaction,
     refresh_remote_lease_expiry,
 };
-use crate::error::Result;
+use crate::error::{Result, WorkspaceRefusal};
 use crate::orchestration::LedgerWriter;
 use crate::orchestration::compactor::manifest::OrchestrationManifest;
+use crate::orchestration::compactor::protection::Admission;
 use crate::orchestration::compactor::{
     CompactionVisibility, FoldState, LEASE_EXPIRY_V1, MicroCompactor, manifest_supports,
 };
@@ -43,8 +45,11 @@ static NEXT_REFRESH: AtomicU64 = AtomicU64::new(0);
 /// The tenant, the workspace and the compactor URL of a remote refresh.
 type RefreshTarget = (String, String, String);
 
-/// Refused refreshes, with the end of the wait and the words of the refusal.
-static REFUSED_REFRESHES: std::sync::Mutex<BTreeMap<RefreshTarget, (Instant, String)>> =
+/// Why a refresh was refused, with the words of the refusal.
+type RefusedRefresh = (WorkspaceRefusal, String);
+
+/// Refused refreshes, with the end of the wait.
+static REFUSED_REFRESHES: std::sync::Mutex<BTreeMap<RefreshTarget, (Instant, RefusedRefresh)>> =
     std::sync::Mutex::new(BTreeMap::new());
 
 /// How long a refusal answers for the compactor.
@@ -54,25 +59,24 @@ const REFUSED_REFRESH_WAIT: Duration = Duration::from_mins(1);
 const REPEATED_REFUSAL: &str =
     " (repeated from a refusal in the last minute; the compactor was not asked again)";
 
-/// Returns the refusal that still counts for `target` at `now`. Its words say
-/// that it is a repeated one. A fresh refusal does not have them.
+/// Returns the refusal that still counts for `target` at `now`, for the same
+/// reason as the first one. Its words say that it is a repeated one. A fresh
+/// refusal does not have them.
 fn remembered_refusal(target: &RefreshTarget, now: Instant) -> Option<crate::error::Error> {
     let mut refusals = REFUSED_REFRESHES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     refusals.retain(|_, (until, _)| now < *until);
-    let message = refusals.get(target).map(|(_, message)| message.clone());
+    let remembered = refusals.get(target).map(|(_, refused)| refused.clone());
     drop(refusals);
-    message.map(|message| crate::error::Error::ProtectedWorkspace {
-        message: format!("{message}{REPEATED_REFUSAL}"),
-    })
+    remembered.map(|(refusal, message)| refusal.error(format!("{message}{REPEATED_REFUSAL}")))
 }
 
-fn remember_refusal(target: RefreshTarget, now: Instant, message: String) {
+fn remember_refusal(target: RefreshTarget, now: Instant, refused: RefusedRefresh) {
     REFUSED_REFRESHES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(target, (now + REFUSED_REFRESH_WAIT, message));
+        .insert(target, (now + REFUSED_REFRESH_WAIT, refused));
 }
 
 /// Builds the canonical orchestration compaction lock.
@@ -173,8 +177,8 @@ impl LeaseExpiryRefresh {
 ///
 /// # Errors
 ///
-/// Returns [`crate::error::Error::ProtectedWorkspace`] if the compactor or the
-/// reload refuses the workspace. The caller must stop before it appends or
+/// Returns the error of a [`WorkspaceRefusal`] if the compactor or the reload
+/// refuses the workspace. The caller must stop before it appends or
 /// enqueues anything. For a minute, later calls return the same refusal without
 /// a request, and its message says so. This is not admission: a call that overlaps the refused one skips
 /// its refresh and returns `None`. A component that serves protected workspaces
@@ -239,15 +243,9 @@ pub async fn refresh_lease_expiry_support(
         Ok((manifest, _)) if manifest_supports(manifest, LEASE_EXPIRY_V1) => {
             return refreshed.map(Some);
         }
-        Err(
-            error @ (crate::error::Error::ProtectedWorkspace { message }
-            | crate::error::Error::WorkspaceRequiresRecreation { message }
-            | crate::error::Error::ProtectedWorkspaceDamaged { message }),
-        ) => {
-            if let Some(target) = target
-                && matches!(error, crate::error::Error::ProtectedWorkspace { .. })
-            {
-                remember_refusal(target, Instant::now(), message.clone());
+        Err(error) if error.workspace_refusal().is_some() => {
+            if let Some((target, refusal)) = target.zip(error.workspace_refusal()) {
+                remember_refusal(target, Instant::now(), (refusal, error.to_string()));
             }
             // The refusal is for this target. Another one may ask at once.
             NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
@@ -401,37 +399,118 @@ pub async fn publish_lease_expiry_marker(
 ///
 /// # Errors
 ///
-/// Returns an error if the fencing token is stale, or if the compaction fails
-/// or does not become visible.
+/// Returns an error if the workspace is refused, if the fencing token is stale, or
+/// if the compaction fails or does not become visible.
 pub async fn fence_earlier_publishers(
-    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
     fencing_token: u64,
 ) -> Result<bool> {
-    let lock_path = orchestration_compaction_lock_path();
-    let (visible, published) = if let Some(url) = orch_compactor_url {
-        let response =
-            publish_fenced_compaction(url, &[], fencing_token, lock_path, None, &BTreeSet::new())
-                .await?;
-        (
-            response.visibility_status == arco_core::VisibilityStatus::Visible,
-            response.published,
+    let response = admit_workspace(compactor)
+        .await?
+        .compact_fenced(
+            orch_compactor_url,
+            Vec::new(),
+            &BTreeSet::new(),
+            fencing_token,
+            None,
         )
-    } else {
-        let result = MicroCompactor::new(storage.clone())
-            .compact_events_fenced(Vec::new(), fencing_token, lock_path)
-            .await?;
-        (
-            result.visibility_status == CompactionVisibility::Visible,
-            result.published,
-        )
-    };
-    if visible {
-        Ok(published)
+        .await?;
+    if response.visibility_status == arco_core::VisibilityStatus::Visible {
+        Ok(response.published)
     } else {
         Err(crate::error::Error::dispatch(
             "orchestration fence did not become visible",
         ))
+    }
+}
+
+/// A workspace that its component may change while it holds the compaction lock.
+///
+/// It is for callers that take and release the lock themselves. They append and
+/// compact through it, so neither can go to another workspace than the admitted
+/// one, and every compaction request names what the workspace requires.
+#[must_use]
+pub struct AdmittedWorkspace<'a> {
+    compactor: &'a MicroCompactor,
+    admission: Admission,
+}
+
+/// Admits the workspace of `compactor`. Call it under the compaction lock, and
+/// again under each new acquisition.
+///
+/// A component that serves ordinary workspaces reads nothing here.
+///
+/// # Errors
+///
+/// In protected mode, returns the error of a [`WorkspaceRefusal`] if the workspace
+/// is not protected or is damaged. The caller must then append nothing.
+pub async fn admit_workspace(compactor: &MicroCompactor) -> Result<AdmittedWorkspace<'_>> {
+    let admission = Box::pin(compactor.admit_effects()).await?;
+    Ok(AdmittedWorkspace {
+        compactor,
+        admission,
+    })
+}
+
+impl AdmittedWorkspace<'_> {
+    /// Appends a batch to the ledger.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error encountered while writing the batch. Part of it may
+    /// then be in the ledger.
+    pub async fn append(&self, events: Vec<OrchestrationEvent>) -> Result<()> {
+        self.admission.append(events).await
+    }
+
+    /// Compacts appended events under the caller's fencing token, in process or
+    /// with the remote compactor at `orch_compactor_url`. Without events it still
+    /// publishes the token.
+    ///
+    /// The request names `capabilities` and what the workspace requires. The
+    /// caller checks whether the result is visible.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the token is stale, a capability is not supported, or
+    /// the compaction fails.
+    pub async fn compact_fenced(
+        &self,
+        orch_compactor_url: Option<&str>,
+        event_paths: Vec<String>,
+        capabilities: &BTreeSet<String>,
+        fencing_token: u64,
+        request_id: Option<&str>,
+    ) -> Result<OrchestrationCompactionResponse> {
+        let mut required = self.admission.required_capabilities();
+        required.extend(capabilities.iter().cloned());
+        let lock_path = orchestration_compaction_lock_path();
+        if let Some(url) = orch_compactor_url {
+            return publish_fenced_compaction(
+                url,
+                &event_paths,
+                fencing_token,
+                lock_path,
+                request_id,
+                &required,
+            )
+            .await;
+        }
+        let result = self
+            .compactor
+            .compact_events_fenced_requiring(event_paths, &required, fencing_token, lock_path)
+            .await?;
+        Ok(OrchestrationCompactionResponse {
+            events_processed: result.events_processed,
+            delta_id: result.delta_id,
+            manifest_id: result.manifest_id,
+            manifest_revision: result.manifest_revision,
+            pointer_version: result.pointer_version,
+            visibility_status: result.visibility_status.into(),
+            repair_pending: result.repair_pending,
+            published: result.published,
+        })
     }
 }
 
@@ -2014,8 +2093,15 @@ mod tests {
     #[tokio::test]
     #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
     async fn a_protected_refresh_answer_stops_every_pass() {
-        const SENTINEL: &str = "remote-text-7f3a";
         let _slot = REFRESH_SLOT.lock().await;
+        for refusal in WorkspaceRefusal::ALL {
+            assert_refresh_refusal_stops_every_pass(refusal).await;
+        }
+    }
+
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    async fn assert_refresh_refusal_stops_every_pass(refusal: WorkspaceRefusal) {
+        const SENTINEL: &str = "remote-text-7f3a";
         let storage = memory_storage();
         let manifest = publish(&storage, "protected-answer").await;
         let lock = lock_record(&storage).await;
@@ -2024,11 +2110,8 @@ mod tests {
         let counter = requests.clone();
         let app = axum::Router::new().fallback(move || {
             counter.fetch_add(1, AtomicOrdering::SeqCst);
-            async {
-                crate::service::flow_conflict_response_with_code(
-                    crate::error::PROTECTED_WORKSPACE_CODE,
-                    SENTINEL,
-                )
+            async move {
+                crate::service::flow_conflict_response_with_code(refusal.code(), SENTINEL)
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2040,10 +2123,9 @@ mod tests {
             let error = refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest)
                 .await
                 .expect_err("the compactor refused the workspace");
-            assert!(
-                matches!(error, crate::error::Error::ProtectedWorkspace { .. }),
-                "{error:?}"
-            );
+            // A repeated refusal has the reason of the first one.
+            assert_eq!(error.workspace_refusal(), Some(refusal), "{error:?}");
+            assert!(error.to_string().starts_with(refusal.words()), "{error}");
             assert!(!error.to_string().contains(SENTINEL), "{error}");
             // Only the first one is fresh, and the words are added once.
             let repeated = error.to_string().matches(REPEATED_REFUSAL).count();
@@ -2062,6 +2144,49 @@ mod tests {
         assert!(remembered_refusal(&target, asked + REFUSED_REFRESH_WAIT).is_none());
         server.abort();
         assert_eq!(lock_record(&storage).await, lock);
+    }
+
+    /// An answer that contradicts itself, or names no code, must not stop the passes for a minute.
+    #[tokio::test]
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    async fn a_refresh_answer_without_one_code_is_not_remembered() {
+        let _slot = REFRESH_SLOT.lock().await;
+        let race = crate::error::CONCURRENT_PUBLISH_CODE;
+        let damaged = WorkspaceRefusal::Damaged.code();
+        let two = |first: &str, last: &str| {
+            format!(r#"{{"code":"{first}","message":"refused","code":"{last}"}}"#)
+        };
+        for sent in [
+            two(race, damaged),
+            two(damaged, race),
+            format!(r#"["{damaged}","refused"]"#),
+            format!(r#"["{race}","race"]"#),
+        ] {
+            let storage = memory_storage();
+            let manifest = publish(&storage, "ambiguous-answer").await;
+            let compactor =
+                MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(true);
+            let requests = Arc::new(AtomicU64::new(0));
+            let counter = requests.clone();
+            let body = sent.clone();
+            let app = axum::Router::new().fallback(move || {
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+                let body = body.clone();
+                async move { (axum::http::StatusCode::CONFLICT, body) }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
+
+            let refreshed =
+                refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest).await;
+            assert!(matches!(refreshed, Ok(None)), "{sent}");
+            assert_eq!(requests.load(AtomicOrdering::SeqCst), 1);
+            let target = ("tenant".to_owned(), "workspace".to_owned(), url);
+            assert!(remembered_refusal(&target, Instant::now()).is_none());
+            server.abort();
+        }
     }
 
     /// A redirect target is chosen by the remote side too.

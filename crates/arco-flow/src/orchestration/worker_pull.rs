@@ -145,6 +145,15 @@ impl PullError {
         }
     }
 
+    /// The code of a 409 answer with this error.
+    #[must_use]
+    pub fn workspace_conflict_code(&self) -> &'static str {
+        match self {
+            Self::Authority(error) => error.workspace_conflict_code(),
+            _ => "CONFLICT",
+        }
+    }
+
     /// Returns the pointer-loss diagnostic when selected authority is missing.
     #[must_use]
     pub fn missing_manifest_pointer_message(&self) -> Option<String> {

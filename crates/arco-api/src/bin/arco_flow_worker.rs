@@ -48,7 +48,7 @@ use arco_core::ScopedStorage;
 use arco_core::lifecycle::Lifecycle;
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::storage::WritePrecondition;
-use arco_flow::error::{Error as FlowError, PROTECTED_WORKSPACE_CODE};
+use arco_flow::error::{ConflictAnswer, Error as FlowError, WorkspaceRefusal};
 use arco_flow::orchestration::worker_contract::WorkerDispatchEnvelope;
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve};
 use arco_storage::from_bucket;
@@ -106,12 +106,13 @@ impl WorkerError {
 
 impl IntoResponse for WorkerError {
     fn into_response(self) -> Response {
-        if let Some(message) = self
-            .error
-            .downcast_ref::<FlowError>()
-            .and_then(FlowError::workspace_refusal_message)
+        if let Some(error) = self.error.downcast_ref::<FlowError>()
+            && let Some(message) = error.workspace_refusal_message()
         {
-            return arco_flow::service::flow_conflict_response(&message);
+            return arco_flow::service::flow_conflict_response_with_code(
+                error.workspace_conflict_code(),
+                &message,
+            );
         }
         if self.status == StatusCode::SERVICE_UNAVAILABLE {
             tracing::warn!(error = %self.error, "flow worker refused a dispatch");
@@ -288,10 +289,39 @@ async fn complete_dispatch(
         }
         Err(error) => {
             let message = error.to_string();
-            let _ = post_completed_failure(&state.client, envelope, &state.config, &message).await;
-            Err(error)
+            match post_completed_failure(&state.client, envelope, &state.config, &message).await {
+                // The failure was not recorded, and the workspace stays refused.
+                Err(refused) if refuses_workspace(&refused) => {
+                    tracing::error!(
+                        error = %error,
+                        "task failed, and its workspace refused the report"
+                    );
+                    Err(refused)
+                }
+                _ => Err(error),
+            }
         }
     }
+}
+
+/// Whether the API refused the whole workspace, and not only this request.
+fn refuses_workspace(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<FlowError>()
+        .is_some_and(|error| error.workspace_refusal_message().is_some())
+}
+
+/// The refusal of the whole workspace in the body of a 409, if it is one.
+fn received_workspace_refusal(body: &[u8]) -> Option<FlowError> {
+    let ConflictAnswer { code, message } = ConflictAnswer::parse(body)?;
+    let message = message?;
+    let error = match WorkspaceRefusal::from_code(&code) {
+        Some(refusal) => refusal.received(message),
+        // A missing pointer has no code of its own.
+        None if code == "CONFLICT" => arco_core::Error::PreconditionFailed { message }.into(),
+        None => return None,
+    };
+    error.workspace_refusal_message().is_some().then_some(error)
 }
 
 fn api_client() -> Result<reqwest::Client> {
@@ -833,24 +863,15 @@ async fn post_json(
         .await
         .with_context(|| format!("failed to read response body from POST {url}"))?;
 
+    // Before the accepted statuses: a caller that accepts a conflict of its own
+    // attempt does not accept that the whole workspace is refused.
+    if status == StatusCode::CONFLICT
+        && let Some(refusal) = received_workspace_refusal(&bytes)
+    {
+        return Err(refusal.into());
+    }
+
     if !accepted.contains(&status) {
-        if status == StatusCode::CONFLICT
-            && let Ok(body) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(code) = body.get("code").and_then(Value::as_str)
-            && let Some(message) = body.get("message").and_then(Value::as_str)
-        {
-            let message = message.to_owned();
-            let error = match code {
-                PROTECTED_WORKSPACE_CODE => Some(FlowError::ProtectedWorkspace { message }),
-                "CONFLICT" => Some(arco_core::Error::PreconditionFailed { message }.into()),
-                _ => None,
-            };
-            if let Some(error) = error
-                && error.workspace_refusal_message().is_some()
-            {
-                return Err(error.into());
-            }
-        }
         let body = String::from_utf8_lossy(&bytes);
         bail!("POST {url} returned {status}: {body}");
     }
@@ -1344,6 +1365,10 @@ mod tests {
     struct FakeApi {
         /// The code and the message of a refusal.
         started_conflict: Option<(&'static str, &'static str)>,
+        /// Creating a table fails with this message.
+        table_failure: Option<&'static str>,
+        /// The answer to the completion callback, instead of 200.
+        completed_answer: Option<(StatusCode, String)>,
         started_entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
         callbacks: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
@@ -1370,10 +1395,18 @@ mod tests {
         if path.ends_with("/completed") {
             api.callbacks.lock().expect("callbacks").push((path, body));
             *api.completed_at.lock().expect("completed_at") = Some(std::time::Instant::now());
-            return StatusCode::OK.into_response();
+            return api.completed_answer.map_or_else(
+                || StatusCode::OK.into_response(),
+                IntoResponse::into_response,
+            );
         }
         if path == "/api/v1/catalogs" || path.ends_with("/schemas") {
             return (StatusCode::CREATED, Json(json!({}))).into_response();
+        }
+        if path.ends_with("/tables")
+            && let Some(message) = api.table_failure
+        {
+            return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
         }
         if path.ends_with("/tables") {
             return (
@@ -1562,8 +1595,18 @@ mod tests {
         for (code, message, expected) in [
             ("CONFLICT", missing, StatusCode::CONFLICT),
             (
-                PROTECTED_WORKSPACE_CODE,
+                WorkspaceRefusal::Unsupported.code(),
                 "the workspace is protected",
+                StatusCode::CONFLICT,
+            ),
+            (
+                WorkspaceRefusal::RequiresRecreation.code(),
+                "the workspace must be created again",
+                StatusCode::CONFLICT,
+            ),
+            (
+                WorkspaceRefusal::Damaged.code(),
+                "the workspace is damaged",
                 StatusCode::CONFLICT,
             ),
             (
@@ -1603,10 +1646,87 @@ mod tests {
                 .expect("body");
             let body: Value = serde_json::from_slice(&bytes).expect("JSON");
             if expected == StatusCode::CONFLICT {
-                assert_eq!(body["code"], "CONFLICT");
+                assert_eq!(body["code"], code);
                 assert_eq!(body["message"], message);
             }
             assert_eq!(api.callbacks.lock().expect("callbacks").len(), 1);
+        }
+    }
+
+    /// The report of failed work accepts a conflict of its own attempt, but not a
+    /// refused workspace: nothing recorded the failure then.
+    #[tokio::test]
+    async fn failed_work_reports_a_refused_workspace_and_no_other_conflict() {
+        let missing = "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])";
+        let answer = |code: &str, message: &str| {
+            let body = json!({"code": code, "message": message}).to_string();
+            (StatusCode::CONFLICT, body)
+        };
+        let two = |first: &str, last: &str| {
+            let body = format!(r#"{{"code":"{first}","message":"refused","code":"{last}"}}"#);
+            (StatusCode::CONFLICT, body)
+        };
+        let by_position = |code: &str| (StatusCode::CONFLICT, json!([code, missing]).to_string());
+        let race = arco_flow::error::CONCURRENT_PUBLISH_CODE;
+        let damaged = WorkspaceRefusal::Damaged.code();
+        let ended = json!({"error": "attempt_already_completed", "message": "ended"}).to_string();
+        let mut cases = vec![
+            (answer("CONFLICT", missing), Some(("CONFLICT", missing))),
+            (answer("CONFLICT", "another conflict"), None),
+            ((StatusCode::CONFLICT, ended.clone()), None),
+            ((StatusCode::GONE, ended), None),
+            ((StatusCode::OK, String::new()), None),
+            ((StatusCode::INTERNAL_SERVER_ERROR, String::new()), None),
+            (two(race, damaged), None),
+            (two(damaged, race), None),
+            (two(damaged, damaged), None),
+            // An array names no code.
+            (by_position(damaged), None),
+            (by_position("CONFLICT"), None),
+        ];
+        for refusal in WorkspaceRefusal::ALL {
+            let code = refusal.code();
+            cases.push((answer(code, "refused"), Some((code, "refused"))));
+        }
+        for (completed, refused) in cases {
+            let api = FakeApi {
+                table_failure: Some("the table was not created"),
+                completed_answer: Some(completed.clone()),
+                ..FakeApi::default()
+            };
+            api.release.notify_one();
+            let api_url = spawn_fake_api(api.clone()).await;
+            let lifecycle = test_lifecycle(Duration::from_secs(5), Duration::from_secs(5));
+            let mut envelope = envelope_fixture(Some("task-3".into()));
+            envelope.callback_base_url.clone_from(&api_url);
+            let response = tower::ServiceExt::oneshot(
+                worker_router(worker_state(&api_url, &lifecycle)),
+                axum::http::Request::post("/dispatch")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&envelope).expect("envelope"),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .expect("body");
+            let body: Value = serde_json::from_slice(&bytes).expect("JSON");
+            if let Some((code, message)) = refused {
+                assert_eq!(status, StatusCode::CONFLICT, "{completed:?}");
+                assert_eq!(body["code"], code);
+                assert_eq!(body["message"], message);
+            } else {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{completed:?}");
+                let error = body["error"].as_str().expect("error");
+                assert!(error.contains("the table was not created"), "{error}");
+            }
+            let callbacks = api.callbacks.lock().expect("callbacks").clone();
+            assert_eq!(callbacks.len(), 2, "{callbacks:?}");
+            assert_eq!(callbacks[1].1["outcome"], "FAILED");
         }
     }
 

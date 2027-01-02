@@ -11,6 +11,7 @@ use utoipa::ToSchema;
 
 use arco_catalog::CatalogError;
 use arco_core::Error as CoreError;
+use arco_flow::error::WorkspaceRefusal;
 
 use crate::redaction::redact_diagnostic;
 
@@ -109,14 +110,21 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "CONFLICT", message)
     }
 
-    /// Refuses a Flow workspace that this build does not support (`409`, code
-    /// `PROTECTED_WORKSPACE`).
-    pub(crate) fn protected_flow_workspace(message: String) -> Self {
-        Self::new(
-            StatusCode::CONFLICT,
-            arco_flow::error::PROTECTED_WORKSPACE_CODE,
-            message,
-        )
+    /// Refuses a whole Flow workspace (`409`, with the code of the refusal).
+    pub(crate) fn refused_flow_workspace(refusal: WorkspaceRefusal, message: String) -> Self {
+        Self::new(StatusCode::CONFLICT, refusal.code(), message)
+    }
+
+    /// The conflict of a workspace that stays refused until an operator acts. Its
+    /// code comes from `workspace_conflict_code` of the Flow error.
+    pub(crate) fn flow_workspace_conflict(code: &'static str, message: String) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+
+    /// The response for a Flow error that refuses the whole workspace.
+    pub(crate) fn from_flow_refusal(error: &arco_flow::error::Error) -> Option<Self> {
+        let refusal = error.workspace_refusal()?;
+        Some(Self::refused_flow_workspace(refusal, error.to_string()))
     }
 
     pub(crate) fn missing_flow_pointer(message: String) -> Self {
@@ -277,7 +285,8 @@ impl ApiError {
 
     /// Reports that another writer held the catalog lock for the whole bounded wait.
     ///
-    /// Nothing was applied and a later retry can succeed. It is distinct from
+    /// The refused request applied nothing, and a later retry can succeed. This
+    /// says nothing about an earlier request with the same key. It is distinct from
     /// the 412 for a stale version, which needs a reload and not a retry.
     #[must_use]
     pub fn catalog_write_busy() -> Self {
@@ -292,7 +301,8 @@ impl ApiError {
     /// Reports that concurrent writers kept the request from committing for the
     /// whole conflict retry budget.
     ///
-    /// Nothing was applied and repeating the same request can succeed. It shares
+    /// The refused request applied nothing, and repeating it can succeed. This says
+    /// nothing about an earlier request with the same key. It shares
     /// the stable busy code with lock contention so clients handle one signal,
     /// and is distinct from a `409` conflict the caller must resolve.
     #[must_use]

@@ -177,6 +177,8 @@ struct ErrorResponse {
 struct ApiError {
     status: StatusCode,
     message: String,
+    /// The code of a 409 answer.
+    conflict_code: &'static str,
     summary: Option<RunSummary>,
 }
 
@@ -185,6 +187,7 @@ impl ApiError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "sweeper run completed with errors".to_string(),
+            conflict_code: "CONFLICT",
             summary: Some(summary),
         }
     }
@@ -200,6 +203,7 @@ impl From<Error> for ApiError {
                 StatusCode::INTERNAL_SERVER_ERROR
             },
             message: message.unwrap_or_else(|| error.to_string()),
+            conflict_code: error.workspace_conflict_code(),
             summary: None,
         }
     }
@@ -208,7 +212,10 @@ impl From<Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if self.status == StatusCode::CONFLICT {
-            return crate::service::flow_conflict_response(&self.message);
+            return crate::service::flow_conflict_response_with_code(
+                self.conflict_code,
+                &self.message,
+            );
         }
         let status = self.status;
         if let Some(summary) = self.summary {
@@ -1027,6 +1034,7 @@ mod tests {
         for _ in 1..=2 {
             let (status, body) = post_run_summary(state.clone()).await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], crate::error::PROTECTED_WORKSPACE_CODE);
             assert_eq!(requests.load(Ordering::SeqCst), 1);
             assert_eq!(queue.envelopes.lock().expect("queue lock").len(), 0);
             assert_eq!(read_ledger_events(&state.storage).await.len(), appended);

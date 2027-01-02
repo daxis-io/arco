@@ -290,3 +290,18 @@ fn dispatcher_maps_missing_pointer_to_conflict() {
     .into_response();
     assert_eq!(response.status(), StatusCode::CONFLICT);
 }
+
+/// Callers and queues retry by status alone, so the code cannot start a retry.
+#[tokio::test]
+async fn dispatcher_answers_each_workspace_refusal_with_its_code() {
+    for refusal in crate::error::WorkspaceRefusal::ALL {
+        let response = ApiError::from(refusal.received("refused".into())).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], refusal.code());
+        assert_eq!(body["message"], "refused");
+    }
+}

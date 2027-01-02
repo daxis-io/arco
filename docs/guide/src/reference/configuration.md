@@ -351,11 +351,16 @@ After that it completes the work independently of the HTTP connection.
 The queue is in memory and disappears on process loss. Reuse the original
 key and body after a disconnection. Only selected receipts survive restart.
 
-After an uncertain HEAD PUT, the binding must prove its outcome before
-publishing again. If the original HEAD has not moved, later requests may
-keep getting busy until an independent conditional publication advances
-that HEAD. Keep the original key and reconcile the result against the
-same allocation. Never reset the HEAD to clear the queue. No idle
+After an uncertain HEAD PUT, the binding reads HEAD once for proof. Without
+proof the affected callers get 503 `CATALOG_AUTHORITY_UNKNOWN_OUTCOME` and
+must retry with the original key and body. Later creates do not wait. The
+next group reads HEAD again and writes on the condition of that version. If
+it is the version that the uncertain write also needs, at most one of the two
+writes takes effect. If the uncertain write takes effect first, the group
+starts from its result, and both can succeed. A write that stays unproved
+after that read is logged and counted once in
+`arco_state_store_ambiguous_outcomes_total` with the domain `indexed_catalog`.
+A write that the read proves is not counted. Never reset the HEAD to clear the queue. No idle
 poller or distributed lease is installed. See the
 [queue benchmark](../operations/indexed-tenant-benchmark.md#measure-the-optional-create-queue).
 
@@ -384,10 +389,34 @@ server.
 This server mounts only `POST /api/v1/catalogs`, `GET /api/v1/catalogs/{name}`
 and the health checks. Every other path returns 501, and no gRPC listener
 starts. The create body accepts only `name`. A caller who may not create
-catalogs gets the same 403 whatever is stored, even when the metastore is not
-set up; the server log has the reason. If the permission storage cannot be read,
-every caller gets a 503 instead. Do not run a server without this setting for the same workspace: it would serve the separate
-legacy catalog.
+catalogs gets the same 403 whatever is stored, even when the indexed root has no
+valid format marker. Do not run a server without this setting for the same
+workspace: it would serve the separate legacy catalog.
+
+A create checks permissions twice, and a failed check is not a denial:
+
+- **At admission.** If the permission view cannot be established, also because
+  permissions were never published, the answer is 503 with code
+  `CATALOG_AUTHORITY_UNAVAILABLE`. This request wrote nothing. The answer does not
+  settle an earlier request with the same key.
+- **Before the answer,** after preparation or publication. If this final check
+  fails, the result is withheld and the answer is 503 with code
+  `CATALOG_AUTHORITY_UNKNOWN_OUTCOME`. The create may have happened. Retry with the
+  original key and body.
+
+If a get cannot establish the permission view, it answers 503 when the cause is
+reported as a storage error, and 404 otherwise. The responses never have the
+reason. The server log often has it, but a queued create can log only a general
+message for a storage error.
+
+A short storage failure ends by itself. If `CATALOG_AUTHORITY_UNAVAILABLE`
+persists, retries alone do not help. Start with the server log. Typical causes are
+a permission prefix that was never published or certified, an incompatible format
+marker, a damaged ledger and an unsupported setup. They need the permission
+publisher, a repair, a corrected server configuration or a new root.
+`metastore-ledger-repair` can recreate a missing event from its surviving intent.
+If HEAD covers the entry and both its intent and its event are lost, it refuses,
+and the original objects must be restored.
 
 Create requires an `Idempotency-Key` header with a canonical lowercase UUIDv7.
 Send the same key and body again after a lost reply or a 503 to get the original

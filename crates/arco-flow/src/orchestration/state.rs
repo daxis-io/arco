@@ -3,7 +3,7 @@
 #[cfg(feature = "test-utils")]
 pub mod test_support;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::{Redacted, ScopedStorage, VisibilityStatus};
@@ -11,8 +11,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::compaction_client::compact_orchestration_events_fenced;
 use crate::orchestration::compactor::pointer::{self, ReadPointer};
+use crate::orchestration::compactor::protection::WorkspaceMode;
 use crate::orchestration::compactor::{
     DepResolution, FoldState, MicroCompactor, OrchestrationManifest, OrchestrationManifestPointer,
     RunRow, RunState as FoldRunState, TaskRow, TaskState as FoldTaskState,
@@ -20,6 +20,7 @@ use crate::orchestration::compactor::{
 use crate::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, OutputVisibilityState,
 };
+use crate::orchestration::flow_service::{AdmittedWorkspace, admit_workspace};
 use crate::orchestration::ledger::LedgerWriter;
 use crate::orchestration_compaction_lock_path;
 use crate::paths::orchestration_manifest_snapshot_path;
@@ -526,6 +527,7 @@ pub struct OrchestrationSnapshot {
 pub struct OrchestrationStateService {
     storage: ScopedStorage,
     options: OrchestrationStateServiceOptions,
+    workspace: WorkspaceMode,
 }
 
 /// Options for embeddable orchestration state service behavior.
@@ -553,16 +555,32 @@ impl OrchestrationStateService {
     /// Creates a state service for one tenant/workspace storage scope.
     #[must_use]
     pub fn new(storage: ScopedStorage) -> Self {
-        Self {
-            storage,
-            options: OrchestrationStateServiceOptions::default(),
-        }
+        Self::with_options(storage, OrchestrationStateServiceOptions::default())
     }
 
     /// Creates a state service with explicit options.
     #[must_use]
     pub fn with_options(storage: ScopedStorage, options: OrchestrationStateServiceOptions) -> Self {
-        Self { storage, options }
+        Self {
+            storage,
+            options,
+            workspace: WorkspaceMode::UNPROTECTED,
+        }
+    }
+
+    /// Sets which workspaces this service serves.
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::orchestration) const fn with_workspace_mode(
+        mut self,
+        workspace: WorkspaceMode,
+    ) -> Self {
+        self.workspace = workspace;
+        self
+    }
+
+    fn compactor(&self) -> MicroCompactor {
+        MicroCompactor::new(self.storage.clone()).with_workspace_mode(self.workspace)
     }
 
     /// Configures a remote orchestration compactor URL for mutations.
@@ -658,9 +676,8 @@ impl OrchestrationStateService {
 
         let (mut appending, mut published) = (false, false);
         let outcome = async {
-            let (_, state) = MicroCompactor::new(self.storage.clone())
-                .load_state_for_legacy_effects()
-                .await?;
+            let compactor = self.compactor();
+            let (_, state) = compactor.load_state_for_legacy_effects().await?;
             let run = state
                 .runs
                 .get(&run_id)
@@ -692,7 +709,7 @@ impl OrchestrationStateService {
                 return Err(StateServiceError::AwaitingPublication { run_id });
             }
 
-            let ledger = LedgerWriter::new(self.storage.clone());
+            let workspace = admit_workspace(&compactor).await?;
             let event = OrchestrationEvent::new(
                 self.storage.tenant_id(),
                 self.storage.workspace_id(),
@@ -704,12 +721,12 @@ impl OrchestrationStateService {
             );
             let event_paths = vec![LedgerWriter::event_path(&event)];
             appending = true;
-            ledger.append_all(vec![event]).await?;
+            workspace.append(vec![event]).await?;
             published = self
                 .compact_event_paths_visible(
+                    &workspace,
                     event_paths,
                     guard.fencing_token().sequence(),
-                    lock_path,
                 )
                 .await?;
 
@@ -830,9 +847,7 @@ impl OrchestrationStateService {
     }
 
     async fn load_state(&self) -> StateServiceResult<(OrchestrationManifest, FoldState)> {
-        Ok(MicroCompactor::new(self.storage.clone())
-            .load_state()
-            .await?)
+        Ok(self.compactor().load_state().await?)
     }
 
     fn validate_run_list_query(&self, query: &RunListQuery) -> StateServiceResult<()> {
@@ -859,45 +874,28 @@ impl OrchestrationStateService {
     /// Returns whether the compaction published a manifest.
     async fn compact_event_paths_visible(
         &self,
+        workspace: &AdmittedWorkspace<'_>,
         event_paths: Vec<String>,
         fencing_token: u64,
-        lock_path: &str,
     ) -> StateServiceResult<bool> {
-        if let Some(url) = self
-            .options
-            .orchestration_compactor_url
-            .as_ref()
-            .map(Redacted::expose_str)
-        {
-            let response = compact_orchestration_events_fenced(
-                url,
+        let url = self.options.orchestration_compactor_url.as_ref();
+        let response = workspace
+            .compact_fenced(
+                url.map(Redacted::expose_str),
                 event_paths,
+                &BTreeSet::new(),
                 fencing_token,
-                lock_path,
                 self.options.request_id.as_deref(),
             )
             .await?;
-            if response.visibility_status != VisibilityStatus::Visible {
-                return Err(crate::error::Error::dispatch(format!(
-                    "orchestration compaction did not become visible: {}",
-                    response.visibility_status.as_str()
-                ))
-                .into());
-            }
-            return Ok(response.published);
-        }
-
-        let result = MicroCompactor::new(self.storage.clone())
-            .compact_events_fenced(event_paths, fencing_token, lock_path)
-            .await?;
-        if result.visibility_status.as_str() != VisibilityStatus::Visible.as_str() {
+        if response.visibility_status != VisibilityStatus::Visible {
             return Err(crate::error::Error::dispatch(format!(
                 "orchestration compaction did not become visible: {}",
-                result.visibility_status.as_str()
+                response.visibility_status.as_str()
             ))
             .into());
         }
-        Ok(result.published)
+        Ok(response.published)
     }
 }
 

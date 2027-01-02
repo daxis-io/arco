@@ -163,6 +163,10 @@ pub(super) fn decode_as(workspace: WorkspaceMode, bytes: Bytes) -> Result<Decode
             claim: None,
         });
     }
+    // The derived decoder would also take the fields of a claim by position.
+    if value.get("claim").is_some_and(serde_json::Value::is_array) {
+        return Err(invalid_envelope("its claim is not an object"));
+    }
     let envelope: PointerEnvelope = serde_json::from_slice(&bytes).map_err(invalid_envelope)?;
     if envelope.envelope_version != 1 || envelope.claim.acquisition_id.trim().is_empty() {
         return Err(invalid_envelope(

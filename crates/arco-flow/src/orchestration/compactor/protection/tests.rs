@@ -588,6 +588,45 @@ fn the_shared_decoder_refuses_valid_protected_pointers_with_and_without_a_claim(
     }
 }
 
+/// A derived decoder also takes the fields of a struct as an array, by position.
+#[test]
+fn no_protected_form_and_no_claim_can_be_an_array() {
+    let values = |text: &str| -> String {
+        let form: Value = serde_json::from_str(text).unwrap();
+        let fields: Vec<_> = form.as_object().unwrap().values().cloned().collect();
+        Value::Array(fields).to_string()
+    };
+    let reservation = json!([2, "protected", ORIGIN, "tenant", "workspace"]).to_string();
+    assert!(serde_json::from_str::<ProtectedReservation>(&reservation).is_ok());
+    assert!(ProtectedReservation::decode(reservation.as_bytes(), "tenant", "workspace").is_err());
+    let pending = json!(["pending-v2", ORIGIN, HISTORY]).to_string();
+    assert!(serde_json::from_str::<ProtectedPending>(&pending).is_ok());
+    assert!(ProtectedPending::decode(pending.as_bytes()).is_err());
+    let mut form: Value = serde_json::from_str(POINTER).unwrap();
+    let nested = json!([
+        form["pointer"]["manifest_id"],
+        form["pointer"]["manifest_path"],
+        form["pointer"]["epoch"],
+        form["pointer"]["parent_pointer_hash"],
+        form["pointer"]["updated_at"],
+    ]);
+    form["pointer"] = nested;
+    let nested = String::from_utf8(to_canonical_bytes(&form).unwrap()).unwrap();
+    assert!(serde_json::from_str::<ProtectedPointer>(&nested).is_ok());
+    for stored in [nested, values(POINTER), pending] {
+        assert!(ProtectedPointer::decode(stored.as_bytes()).is_err());
+        assert!(decode_pointer(&stored).is_err(), "{stored}");
+    }
+
+    let wrapped = envelope(r#"{"bootstrap":"pending-v1"}"#);
+    assert!(decode_pointer(&wrapped).is_ok());
+    let claim = with(&wrapped, &["claim"], json!([1, "test"]));
+    let error = decode_pointer(&claim).expect_err("a claim without names");
+    assert!(error.refuses_legacy_pointer_effects(), "{error}");
+    assert!(error.to_string().contains("its claim is not an object"));
+    assert!(decode_pointer(&values(&wrapped)).is_err());
+}
+
 #[test]
 fn ordinary_pointers_decode_as_before() {
     let pending = r#"{"bootstrap":"pending-v1"}"#;

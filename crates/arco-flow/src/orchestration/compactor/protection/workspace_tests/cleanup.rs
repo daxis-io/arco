@@ -235,8 +235,8 @@ async fn a_repair_of_a_protected_workspace_is_refused_before_any_request() {
     let watched = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
     backend.take_operations();
     for (name, report) in [
-        ("fresh", fresh.clone()),
-        ("aged", aged(fresh)),
+        ("aged", aged(fresh.clone())),
+        ("fresh", fresh),
         ("names everything", everything.clone()),
         ("from before the protection", earlier.clone()),
     ] {
@@ -307,18 +307,31 @@ async fn a_manifest_that_names_another_directory_is_damaged() {
         let report = reconciler(&storage).check().await.unwrap();
         assert!(reported(&report).is_empty(), "{form:?}: {report:?}");
 
-        // The third manifest has deltas, and the last one has the base snapshot.
+        // Every manifest that refers to one directory names another one instead, and
+        // still has the old artifact paths.
         let paths = manifests(&storage).await;
         let (path, id) = match form {
             Directory::Delta => (&paths[2], "/l0_deltas/0/delta_id"),
             Directory::Base => (&paths[4], "/base_snapshot/snapshot_id"),
         };
         let stored = storage.get_raw(path).await.unwrap();
-        let mut stored: Value = serde_json::from_slice(&stored).unwrap();
-        let named = stored.pointer_mut(id).unwrap();
-        assert!(named.is_string(), "{form:?}: {named}");
-        *named = json!(Ulid::new().to_string());
-        overwrite(&storage, path, serde_json::to_vec(&stored).unwrap()).await;
+        let stored: Value = serde_json::from_slice(&stored).unwrap();
+        let old = stored.pointer(id).unwrap().as_str().unwrap();
+        let (old, new) = (
+            format!(r#"_id": "{old}""#),
+            format!(r#"_id": "{}""#, Ulid::new()),
+        );
+        let mut changed = 0;
+        for path in &paths {
+            let stored = storage.get_raw(path).await.unwrap();
+            let stored = std::str::from_utf8(&stored).unwrap();
+            let edited = stored.replace(&old, &new);
+            if edited != stored {
+                changed += 1;
+                overwrite(&storage, path, edited).await;
+            }
+        }
+        assert!(changed > 0, "{form:?}");
 
         match reconciler(&storage).check().await {
             Ok(report) => panic!("{form:?}: reported {:?}", reported(&report)),

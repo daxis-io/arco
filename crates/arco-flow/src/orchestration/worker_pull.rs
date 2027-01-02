@@ -1076,7 +1076,7 @@ impl WorkerPull {
         }
         let manifest = Self::before(Self::invocation_deadline(), async {
             if self.pointer_claim_enabled {
-                super::compactor::service::refuse_durable_push_journal(&self.storage).await?;
+                refuse_durable_push_journal(&self.storage).await?;
                 self.compactor.load_current_manifest_only().await
             } else {
                 self.compactor

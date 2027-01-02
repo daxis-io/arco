@@ -1514,6 +1514,7 @@ mod tests {
     /// A protected refusal of the refresh stops the pass before a due schedule is
     /// appended. Any other failure lets the same pass append it. No other test
     /// in this binary turns the refresh on, so its one slot per process is free.
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
     #[tokio::test]
     async fn a_protected_refresh_answer_stops_the_reconciler_before_any_append() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};

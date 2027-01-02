@@ -10,6 +10,8 @@ use arco_core::{RootStorage, StorageBackend};
 use crate::error::{CatalogError, Result};
 use crate::managed_delta_holds::load::{LoadedHoldSet, load_hold_set};
 use crate::managed_delta_holds::time::{ClockReading, current_reading};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::retention_coordination::HoldSetWitness;
 use crate::state_store::PersistedAuthorityReference;
 use crate::workspace_io_budget::WorkspaceIoBudget;
 use crate::workspace_snapshot::{
@@ -337,6 +339,12 @@ impl<'a> RetainedAuthorityRoots<'a> {
         budget: &mut WorkspaceIoBudget,
     ) -> Result<()> {
         self.load_hold_set_once(Some(budget)).await
+    }
+
+    /// The selected set, once it is loaded. `None` if the workspace never enrolled.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn hold_set_witness(&self) -> Option<&HoldSetWitness> {
+        self.hold_set.as_ref().map(|hold_set| &hold_set.witness)
     }
 
     /// The one root of all live holds. It names its two records even without a hold.

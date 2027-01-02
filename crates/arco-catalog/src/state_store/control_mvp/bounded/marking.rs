@@ -8,7 +8,7 @@ use super::super::{
     physical, retained, sha256_hex, valid_raw_digest,
 };
 use crate::gc::reachability::RetainedAuthorityRoots;
-use crate::retention_coordination::RetentionMutationEpoch;
+use crate::retention_coordination::{HoldSetWitness, RetentionMutationEpoch};
 use crate::workspace_io_budget::{RECORD_BYTES, WorkspaceIoBudget};
 use arco_core::WriteResult;
 use arco_core::storage::WritePrecondition;
@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const SEED_RECORD: &str = "arco_authority8_gc_mark_seed";
+/// Version 1 did not name the hold set.
+const SEED_VERSION: u32 = 2;
 const INVENTORY_LIMIT: usize = 4096;
 const WALK_STEPS: usize = 128;
 const PAGE_RECORD: &str = "arco_authority8_gc_mark_page";
@@ -42,6 +44,8 @@ struct Snapshot {
     required_paths: Vec<String>,
     root_records: Vec<(String, String, u64)>,
     protected_prefixes: Vec<String>,
+    /// The selected hold set, or `null` in a workspace that never enrolled.
+    hold_set: Option<HoldSetWitness>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,6 +571,7 @@ async fn capture_snapshot(
             "mark manifests",
         )?),
         manifests,
+        hold_set: roots.hold_set_witness().cloned(),
         root_records: roots.take_record_versions(),
         required_paths: required_paths.into_iter().collect(),
         protected_prefixes: protected_prefixes.into_iter().collect(),
@@ -628,7 +633,7 @@ async fn load_seed(
     io.reserve_bytes(RECORD_BYTES * 2)?;
     let seed: Seed = decode_json(&bytes, "mark seed")?;
     if seed.record_type != SEED_RECORD
-        || seed.version != 1
+        || seed.version != SEED_VERSION
         || seed.scope != worker.store.scope
         || seed.expires_at <= Utc::now()
         || seed.expires_at > Utc::now() + Duration::minutes(30)
@@ -1031,7 +1036,7 @@ impl ControlMvpMaintenanceWorker {
         }
         let seed = Seed {
             record_type: SEED_RECORD.into(),
-            version: 1,
+            version: SEED_VERSION,
             scope: self.store.scope.clone(),
             collection_time: now,
             expires_at: Utc::now() + Duration::minutes(30),
@@ -1046,6 +1051,9 @@ impl ControlMvpMaintenanceWorker {
         Ok((digest, bytes, operations))
     }
 }
+
+#[cfg(all(test, feature = "test-utils"))]
+mod hold_set_tests;
 
 #[cfg(all(test, feature = "test-utils"))]
 mod tests {

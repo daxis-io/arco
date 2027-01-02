@@ -97,6 +97,10 @@ criterion = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[[test]]
+name = "state_store_reclamation_schedules"
+required-features = ["test-utils"]
+
 [[bench]]
 name = "catalog_lookup"
 harness = false

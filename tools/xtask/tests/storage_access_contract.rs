@@ -1434,7 +1434,7 @@ fn ledger_families() -> Vec<Family> {
                 ),
                 caller(
                     API_CATALOG_AUTHZ,
-                    Item::Fn("require"),
+                    Item::Fn("require_view"),
                     "arco_uc::permissions::resolve_admitted_permissions(",
                 ),
                 caller(

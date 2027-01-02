@@ -3906,6 +3906,53 @@
       ]
     },
     {
+      "id": "managed-delta-hold-enrollment",
+      "root": "workspace",
+      "prefix": "retention/managed-delta-holds/v1/enrollment.json",
+      "key_template": "retention/managed-delta-holds/v1/enrollment.json",
+      "description": "a retention epoch claim without a hold set witness checks that the workspace is not enrolled; nothing writes the enrollment yet",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "control-store-worker",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read"
+          ],
+          "when": [
+            "catalog-repair"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/managed_delta_holds.rs",
+          "item": "const ENROLLMENT_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/retention_coordination.rs",
+          "item": "fn claim_inner",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
       "id": "maintenance-retention-pins",
       "root": "workspace",
       "prefix": "retention/pins/",

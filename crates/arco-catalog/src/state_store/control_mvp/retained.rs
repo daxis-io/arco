@@ -52,6 +52,18 @@ pub struct VerifiedRetainedPointer {
 }
 
 impl VerifiedRetainedPointer {
+    /// A proof for tests of the epoch alone, which has no retained selector to read.
+    #[cfg(test)]
+    pub(crate) fn for_epoch_test(
+        intent: &crate::retention_coordination::ArmedRetainedPointerIntent,
+    ) -> Self {
+        Self {
+            visible: true,
+            expected_pointer_raw_sha256: intent.expected_pointer_raw_sha256.clone(),
+            reference_key_hex: intent.reference_key_hex.clone(),
+        }
+    }
+
     pub(crate) fn proves_visible(
         &self,
         intent: &crate::retention_coordination::ArmedRetainedPointerIntent,

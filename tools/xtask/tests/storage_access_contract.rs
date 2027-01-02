@@ -165,6 +165,8 @@ const METASTORE_PUBLISH: &str = "crates/arco-catalog/src/metastore/publish.rs";
 const NOTIFICATION_CONSUMER: &str = "crates/arco-compactor/src/notification_consumer.rs";
 const ORCHESTRATION_ROUTES: &str = "crates/arco-api/src/routes/orchestration.rs";
 const RETENTION_COORDINATION: &str = "crates/arco-catalog/src/retention_coordination.rs";
+const MANAGED_DELTA_HOLDS: &str = "crates/arco-catalog/src/managed_delta_holds.rs";
+const ENROLLMENT_PATH: &str = "retention/managed-delta-holds/v1/enrollment.json";
 const RUN_KEY: &str = "crates/arco-flow/src/orchestration/run_key.rs";
 const SCOPED_STORAGE: &str = "crates/arco-core/src/scoped_storage.rs";
 const SHADOW_REPLAY: &str = "crates/arco-catalog/src/state_store/shadow_replay.rs";
@@ -3723,6 +3725,35 @@ fn retention_families() -> Vec<Family> {
                 ),
             ],
             note: "control-store GC, maintenance root publication and catalog repair claim the workspace retention epoch create-only, then by version match",
+        },
+        Family {
+            id: "managed-delta-hold-enrollment",
+            root: Root::Workspace,
+            prefix: ENROLLMENT_PATH.into(),
+            key_template: "retention/managed-delta-holds/v1/enrollment.json",
+            samples: strings([ENROLLMENT_PATH]),
+            access: vec![
+                always(ControlStoreWorker, &[Read]),
+                gated(Compactor, &[Read], &[Gate::CatalogRepair]),
+            ],
+            create: NONE,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    MANAGED_DELTA_HOLDS,
+                    Item::Const("ENROLLMENT_PATH"),
+                    r#""retention/managed-delta-holds/v1/enrollment.json""#,
+                ),
+                does(
+                    Read,
+                    RETENTION_COORDINATION,
+                    Item::Fn("claim_inner"),
+                    "require_no_enrollment(storage.head_raw(ENROLLMENT_PATH).await?.as_ref())?;",
+                ),
+            ],
+            note: "a retention epoch claim without a hold set witness checks that the workspace is not enrolled; nothing writes the enrollment yet",
         },
         Family {
             id: "maintenance-retention-pins",

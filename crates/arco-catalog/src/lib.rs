@@ -81,6 +81,7 @@ pub mod asset;
 pub mod audit;
 pub mod authz;
 pub mod catalog_authority;
+pub mod column_identity;
 pub mod compactor;
 pub mod credential_vending;
 pub mod delta_replay_index;

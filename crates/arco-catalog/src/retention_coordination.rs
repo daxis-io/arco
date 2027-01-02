@@ -1079,8 +1079,9 @@ fn validation(message: impl Into<String>) -> CatalogError {
     }
 }
 
+/// Real UTC time, which a `FixedInputs` scope can pin in `test-utils` builds only.
 #[inline]
-fn wall_clock() -> DateTime<Utc> {
+pub(crate) fn wall_clock() -> DateTime<Utc> {
     #[cfg(feature = "test-utils")]
     {
         arco_core::test_inputs::now()

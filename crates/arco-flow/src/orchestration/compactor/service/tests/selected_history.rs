@@ -4,11 +4,11 @@ use crate::orchestration::events::BackfillState;
 
 const CLOCK: i64 = 1_800_000_000_000;
 
-fn at(ms: i64) -> DateTime<Utc> {
+pub(super) fn at(ms: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(CLOCK + ms).unwrap()
 }
 
-fn event(data: OrchestrationEventData, ms: i64) -> OrchestrationEvent {
+pub(super) fn event(data: OrchestrationEventData, ms: i64) -> OrchestrationEvent {
     let mut event = OrchestrationEvent::new_with_event_id(
         "tenant",
         "workspace",

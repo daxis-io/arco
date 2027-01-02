@@ -68,6 +68,7 @@ published helpers.
 Compatibility requirements:
 - `executionLocationId` is optional and remains backward compatible.
 - Legacy snake_case dispatch payloads are read-compatible.
+- Callback responses can gain optional fields. Readers must ignore response fields they do not know.
 - Callback endpoints accept opaque `taskId` first; legacy task-key paths are accepted only when
   the task key is unambiguous in current orchestration state.
 - Minimal embedded Rust client/server sketches live in `crates/arco-worker-contract/README.md`
@@ -281,6 +282,8 @@ Content-Type: application/json
 {
   "acknowledged": true,
   "finalState": "SUCCEEDED",
+  "taskState": "SUCCEEDED",
+  "outputVisibilityState": "VISIBLE",
   "serverTime": "2025-01-15T10:30:01Z"
 }
 ```

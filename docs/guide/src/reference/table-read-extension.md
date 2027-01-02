@@ -104,6 +104,46 @@ SELECT` grant and storage-governance read decision, reads one cataloged object,
 and repeats those checks before returning bytes. Arco resolves the location,
 credential, and authorization from its own configuration and catalog.
 
+## Catalog column identity
+
+On either descriptor profile, include `"include_catalog_columns": true` in the
+JSON request body to receive the existing catalog IDs. For example, for an
+explicit Delta version send `{"delta_version":0,"include_catalog_columns":true}`.
+The flag is valid only on `table-descriptors`. Omitting it or sending `false`
+leaves the existing response unchanged. An older server may reject the flag.
+
+The additional top-level member has this shape (illustrative IDs).
+
+```json
+{
+  "catalog_columns": {
+    "version": 1,
+    "table_id": "table-1",
+    "table_fingerprint": "<same digest as input_identity.table_fingerprint>",
+    "physical_binding": "unresolved",
+    "columns": [
+      {"column_id": "01900000-0000-7000-8000-000000000002", "name": "amount_cents", "data_type": "long", "nullable": false, "ordinal": 0}
+    ]
+  }
+}
+```
+
+Check the authenticated tenant, workspace, table and expected snapshot against
+`input_identity`. The table ID and fingerprint in `catalog_columns` must match
+that identity. The catalog fingerprint already covers the complete catalog
+columns. The existing schema, semantic metadata digest and input identity are
+unchanged. Version 1 lists top-level columns by stored ordinal, then column ID.
+Legacy registrations can have gaps, repeated ordinals and repeated names.
+Names and data types are returned as stored and may be blank.
+An empty list means that no columns were registered.
+
+Delta already fills `schema[].meaning` from the description of the first catalog column with the same name. This text is descriptive only and never establishes identity.
+
+The list describes catalog records only. It is independent of `schema` and
+can differ from the fields of a pinned Delta version. Never join the two by
+name or array position. Missing or unresolved associations cannot be used to
+select physical columns by ID. See the [synthetic response](../../../../crates/arco-uc/tests/fixtures/catalog-columns-v1.json).
+
 ## Enablement and storage mapping
 
 The extension is off by default. These settings enable the UC facade and the
@@ -239,6 +279,7 @@ enforcement selectors.
 | 404 | The authorized catalog table or selected object is absent. |
 | 409 | The catalog/object changed during the read, or the expected snapshot does not match. |
 | 413 | Request body or selected object exceeds its bounded limit. |
+| 500 | `table_read_invalid_catalog_columns` means the requested catalog column identities are invalid. Retrying will not help until the catalog records are corrected. |
 | 503 | Storage mapping, storage-governance projection, current watermark, object version, or storage operation is unavailable. |
 
 The public messages are stable reason codes. Detailed storage and authority
@@ -369,6 +410,7 @@ private Delta materialization and applies its own execution limits.
 | 404 | The version has yet to finalize or a required committed object is absent. |
 | 409 | `table_read_snapshot_mismatch`, `delta_read_object_identity_mismatch`, missing committed identity evidence, or a change in catalog identity. |
 | 413 | The request or snapshot exceeds a profile limit. |
+| 500 | `table_read_invalid_catalog_columns` means the requested catalog column identities are invalid. Retrying will not help until the catalog records are corrected. |
 | 503 | The storage mapping, authority, coordinator, or storage backend is unavailable, or the deadline was exceeded. |
 
 The production-router proof uses a local RS256 test issuer, real catalog

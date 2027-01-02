@@ -335,6 +335,10 @@ async fn run_handler(
         }
     }
 
+    // A repair can enqueue before this pass appends, so the check that precedes an
+    // append is too late for it. In protected mode this reads the workspace again.
+    // It does not depend on whether this pass refreshed anything above.
+    let _admission = Box::pin(state.compactor.admit_effects()).await?;
     for repair in repairs {
         match repair {
             Repair::CreateDispatchOutbox {

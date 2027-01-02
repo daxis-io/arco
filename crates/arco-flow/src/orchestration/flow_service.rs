@@ -287,6 +287,10 @@ pub async fn establish_fold_capability_barrier(
         .await?;
     let fence = guard.fencing_token().sequence();
     let result = async {
+        let mut required = Box::pin(compactor.admit_effects())
+            .await?
+            .required_capabilities();
+        required.extend(capabilities.iter().cloned());
         let visible = if let Some(url) = orch_compactor_url {
             compact_orchestration_events_fenced_requiring(
                 url,
@@ -294,14 +298,14 @@ pub async fn establish_fold_capability_barrier(
                 fence,
                 lock_path,
                 None,
-                capabilities,
+                &required,
             )
             .await?
             .visibility_status
                 == arco_core::VisibilityStatus::Visible
         } else {
             compactor
-                .require_fold_capabilities_fenced(capabilities, fence, lock_path)
+                .require_fold_capabilities_fenced(&required, fence, lock_path)
                 .await?
                 .visibility_status
                 == CompactionVisibility::Visible
@@ -346,9 +350,18 @@ pub async fn publish_lease_expiry_marker(
             };
             (code, crate::error::Error::from(error))
         })?;
-    let result = compactor
-        .compact_events_fenced(vec![], guard.fencing_token().sequence(), lock_path)
-        .await;
+    let result = async {
+        let admission = Box::pin(compactor.admit_effects()).await?;
+        compactor
+            .compact_events_fenced_requiring(
+                vec![],
+                &admission.required_capabilities(),
+                guard.fencing_token().sequence(),
+                lock_path,
+            )
+            .await
+    }
+    .await;
     if let Err(error) = guard.release_unappended().await {
         let cause = crate::error::Error::from(error).log_safe_cause();
         tracing::warn!(
@@ -450,9 +463,9 @@ pub async fn append_events_and_compact_from_snapshot(
     if events.is_empty() {
         return Ok(());
     }
-    append_checked_events_and_compact(ledger, orch_compactor_url, async |storage| {
+    append_checked_events_and_compact(ledger, orch_compactor_url, async |compactor| {
         if let Some(manifest) = planned_from {
-            check_backfill_admissions(storage, manifest, &events).await?;
+            check_backfill_admissions(compactor, manifest, &events).await?;
         }
         Ok(events)
     })
@@ -460,17 +473,22 @@ pub async fn append_events_and_compact_from_snapshot(
     .map(|_| ())
 }
 
+/// Builds the in-process compactor that serves the same workspaces as `ledger`.
+fn compactor_for(ledger: &LedgerWriter) -> MicroCompactor {
+    MicroCompactor::new(ledger.storage()).with_workspace_mode(ledger.workspace_mode())
+}
+
 /// Admits an event batch under the same lock that fences its append and compaction.
 pub(super) async fn append_checked_events_and_compact(
     ledger: &LedgerWriter,
     orch_compactor_url: Option<&str>,
-    admit: impl AsyncFnOnce(&ScopedStorage) -> Result<Vec<OrchestrationEvent>>,
+    admit: impl AsyncFnOnce(&MicroCompactor) -> Result<Vec<OrchestrationEvent>>,
 ) -> Result<usize> {
-    let storage = ledger.storage();
-    let guard = orchestration_compaction_lock(&storage)
+    let guard = orchestration_compaction_lock(&ledger.storage())
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
-    let events = match admit(&storage).await {
+    let compactor = compactor_for(ledger);
+    let events = match admit(&compactor).await {
         Ok(events) => events,
         Err(error) => {
             if let Err(release_error) = guard.release_unappended().await {
@@ -480,7 +498,6 @@ pub(super) async fn append_checked_events_and_compact(
         }
     };
     let count = events.len();
-    let compactor = MicroCompactor::new(storage);
     append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
     Ok(count)
 }
@@ -502,7 +519,7 @@ pub async fn append_events_at_epoch(
     else {
         return Ok(false);
     };
-    let compactor = MicroCompactor::new(ledger.storage());
+    let compactor = compactor_for(ledger);
     append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
     Ok(true)
 }
@@ -677,6 +694,11 @@ fn repairable_unpublished_cut(
         && needs_cut(state)
 }
 
+/// Appends and compacts one batch under `guard`.
+///
+/// Every append of this module passes here. In protected mode the workspace is
+/// admitted first, and a refusal appends nothing. An ordinary component appends
+/// without reading the pointer, as it always did.
 async fn append_with_guard(
     ledger: &LedgerWriter,
     orch_compactor_url: Option<&str>,
@@ -684,11 +706,22 @@ async fn append_with_guard(
     guard: arco_core::lock::LockGuard<dyn StorageBackend>,
     local_compactor: &MicroCompactor,
 ) -> Result<()> {
+    let admission = match Box::pin(local_compactor.admit_effects()).await {
+        Ok(admission) => admission,
+        Err(error) => {
+            if let Err(release_error) = guard.release_unappended().await {
+                tracing::warn!(%release_error, "failed to release compaction lock after a refused admission");
+            }
+            return Err(error);
+        }
+    };
     let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
-    let required_fold_capabilities = fold_capabilities::required_by(&events);
+    let protection = admission.required_capabilities();
+    let mut required_fold_capabilities = fold_capabilities::required_by(&events);
+    required_fold_capabilities.extend(protection.iter().cloned());
     let lock_path = orchestration_compaction_lock_path();
     let result: Result<bool> = async {
-        ledger.append_all(events).await?;
+        ledger.append_admitted(events, &admission).await?;
         if let Some(url) = orch_compactor_url {
             let response = publish_fenced_compaction(
                 url,
@@ -707,8 +740,9 @@ async fn append_with_guard(
             }
             Ok(response.published)
         } else {
-            let result = Box::pin(local_compactor.compact_events_fenced(
+            let result = Box::pin(local_compactor.compact_events_fenced_requiring(
                 event_paths,
+                &protection,
                 guard.fencing_token().sequence(),
                 lock_path,
             ))
@@ -739,7 +773,7 @@ async fn append_with_guard(
 }
 
 async fn check_backfill_admissions(
-    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
     planned_from: &OrchestrationManifest,
     events: &[OrchestrationEvent],
 ) -> Result<()> {
@@ -760,7 +794,6 @@ async fn check_backfill_admissions(
     if !events.iter().any(|event| admission(event).is_some()) {
         return Ok(());
     }
-    let compactor = MicroCompactor::new(storage.clone());
     let current = compactor.load_current_manifest_only().await?;
     if current.revision_ulid == planned_from.revision_ulid {
         return Ok(());

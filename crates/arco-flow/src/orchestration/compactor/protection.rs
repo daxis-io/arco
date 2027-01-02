@@ -30,7 +30,9 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use ulid::Ulid;
 
-use super::manifest::{OrchestrationManifest, OrchestrationManifestPointer, parse_manifest_id};
+use super::manifest::{
+    OrchestrationManifest, OrchestrationManifestPointer, manifest_supports, parse_manifest_id,
+};
 use super::pointer::LogicalPointer;
 use crate::error::{
     Error, PROTECTED_STATE_DAMAGED, PROTECTED_WORKSPACE, Result, WORKSPACE_REQUIRES_RECREATION,
@@ -128,6 +130,13 @@ impl Admission {
 /// What every manifest of a protected workspace must record.
 pub(super) fn protected_capabilities() -> BTreeSet<String> {
     BTreeSet::from([COMPLETION_RECORD_V1.into(), LEASE_EXPIRY_V1.into()])
+}
+
+/// The first capability of a protected workspace that `manifest` does not record.
+pub(super) fn missing_capability(manifest: &OrchestrationManifest) -> Option<String> {
+    protected_capabilities()
+        .into_iter()
+        .find(|capability| !manifest_supports(manifest, capability))
 }
 
 /// Why stored bytes are not a protected form that this build knows.
@@ -299,6 +308,36 @@ pub(super) fn encode_pointer(
     })
     .map_err(|error| {
         Error::serialization(format!("failed to serialize protected pointer: {error}"))
+    })
+}
+
+/// Encodes the reservation that makes the scope of `storage` protected.
+pub(super) fn encode_reservation(storage: &ScopedStorage, origin_id: Ulid) -> Result<Vec<u8>> {
+    to_canonical_bytes(&ProtectedReservation {
+        format_version: RESERVATION_VERSION,
+        mode: PROTECTED_MODE.into(),
+        origin_id,
+        tenant_id: storage.tenant_id().into(),
+        workspace_id: storage.workspace_id().into(),
+    })
+    .map_err(|error| {
+        Error::serialization(format!(
+            "failed to serialize protected reservation: {error}"
+        ))
+    })
+}
+
+/// Encodes the pointer of a protected workspace that has not published yet.
+pub(super) fn encode_pending(ids: ProtectedIds) -> Result<Vec<u8>> {
+    to_canonical_bytes(&ProtectedPending {
+        bootstrap: PENDING_V2.into(),
+        origin_id: ids.origin_id,
+        history_id: ids.history_id,
+    })
+    .map_err(|error| {
+        Error::serialization(format!(
+            "failed to serialize protected pending pointer: {error}"
+        ))
     })
 }
 

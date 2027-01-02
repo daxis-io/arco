@@ -104,7 +104,7 @@ pub fn next_manifest_id(previous: &str) -> Result<String, String> {
 }
 
 /// Orchestration manifest pointer (visibility gate for immutable snapshots).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrchestrationManifestPointer {
     /// Immutable manifest ID (fixed-width decimal).
     #[serde(default = "default_manifest_id")]

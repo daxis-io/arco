@@ -25,14 +25,7 @@ pub async fn overwrite(storage: &ScopedStorage, path: &str, bytes: impl Into<Byt
 
 /// The reservation of a protected workspace in the scope of `storage`.
 pub fn reservation(storage: &ScopedStorage, origin_id: Ulid) -> Vec<u8> {
-    to_canonical_bytes(&ProtectedReservation {
-        format_version: RESERVATION_VERSION,
-        mode: PROTECTED_MODE.into(),
-        origin_id,
-        tenant_id: storage.tenant_id().into(),
-        workspace_id: storage.workspace_id().into(),
-    })
-    .expect("reservation")
+    encode_reservation(storage, origin_id).expect("reservation")
 }
 
 /// Activates an empty scope: the reservation, then the pending pointer.
@@ -49,12 +42,7 @@ pub async fn activate(storage: &ScopedStorage) -> ProtectedIds {
     .await;
     let origin = bootstrap::read_protected_origin(storage).await;
     assert_eq!(origin.expect("reserved origin"), ids.origin_id);
-    let pending = to_canonical_bytes(&ProtectedPending {
-        bootstrap: PENDING_V2.into(),
-        origin_id: ids.origin_id,
-        history_id: ids.history_id,
-    })
-    .expect("pending pointer");
+    let pending = encode_pending(ids).expect("pending pointer");
     overwrite(storage, orchestration_manifest_pointer_path(), pending).await;
     ids
 }

@@ -88,7 +88,7 @@ impl StorageBackend for MovingBackend {
     }
 }
 
-async fn publish(storage: &ScopedStorage, run_id: &str) {
+pub(super) async fn publish(storage: &ScopedStorage, run_id: &str) {
     let (_, ledger) = protected_component(storage);
     append_events_and_compact(&ledger, None, vec![triggered(run_id)])
         .await
@@ -96,7 +96,7 @@ async fn publish(storage: &ScopedStorage, run_id: &str) {
 }
 
 /// Every stored manifest, oldest first.
-async fn manifests(storage: &ScopedStorage) -> Vec<String> {
+pub(super) async fn manifests(storage: &ScopedStorage) -> Vec<String> {
     let listed = storage.list(MANIFESTS).await.unwrap();
     let mut paths: Vec<_> = listed.iter().map(ToString::to_string).collect();
     paths.sort();
@@ -104,7 +104,7 @@ async fn manifests(storage: &ScopedStorage) -> Vec<String> {
 }
 
 /// A history of three publications.
-async fn history(storage: &ScopedStorage) -> Vec<String> {
+pub(super) async fn history(storage: &ScopedStorage) -> Vec<String> {
     activate(storage).await;
     for run in ["one", "two", "three"] {
         publish(storage, run).await;

@@ -176,7 +176,73 @@ snapshot is outside the selected cut.
 For a divergent prefix or conflicting immutable bytes, preserve the existing
 destination and use a clean destination with the same tenant and workspace IDs.
 
-### 2.3 Fenced legacy salvage
+### 2.3 Protected workspaces
+
+No released build serves protected workspaces. Each one answers 409 `PROTECTED_WORKSPACE`
+to a restore of a protected cut, over a protected pointer, or into a scope without a
+pointer that has a protected reservation. The rules below apply to a later build that
+serves protected workspaces.
+
+Whether a workspace is protected is decided once, before anything else exists in it, by
+`state/orchestration/bootstrap-reservation.v1`. **Never create, edit or delete this object
+by hand.** It is the only proof that the workspace was protected from its start.
+
+A restore is not always possible. It checks the cut and the destination before its first
+write, and it refuses in these cases:
+
+| Destination | Protected cut |
+|---|---|
+| Reserved for the origin of the cut | allowed |
+| No reservation, and the whole workspace root is empty, except `state/orchestration/recovery-cuts/` and `claims/orchestration/checks/` | allowed, and the reservation is created again |
+| No reservation, but any other object in the workspace root | refused, 409 `PROTECTED_WORKSPACE_DAMAGED`. The message names the first object |
+| Ordinary reservation or pointer, or a legacy manifest | refused, 409 `WORKSPACE_REQUIRES_RECREATION` |
+| Ordinary pointer, but a reservation that is not ordinary | refused, 409 `PROTECTED_WORKSPACE_DAMAGED` |
+| Reserved for another origin than the cut has | refused as an invalid request. The destination can be healthy, and the cut belongs to another workspace |
+| Already selects an earlier publication of the cut, but with another history ID | refused as an invalid request |
+| Already selects the last publication of the cut, with a pointer that differs in more than the history ID | refused as an invalid request |
+| Reservation that is damaged or of another workspace, or a pointer with another origin than the reservation | refused, 409 `PROTECTED_WORKSPACE_DAMAGED` |
+
+An ordinary history never becomes protected. A component that serves protected workspaces
+refuses an ordinary cut, also if the cut recorded every capability later. Every manifest of
+a protected cut must have its origin and both capabilities, back to the first publication.
+
+`PROTECTED_WORKSPACE_DAMAGED` asks for a check, and neither promises nor authorizes a
+restore. If no intact cut matches the destination, no procedure here recovers the
+workspace. Keep its objects, stop, and report it. Do not remove objects to make the scope
+look empty: that destroys the evidence which the check protects.
+
+Before a restore after a lost pointer:
+
+- Stop all writers and controllers, and wait until their outstanding writes have ended,
+  **before the restore starts**. Keep them stopped until it has ended. The restore looks
+  for other objects once, before it writes. It cannot see a write that is still on its way,
+  and a second look could not rule one out either.
+- If the workspace has no reservation, put nothing back before the restore except the cut.
+  That includes root transaction records, super-manifests and catalog data: each of them
+  makes the scope not empty. Retained records can also answer a later request from a history
+  that is no longer there.
+- Expect lost work. The restored pointer has a new history ID. Completions that were saved
+  but not published in the cut cannot be found under it. Those attempts expire and run
+  again if they have retries left, so their effects outside Arco can be repeated.
+- Everything published after the cut is not in the restored history.
+
+If a restore stops, repeat it with the same cut. Keep all writers stopped through every
+retry, until a restore has succeeded. Only a workspace without a selected pointer refuses all
+work in the meantime. If a restore that extends a workspace stops, the earlier part of the
+history is still selected. It is valid, and the workspace accepts work. New work would then
+move the workspace off the history of the cut, and the retry would be refused. After the
+pointer is written, a repeated restore confirms it and keeps its history ID.
+
+A longer cut can extend a workspace only if both have the same history ID. After a restore
+the workspace has an ID of its own, so a longer cut of the lost history no longer fits it.
+It can be restored only into a fresh, empty destination. Otherwise a completion that was
+saved after the first restore could be lost without a trace. So choose the newest intact cut
+before the first restore.
+
+When the installed pointer is compared with the cut, `history_id` is expected to differ.
+Every other field must be equal.
+
+### 2.4 Fenced legacy salvage
 
 `POST /legacy/salvage-rebuild` accepts an explicit ledger-path manifest with
 the same fencing fields. It is an operator-directed legacy salvage mode and

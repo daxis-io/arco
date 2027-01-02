@@ -377,6 +377,16 @@ impl From<arco_core::error::Error> for PublishManifestError {
 
 /// Micro-compactor for orchestration events.
 ///
+/// Who else can write to the storage of a compactor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageAccess {
+    /// Other components can, so a protected publication needs the compaction lock.
+    Shared,
+    /// Nobody can. It is the memory in which a restore replays a cut, and the restore
+    /// itself holds the lock of its destination.
+    PrivateStage,
+}
+
 /// Processes events from the ledger and writes L0 delta Parquet files.
 /// Controllers read base snapshot + L0 deltas from the manifest.
 #[derive(Clone)]
@@ -391,6 +401,7 @@ pub struct MicroCompactor {
     partition_materialization_order_ready: bool,
     wake_acknowledgement_ready: bool,
     workspace: WorkspaceMode,
+    access: StorageAccess,
 }
 
 /// Result of a micro-compaction run.
@@ -435,6 +446,7 @@ impl MicroCompactor {
             tombstone_mode: DeltaTombstoneMode::from_env(),
             wake_acknowledgement_ready: false,
             workspace: WorkspaceMode::UNPROTECTED,
+            access: StorageAccess::Shared,
             partition_materialization_order_ready: std::env::var(
                 "ARCO_FLOW_PARTITION_MATERIALIZATION_ORDER_READY",
             )
@@ -1985,7 +1997,7 @@ impl MicroCompactor {
             // Each publication comes through here before its first read and again
             // before it writes its manifest snapshot. Push has no later check. From
             // there only the pointer's version stops a publisher that lost its lease.
-            if self.workspace.is_protected() {
+            if self.workspace.is_protected() && self.access == StorageAccess::Shared {
                 return Err(Error::Core(arco_core::Error::Validation {
                     message: "compaction of a protected workspace requires the compaction lock"
                         .into(),

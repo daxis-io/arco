@@ -1,0 +1,51 @@
+{
+  "added-column": {
+    "stats": {
+      "part-v0.parquet": { "numRecords": 3, "minValues": { "id": 1, "name": "a" }, "maxValues": { "id": 3, "name": "b" }, "nullCount": { "id": 0, "name": 1 } },
+      "part-v2.parquet": { "numRecords": 3, "minValues": { "id": 4, "name": "d", "score": 40 }, "maxValues": { "id": 6, "name": "f", "score": 60 }, "nullCount": { "id": 0, "name": 0, "score": 1 } }
+    },
+    "versions": [
+      { "schema": [["id", "long"], ["name", "string"]], "rows": [[1, "a"], [2, "b"], [3, null]] },
+      { "schema": [["id", "long"], ["name", "string"], ["score", "integer"]], "rows": [[1, "a", null], [2, "b", null], [3, null, null]] },
+      { "schema": [["id", "long"], ["name", "string"], ["score", "integer"]], "rows": [[1, "a", null], [2, "b", null], [3, null, null], [4, "d", 40], [5, "e", null], [6, "f", 60]] }
+    ]
+  },
+  "hidden-column": {
+    "stats": {
+      "part-v0.parquet": { "numRecords": 3, "minValues": { "id": 1, "name": "a", "score": 10 }, "maxValues": { "id": 3, "name": "b", "score": 30 }, "nullCount": { "id": 0, "name": 1, "score": 0 } },
+      "part-v2.parquet": { "numRecords": 3, "minValues": { "id": 4, "name": "d", "score": 40 }, "maxValues": { "id": 6, "name": "f", "score": 60 }, "nullCount": { "id": 0, "name": 0, "score": 1 } }
+    },
+    "versions": [
+      { "schema": [["id", "long"], ["name", "string"]], "rows": [[1, "a"], [2, "b"], [3, null]], "rows_showing_hidden_values": [[1, "a", 10], [2, "b", 20], [3, null, 30]] },
+      { "schema": [["id", "long"], ["name", "string"], ["score", "integer"]], "rows": [[1, "a", null], [2, "b", null], [3, null, null]], "rows_showing_hidden_values": [[1, "a", 10], [2, "b", 20], [3, null, 30]] },
+      { "schema": [["id", "long"], ["name", "string"], ["score", "integer"]], "rows": [[1, "a", null], [2, "b", null], [3, null, null], [4, "d", 40], [5, "e", null], [6, "f", 60]], "rows_showing_hidden_values": [[1, "a", 10], [2, "b", 20], [3, null, 30], [4, "d", 40], [5, "e", null], [6, "f", 60]] }
+    ]
+  },
+  "column-mapping": {
+    "versions": [
+      { "schema": [["id", "long"], ["name", "string"], ["score", "integer"]], "rows": [[1, "a", 10], [2, "b", 20], [3, null, 30]] },
+      { "schema": [["id", "long"], ["full_name", "string"], ["score", "integer"]], "rows": [[1, "a", 10], [2, "b", 20], [3, null, 30]] },
+      { "schema": [["id", "long"], ["full_name", "string"], ["score", "integer"]], "rows": [[1, "a", 10], [2, "b", 20], [3, null, 30], [4, "d", 40]] },
+      { "schema": [["id", "long"], ["full_name", "string"]], "rows": [[1, "a"], [2, "b"], [3, null], [4, "d"]] },
+      { "schema": [["id", "long"], ["full_name", "string"]], "rows": [[1, "a"], [2, "b"], [3, null], [4, "d"], [5, "e"]] },
+      { "schema": [["id", "long"], ["full_name", "string"], ["score", "integer"]], "rows": [[1, "a", null], [2, "b", null], [3, null, null], [4, "d", null], [5, "e", null]] },
+      { "schema": [["id", "long"], ["full_name", "string"], ["score", "integer"]], "rows": [[1, "a", null], [2, "b", null], [3, null, null], [4, "d", null], [5, "e", null], [6, "f", 60], [7, "g", null]] }
+    ]
+  },
+  "column-mapping-name": {
+    "stats": {
+      "part-v0.parquet": {"numRecords": 3, "minValues": {"id": 1, "name": "a", "score": 10}, "maxValues": {"id": 3, "name": "b", "score": 30}, "nullCount": {"id": 0, "name": 1, "score": 0}},
+      "part-v2.parquet": {"numRecords": 1, "minValues": {"id": 4, "name": "d", "score": 40}, "maxValues": {"id": 4, "name": "d", "score": 40}, "nullCount": {"id": 0, "name": 0, "score": 0}},
+      "part-v4.parquet": {"numRecords": 1, "minValues": {"id": 5, "name": "e"}, "maxValues": {"id": 5, "name": "e"}, "nullCount": {"id": 0, "name": 0}},
+      "part-v6.parquet": {"numRecords": 2, "minValues": {"id": 6, "name": "f", "col-4d0c64f5": 60}, "maxValues": {"id": 7, "name": "g", "col-4d0c64f5": 60}, "nullCount": {"id": 0, "name": 0, "col-4d0c64f5": 1}}
+    }
+  },
+  "column-mapping-id": {
+    "stats": {
+      "part-v0.parquet": {"numRecords": 3, "minValues": {"col-9a1f0b27": 1, "col-52c7e6d8": "a", "col-e03b71aa": 10}, "maxValues": {"col-9a1f0b27": 3, "col-52c7e6d8": "b", "col-e03b71aa": 30}, "nullCount": {"col-9a1f0b27": 0, "col-52c7e6d8": 1, "col-e03b71aa": 0}},
+      "part-v2.parquet": {"numRecords": 1, "minValues": {"col-9a1f0b27": 4, "col-52c7e6d8": "d", "col-e03b71aa": 40}, "maxValues": {"col-9a1f0b27": 4, "col-52c7e6d8": "d", "col-e03b71aa": 40}, "nullCount": {"col-9a1f0b27": 0, "col-52c7e6d8": 0, "col-e03b71aa": 0}},
+      "part-v4.parquet": {"numRecords": 1, "minValues": {"col-9a1f0b27": 5, "col-52c7e6d8": "e"}, "maxValues": {"col-9a1f0b27": 5, "col-52c7e6d8": "e"}, "nullCount": {"col-9a1f0b27": 0, "col-52c7e6d8": 0}},
+      "part-v6.parquet": {"numRecords": 2, "minValues": {"col-9a1f0b27": 6, "col-52c7e6d8": "f", "col-4d0c64f5": 60}, "maxValues": {"col-9a1f0b27": 7, "col-52c7e6d8": "g", "col-4d0c64f5": 60}, "nullCount": {"col-9a1f0b27": 0, "col-52c7e6d8": 0, "col-4d0c64f5": 1}}
+    }
+  }
+}

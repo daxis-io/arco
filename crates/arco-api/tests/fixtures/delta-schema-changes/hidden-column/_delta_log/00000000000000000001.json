@@ -1,0 +1,2 @@
+{"commitInfo":{"operation":"ADD COLUMN"}}
+{"metaData":{"configuration":{},"createdTime":0,"format":{"options":{},"provider":"parquet"},"id":"5b1e3c52-7d1f-4a53-9c39-0f6f3a6f5d01","partitionColumns":[],"schemaString":"{\"fields\":[{\"metadata\":{},\"name\":\"id\",\"nullable\":true,\"type\":\"long\"},{\"metadata\":{},\"name\":\"name\",\"nullable\":true,\"type\":\"string\"},{\"metadata\":{},\"name\":\"score\",\"nullable\":true,\"type\":\"integer\"}],\"type\":\"struct\"}"}}

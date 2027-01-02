@@ -413,6 +413,74 @@ pub(in crate::catalog_authority) fn catalog_creator(
     authorizer_with_catalog_grant(position, true, true)
 }
 
+#[path = "../../../../arco-indexed-state/tests/support/etags.rs"]
+mod etags;
+#[path = "../../../../arco-indexed-state/tests/support/faults.rs"]
+mod faults;
+
+#[tokio::test]
+async fn an_expired_retry_cannot_publish_but_replays_a_late_receipt() {
+    use crate::catalog_authority::indexed_records::KEY_WINDOW_NOW_MS;
+    use arco_core::storage::WriteResult;
+
+    let fixture = Box::pin(allocated_command()).await;
+    let data = Arc::new(faults::Faults::new(
+        Arc::new(etags::Etags(fixture.catalog)),
+        1,
+    ));
+    let owner = CatalogStorageProvisioner::new_indexed_metastore(
+        fixture.registry,
+        data.clone(),
+        &scope(),
+        "s3://catalog",
+        OPERATION,
+    )
+    .unwrap();
+    let catalog = owner.open_indexed_catalog().await.unwrap();
+    let key = key_of("sales");
+    let create = || {
+        catalog.create_catalog("sales", caller("alice"), &key, |_, position| {
+            std::future::ready(Ok(catalog_creator(&position)))
+        })
+    };
+    let puts = || {
+        data.log()
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r.kind,
+                    faults::Kind::CreatePut | faults::Kind::ConditionalPut
+                )
+            })
+            .count()
+    };
+    let mut original = data.fail_write_and_land_later("/indexed/head", 1);
+    assert!(matches!(
+        create().await,
+        Err(CatalogError::AmbiguousAuthorityOutcome { .. })
+    ));
+    assert_eq!(puts(), 1);
+
+    // Age only admission, leaving the receipt inside its longer retention period.
+    let expired = Utc::now().timestamp_millis() + 23 * 60 * 60 * 1000 + 1;
+    KEY_WINDOW_NOW_MS
+        .scope(expired, async {
+            assert!(matches!(
+                create().await,
+                Err(CatalogError::OutcomeUnavailable { .. })
+            ));
+            assert_eq!(puts(), 1);
+            assert!(matches!(
+                original.land().await.unwrap(),
+                WriteResult::Success { .. }
+            ));
+            let replay = create().await.unwrap();
+            assert!(replay.get().contains("sales"));
+            assert_eq!(puts(), 1);
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
     let AllocatedCommand {

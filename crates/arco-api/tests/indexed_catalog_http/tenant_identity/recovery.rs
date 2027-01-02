@@ -15,100 +15,9 @@ mod wire;
 
 const COLLEAGUE: &str = "tenant-login";
 
-fn etag(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-/// Replaces an object whose bytes still have this hash. The wrapped store
-/// compares its own version, so nothing can change in between.
-async fn replace(
-    data: &Backend,
-    path: &str,
-    bytes: Bytes,
-    expected: &str,
-) -> arco_core::Result<WriteResult> {
-    let (current, meta) = data.inner.get_bounded_with_meta(path, 1 << 20).await?;
-    if etag(&current) != expected {
-        return Ok(WriteResult::PreconditionFailed {
-            current_version: etag(&current),
-        });
-    }
-    data.put(path, bytes, WritePrecondition::MatchesVersion(meta.version))
-        .await
-}
-
-/// Versions that depend on the bytes alone, as R2 and S3 compare them. Equal
-/// bytes bring an old version back, which the counter of the memory store hides.
-struct Etags(Arc<Backend>);
-
-#[async_trait]
-impl StorageBackend for Etags {
-    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
-        self.0.get(path).await
-    }
-
-    async fn get_bounded_with_meta(
-        &self,
-        path: &str,
-        max_bytes: usize,
-    ) -> arco_core::Result<(Bytes, ObjectMeta)> {
-        let (bytes, mut meta) = self.0.get_bounded_with_meta(path, max_bytes).await?;
-        meta.version = etag(&bytes);
-        Ok((bytes, meta))
-    }
-
-    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
-        self.0.get_range(path, range).await
-    }
-
-    async fn put(
-        &self,
-        path: &str,
-        data: Bytes,
-        precondition: WritePrecondition,
-    ) -> arco_core::Result<WriteResult> {
-        let version = etag(&data);
-        let answer = match precondition {
-            WritePrecondition::MatchesVersion(expected) => {
-                replace(&self.0, path, data, &expected).await?
-            }
-            other => self.0.put(path, data, other).await?,
-        };
-        Ok(match answer {
-            WriteResult::Success { .. } => WriteResult::Success { version },
-            refused @ WriteResult::PreconditionFailed { .. } => refused,
-        })
-    }
-
-    async fn delete(&self, path: &str) -> arco_core::Result<()> {
-        self.0.delete(path).await
-    }
-
-    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
-        self.0.list(prefix).await
-    }
-
-    async fn list_page(
-        &self,
-        prefix: &str,
-        start_after: Option<&str>,
-        limit: usize,
-    ) -> arco_core::Result<arco_core::storage::ListPage> {
-        self.0.list_page(prefix, start_after, limit).await
-    }
-
-    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
-        let Some(mut meta) = self.0.head(path).await? else {
-            return Ok(None);
-        };
-        meta.version = etag(&self.0.inner.get(path).await?);
-        Ok(Some(meta))
-    }
-
-    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
-        self.0.signed_url(path, expiry).await
-    }
-}
+#[path = "../../../../arco-indexed-state/tests/support/etags.rs"]
+mod etags;
+use etags::{Etags, etag, replace};
 
 /// One queued server whose HEAD writes can be lost, held and delivered late.
 /// Peers and operators use `store` directly and are not in the log.
@@ -554,6 +463,78 @@ async fn a_disabled_caller_is_refused_while_the_original_can_still_land() {
         assert_eq!(case.create(SUBJECT, "k1", "sales").await, refused);
         assert_eq!(case.writes().len(), 2);
     }
+}
+
+#[tokio::test]
+async fn disable_completion_fences_a_delayed_original_in_either_order() {
+    for original_first in [false, true] {
+        let case = Recovery::new(true).await;
+        let mut original = case.lose(SUBJECT, "k1", "sales").await;
+        let step = disable::advance(case.store.disable().await);
+        let mut hold = case.faults.pause_before_write(HEAD, 1);
+        let mut fence = Box::pin(execute(
+            case.store.registry.clone(),
+            case.faults.clone(),
+            BUCKET,
+            &step,
+        ));
+        held(&mut hold, &mut fence).await;
+        assert_eq!(case.writes(), ["undelivered", "undelivered"]);
+        if original_first {
+            original.land().await.unwrap();
+        }
+        hold.release();
+        assert!(!fence.await.unwrap().pending);
+        // The last PUT advances the tenant cursor after the metastore fence.
+        if original_first {
+            assert_eq!(case.writes(), ["landed", "refused", "landed", "landed"]);
+            case.assert_committed(&["k1"]).await;
+        } else {
+            original.land().await.unwrap();
+            assert_eq!(case.writes(), ["refused", "landed", "landed"]);
+            case.assert_committed(&[]).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delayed_pack_stays_pending_until_a_follower_advances_head() {
+    let case = Recovery::new(true).await;
+    let engine = case.store.engine();
+    engine.pack().await.unwrap();
+    // Fill all eight inline revisions so both contenders upload a pack.
+    for number in 0..8_u8 {
+        let mut txn = engine.begin_points().await.unwrap();
+        txn.put("seed", vec![number]).await.unwrap();
+        txn.publish().await.unwrap();
+    }
+    let uploads = || {
+        case.faults
+            .log()
+            .into_iter()
+            .filter(|sent| sent.kind == Kind::CreatePut)
+            .map(|sent| sent.path)
+            .collect::<Vec<_>>()
+    };
+    let mut original = case.lose(SUBJECT, "k1", "sales").await;
+    let before = engine.plan_retention().await;
+    assert_eq!(before.refusal, None);
+    assert!(before.unselected.is_empty());
+    assert_eq!(before.pending.len(), 1);
+    let packs = uploads();
+    assert_eq!(packs.len(), 1);
+    assert!(packs[0].ends_with(&before.pending[0]));
+    assert_eq!(case.writes(), ["undelivered"]);
+
+    assert_created(&case.create(SUBJECT, "k2", "inventory").await);
+    let after = engine.plan_retention().await;
+    assert_eq!(after.refusal, None);
+    assert!(after.pending.is_empty());
+    assert_eq!(after.unselected, before.pending);
+    original.land().await.unwrap();
+    assert_eq!(uploads().len(), 2);
+    assert_eq!(case.writes(), ["refused", "landed"]);
+    case.assert_committed(&["k2"]).await;
 }
 
 /// The base and the original are in separate packs. Only the original's own

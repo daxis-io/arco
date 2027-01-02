@@ -57,6 +57,8 @@ use tokio::sync::oneshot;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "../../arco-indexed-state/tests/support/faults.rs"]
+mod faults;
 #[path = "indexed_catalog_http/ledger_repair.rs"]
 mod ledger_repair;
 #[path = "indexed_catalog_http/publication.rs"]
@@ -171,6 +173,8 @@ struct Backend {
     put_bytes: std::sync::atomic::AtomicUsize,
     after_checkpoint: Mutex<Option<Pause>>,
     fail_next_head: AtomicBool,
+    /// The next range read of the object with this path ending fails.
+    fail_next_range: Mutex<Option<String>>,
     steps: Arc<Steps>,
     fail_readiness: AtomicBool,
     /// The answer to every metadata request for HEAD in place of the real one.
@@ -314,6 +318,11 @@ impl StorageBackend for Backend {
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
         self.count(|counts| counts.get_range += 1);
+        let unreadable = |end: &mut String| path.ends_with(end.as_str());
+        let armed = self.fail_next_range.lock().unwrap().take_if(unreadable);
+        if armed.is_some() {
+            return Err(arco_core::Error::storage("injected: range unavailable"));
+        }
         self.steps.run(self.inner.get_range(path, range)).await
     }
 

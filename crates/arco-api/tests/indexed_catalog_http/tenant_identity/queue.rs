@@ -152,10 +152,9 @@ async fn queue_rejects_overflow_without_io_and_only_drops_unsealed_disconnects()
 }
 
 #[tokio::test]
-async fn an_inconclusive_attempt_blocks_followers_until_an_independent_writer_advances() {
+async fn a_follower_publishes_after_an_unknown_write_without_another_writer() {
     let store = Metastore::registered(true).await;
     let server = queued(&store).await;
-    let peer = store.tenant_server().await;
     store.take_calls();
     store.data.arm(Fault::NotLanded);
     let first = create(&server, SUBJECT, "k1", "sales").await;
@@ -164,24 +163,16 @@ async fn an_inconclusive_attempt_blocks_followers_until_an_independent_writer_ad
     assert!(first.retry_after);
     assert_eq!(store.take_calls().0.put, 1);
 
-    let later = create(&server, SUBJECT, "k2", "inventory").await;
-    assert_eq!(later.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(later.body["code"], "CATALOG_WRITE_BUSY");
-    assert!(later.retry_after);
-    store.assert_read_only();
-
-    assert_eq!(
-        create(&peer, SUBJECT, "k3", "peer").await.status,
-        StatusCode::CREATED
-    );
-    for (label, name) in [("k1", "sales"), ("k2", "inventory")] {
+    for (label, name) in [("k2", "inventory"), ("k1", "sales")] {
         let answer = create(&server, SUBJECT, label, name).await;
         assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
-        assert_eq!(get(&peer, SUBJECT, name).await.raw, answer.raw);
+        assert_eq!(store.take_calls().0.put, 1);
+        assert_eq!(get(&server, SUBJECT, name).await.raw, answer.raw);
     }
     let (audit, receipts) = store.selected().await;
-    assert_eq!((audit.len(), receipts), (3, 3));
-    assert_eq!(audit[0]["receipt"], key("k3"));
+    assert_eq!((audit.len(), receipts), (2, 2));
+    assert_eq!(audit[0]["receipt"], key("k2"));
+    assert_eq!(audit[1]["receipt"], key("k1"));
 }
 
 #[tokio::test]

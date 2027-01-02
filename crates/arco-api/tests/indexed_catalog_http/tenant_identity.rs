@@ -12,6 +12,8 @@ mod disable;
 mod groups;
 #[path = "tenant_identity/queue.rs"]
 mod queue;
+#[path = "tenant_identity/recovery.rs"]
+mod recovery;
 
 async fn publication(
     store: &Metastore,

@@ -54,9 +54,6 @@ pub const GC_MARKERS_FAILED: &str = "iceberg_gc_markers_failed_total";
 /// Expired in-progress observations without a GC finalization or terminal recheck.
 pub const GC_MARKERS_RETAINED_IN_PROGRESS: &str = "iceberg_gc_markers_retained_in_progress_total";
 
-/// GC orphans deleted counter.
-pub const GC_ORPHANS_DELETED: &str = "iceberg_gc_orphans_deleted_total";
-
 /// GC event receipts deleted counter.
 pub const GC_RECEIPTS_DELETED: &str = "iceberg_gc_receipts_deleted_total";
 
@@ -135,10 +132,6 @@ pub fn register_metrics() {
         describe_counter!(
             GC_MARKERS_RETAINED_IN_PROGRESS,
             "Total observations of expired in-progress candidates without confirmed GC finalization or a terminal recheck"
-        );
-        describe_counter!(
-            GC_ORPHANS_DELETED,
-            "Total number of orphan metadata files deleted by GC"
         );
         describe_counter!(
             GC_RECEIPTS_DELETED,
@@ -299,12 +292,6 @@ pub fn record_gc_markers_failed(count: u64) {
 pub fn record_gc_markers_retained_in_progress(count: u64) {
     register_metrics();
     counter!(GC_MARKERS_RETAINED_IN_PROGRESS).increment(count);
-}
-
-/// Records deleted orphan metadata files.
-pub fn record_gc_orphans_deleted(count: u64) {
-    register_metrics();
-    counter!(GC_ORPHANS_DELETED).increment(count);
 }
 
 /// Records deleted event receipts.

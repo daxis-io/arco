@@ -1,0 +1,4 @@
+{"commitInfo":{"operation":"WRITE"}}
+{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}
+{"metaData":{"configuration":{},"createdTime":0,"format":{"options":{},"provider":"parquet"},"id":"5b1e3c52-7d1f-4a53-9c39-0f6f3a6f5d01","partitionColumns":[],"schemaString":"{\"fields\":[{\"metadata\":{},\"name\":\"id\",\"nullable\":true,\"type\":\"long\"},{\"metadata\":{},\"name\":\"name\",\"nullable\":true,\"type\":\"string\"}],\"type\":\"struct\"}"}}
+{"add":{"dataChange":true,"modificationTime":0,"partitionValues":{},"path":"part-v0.parquet","size":498,"tags":{"arco.content.sha256":"1e93e93f0dbd436e1d863ba6138609d6fd3209f5a08b590cdb86208008d97fd1"}}}

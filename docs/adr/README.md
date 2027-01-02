@@ -63,5 +63,6 @@ Each ADR follows this structure:
 | [048](adr-048-independent-catalog-storage-identity.md) | Independent Catalog Storage Identity | Proposed |
 | [049](adr-049-indexed-catalog-authority.md) | Indexed Catalog Authority And Final Format | Proposed |
 | [051](adr-051-durable-managed-delta-holds.md) | Durable managed Delta holds and reclamation on R2 | Proposed |
-| [052](adr-052-catalog-column-identity.md) | Catalog column identity | Proposed |
-| [053](adr-053-in-place-column-changes.md) | In-place column changes | Proposed |
+| [052](adr-052-catalog-column-identity.md) | Column identity | Accepted |
+| [053](adr-053-in-place-column-changes.md) | In-place column changes | Accepted |
+| [054](adr-054-object-identity.md) | Object identity | Accepted |

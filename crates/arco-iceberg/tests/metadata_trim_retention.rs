@@ -1,9 +1,9 @@
 //! ADR-047 I2 qualification against iceberg-rust 0.11.0.
 //!
 //! I2 needs to account for the two retention property names and preserve
-//! timestamp-based GC retention, the reconciler's
-//! transitive reads and #526's direct proof of covered commits. The builder's
-//! expired list cannot authorize deletion, and a readable metadata chain
+//! timestamp-based candidate selection, the reconciler's transitive reads,
+//! and #526's direct proof of covered commits. Expired entries and candidates
+//! outside the planner's allowlist are retained. A readable metadata chain
 //! alone cannot recover an in-progress key once its direct log entry is trimmed.
 //! All storage in this harness is in memory.
 
@@ -19,7 +19,7 @@ use arco_core::ScopedStorage;
 use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition, WriteResult};
 use arco_iceberg::commit::{CommitError, CommitService};
 use arco_iceberg::events::{CommittedReceipt, PendingReceipt};
-use arco_iceberg::gc::{MetadataGcPlan, MetadataGcPlanner, OrphanGcConfig};
+use arco_iceberg::gc::{MetadataGcPlan, MetadataGcPlanner, OrphanGcConfig, OrphanMetadataCleaner};
 use arco_iceberg::idempotency::{
     ClaimResult, IdempotencyMarker, IdempotencyStatus, IdempotencyStore, IdempotencyStoreImpl,
     canonical_request_hash,
@@ -353,15 +353,15 @@ async fn clock_skew_changes_which_file_is_retained() {
 }
 
 #[tokio::test]
-async fn zero_limit_keeps_one_builder_entry_but_no_gc_log_only_file() {
+async fn zero_limit_keeps_one_builder_entry_and_reports_log_only_candidates() {
     let base = serde_json::from_value(metadata(2, &history([1]), Some("0"), true))
         .expect("decode zero-limit base");
     let built = build_next(base, 3);
     assert_log(built.metadata.metadata_log(), &history([2]));
     assert_log(&built.expired_metadata_logs, &history([1]));
 
-    // The builder log alone cannot protect v2 at zero. A previous pointer root can.
-    for (previous, surviving, missing) in [
+    // At zero, the previous pointer determines whether v2 is a candidate.
+    for (previous, allowlisted, deferred) in [
         (None, [3].as_slice(), 1),
         (Some(path(2)), [3, 2].as_slice(), 0),
     ] {
@@ -371,7 +371,7 @@ async fn zero_limit_keeps_one_builder_entry_but_no_gc_log_only_file() {
         let mut pointer = IcebergTablePointer::new(TABLE, path(3));
         pointer.previous_metadata_location = previous;
         catalog.point(&pointer).await;
-        let plan = catalog.assert_plan(3, surviving.iter().copied()).await;
+        let plan = catalog.assert_plan(3, allowlisted.iter().copied()).await;
         assert_eq!(plan.policy.previous_versions_max, 0);
         catalog.assert_walk(3, &[3, 2], 0).await;
         let gc = catalog
@@ -379,11 +379,11 @@ async fn zero_limit_keeps_one_builder_entry_but_no_gc_log_only_file() {
             .clean_table(&TABLE, TENANT, WORKSPACE)
             .await
             .expect("run in-memory GC");
-        assert_eq!(
-            gc.orphan_result.expect("deletion enabled").orphans_deleted,
-            missing
-        );
-        catalog.assert_walk(3, surviving, missing).await;
+        let report = gc.orphan_result.expect("candidate scan enabled");
+        assert_eq!(report.orphans_found, deferred);
+        assert_eq!(report.orphans_deferred, deferred);
+        assert_eq!(report.orphans_deleted, 0);
+        catalog.assert_walk(3, &[3, 2], 0).await;
     }
 }
 
@@ -457,11 +457,11 @@ async fn covered_commit_retry_loses_direct_proof_when_history_is_trimmed() {
                 .clean_table(&TABLE, TENANT, WORKSPACE)
                 .await
                 .expect("run in-memory GC while the recovery marker still names v1");
-            assert_eq!(
-                gc.orphan_result.expect("deletion enabled").orphans_deleted,
-                1
-            );
-            catalog.assert_walk(3, &[3, 2], 1).await;
+            let report = gc.orphan_result.expect("candidate scan enabled");
+            assert_eq!(report.orphans_found, 1);
+            assert_eq!(report.orphans_deferred, 1);
+            assert_eq!(report.orphans_deleted, 0);
+            catalog.assert_walk(3, &[3, 2, 1], 0).await;
             let (after_gc, _) = markers
                 .load(&TABLE, &claimed.idempotency_key_hash)
                 .await
@@ -480,7 +480,7 @@ async fn covered_commit_retry_loses_direct_proof_when_history_is_trimmed() {
     reason = "keep the paired setup and durable replay assertions together"
 )]
 async fn stale_covered_commit_retry_refuses_ambiguous_history_after_trim() {
-    let first = metadata(1, &[], Some("1"), false);
+    let first = metadata(1, &[], Some("1"), true);
     let second = build_next(
         serde_json::from_value(first.clone()).expect("decode base"),
         2,
@@ -607,6 +607,18 @@ async fn stale_covered_commit_retry_refuses_ambiguous_history_after_trim() {
         assert_eq!(expected.len(), 7);
         assert_eq!(expected.get(&pending_path), Some(&pending_version));
 
+        let gc = catalog
+            .gc()
+            .clean_table(&TABLE, TENANT, WORKSPACE)
+            .await
+            .expect("scan metadata before retry");
+        let report = gc.orphan_result.expect("candidate scan enabled");
+        assert_eq!(report.orphans_found, 2);
+        assert_eq!(report.orphans_deferred, 2);
+        assert_eq!(report.orphans_deleted, 0);
+        assert_eq!(catalog.object_versions().await, expected);
+        catalog.assert_walk(4, &[4, 3, 2, 1], 0).await;
+
         let service = CommitService::new(Arc::clone(&catalog.storage));
         let replay = || {
             service.commit_table(
@@ -726,7 +738,7 @@ async fn stale_covered_commit_retry_refuses_ambiguous_history_after_trim() {
 }
 
 #[tokio::test]
-async fn future_reconciliation_depends_on_files_outside_the_trimmed_log() {
+async fn metadata_sweep_preserves_the_trimmed_reconciliation_chain() {
     for delete in [false, true] {
         let catalog = Catalog::new();
         for version in 1..=3 {
@@ -795,6 +807,7 @@ async fn future_reconciliation_depends_on_files_outside_the_trimmed_log() {
         catalog.assert_plan(5, [3, 4, 5]).await;
         catalog.assert_walk(5, &[5, 4, 3, 2, 1], 0).await;
 
+        let before = catalog.object_versions().await;
         let gc = catalog
             .gc()
             .clean_table(&TABLE, TENANT, WORKSPACE)
@@ -802,37 +815,27 @@ async fn future_reconciliation_depends_on_files_outside_the_trimmed_log() {
             .expect("run in-memory GC");
         assert_eq!(gc.skipped_due_to_policy, !delete);
         if delete {
-            let swept = gc.orphan_result.expect("deletion enabled");
-            assert_eq!(swept.orphans_found, 3);
-            assert_eq!(swept.orphans_deleted, 3);
-            assert_eq!(swept.orphans_failed, 0);
+            let report = gc.orphan_result.expect("candidate scan enabled");
+            assert_eq!(report.orphans_found, 3);
+            assert_eq!(report.orphans_deferred, 3);
+            assert_eq!(report.orphans_deleted, 0);
+            assert_eq!(report.orphans_failed, 0);
         } else {
             assert!(gc.orphan_result.is_none());
         }
-        assert_future_reconciliation(&catalog, delete).await;
+        assert_eq!(catalog.object_versions().await, before);
+        assert_future_reconciliation(&catalog).await;
     }
 }
 
-async fn assert_future_reconciliation(catalog: &Catalog, delete: bool) {
-    let (reachable, missing): (&[i64], _) = if delete {
-        (&[5, 4, 3], 2)
-    } else {
-        (&[5, 4, 3, 2, 1], 0)
-    };
-    for version in 1..=6 {
-        let location = path(version);
-        let file = catalog
-            .storage
-            .head(&location)
-            .await
-            .expect("head metadata");
-        assert_eq!(
-            file.is_some(),
-            !delete || reachable.contains(&version),
-            "{location}"
-        );
-    }
-    catalog.assert_walk(5, reachable, missing).await;
+async fn assert_future_reconciliation(catalog: &Catalog) {
+    let reachable = [5, 4, 3, 2, 1];
+    catalog
+        .storage
+        .get(&path(6))
+        .await
+        .expect("read unreferenced v6");
+    catalog.assert_walk(5, &reachable, 0).await;
 
     let reconciler = IcebergReconciler::new(Arc::clone(&catalog.storage), catalog.pointer_store());
     let result = reconciler
@@ -843,7 +846,7 @@ async fn assert_future_reconciliation(catalog: &Catalog, delete: bool) {
     assert_eq!(result.receipts_created, reachable.len());
     assert_eq!(result.receipts_existing, 0);
     assert_eq!(result.receipts_failed, 0);
-    assert_eq!(result.metadata_read_errors, missing);
+    assert_eq!(result.metadata_read_errors, 0);
     assert_eq!(result.metadata_parse_errors, 0);
     assert!(result.error.is_none());
     assert!(!result.depth_limit_reached);
@@ -883,4 +886,49 @@ async fn assert_future_reconciliation(catalog: &Catalog, delete: bool) {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn metadata_sweep_with_stale_plan_retains_a_newly_published_file() {
+    let catalog = Catalog::new();
+    catalog.put(1, &metadata(1, &[], Some("1"), true)).await;
+    catalog
+        .point(&IcebergTablePointer::new(TABLE, path(1)))
+        .await;
+    let plan = catalog.assert_plan(1, [1]).await;
+
+    // Publish v2 after the planner observed v1, but before the metadata listing.
+    catalog
+        .put(2, &metadata(2, &history([1]), Some("1"), true))
+        .await;
+    let pointers = catalog.pointer_store();
+    let (_, version) = pointers
+        .load(&TABLE)
+        .await
+        .expect("load pointer")
+        .expect("pointer exists");
+    let published = pointers
+        .compare_and_swap(&TABLE, &version, &IcebergTablePointer::new(TABLE, path(2)))
+        .await
+        .expect("publish v2");
+    assert!(matches!(published, CasResult::Success { .. }));
+    let before = catalog.object_versions().await;
+
+    let cleaner = OrphanMetadataCleaner::with_config(
+        Arc::clone(&catalog.storage),
+        OrphanGcConfig {
+            min_age: Duration::zero(),
+        },
+    );
+    let report = cleaner
+        .clean_orphans(TABLE, &plan.metadata_prefix, &plan.allowlist)
+        .await
+        .expect("sweep stale plan");
+    assert_eq!(report.files_scanned, 2);
+    assert_eq!(report.orphans_found, 1);
+    assert_eq!(report.orphans_deferred, 1);
+    assert_eq!(report.orphans_deleted, 0);
+    assert_eq!(catalog.object_versions().await, before);
+    catalog.assert_plan(2, [1, 2]).await;
+    catalog.assert_walk(2, &[2, 1], 0).await;
 }

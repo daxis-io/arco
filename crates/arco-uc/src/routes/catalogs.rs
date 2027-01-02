@@ -449,7 +449,7 @@ pub(crate) async fn update_catalog(
 
     let renames = new_name.as_ref().is_some_and(|new| *new != name);
     let sets_storage_root = storage_root.is_some();
-    let patch = CatalogPatch {
+    let update = CatalogPatch {
         description: payload.comment,
         new_name,
         properties: payload.properties,
@@ -457,7 +457,7 @@ pub(crate) async fn update_catalog(
     };
     if let Some(changes) = common::completed_changes(&state, &ctx).await?
         && let Some(catalog) = changes
-            .patch_catalog(&name, patch.clone(), common::writer_options(&state, &ctx))
+            .patch_catalog(&name, update.clone(), common::writer_options(&state, &ctx))
             .await
             .map_err(common::map_catalog_error)?
         && let Some(view) = common::completed_change_view(&state, &ctx).await?
@@ -482,7 +482,7 @@ pub(crate) async fn update_catalog(
     let catalog = authority
         .patch_catalog(
             &name,
-            patch,
+            update,
             common::with_receipt_access(
                 &state,
                 &ctx,
@@ -535,7 +535,7 @@ pub(crate) async fn delete_catalog(
 
     if let Some(changes) = common::completed_changes(&state, &ctx).await?
         && let Some(dropped) = changes
-            .delete_catalog(&name, force, common::writer_options(&state, &ctx))
+            .dropped_catalog(&name, force, common::writer_options(&state, &ctx))
             .await
             .map_err(common::map_catalog_error)?
         && let Some(view) = common::completed_change_view(&state, &ctx).await?

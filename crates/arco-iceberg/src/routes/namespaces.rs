@@ -422,9 +422,10 @@ pub(crate) async fn delete_namespace(
             "delete_schema_denied",
         )
         .await?;
+        let options = options.with_expected_path(path);
         authority::write(&state, &ctx)
             .await?
-            .delete_native_namespace(&namespace_name, options.with_expected_path(path))
+            .delete_native_namespace(&namespace_name, options)
             .await
             .map_err(IcebergError::from)?;
     }

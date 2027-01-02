@@ -499,7 +499,7 @@ pub(crate) async fn update_schema(
 
     let renames = new_name.as_ref().is_some_and(|new| *new != schema_name);
     let sets_storage_root = storage_root.is_some();
-    let patch = SchemaPatch {
+    let update = SchemaPatch {
         description: payload.comment,
         new_name,
         properties: payload.properties,
@@ -510,7 +510,7 @@ pub(crate) async fn update_schema(
             .patch_schema(
                 &catalog_name,
                 &schema_name,
-                patch.clone(),
+                update.clone(),
                 common::writer_options(&state, &ctx),
             )
             .await
@@ -545,7 +545,7 @@ pub(crate) async fn update_schema(
         .patch_schema(
             &catalog_name,
             &schema_name,
-            patch,
+            update,
             common::with_receipt_access(
                 &state,
                 &ctx,
@@ -599,7 +599,7 @@ pub(crate) async fn delete_schema(
 
     if let Some(changes) = common::completed_changes(&state, &ctx).await?
         && let Some(dropped) = changes
-            .delete_schema(
+            .dropped_schema(
                 &catalog_name,
                 &schema_name,
                 force,

@@ -325,6 +325,7 @@ pub(crate) async fn get_tables(
         (status = 500, description = "Internal server error.", body = UnityCatalogErrorResponse),
     )
 )]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn post_tables(
     State(state): State<UnityCatalogState>,
     Extension(ctx): Extension<UnityCatalogRequestContext>,

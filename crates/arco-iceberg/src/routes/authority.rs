@@ -149,7 +149,7 @@ pub(super) async fn finished_namespace_drop(
         return Ok(false);
     };
     let dropped = changes
-        .delete_schema(NATIVE_CATALOG, namespace, false, options.clone())
+        .dropped_schema(NATIVE_CATALOG, namespace, false, options.clone())
         .await
         .map_err(IcebergError::from)?;
     let Some(dropped) = dropped else {

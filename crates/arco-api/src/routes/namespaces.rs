@@ -312,7 +312,7 @@ pub(crate) async fn delete_namespace(
     let options = catalog_authz::with_receipt_access(&state, &ctx, options).await;
     if let Some(changes) = catalog_authz::completed_changes(&state, &ctx).await?
         && let Some(dropped) = changes
-            .delete_schema(NATIVE_CATALOG, &name, false, options.clone())
+            .dropped_schema(NATIVE_CATALOG, &name, false, options.clone())
             .await
             .map_err(ApiError::from)?
         && let Some(view) = catalog_authz::completed_change_view(&state, &ctx).await
@@ -336,9 +336,10 @@ pub(crate) async fn delete_namespace(
     )
     .await?;
 
+    let options = options.with_expected_path(path);
     catalog_authority::resolve(&state, &ctx)
         .await?
-        .delete_native_namespace(&name, options.with_expected_path(path))
+        .delete_native_namespace(&name, options)
         .await
         .map_err(ApiError::from)?;
 

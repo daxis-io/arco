@@ -9690,8 +9690,9 @@ mod adr045_writer_tests {
         }
     }
 
-    /// A drop receipt names the table it dropped only in the bound format. The
-    /// format before the marker stays readable by every older binary.
+    /// A drop receipt names the table it dropped, and where that was, only in the
+    /// bound format. The format before the marker stays readable by every older
+    /// binary, and answers only a metastore administrator.
     #[tokio::test]
     async fn only_a_bound_drop_receipt_records_the_dropped_table() {
         for marker in [false, true] {
@@ -9701,11 +9702,11 @@ mod adr045_writer_tests {
             }
             let authority = authority(&storage);
             let options = WriteOptions::default;
-            authority
+            let catalog = authority
                 .create_catalog("sales", None, options())
                 .await
                 .unwrap();
-            authority
+            let schema = authority
                 .create_schema("sales", "emea", None, options())
                 .await
                 .unwrap();
@@ -9746,16 +9747,30 @@ mod adr045_writer_tests {
                 .unwrap();
             let response = recorded.as_ref().map_or_else(
                 || serde_json::json!({"kind": "deleted"}),
-                |id| serde_json::json!({"kind": "tableDropped", "value": id}),
+                |id| {
+                    let value = serde_json::json!({
+                        "catalogId": catalog.id, "schemaId": schema.id, "id": id,
+                    });
+                    serde_json::json!({"kind": "tableDroppedFrom", "value": value})
+                },
             );
             assert_eq!(receipt["response"], response);
 
-            let replay = authority
-                .keyed_drop_replay("sales", "emea", "orders", None, as_("alice", KEY_A))
+            let probe =
+                |options| authority.keyed_drop_replay("sales", "emea", "orders", None, options);
+            let own = probe(as_("alice", KEY_A)).await;
+            assert_eq!(own.is_ok(), marker);
+            let replay = probe(as_("alice", KEY_A).with_unattributed_receipts())
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(replay.table_id(), recorded.as_deref());
+            let path = if marker {
+                ObjectPath::catalog("sales", Some(catalog.id)).with_schema("emea", Some(schema.id))
+            } else {
+                ObjectPath::unresolved("sales", Some("emea"))
+            };
+            assert_eq!(replay.path, path);
         }
     }
 
@@ -9832,7 +9847,23 @@ mod adr045_writer_tests {
                 publish_marker(&storage).await;
             }
 
+            // A receipt without a principal answers only a metastore administrator.
+            let alice = || {
+                let options = as_("alice", KEY_A);
+                if bound {
+                    return options;
+                }
+                options.with_unattributed_receipts()
+            };
             let before = authority.store.current_state_token().await.unwrap();
+            if !bound {
+                let unchecked = || TableExpectation::Unchecked;
+                let conflict = idempotency_conflict().to_string();
+                let error = update(unchecked(), as_("alice", KEY_A)).await.unwrap_err();
+                assert_eq!(error.to_string(), conflict);
+                let error = drop(unchecked(), as_("alice", KEY_A)).await.unwrap_err();
+                assert_eq!(error.to_string(), conflict);
+            }
             for (expect, update_replays, drop_replays) in [
                 (original.clone(), true, bound),
                 (replacement, false, false),
@@ -9840,14 +9871,12 @@ mod adr045_writer_tests {
                 (TableExpectation::Unchecked, true, true),
             ] {
                 let what = format!("bound={bound} upgraded={upgraded} {expect:?}");
-                let updated = update(expect.clone(), as_("alice", KEY_A)).await;
+                let updated = update(expect.clone(), alice()).await;
                 assert_eq!(admitted(updated), update_replays, "{what} update");
-                let dropped = drop(expect, as_("alice", KEY_A)).await;
+                let dropped = drop(expect, alice()).await;
                 assert_eq!(admitted(dropped), drop_replays, "{what} drop");
             }
-            let error = drop(original_with_format, as_("alice", KEY_A))
-                .await
-                .unwrap_err();
+            let error = drop(original_with_format, alice()).await.unwrap_err();
             assert_eq!(error.to_string(), idempotency_conflict().to_string());
             if bound {
                 // A receipt that does not admit the caller stays the key
@@ -9880,12 +9909,21 @@ mod adr045_writer_tests {
         let receipts = values(&authority, vec![IDEMPOTENCY_KEY_TAG]).await;
         assert_eq!(receipts[0]["version"], 1);
         assert!(receipts[0].get("binding").is_none());
-        // A pre-marker receipt is unbound and replays as before, whoever asks.
-        let replay = authority
-            .create_catalog("sales", None, as_("bob", KEY_A))
-            .await
-            .unwrap();
-        assert_eq!(replay.id, catalog.id);
+        // A pre-marker receipt does not say whose it is, so it answers only a
+        // metastore administrator.
+        let conflict = idempotency_conflict().to_string();
+        for caller in ["alice", "bob"] {
+            let options = as_(caller, KEY_A);
+            let refused = authority
+                .create_catalog("sales", None, options.clone())
+                .await;
+            assert_eq!(refused.unwrap_err().to_string(), conflict, "{caller}");
+            let replay = authority
+                .create_catalog("sales", None, options.with_unattributed_receipts())
+                .await
+                .unwrap();
+            assert_eq!(replay.id, catalog.id, "{caller}");
+        }
     }
 
     /// Contract item 4: after the marker a replay by a different principal,

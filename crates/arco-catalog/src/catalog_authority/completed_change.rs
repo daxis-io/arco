@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 /// Looks up what a caller already finished with the key of a request. Nothing is
 /// written.
 ///
-/// Each method takes the arguments of the change with the same name. It returns
+/// Each method takes the arguments of the change that it looks up. It returns
 /// `None` unless a receipt records exactly this request, by this principal. That
 /// includes receipts from before the scope's format-capability marker, which do
 /// not name their principal. The caller of these methods then treats the request
@@ -121,7 +121,7 @@ impl CompletedChanges {
     /// # Errors
     ///
     /// Returns authority read and integrity errors.
-    pub async fn delete_catalog(
+    pub async fn dropped_catalog(
         &self,
         name: &str,
         force: bool,
@@ -194,7 +194,7 @@ impl CompletedChanges {
     /// # Errors
     ///
     /// Returns authority read and integrity errors.
-    pub async fn delete_schema(
+    pub async fn dropped_schema(
         &self,
         catalog: &str,
         schema: &str,

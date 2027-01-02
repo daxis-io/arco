@@ -192,6 +192,12 @@ pub async fn completed_changes(
     {
         return Ok(None);
     }
+    // Only the create itself can read the head format of this fixture, and it
+    // answers from the receipt there.
+    #[cfg(feature = "test-utils")]
+    if state.inline_catalog_fixture.is_some() {
+        return Ok(None);
+    }
     let authority = catalog_authority::resolve(state, ctx).await?;
     Ok(authority.into_completed_changes())
 }

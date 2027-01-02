@@ -84,7 +84,7 @@ impl WorkerPull {
 
 impl IntoResponse for PullError {
     fn into_response(self) -> Response {
-        if let Some(message) = self.missing_manifest_pointer_message() {
+        if let Some(message) = self.workspace_refusal_message() {
             return crate::service::flow_conflict_response(&message);
         }
         let (status, message) = match self {

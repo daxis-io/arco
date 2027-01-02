@@ -814,6 +814,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pointer_delete_never_follows_metadata_location() {
+        use arco_test_utils::storage::{StorageOp, TracingMemoryBackend};
+        let storage = Arc::new(TracingMemoryBackend::new());
+        let store = PointerStoreImpl::new(storage.clone());
+        let id = Uuid::new_v4();
+        let pointer = IcebergTablePointer::new(
+            id,
+            "retention/managed-delta-holds/v1/current.json".to_string(),
+        );
+        let CasResult::Success { new_version } = store.create(&id, &pointer).await.unwrap() else {
+            panic!("create")
+        };
+        store.delete(&id, &new_version).await.unwrap();
+        let deleted: Vec<_> = storage
+            .operations()
+            .into_iter()
+            .filter_map(|op| match op {
+                StorageOp::Delete { path } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted, [format!("_catalog/iceberg_pointers/{id}.json")]);
+    }
+
+    #[tokio::test]
     async fn test_pointer_store_create() {
         use arco_core::storage::MemoryBackend;
         use std::sync::Arc;

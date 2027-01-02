@@ -183,6 +183,15 @@ pub struct OrchestrationManifest {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) worker_pull: Option<PullState>,
+
+    /// Origin of a protected workspace. No build writes it yet, and reading a
+    /// manifest that has it fails.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::protection::refuse_manifest_origin"
+    )]
+    pub(crate) protected_origin_id: Option<ulid::Ulid>,
 }
 
 /// Returns whether the selected manifest advertises a fold capability.
@@ -214,6 +223,7 @@ impl OrchestrationManifest {
             publication_witness: None,
             replay: None,
             worker_pull: None,
+            protected_origin_id: None,
         }
     }
 
@@ -445,6 +455,10 @@ impl OrchestrationManifest {
                 "epoch regression: {} -> {} (stale holder)",
                 previous.epoch, self.epoch
             ));
+        }
+
+        if self.protected_origin_id != previous.protected_origin_id {
+            return Err("protected origin changed between manifests".to_string());
         }
 
         Ok(())

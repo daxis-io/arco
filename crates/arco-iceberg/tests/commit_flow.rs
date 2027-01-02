@@ -938,6 +938,17 @@ async fn test_remove_snapshots_prunes_snapshot_log_before_removed_entry() {
         snapshot(402, Some(401), 2),
         snapshot(403, Some(402), 3),
     ];
+    let protected = "retention/managed-delta-holds/v1/current.json";
+    metadata.snapshots[1].manifest_list = protected.to_string();
+    fixture
+        .storage
+        .put(
+            protected,
+            Bytes::from_static(b"held"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("seed");
     metadata.snapshot_log = vec![
         SnapshotLogEntry {
             extra: serde_json::Map::new(),
@@ -1001,6 +1012,10 @@ async fn test_remove_snapshots_prunes_snapshot_log_before_removed_entry() {
         )
         .await
         .expect("remove snapshots commit");
+    assert_eq!(
+        fixture.storage.get(protected).await.expect("preserved"),
+        Bytes::from_static(b"held")
+    );
 
     let updated: TableMetadata =
         serde_json::from_value(response.metadata).expect("deserialize metadata response");

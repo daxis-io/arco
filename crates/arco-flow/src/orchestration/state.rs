@@ -191,7 +191,7 @@ impl<'a> SelectedAncestry<'a> {
         } else {
             self.storage.get_raw(&path).await?
         };
-        let manifest: OrchestrationManifest = serde_json::from_slice(&bytes).map_err(|e| {
+        let manifest = crate::orchestration::compactor::protection::parse_manifest(&bytes, |e| {
             Error::serialization(format!("invalid selected manifest at {path}: {e}"))
         })?;
         if id != manifest.manifest_id {

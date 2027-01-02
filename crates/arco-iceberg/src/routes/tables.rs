@@ -3441,7 +3441,7 @@ mod tests {
                 DropFixtureChange::Remove,
                 DropFixtureChange::ChangeFormat,
             ] {
-                assert_drop_after_fixture_change(control_v1, change).await;
+                Box::pin(assert_drop_after_fixture_change(control_v1, change)).await;
             }
         }
     }
@@ -3453,7 +3453,7 @@ mod tests {
             DropFixtureChange::IdLessReceipt,
             DropFixtureChange::OtherFormatReceipt,
         ] {
-            assert_drop_after_fixture_change(true, change).await;
+            Box::pin(assert_drop_after_fixture_change(true, change)).await;
         }
     }
 
@@ -3511,7 +3511,13 @@ mod tests {
         let metadata = "warehouse/orders/metadata/00000.metadata.json";
         let data = "warehouse/orders/data/data.parquet";
         let fixture_bytes = Bytes::from_static(b"fixture bytes");
-        for path in [pointer_path(&original.id).as_str(), metadata, data] {
+        let preserved = [
+            metadata,
+            data,
+            "tables/orders/data.parquet",
+            "retention/managed-delta-holds/v1/current.json",
+        ];
+        for path in std::iter::once(pointer_path(&original.id).as_str()).chain(preserved) {
             storage
                 .put_raw(path, fixture_bytes.clone(), WritePrecondition::None)
                 .await
@@ -3678,7 +3684,7 @@ mod tests {
             .expect("lookup")
             .map(|table| (table.id, table.format));
         assert_eq!(current, expected.map(|table| (table.id, table.format)));
-        for path in [metadata, data] {
+        for path in preserved {
             assert_eq!(
                 storage.get_raw(path).await.expect("preserved object"),
                 fixture_bytes

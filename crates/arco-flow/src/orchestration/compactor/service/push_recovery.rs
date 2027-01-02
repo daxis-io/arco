@@ -354,8 +354,8 @@ impl MicroCompactor {
                 "canonical staged snapshot differs from the original PUT",
             ));
         }
-        let manifest: OrchestrationManifest = serde_json::from_slice(&snapshot)
-            .map_err(|error| Error::serialization(error.to_string()))?;
+        let manifest =
+            super::parse_manifest(&snapshot, |error| Error::serialization(error.to_string()))?;
         if manifest.manifest_id != proposed.manifest_id || manifest.epoch != proposed.epoch {
             return Err(refused(
                 "staged snapshot identity differs from the original pointer",

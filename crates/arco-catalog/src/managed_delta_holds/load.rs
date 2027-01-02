@@ -121,7 +121,10 @@ fn selected_witness(
             blocked("the enrollment is incomplete")
         };
     };
-    let after_enrollment = epoch.number > enrollment.epoch_floor;
+    // A claim adds one to the number that it finds. Without this correction, the claim of a
+    // collector would hide a number that is still at the floor.
+    let settled = epoch.number - u64::from(epoch.in_flight);
+    let after_enrollment = settled > enrollment.epoch_floor;
     if witness.allocation_id != enrollment.allocation_id || !after_enrollment {
         return blocked("the epoch witness belongs to another enrollment");
     }

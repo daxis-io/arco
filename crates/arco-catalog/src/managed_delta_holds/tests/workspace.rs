@@ -339,6 +339,19 @@ pub fn block_states() -> Vec<State> {
         ),
         (
             13,
+            "claimed at the floor",
+            [
+                with_floor(9),
+                Some(changed("epoch-v4-claimed.json", |epoch| {
+                    assert_eq!(epoch["state"], "IN_FLIGHT");
+                    epoch["epoch"] = json!(10);
+                })),
+                root(ROOT),
+            ],
+            foreign_epoch,
+        ),
+        (
+            13,
             "root absent",
             [with_floor(10), witness(), None],
             foreign_epoch,

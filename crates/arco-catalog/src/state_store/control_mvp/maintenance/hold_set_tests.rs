@@ -1,7 +1,7 @@
 //! Every collector of the control store against every state of the hold truth table.
 #![allow(clippy::unwrap_used, clippy::panic, reason = "test assertions")]
 
-use super::super::{ArcoStateTxn as _, TxnOptions};
+use super::super::TxnOptions;
 use super::*;
 use crate::managed_delta_holds::tests::workspace::{
     Probe, State, block_states, enrolled, enrolled_r2, never_enrolled, root_vector,

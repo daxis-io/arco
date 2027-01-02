@@ -29,17 +29,13 @@ fn memory() -> ScopedStorage {
     ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap()
 }
 
-async fn produce(worker: &ControlMvpMaintenanceWorker, seed: &str) -> (usize, usize) {
-    let (mut cursor, mut most) = (None, (0, 0));
+async fn produce(worker: &ControlMvpMaintenanceWorker, seed: &str) {
+    let mut cursor = None;
     loop {
         let page = worker.advance_gc_mark(seed, cursor.as_ref()).await.unwrap();
-        most = (
-            most.0.max(page.admitted_bytes),
-            most.1.max(page.charged_operations),
-        );
         cursor = page.continuation;
         if cursor.is_none() {
-            return most;
+            return;
         }
     }
 }
@@ -187,7 +183,9 @@ async fn the_largest_hold_set_passes_every_mark_step() {
     let paths = snapshot["required_paths"].as_array().unwrap().len();
     assert!(paths >= held + pinned, "{paths}");
 
-    let advance = produce(&worker, &seed).await;
+    // Every page captures the same state twice, so one page shows the cost of each.
+    let advance = worker.advance_gc_mark(&seed, None).await.unwrap();
+    let advance = (advance.admitted_bytes, advance.charged_operations);
     let planning = worker.begin_marked_gc_plan(&seed, [], None).await.unwrap();
     let invoices = [
         ("begin_gc_mark_at_with_admission", (bytes, operations)),

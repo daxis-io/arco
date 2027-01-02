@@ -53,6 +53,17 @@ impl State {
         }
     }
 
+    pub(crate) fn enrollment(&self) -> Option<&[u8]> {
+        self.enrollment.as_deref()
+    }
+
+    pub(crate) fn with_epoch(self, epoch: Vec<u8>) -> Self {
+        Self {
+            epoch: Some(epoch),
+            ..self
+        }
+    }
+
     /// Writes the three records. Everything else in the workspace stays.
     pub(crate) async fn install(&self, storage: &ScopedStorage) {
         for (path, bytes) in [
@@ -81,6 +92,14 @@ pub fn plain(number: u64, in_flight: bool) -> Vec<u8> {
     changed(&format!("epoch-v1-{name}.json"), |epoch| {
         epoch["epoch"] = json!(number);
     })
+}
+
+/// A valid plain epoch of exactly this many bytes. JSON allows the white space.
+pub fn plain_of_size(number: u64, in_flight: bool, size: usize) -> Vec<u8> {
+    let mut bytes = plain(number, in_flight);
+    assert!(bytes.len() <= size);
+    bytes.resize(size, b' ');
+    bytes
 }
 
 /// An epoch whose witness names exactly these root bytes.
@@ -441,6 +460,7 @@ pub fn block_states() -> Vec<State> {
 
 /// Objects that appear just before the next request with this name.
 struct Arrival {
+    after: usize,
     request: String,
     objects: Vec<(String, Vec<u8>)>,
 }
@@ -485,11 +505,13 @@ impl Probe {
 
     async fn note(&self, operation: &str, path: &str) {
         let request = format!("{operation} {}", Self::short(path));
-        let arrival = self
-            .arrival
-            .lock()
-            .unwrap()
-            .take_if(|arrival| arrival.request == request);
+        let arrival = self.arrival.lock().unwrap().take_if(|arrival| {
+            arrival.request == request && {
+                let due = arrival.after == 0;
+                arrival.after = arrival.after.saturating_sub(1);
+                due
+            }
+        });
         if let Some(arrival) = arrival {
             for (path, bytes) in arrival.objects {
                 let path = format!("tenant=tenant/workspace=workspace/{path}");
@@ -506,7 +528,13 @@ impl Probe {
 
     /// Writes `objects` just before the next `request`, such as `HEAD root`.
     pub(crate) fn arrive(&self, request: &str, objects: Vec<(&str, Vec<u8>)>) {
+        self.arrive_after(0, request, objects);
+    }
+
+    /// Like [`Self::arrive`], but lets this many such requests pass first.
+    pub(crate) fn arrive_after(&self, after: usize, request: &str, objects: Vec<(&str, Vec<u8>)>) {
         *self.arrival.lock().unwrap() = Some(Arrival {
+            after,
             request: request.into(),
             objects: objects
                 .into_iter()

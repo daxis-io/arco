@@ -2123,7 +2123,12 @@ impl MicroCompactor {
         let damaged =
             |e: serde_json::Error| Error::serialization(format!("failed to parse manifest: {e}"));
         let mut manifest = match protected {
-            Some(ids) => parse_protected_manifest(&manifest_data, ids.origin_id, damaged)?,
+            Some(ids) => parse_protected_manifest(
+                &manifest_data,
+                ids.origin_id,
+                &pointer.manifest_id,
+                damaged,
+            )?,
             None => parse_manifest(&manifest_data, damaged)?,
         };
 
@@ -2833,7 +2838,7 @@ impl MicroCompactor {
         });
         let manifest = first.as_ref().unwrap_or(manifest);
         if manifest.protected_origin_id != protected.map(|ids| ids.origin_id) {
-            return Err(protection::requires_recreation(
+            return Err(protection::damaged_state(
                 "its next manifest does not have the origin of its pointer",
             )
             .into());

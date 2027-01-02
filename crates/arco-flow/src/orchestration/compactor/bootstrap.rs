@@ -3,7 +3,8 @@
 use super::MicroCompactor;
 use super::pointer::PENDING;
 use super::protection::{
-    ORDINARY_RESERVATION, require_ordinary_reservation, requires_recreation, reserved_origin,
+    ORDINARY_RESERVATION, damaged_state, require_ordinary_reservation, requires_recreation,
+    reserved_origin,
 };
 use crate::error::{Error, MissingPointerReason, Result};
 use crate::orchestration::compactor::parse_manifest_id;
@@ -101,7 +102,23 @@ pub(super) async fn reserve_for_restore(storage: &ScopedStorage) -> Result<()> {
     require_ordinary_reservation(storage, &storage.get_raw(RESERVATION).await?)
 }
 
-/// Reads the origin of a protected workspace from its reservation.
+/// Explains an ordinary pointer to a component in protected mode.
+///
+/// An ordinary workspace must be created again. But if the scope was reserved for
+/// protection, the pointer is the part that is wrong, and a restore may recover it.
+pub(super) async fn refuse_ordinary_pointer(storage: &ScopedStorage) -> Error {
+    match storage.get_raw(RESERVATION).await {
+        Ok(bytes) if bytes.as_ref() != ORDINARY_RESERVATION => {
+            damaged_state("its pointer is an ordinary one, but its reservation is not")
+        }
+        Ok(_) | Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
+            requires_recreation("its pointer is an ordinary one")
+        }
+        Err(error) => error.into(),
+    }
+}
+
+/// Reads the origin of a workspace with a protected pointer from its reservation.
 ///
 /// # Errors
 ///
@@ -110,7 +127,7 @@ pub(super) async fn read_protected_origin(storage: &ScopedStorage) -> Result<Uli
     match storage.get_raw(RESERVATION).await {
         Ok(bytes) => reserved_origin(storage, &bytes),
         Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-            Err(requires_recreation("it has no reservation"))
+            Err(damaged_state("its reservation is missing"))
         }
         Err(error) => Err(error.into()),
     }

@@ -234,7 +234,8 @@ pub async fn refresh_lease_expiry_support(
         }
         Err(
             error @ (crate::error::Error::ProtectedWorkspace { message }
-            | crate::error::Error::WorkspaceRequiresRecreation { message }),
+            | crate::error::Error::WorkspaceRequiresRecreation { message }
+            | crate::error::Error::ProtectedWorkspaceDamaged { message }),
         ) => {
             if let Some(target) = target
                 && matches!(error, crate::error::Error::ProtectedWorkspace { .. })

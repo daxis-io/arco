@@ -94,17 +94,35 @@ async fn compact_naming(
     result
 }
 
-fn requires_recreation_message<T>(result: Result<T>) -> String {
-    match result {
-        Err(error @ Error::WorkspaceRequiresRecreation { .. }) => {
-            assert!(error.refuses_legacy_pointer_effects());
-            let message = error.workspace_refusal_message().unwrap();
-            assert!(message.starts_with(WORKSPACE_REQUIRES_RECREATION));
-            message
+/// What a refusal tells the operator to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Advice {
+    /// The workspace was never protected.
+    Recreate,
+    /// It is protected and something is wrong, so a restore may recover it.
+    TryRestore,
+}
+
+fn refusal<T>(result: Result<T>) -> (Advice, String) {
+    let Err(error) = result else {
+        panic!("the workspace was admitted");
+    };
+    let (advice, start) = match &error {
+        Error::WorkspaceRequiresRecreation { .. } => {
+            (Advice::Recreate, WORKSPACE_REQUIRES_RECREATION)
         }
-        Err(other) => panic!("another refusal: {other:?}"),
-        Ok(_) => panic!("the workspace was admitted"),
-    }
+        Error::ProtectedWorkspaceDamaged { .. } => (Advice::TryRestore, PROTECTED_STATE_DAMAGED),
+        other => panic!("another refusal: {other:?}"),
+    };
+    assert!(error.refuses_legacy_pointer_effects());
+    let message = error.workspace_refusal_message().unwrap();
+    assert!(message.starts_with(start), "{message}");
+    assert_eq!(
+        message.contains("recreation"),
+        advice == Advice::Recreate,
+        "{message}"
+    );
+    (advice, message)
 }
 
 /// Changes the manifest that the stored protected pointer selects.
@@ -162,32 +180,85 @@ enum Broken {
     ManifestWithoutOrigin,
     ManifestOfAnotherOrigin,
     ManifestWithoutCapability,
+    ManifestOfAnotherId,
+    /// The last of two origins is the right one, which a lenient parser keeps.
+    ManifestWithTwoOrigins,
+    PointerDamaged,
+    PointerOfUnknownVersion,
 }
 
 impl Broken {
-    const ALL: [(Self, &'static str); 11] = [
-        (Self::OrdinaryPending, "its pointer is an ordinary one"),
-        (Self::OrdinarySelected, "its pointer is an ordinary one"),
+    const ALL: [(Self, Advice, &'static str); 15] = [
         (
-            Self::OrdinaryPointerPutBack,
+            Self::OrdinaryPending,
+            Advice::Recreate,
             "its pointer is an ordinary one",
         ),
-        (Self::ReservationMissing, "it has no reservation"),
+        (
+            Self::OrdinarySelected,
+            Advice::Recreate,
+            "its pointer is an ordinary one",
+        ),
+        (
+            Self::OrdinaryPointerPutBack,
+            Advice::TryRestore,
+            "its pointer is an ordinary one, but its reservation is not",
+        ),
+        (
+            Self::ReservationMissing,
+            Advice::TryRestore,
+            "its reservation is missing",
+        ),
         (
             Self::ReservationOrdinary,
+            Advice::Recreate,
             "its reservation is an ordinary one",
         ),
         (
             Self::ReservationOfAnotherOrigin,
+            Advice::TryRestore,
             "its pointer does not have the origin of its reservation",
         ),
-        (Self::ReservationOfAnotherWorkspace, "another workspace"),
-        (Self::PendingWithLegacyManifest, "legacy manifest"),
-        (Self::ManifestWithoutOrigin, "its manifest does not have"),
-        (Self::ManifestOfAnotherOrigin, "its manifest does not have"),
+        (
+            Self::ReservationOfAnotherWorkspace,
+            Advice::TryRestore,
+            "another workspace",
+        ),
+        (
+            Self::PendingWithLegacyManifest,
+            Advice::Recreate,
+            "legacy manifest",
+        ),
+        (
+            Self::ManifestWithoutOrigin,
+            Advice::TryRestore,
+            "does not have the origin",
+        ),
+        (
+            Self::ManifestOfAnotherOrigin,
+            Advice::TryRestore,
+            "does not have the origin",
+        ),
         (
             Self::ManifestWithoutCapability,
+            Advice::TryRestore,
             "does not record 'completion_record.v1'",
+        ),
+        (
+            Self::ManifestOfAnotherId,
+            Advice::TryRestore,
+            "does not have the ID",
+        ),
+        (Self::ManifestWithTwoOrigins, Advice::TryRestore, "repeated"),
+        (
+            Self::PointerDamaged,
+            Advice::TryRestore,
+            "its pointer is refused, it is damaged",
+        ),
+        (
+            Self::PointerOfUnknownVersion,
+            Advice::TryRestore,
+            "its format version is unknown",
         ),
     ];
 
@@ -268,6 +339,32 @@ impl Broken {
                 })
                 .await;
             }
+            Self::ManifestOfAnotherId => {
+                edit_selected_manifest(&storage, |stored| {
+                    stored["manifest_id"] = json!("00000000000000009999");
+                })
+                .await;
+            }
+            Self::ManifestWithTwoOrigins => {
+                let pointer = ProtectedPointer::decode(&pointer_bytes(&storage).await).unwrap();
+                let path = pointer.pointer.manifest_path;
+                let stored = storage.get_raw(&path).await.unwrap();
+                let stored = std::str::from_utf8(&stored).unwrap();
+                let fields = stored.trim_start().strip_prefix('{').unwrap();
+                let twice = format!(r#"{{"protected_origin_id":"{}",{fields}"#, Ulid::new());
+                overwrite(&storage, &path, twice).await;
+            }
+            Self::PointerDamaged | Self::PointerOfUnknownVersion => {
+                let mut stored: Value =
+                    serde_json::from_slice(&pointer_bytes(&storage).await).unwrap();
+                if matches!(self, Self::PointerDamaged) {
+                    stored["history_id"] = json!("not a ULID");
+                } else {
+                    stored["protected_pointer_version"] = json!(2);
+                }
+                let stored = to_canonical_bytes(&stored).unwrap();
+                overwrite(&storage, orchestration_manifest_pointer_path(), stored).await;
+            }
             _ => unreachable!("built above"),
         }
         storage
@@ -277,12 +374,13 @@ impl Broken {
 #[tokio::test]
 async fn a_workspace_that_is_not_protected_throughout_gets_no_effect() {
     let _admission = admit_completion_record();
-    for (broken, why) in Broken::ALL {
+    for (broken, expected, why) in Broken::ALL {
         let storage = broken.build().await;
         let (compactor, ledger) = protected_component(&storage);
         let (pointer, events) = (pointer_bytes(&storage).await, ledger_len(&storage).await);
         let check = |result: Result<()>, path: &str| {
-            let message = requires_recreation_message(result);
+            let (advice, message) = refusal(result);
+            assert_eq!(advice, expected, "{broken:?}, {path}: {message}");
             assert!(message.contains(why), "{broken:?}, {path}: {message}");
         };
 
@@ -353,7 +451,8 @@ async fn a_pointer_replaced_before_the_lock_is_refused_under_it() {
             release.notify_one();
         }
     );
-    let message = requires_recreation_message(appended);
+    let (advice, message) = refusal(appended);
+    assert_eq!(advice, Advice::TryRestore);
     assert!(message.contains("its pointer is an ordinary one"));
     assert_eq!(ledger_len(&inspection).await, events);
 }

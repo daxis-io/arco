@@ -68,11 +68,9 @@ impl DecodedPointer {
 
     /// Refuses an ordinary pointer to a component in protected mode, before
     /// anything that the pointer selects is read.
-    fn require_kind(&self, workspace: WorkspaceMode) -> Result<()> {
+    async fn require_kind(&self, storage: &ScopedStorage, workspace: WorkspaceMode) -> Result<()> {
         if workspace.is_protected() && self.protected.is_none() {
-            return Err(protection::requires_recreation(
-                "its pointer is an ordinary one",
-            ));
+            return Err(super::bootstrap::refuse_ordinary_pointer(storage).await);
         }
         Ok(())
     }
@@ -235,7 +233,7 @@ async fn read_if_present_as(
             let decoded = decode_as(workspace, bytes)?;
             if legacy_effects {
                 decoded.require_unclaimed()?;
-                decoded.require_kind(workspace)?;
+                decoded.require_kind(storage, workspace).await?;
             }
             if meta.version.is_empty()
                 || meta.size != body_size
@@ -287,7 +285,7 @@ async fn read_if_present_as(
             .into());
         }
         if legacy_effects {
-            decoded.require_kind(workspace)?;
+            decoded.require_kind(storage, workspace).await?;
         }
         let physical_version = if let Some(prior) = &before
             && needs_version

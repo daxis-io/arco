@@ -14,6 +14,10 @@ pub(crate) const PROTECTED_WORKSPACE: &str =
 /// serves only protected ones.
 pub(crate) const WORKSPACE_REQUIRES_RECREATION: &str =
     "orchestration workspace requires recreation";
+/// Starts every refusal of a protected workspace whose stored forms are damaged,
+/// missing or do not match.
+pub(crate) const PROTECTED_STATE_DAMAGED: &str = "protected orchestration state is damaged or \
+     incomplete; check whether a restore can recover it before anything is created again";
 pub(crate) const INVALID_POINTER_ENVELOPE_PREFIX: &str = "invalid orchestration pointer envelope: ";
 
 /// Response code of a conflict caused by [`Error::ProtectedWorkspace`].
@@ -121,11 +125,20 @@ pub enum Error {
     },
 
     /// A component that serves only protected workspaces refuses this one,
-    /// because its reservation, pointer and manifest do not show an unbroken
-    /// protected history. Nothing can add that later, so retrying cannot help.
+    /// because it was not protected from its start. Nothing can add that later,
+    /// so neither a retry nor a restore can help.
     #[error("{message}")]
     WorkspaceRequiresRecreation {
-        /// Says what is missing or does not match.
+        /// Says what is not protected.
+        message: String,
+    },
+
+    /// A component that serves only protected workspaces refuses this one,
+    /// because something shows that it is protected, but its reservation, pointer
+    /// and manifest do not agree. A restore may recover it.
+    #[error("{message}")]
+    ProtectedWorkspaceDamaged {
+        /// Says what is damaged, missing or does not match.
         message: String,
     },
 
@@ -290,13 +303,14 @@ impl Error {
     }
 
     /// Returns the refusal of a workspace that stays refused until an operator
-    /// acts: its pointer is missing, this build does not support it, or it must
-    /// be created again.
+    /// acts: its pointer is missing, this build does not support it, its
+    /// protected state is damaged, or it must be created again.
     #[must_use]
     pub fn workspace_refusal_message(&self) -> Option<String> {
         match self {
             Self::ProtectedWorkspace { message }
-            | Self::WorkspaceRequiresRecreation { message } => Some(message.clone()),
+            | Self::WorkspaceRequiresRecreation { message }
+            | Self::ProtectedWorkspaceDamaged { message } => Some(message.clone()),
             _ => self.missing_manifest_pointer_message(),
         }
     }
@@ -310,6 +324,7 @@ impl Error {
             }
             Self::ProtectedWorkspace { .. }
             | Self::WorkspaceRequiresRecreation { .. }
+            | Self::ProtectedWorkspaceDamaged { .. }
             | Self::Core(arco_core::Error::UnsupportedOperation {
                 operation: "get_bounded_with_meta",
             }) => true,
@@ -341,6 +356,7 @@ impl Error {
             Self::ConcurrentPublish => "another writer published first",
             Self::ProtectedWorkspace { .. } => "protected workspace",
             Self::WorkspaceRequiresRecreation { .. } => "workspace requires recreation",
+            Self::ProtectedWorkspaceDamaged { .. } => "protected workspace is damaged",
             Self::StaleFencingToken { .. } => "stale fencing token",
             Self::FencingLockUnavailable { .. } => "fencing lock is missing or expired",
             Self::Serialization { .. } | Self::Core(CoreError::Serialization { .. }) => {

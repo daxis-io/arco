@@ -32,7 +32,11 @@ use ulid::Ulid;
 
 use super::manifest::{OrchestrationManifest, OrchestrationManifestPointer, parse_manifest_id};
 use super::pointer::LogicalPointer;
-use crate::error::{Error, PROTECTED_WORKSPACE, Result, WORKSPACE_REQUIRES_RECREATION};
+use crate::error::{
+    Error, PROTECTED_STATE_DAMAGED, PROTECTED_WORKSPACE, Result, WORKSPACE_REQUIRES_RECREATION,
+};
+use crate::orchestration::LedgerWriter;
+use crate::orchestration::events::OrchestrationEvent;
 use crate::orchestration::fold_capabilities::{COMPLETION_RECORD_V1, LEASE_EXPIRY_V1};
 use crate::paths::orchestration_manifest_snapshot_path;
 
@@ -260,9 +264,9 @@ pub(super) fn decode_pointer(
     };
     match decoded {
         Ok((ids, logical)) if workspace.is_protected() => Ok(Some((logical, ids))),
-        Err(error) if workspace.is_protected() => Err(requires_recreation(format!(
-            "its pointer is refused, {error}"
-        ))),
+        Err(error) if workspace.is_protected() => {
+            Err(damaged_state(format!("its pointer is refused, {error}")))
+        }
         decoded => Err(refusal("pointer", decoded.map(drop))),
     }
 }
@@ -294,7 +298,7 @@ pub(super) fn reserved_origin(storage: &ScopedStorage, bytes: &[u8]) -> Result<U
     }
     ProtectedReservation::decode(bytes, storage.tenant_id(), storage.workspace_id())
         .map(|reservation| reservation.origin_id)
-        .map_err(|error| requires_recreation(format!("its reservation is refused, {error}")))
+        .map_err(|error| damaged_state(format!("its reservation is refused, {error}")))
 }
 
 /// Requires that the reservation of this scope is the ordinary one.
@@ -334,30 +338,46 @@ pub(in crate::orchestration) fn parse_manifest(
     })
 }
 
+/// The fields that say which manifest this is. Serde refuses one that occurs
+/// twice, where [`Value`] would keep the last one.
+#[derive(Deserialize)]
+struct ManifestIdentity {
+    protected_origin_id: Option<String>,
+    manifest_id: String,
+}
+
 /// Parses the manifest that a protected pointer selects.
 ///
 /// # Errors
 ///
-/// Refuses a manifest without the origin of that pointer. Returns what `damaged`
-/// makes of a parser error.
+/// Refuses a manifest without the origin of that pointer, with another ID than
+/// the pointer names, or with either of them twice. Returns what `damaged` makes
+/// of a parser error.
 pub(super) fn parse_protected_manifest(
     bytes: &[u8],
     origin_id: Ulid,
+    manifest_id: &str,
     damaged: impl FnOnce(serde_json::Error) -> Error,
 ) -> Result<OrchestrationManifest> {
-    let mut found = None;
     let mut manifest = serde_json::from_slice::<Value>(bytes)
         .and_then(|mut stored| {
             // The field itself refuses every other reader.
-            found = stored
-                .as_object_mut()
-                .and_then(|fields| fields.remove("protected_origin_id"));
+            if let Some(fields) = stored.as_object_mut() {
+                fields.remove("protected_origin_id");
+            }
             serde_json::from_value::<OrchestrationManifest>(stored)
         })
         .map_err(damaged)?;
-    if found != Some(Value::String(origin_id.to_string())) {
-        return Err(requires_recreation(
+    let identity: ManifestIdentity = serde_json::from_slice(bytes)
+        .map_err(|_| damaged_state("its manifest has a missing, repeated or malformed ID"))?;
+    if identity.protected_origin_id != Some(origin_id.to_string()) {
+        return Err(damaged_state(
             "its manifest does not have the origin of its pointer",
+        ));
+    }
+    if identity.manifest_id != manifest_id {
+        return Err(damaged_state(
+            "its manifest does not have the ID that its pointer names",
         ));
     }
     manifest.protected_origin_id = Some(origin_id);
@@ -391,10 +411,21 @@ fn check_manifest_origin(origin: &Value) -> std::result::Result<(), FormatError>
         .and_then(require_id)
 }
 
-/// Refuses a workspace whose history is not protected from its start.
+/// Refuses a workspace that was not protected from its start.
+///
+/// Use this only if the scope holds something ordinary that a restore cannot
+/// replace. For anything else that is wrong, use [`damaged_state`].
 pub(super) fn requires_recreation(why: impl std::fmt::Display) -> Error {
     Error::WorkspaceRequiresRecreation {
         message: format!("{WORKSPACE_REQUIRES_RECREATION}: {why}"),
+    }
+}
+
+/// Refuses a protected workspace whose stored forms are damaged, missing or do
+/// not match. A restore may recover it, so this never asks for a new one.
+pub(super) fn damaged_state(why: impl std::fmt::Display) -> Error {
+    Error::ProtectedWorkspaceDamaged {
+        message: format!("{PROTECTED_STATE_DAMAGED}: {why}"),
     }
 }
 

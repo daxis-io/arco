@@ -10,10 +10,11 @@ use super::{
     PublishManifestError, ReadPointer, Result, fold_capabilities, pointer,
 };
 use crate::error::PROTECTED_WORKSPACE;
-use crate::orchestration::compactor::bootstrap::read_protected_origin;
+use crate::orchestration::compactor::bootstrap::{read_protected_origin, refuse_ordinary_pointer};
 use crate::orchestration::compactor::manifest::manifest_supports;
 use crate::orchestration::compactor::protection::{
-    Admission, ProtectedIds, WorkspaceMode, protected_capabilities, requires_recreation,
+    Admission, ProtectedIds, WorkspaceMode, damaged_state, protected_capabilities,
+    requires_recreation,
 };
 
 impl MicroCompactor {
@@ -45,9 +46,11 @@ impl MicroCompactor {
     ///
     /// # Errors
     ///
-    /// In protected mode, returns [`Error::WorkspaceRequiresRecreation`] unless
-    /// the reservation, the pointer and the manifest have one origin and the
-    /// manifest records both capabilities.
+    /// In protected mode, refuses the workspace unless the reservation, the
+    /// pointer and the manifest have one origin and the manifest records both
+    /// capabilities. The refusal is [`Error::WorkspaceRequiresRecreation`] if the
+    /// scope holds something ordinary that a restore cannot replace, and
+    /// [`Error::ProtectedWorkspaceDamaged`] for anything else that is wrong.
     pub(in crate::orchestration) async fn admit_effects(&self) -> Result<Admission> {
         if !self.workspace.is_protected() {
             return Ok(Admission::new(self.workspace));
@@ -78,12 +81,12 @@ impl MicroCompactor {
                  build does not implement"
             )));
         }
-        let origin_id = read_protected_origin(&self.storage).await?;
         let Some(ids) = decoded.protected else {
-            return Err(requires_recreation("its pointer is an ordinary one"));
+            return Err(refuse_ordinary_pointer(&self.storage).await);
         };
+        let origin_id = read_protected_origin(&self.storage).await?;
         if ids.origin_id != origin_id {
-            return Err(requires_recreation(
+            return Err(damaged_state(
                 "its pointer does not have the origin of its reservation",
             ));
         }
@@ -93,7 +96,7 @@ impl MicroCompactor {
                 return Err(requires_recreation("worker pull owns its manifest"));
             }
             if manifest.protected_origin_id != Some(origin_id) {
-                return Err(requires_recreation(
+                return Err(damaged_state(
                     "its manifest does not have the origin of its reservation",
                 ));
             }
@@ -101,7 +104,7 @@ impl MicroCompactor {
                 .iter()
                 .find(|capability| !manifest_supports(manifest, capability))
             {
-                return Err(requires_recreation(format!(
+                return Err(damaged_state(format!(
                     "its manifest does not record '{capability}'"
                 )));
             }
@@ -164,6 +167,6 @@ impl MicroCompactor {
             .decoded
             .protected
             .map(Some)
-            .ok_or_else(|| requires_recreation("its pointer changed to an ordinary one").into())
+            .ok_or_else(|| damaged_state("its pointer changed to an ordinary one").into())
     }
 }

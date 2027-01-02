@@ -247,6 +247,14 @@ does not record a required capability, do not add the capability to it: that wou
 only relabel a history that was made without it. Recovery then needs a protected
 cut that was verified separately.
 
+Orphan cleanup of a protected workspace reads its complete history first. It deletes
+nothing if the workspace is refused, if a manifest is missing or damaged, or if the
+history has more than 65,536 manifests. A longer history is not damaged, but its
+cleanup stays off and each pass reports the limit. If the pointer changes during a
+pass, the pass stops with a conflict and deletes nothing more. Run it again when the
+workspace publishes less. A repair also refuses a pointer that a claimed push holds,
+as in an ordinary workspace.
+
 ### After activation
 
 The capability schema causes older compactors to halt on rollback. Other older

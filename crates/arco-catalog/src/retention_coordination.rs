@@ -1,10 +1,8 @@
 //! Durable exclusion between retained-root publication and mutating GC runs.
 
 mod bounded;
-// Codec only. The epoch version that carries this intent removes the gate.
 #[cfg(test)]
 mod epoch_tests;
-#[cfg(test)]
 pub(crate) mod hold_intent;
 mod restore_intent;
 pub(crate) use bounded::{BoundedMutation, RetainedPointerSend};
@@ -26,6 +24,7 @@ use arco_core::{
     WriteResult,
 };
 
+use self::hold_intent::ArmedHoldPublicationIntent;
 use crate::error::{CatalogError, Result};
 use crate::managed_delta_holds::{
     ENROLLMENT_PATH, MAX_INTEGER, has_portable_integers, is_ulid, require,
@@ -107,6 +106,9 @@ pub enum RetentionMutationKind {
     MaintenanceRootPublish,
     /// Selects or releases a bounded managed Delta reader hold.
     ManagedDeltaReaderHold,
+    /// One publication of the managed Delta hold set. It may write the set only after it
+    /// armed its exact intent, so an unarmed claim proves that nothing was sent.
+    ManagedDeltaHoldPublish,
     /// Explicit, version-fenced reader hold metadata reclamation in memory.
     ManagedDeltaReaderHoldReclamation,
     /// A reconciler repair pass deleting orphaned or superseded artifacts
@@ -236,11 +238,15 @@ struct RetentionMutationEpochRecord {
     armed_restore_publication: Option<Box<ArmedRestorePublicationIntent>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hold_set_witness: Option<HoldSetWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    armed_hold_publication: Option<Box<ArmedHoldPublicationIntent>>,
 }
 
 impl RetentionMutationEpochRecord {
     const fn has_armed_intent(&self) -> bool {
-        self.armed_retained_pointer.is_some() || self.armed_restore_publication.is_some()
+        self.armed_retained_pointer.is_some()
+            || self.armed_restore_publication.is_some()
+            || self.armed_hold_publication.is_some()
     }
 
     fn in_flight(
@@ -263,6 +269,7 @@ impl RetentionMutationEpochRecord {
             armed_retained_pointer: None,
             armed_restore_publication: None,
             hold_set_witness,
+            armed_hold_publication: None,
         }
         .with_derived_version();
         record.validate()?;
@@ -340,6 +347,17 @@ impl RetentionMutationEpochRecord {
                     "retained pointer intent requires an in-flight snapshot epoch",
                 ));
             }
+            intent.validate()?;
+        }
+        if let Some(intent) = &self.armed_hold_publication {
+            require(
+                self.hold_set_witness.is_some()
+                    && self.state == RetentionMutationState::InFlight
+                    && self.operation_kind == RetentionMutationKind::ManagedDeltaHoldPublish
+                    && self.armed_retained_pointer.is_none()
+                    && self.armed_restore_publication.is_none(),
+                "hold publication intent requires an exclusive in-flight hold epoch with a witness",
+            )?;
             intent.validate()?;
         }
         validate_identity(&self.holder_id, "holder_id")?;
@@ -896,9 +914,12 @@ impl RetentionMutationEpoch {
 /// Publication and legacy `CatalogGc` / `CatalogRepair` records require this
 /// override after every remote mutation has been resolved.
 ///
+/// An armed hold publication is refused. Its root write may still arrive, so only hold
+/// recovery can settle it.
+///
 /// # Errors
 ///
-/// Returns an error for an identity root, when `reason` is not a safe audit string, when the
+/// Returns an error for an identity root or an armed hold publication, when `reason` is not a safe audit string, when the
 /// retention lease cannot be acquired (a live holder is still running), or when
 /// the record cannot be read or settled exactly.
 pub async fn recover_stale_retention_epoch(
@@ -962,6 +983,11 @@ async fn recover_stale_epoch_while_locked(
     if record.state == RetentionMutationState::Idle {
         return Ok(None);
     }
+    // A delayed write of the armed hold set can still succeed. Only a barrier excludes it.
+    require(
+        record.armed_hold_publication.is_none(),
+        "an armed hold publication requires hold recovery, not the operator override",
+    )?;
     if !holds_live_retention_lease(storage, guard).await? {
         return Err(CatalogError::PreconditionFailed {
             message: "retention lease was lost before stale epoch recovery".to_string(),
@@ -1891,6 +1917,7 @@ mod tests {
             armed_retained_pointer: None,
             armed_restore_publication: None,
             hold_set_witness: None,
+            armed_hold_publication: None,
         };
         let result = storage
             .put_raw(

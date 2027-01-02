@@ -40,7 +40,6 @@ pub const HOLD_SET_PATH: &str = "retention/managed-delta-holds/v1/current.json";
 pub const ENROLLMENT_PATH: &str = "retention/managed-delta-holds/v1/enrollment.json";
 
 /// Name of the canonical encoder in every record.
-#[cfg(test)]
 pub const ENCODER: &str = "arco.canonical-json.v1";
 /// Changing any limit or window below needs a new policy version.
 #[cfg(test)]
@@ -50,9 +49,7 @@ pub const POLICY_VERSION: u32 = 1;
 pub const MAX_INTEGER: u64 = (1 << 53) - 1;
 #[cfg(test)]
 pub const MAX_ENROLLMENT_BYTES: usize = 4 * 1024;
-#[cfg(test)]
 pub const MAX_HOLD_SET_BYTES: usize = 1024 * 1024;
-#[cfg(test)]
 pub const MAX_BATCH_MEMBERS: usize = 32;
 #[cfg(test)]
 pub const MAX_RENEWAL_RECEIPTS: usize = 2;

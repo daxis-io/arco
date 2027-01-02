@@ -20,10 +20,12 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 const PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-const VERSION_4: [&str; 3] = [
+const VERSION_4: [&str; 5] = [
     "epoch-v4-idle.json",
     "epoch-v4-armed-restore.json",
     "epoch-v4-armed-pointer.json",
+    "epoch-v4-claimed.json",
+    "epoch-v4-armed-hold.json",
 ];
 
 fn digest(bytes: &[u8]) -> String {

@@ -138,7 +138,7 @@ fn version_1_and_2_bytes_are_frozen() {
 #[test]
 fn every_epoch_vector_has_its_digest_and_both_encoders_agree() {
     let sums = sums();
-    assert_eq!(sums.len(), 7);
+    assert_eq!(sums.len(), 11);
     for (name, digest) in sums {
         let bytes = vector(&name);
         assert_eq!(hex::encode(Sha256::digest(&bytes)), digest, "{name}");
@@ -1202,5 +1202,394 @@ async fn read_only_checks_accept_an_enrolled_epoch() {
         settled_epoch_version(&fixture.storage, &mut fixture.budget)
             .await
             .is_err()
+    );
+}
+
+const HOLD: RetentionMutationKind = RetentionMutationKind::ManagedDeltaHoldPublish;
+const BATCH: &str = "01ARZ3NDEKTSV4RRFFQ69G5014";
+const ARMED_HOLDS: [(&str, &str); 3] = [
+    ("epoch-v4-armed-hold.json", "intent-release.json"),
+    (
+        "epoch-v4-armed-hold-32-members.json",
+        "intent-32-members.json",
+    ),
+    (
+        "epoch-v4-armed-hold-escaped-etag.json",
+        "intent-escaped-etag.json",
+    ),
+];
+
+fn hold_intent(name: &str) -> ArmedHoldPublicationIntent {
+    serde_json::from_slice(&vector(name)).unwrap()
+}
+
+fn armed_hold(intent: ArmedHoldPublicationIntent) -> RetentionMutationEpochRecord {
+    RetentionMutationEpochRecord {
+        armed_hold_publication: Some(Box::new(intent)),
+        ..with_witness(claimed(11, HOLD, BATCH))
+    }
+}
+
+#[test]
+fn hold_publications_have_their_exact_bytes() {
+    let claim = with_witness(claimed(11, HOLD, BATCH));
+    let mut cases = vec![("epoch-v4-claimed.json", claim)];
+    for (name, intent) in ARMED_HOLDS {
+        cases.push((name, armed_hold(hold_intent(intent))));
+    }
+    for (name, record) in cases {
+        assert_eq!(
+            String::from_utf8(encode_record(&record).unwrap()).unwrap(),
+            String::from_utf8(vector(name)).unwrap(),
+            "{name}"
+        );
+        assert_eq!(decode_record(&vector(name)).unwrap(), record, "{name}");
+    }
+}
+
+#[test]
+fn an_armed_hold_is_legal_only_in_its_own_in_flight_epoch() {
+    const ALONE: &str =
+        "hold publication intent requires an exclusive in-flight hold epoch with a witness";
+    for (name, _) in ARMED_HOLDS {
+        let idle = changed(name, |value| {
+            value["state"] = "IDLE".into();
+            value["completed_at"] = "2027-01-15T08:00:07Z".into();
+        });
+        assert_refused(&idle, ALONE);
+        for kind in [
+            "managed_delta_reader_hold",
+            "workspace_snapshot_finalize",
+            "workspace_restore_apply",
+            "control_gc",
+        ] {
+            let other = changed(name, |value| value["operation_kind"] = kind.into());
+            assert_refused(&other, ALONE);
+        }
+        for (other, field) in [
+            ("epoch-v4-armed-pointer.json", "armed_retained_pointer"),
+            ("epoch-v4-armed-restore.json", "armed_restore_publication"),
+        ] {
+            let second: Value = serde_json::from_slice(&vector(other)).unwrap();
+            let both = changed(name, |value| value[field] = second[field].clone());
+            assert!(decode_record(&both).is_err(), "{name} with {field}");
+        }
+        for version in [1, 2, 4] {
+            let bare = changed(name, |value| {
+                value.as_object_mut().unwrap().remove("hold_set_witness");
+                value["version"] = version.into();
+            });
+            assert!(decode_record(&bare).is_err(), "{name} version {version}");
+        }
+    }
+}
+
+#[test]
+fn an_armed_hold_must_have_a_valid_intent() {
+    let name = "epoch-v4-armed-hold-32-members.json";
+    let edit = |change: fn(&mut Value)| {
+        changed(name, |value| change(&mut value["armed_hold_publication"]))
+    };
+    let cases: [(fn(&mut Value), &str); 7] = [
+        (
+            |intent| intent["barrier"] = intent["candidate"].clone(),
+            "two distinct",
+        ),
+        (
+            |intent| {
+                let extra = Value::from("ff".repeat(32));
+                intent["request_ids"].as_array_mut().unwrap().push(extra);
+            },
+            "members",
+        ),
+        (
+            |intent| intent["request_ids"].as_array_mut().unwrap().reverse(),
+            "members",
+        ),
+        (
+            |intent| intent["observed_ms"] = 1_799_999_999_999_u64.into(),
+            "before its floor",
+        ),
+        (
+            |intent| intent["observed_ms"] = (MAX_INTEGER + 1).into(),
+            "outside 0 to 2^53 - 1",
+        ),
+        (|intent| intent["version"] = 2.into(), "unsupported hold"),
+        (|intent| intent["note"] = 1.into(), "unknown field `note`"),
+    ];
+    for (change, expected) in cases {
+        assert_refused(&edit(change), expected);
+    }
+}
+
+/// An unarmed hold claim sent nothing. Each ordinary settlement may end it, but nothing
+/// adopts it automatically.
+#[tokio::test]
+async fn an_unarmed_hold_claim_settles_and_keeps_the_witness() {
+    let ids = BTreeSet::from([BATCH.to_owned()]);
+    for path in ["settle", "bounded", "terminal", "override"] {
+        let mut fixture = Enrolled::new().await;
+        let epoch = fixture.claim(HOLD, BATCH).await;
+        fixture.assert_kept(IN_FLIGHT, false).await;
+        match path {
+            "settle" => epoch.settle().await.unwrap(),
+            "bounded" => epoch
+                .settle_bounded(&mut fixture.guard, &mut fixture.budget)
+                .await
+                .unwrap(),
+            "terminal" => assert!(
+                RetentionMutationEpoch::settle_terminal_matching_bounded(
+                    &fixture.storage,
+                    &mut fixture.guard,
+                    HOLD,
+                    &ids,
+                    &mut fixture.budget,
+                )
+                .await
+                .unwrap()
+            ),
+            _ => {
+                let root = fixture.root.clone();
+                fixture.guard.release().await.unwrap();
+                recover_stale_retention_epoch(&root, "nothing was sent")
+                    .await
+                    .unwrap()
+                    .expect("recovered");
+                let record = stored(&root).await;
+                assert_eq!((record.version, record.state), (4, IDLE));
+                assert_eq!(record.hold_set_witness, Some(witness()));
+                continue;
+            }
+        }
+        fixture.assert_kept(IDLE, false).await;
+    }
+
+    let (_, storage) = workspace();
+    let root = RootStorage::from(storage.clone());
+    store(
+        &root,
+        RETENTION_MUTATION_EPOCH_PATH,
+        vector("epoch-v4-claimed.json"),
+    )
+    .await;
+    make_stale(&root).await;
+    let before = stored_bytes(&root).await;
+    assert!(Claim::Root.run(&storage).await.is_err());
+    assert_eq!(stored_bytes(&root).await, before);
+}
+
+/// Armed to claimed is forbidden, and armed to idle needs the recovery of PR 2. So no path
+/// that exists today may change a single byte of an armed hold epoch.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one list of every path that writes an epoch"
+)]
+async fn no_existing_path_changes_an_armed_hold() {
+    let ids = BTreeSet::from([BATCH.to_owned()]);
+    for (name, _) in ARMED_HOLDS {
+        for path in [
+            "settle",
+            "settle_bounded",
+            "settle_terminal_matching",
+            "settle_terminal_matching_bounded",
+            "claim",
+            "claim_bounded",
+            "claim_maintenance_root",
+            "load_armed_restore",
+            "load_snapshot",
+            "arm_restore",
+            "arm_pointer",
+            "clear_pointer",
+            "settle_recovered_restore",
+            "settle_recovered_snapshot",
+            "adopt",
+            "override",
+        ] {
+            let case = format!("{path} on {name}");
+            let fixture = Enrolled::with_epoch(vector(name)).await;
+            make_stale(&fixture.root).await;
+            let mut record = stored(&fixture.root).await;
+            if path != "adopt" {
+                // The caller holds the lease of the epoch, which is the strongest case.
+                record.holder_id = fixture.guard.holder_id().into();
+            }
+            let before = Bytes::from(encode_record(&record).unwrap());
+            store(
+                &fixture.root,
+                RETENTION_MUTATION_EPOCH_PATH,
+                before.to_vec(),
+            )
+            .await;
+            let version = fixture
+                .root
+                .head_raw(RETENTION_MUTATION_EPOCH_PATH)
+                .await
+                .unwrap()
+                .unwrap()
+                .version;
+            let mut epoch = RetentionMutationEpoch {
+                storage: fixture.root.clone(),
+                record: record.clone(),
+                claimed_version: version.clone(),
+                uncertain_mutation: false,
+            };
+            assert!(!epoch.can_settle_bounded(), "{case}");
+            let Enrolled {
+                storage,
+                root,
+                mut budget,
+                mut guard,
+                ..
+            } = fixture;
+            let refused = match path {
+                "settle" => epoch.settle().await.is_err(),
+                "settle_bounded" => epoch.settle_bounded(&mut guard, &mut budget).await.is_err(),
+                "settle_terminal_matching" => {
+                    RetentionMutationEpoch::settle_terminal_matching_workspace(
+                        storage, &mut guard, HOLD, &ids,
+                    )
+                    .await
+                    .is_err()
+                }
+                "settle_terminal_matching_bounded" => {
+                    RetentionMutationEpoch::settle_terminal_matching_bounded(
+                        &storage,
+                        &mut guard,
+                        HOLD,
+                        &ids,
+                        &mut budget,
+                    )
+                    .await
+                    .is_err()
+                }
+                "claim" => {
+                    RetentionMutationEpoch::claim_workspace(storage, &mut guard, HOLD, BATCH)
+                        .await
+                        .is_err()
+                }
+                "claim_bounded" => RetentionMutationEpoch::claim_bounded(
+                    storage,
+                    &mut guard,
+                    HOLD,
+                    BATCH,
+                    &mut budget,
+                )
+                .await
+                .is_err(),
+                "claim_maintenance_root" => {
+                    guard.release().await.unwrap();
+                    let mut guard = lease(&root).await;
+                    RetentionMutationEpoch::claim_maintenance_root(
+                        root.clone(),
+                        &mut guard,
+                        BATCH,
+                        None,
+                    )
+                    .await
+                    .is_err()
+                }
+                "load_armed_restore" => {
+                    RetentionMutationEpoch::load_armed_restore_bounded(storage, &ids, &mut budget)
+                        .await
+                        .unwrap()
+                        .is_none()
+                }
+                "load_snapshot" => {
+                    RetentionMutationEpoch::load_snapshot_bounded(storage, BATCH, &mut budget)
+                        .await
+                        .is_err()
+                }
+                "arm_restore" => epoch
+                    .begin_bounded_mutation()
+                    .arm_restore_publication(restore_intent(), &mut guard, &mut budget)
+                    .await
+                    .is_err(),
+                "arm_pointer" => epoch
+                    .arm_retained_pointer(pointer_intent(), &mut guard, &mut budget)
+                    .await
+                    .is_err(),
+                "clear_pointer" => epoch
+                    .clear_retained_pointer(
+                        VerifiedRetainedPointer::for_epoch_test(&pointer_intent()),
+                        &mut guard,
+                        &mut budget,
+                    )
+                    .await
+                    .is_err(),
+                "settle_recovered_restore" => epoch
+                    .settle_recovered_restore_bounded(
+                        None,
+                        &format!("sha256:{}", "11".repeat(32)),
+                        BATCH,
+                        &mut guard,
+                        &mut budget,
+                    )
+                    .await
+                    .is_err(),
+                "settle_recovered_snapshot" => epoch
+                    .settle_recovered_snapshot_bounded(None, &mut guard, &mut budget)
+                    .await
+                    .is_err(),
+                "adopt" => {
+                    guard.release().await.unwrap();
+                    let guard = lease(&root).await;
+                    adopt_stale_reclamation_epoch(&root, &guard, &record, &version, wall_clock())
+                        .await
+                        .unwrap()
+                        .is_none()
+                }
+                _ => {
+                    guard.release().await.unwrap();
+                    let error = recover_stale_retention_epoch(&root, "operator")
+                        .await
+                        .unwrap_err()
+                        .to_string();
+                    assert!(error.contains("hold recovery"), "{case}: {error}");
+                    true
+                }
+            };
+            assert!(refused, "{case}");
+            assert_eq!(stored_bytes(&root).await.unwrap(), before, "{case}");
+        }
+    }
+}
+
+/// Section 6 of the format documents these sizes.
+#[test]
+fn the_largest_hold_epochs_have_their_documented_sizes() {
+    let record = |intent: Option<ArmedHoldPublicationIntent>| {
+        let mut record = with_witness(claimed(MAX_INTEGER, HOLD, BATCH));
+        record.holder_id = "h".repeat(128);
+        record.started_at = time("2027-01-15T08:00:00.123456789Z");
+        record.hold_set_witness.as_mut().unwrap().generation = MAX_INTEGER;
+        record.armed_hold_publication = intent.map(Box::new);
+        encode_record(&record).unwrap().len()
+    };
+    // Settlement adds the completion time.
+    let mut settled = with_witness(claimed(MAX_INTEGER, HOLD, BATCH));
+    settled.holder_id = "h".repeat(128);
+    settled.started_at = time("2027-01-15T08:00:00.123456789Z");
+    settled.hold_set_witness.as_mut().unwrap().generation = MAX_INTEGER;
+    settled = idle(settled);
+    settled.completed_at = Some(time("2027-01-15T08:00:07.123456789Z"));
+    assert_eq!(encode_record(&settled).unwrap().len(), 659);
+    let largest = |members: usize| {
+        let mut intent = hold_intent("intent-escaped-etag.json");
+        for planned in [&mut intent.candidate, &mut intent.barrier] {
+            planned.byte_size = 1024 * 1024;
+        }
+        intent.time_floor_ms = MAX_INTEGER;
+        intent.observed_ms = MAX_INTEGER;
+        intent.request_ids = (0..members).map(|id| format!("{id:064x}")).collect();
+        intent
+    };
+    assert_eq!(
+        [
+            record(None),
+            record(Some(largest(0))),
+            record(Some(largest(32)))
+        ],
+        [636, 3317, 5460]
     );
 }

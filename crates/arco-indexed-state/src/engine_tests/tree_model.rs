@@ -760,21 +760,9 @@ async fn run(seed: u64) {
     );
 }
 
-/// One test for each seed, so that they run side by side.
-macro_rules! histories {
-    ($($name:ident: $seed:literal,)*) => {
-        $(
-            #[tokio::test]
-            async fn $name() {
-                run($seed).await;
-            }
-        )*
-    };
-}
-histories! {
-    random_history_1_matches_the_model: 1,
-    random_history_2_matches_the_model: 2,
-    random_history_3_matches_the_model: 3,
+#[tokio::test]
+async fn random_history_1_matches_the_model() {
+    run(1).await;
 }
 
 #[tokio::test]

@@ -319,12 +319,18 @@ Expected failure behavior:
 
 | Failure | Visible Result | Recovery |
 |---|---|---|
-| Data files written, commit fails | Orphan files | Orphan cleanup |
+| Data files written, commit fails | Orphan files | Retain until ownership and safe deletion are established |
 | Staged Delta commit written, CAS fails | Staged commit ignored | GC staged commits |
 | Arco manifests written, CAS fails | Orphan immutable metadata | Reachability GC |
 | Arco CAS succeeds, Delta publish fails | New Arco snapshot visible | Publish repair |
 | Secondary index update fails | Exact lookup remains correct | Rebuild from heads/snapshots |
 | Direct writer bypasses Arco | Catalog can diverge | Block by IAM; detect and quarantine |
+
+Iceberg orphan metadata scans retain all objects. Even with
+`metadata.delete-after-commit=true`, the cleaner reports age-eligible candidates
+as deferred because a listing cannot prove table ownership. Removing a snapshot
+edits the metadata graph and leaves its files in storage. A failed create or
+registration can leave metadata outside `warehouse/` after catalog rollback.
 
 Object-store conditional writes are a production prerequisite. Without
 create-if-absent and compare-if-current object operations, this design is not safe.

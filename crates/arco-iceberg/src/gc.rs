@@ -1481,7 +1481,11 @@ impl<S: StorageBackend> EventReceiptGarbageCollector<S> {
         for obj in objects {
             // Only process JSON files (case-sensitive is intentional)
             #[allow(clippy::case_sensitive_file_extension_comparisons)]
-            if !obj.path.ends_with(".json") {
+            if !obj
+                .path
+                .strip_prefix(prefix)
+                .is_some_and(|name| name.ends_with(".json") && !name.contains(['/', '\\', '%']))
+            {
                 continue;
             }
 
@@ -2282,14 +2286,14 @@ mod tests {
     }
 
     // This backend returns a stale listing version and can install a takeover after the bound read.
-    struct MarkerRecheckBackend {
-        inner: MemoryBackend,
+    struct StaleListingBackend {
+        inner: TracingMemoryBackend,
         takeover: Option<IdempotencyMarker>,
         unsupported_operation: Option<&'static str>,
     }
 
     #[async_trait]
-    impl StorageBackend for MarkerRecheckBackend {
+    impl StorageBackend for StaleListingBackend {
         async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
             self.inner.get(path).await
         }
@@ -2302,7 +2306,7 @@ mod tests {
             if let Some(operation) = self.unsupported_operation {
                 return Err(StorageError::UnsupportedOperation { operation });
             }
-            // MemoryBackend's head and get do not suspend, and these tests have one task.
+            // TracingMemoryBackend's head and get do not suspend, and these tests have one task.
             let meta = self.inner.head(path).await?.expect("existing marker");
             let bytes = self.inner.get(path).await?;
             assert!(bytes.len() <= max_bytes);
@@ -2334,9 +2338,18 @@ mod tests {
         }
 
         async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
-            let mut listed = self.inner.list(prefix).await?;
+            // Exercise receipt cleanup against a backend returning unrelated keys.
+            let mut listed = self
+                .inner
+                .list(if prefix.starts_with("events/") {
+                    ""
+                } else {
+                    prefix
+                })
+                .await?;
             for object in &mut listed {
                 object.version = "stale-list-version".into();
+                object.last_modified = Some(Utc::now() - Duration::days(100));
             }
             Ok(listed)
         }
@@ -2364,8 +2377,8 @@ mod tests {
             ..marker.clone()
         };
         for replacement in [None, Some(takeover)] {
-            let storage = Arc::new(MarkerRecheckBackend {
-                inner: MemoryBackend::new(),
+            let storage = Arc::new(StaleListingBackend {
+                inner: TracingMemoryBackend::new(),
                 takeover: replacement.clone(),
                 unsupported_operation: None,
             });
@@ -2416,8 +2429,8 @@ mod tests {
                 CleanupOutcome::failed().retain_in_progress(),
             ),
         ] {
-            let storage = Arc::new(MarkerRecheckBackend {
-                inner: MemoryBackend::new(),
+            let storage = Arc::new(StaleListingBackend {
+                inner: TracingMemoryBackend::new(),
                 takeover: None,
                 unsupported_operation,
             });
@@ -2446,8 +2459,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_clean_in_progress_marker_retained_without_version_bound_read() {
-        let storage = Arc::new(MarkerRecheckBackend {
-            inner: MemoryBackend::new(),
+        let storage = Arc::new(StaleListingBackend {
+            inner: TracingMemoryBackend::new(),
             takeover: None,
             unsupported_operation: Some("get_bounded_with_meta"),
         });
@@ -2613,6 +2626,98 @@ mod tests {
             inventory.insert(object.path, (bytes, object.version));
         }
         inventory
+    }
+
+    #[tokio::test]
+    async fn stale_scans_defer_candidates_and_only_delete_dated_receipts() {
+        let storage = Arc::new(StaleListingBackend {
+            inner: TracingMemoryBackend::new(),
+            takeover: None,
+            unsupported_operation: None,
+        });
+        let table = Uuid::new_v4();
+        let root = format!("tables/{table}/");
+        let log = format!("{root}_delta_log/");
+        let current = "retention/managed-delta-holds/v1/current.json";
+        for path in [
+            format!("{log}00000000000000000001.json"),
+            format!("{root}part.parquet"),
+            format!("tables/{}/metadata/v1.metadata.json", Uuid::new_v4()),
+            format!("{root}metadata/live.avro"),
+            "manifests/root.json".to_string(),
+            current.to_string(),
+        ] {
+            storage
+                .put(
+                    &path,
+                    Bytes::from(path.clone()),
+                    arco_core::storage::WritePrecondition::DoesNotExist,
+                )
+                .await
+                .unwrap();
+        }
+        let before = metadata_inventory(&storage.inner, "").await;
+        storage.inner.clear_operations();
+        let cleaner = OrphanMetadataCleaner::new(Arc::clone(&storage));
+        for (prefix, expected) in [
+            ("tables/", 2),
+            (root.as_str(), 1),
+            (log.as_str(), 1),
+            ("retention/", 1),
+            ("", 4),
+        ] {
+            let report = cleaner
+                .clean_orphans(table, prefix, &HashSet::new())
+                .await
+                .unwrap();
+            assert_eq!(report.orphans_deferred, expected, "{prefix}");
+            assert_eq!(report.orphans_deleted, 0);
+            assert_eq!(metadata_inventory(&storage.inner, "").await, before);
+        }
+        let marker = expired_in_progress_marker(table, current);
+        let marker_path = put_marker(storage.as_ref(), &marker).await;
+        let gc = IdempotencyGarbageCollector::new(Arc::clone(&storage), Arc::new(MockPointerStore));
+        assert_eq!(gc.clean_table(&table).await.unwrap().deleted, 0);
+        assert!(
+            storage
+                .inner
+                .operations()
+                .iter()
+                .all(|op| !matches!(op, StorageOp::Delete { .. }))
+        );
+        let date = Utc::now().date_naive();
+        let receipts = [
+            iceberg_pending_receipt_prefix(date),
+            iceberg_committed_receipt_prefix(date),
+        ]
+        .map(|prefix| format!("{prefix}receipt.json"));
+        for path in &receipts {
+            storage
+                .put(
+                    path,
+                    Bytes::from_static(b"{}"),
+                    arco_core::storage::WritePrecondition::DoesNotExist,
+                )
+                .await
+                .unwrap();
+        }
+        EventReceiptGarbageCollector::new(Arc::clone(&storage))
+            .clean_receipts_for_date(date)
+            .await
+            .unwrap();
+        let deleted: Vec<_> = storage
+            .inner
+            .operations()
+            .into_iter()
+            .filter_map(|op| match op {
+                StorageOp::Delete { path } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted, receipts);
+        let mut after = metadata_inventory(&storage.inner, "").await;
+        assert!(after.remove(&marker_path).is_some());
+        assert_eq!(after, before);
     }
 
     #[tokio::test]

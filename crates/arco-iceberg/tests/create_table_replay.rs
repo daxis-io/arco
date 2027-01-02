@@ -541,6 +541,33 @@ async fn keyed_create_that_fails_a_write_is_repaired_by_its_retry() {
 }
 
 #[tokio::test]
+async fn pointer_failure_retains_metadata_outside_the_warehouse() {
+    for location in [
+        "tables/0190f5d4-6a2b-7c3d-8e4f-0123456789ab/_delta_log",
+        "retention/managed-delta-holds/v1",
+    ] {
+        let fixture = Fixture::new(false).await;
+        fixture.backend.arm(POINTER, Pause::No, Effect::Fail);
+        let mut body = orders();
+        body["location"] = json!(format!(
+            "s3://bucket/tenant=acme/workspace=analytics/{location}"
+        ));
+        let (status, response) = fixture.create_with(None, body.to_string()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+        assert_eq!(fixture.catalog_id().await, None);
+        assert_eq!(
+            fixture
+                .storage
+                .list(&format!("{location}/metadata/"))
+                .await
+                .expect("retained metadata")
+                .len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn unkeyed_create_that_fails_a_write_rolls_back() {
     for control_v1 in [false, true] {
         for path in [METADATA, POINTER] {

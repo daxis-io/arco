@@ -2638,6 +2638,7 @@ mod tests {
         let table = Uuid::new_v4();
         let root = format!("tables/{table}/");
         let log = format!("{root}_delta_log/");
+        let date = Utc::now().date_naive();
         let current = "retention/managed-delta-holds/v1/current.json";
         for path in [
             format!("{log}00000000000000000001.json"),
@@ -2646,6 +2647,10 @@ mod tests {
             format!("{root}metadata/live.avro"),
             "manifests/root.json".to_string(),
             current.to_string(),
+            format!(
+                "{}nested/_delta_log/00000000000000000000.json",
+                iceberg_pending_receipt_prefix(date)
+            ),
         ] {
             storage
                 .put(
@@ -2664,7 +2669,7 @@ mod tests {
             (root.as_str(), 1),
             (log.as_str(), 1),
             ("retention/", 1),
-            ("", 4),
+            ("", 5),
         ] {
             let report = cleaner
                 .clean_orphans(table, prefix, &HashSet::new())
@@ -2685,7 +2690,6 @@ mod tests {
                 .iter()
                 .all(|op| !matches!(op, StorageOp::Delete { .. }))
         );
-        let date = Utc::now().date_naive();
         let receipts = [
             iceberg_pending_receipt_prefix(date),
             iceberg_committed_receipt_prefix(date),

@@ -221,7 +221,7 @@ impl TablePublication<'_> {
     }
 
     /// Removes the catalog entry this request created, then the metadata file
-    /// if this request wrote it under the warehouse root. A failed catalog
+    /// if this request wrote it. A failed catalog
     /// rollback leaves the file intact because a drop preserves metadata.
     async fn roll_back(&self, wrote_metadata: bool) {
         let table = &self.registration.table;
@@ -238,11 +238,8 @@ impl TablePublication<'_> {
             tracing::warn!(error = %e, table_id = %table.id, "Failed to rollback catalog entry of a failed table create");
             return;
         }
-        // Custom locations can resolve inside managed tables or retention records.
-        if wrote_metadata
-            && self.metadata_path.starts_with("warehouse/")
-            && let Err(e) = self.storage.delete(&self.metadata_path).await
-        {
+        // The fresh table UUID names this file, and only a successful create-only write owns it.
+        if wrote_metadata && let Err(e) = self.storage.delete(&self.metadata_path).await {
             tracing::warn!(error = %e, path = %self.metadata_path, "Failed to rollback metadata file of a failed table create");
         }
     }

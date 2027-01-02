@@ -329,8 +329,9 @@ Expected failure behavior:
 Iceberg orphan metadata scans retain all objects. Even with
 `metadata.delete-after-commit=true`, the cleaner reports age-eligible candidates
 as deferred because a listing cannot prove table ownership. Removing a snapshot
-edits the metadata graph and leaves its files in storage. A failed create or
-registration can leave metadata outside `warehouse/` after catalog rollback.
+edits the metadata graph and leaves its files in storage. After catalog rollback,
+create and register remove only their own UUID-named metadata file, including
+at custom locations. A failed create-only write leaves existing files intact.
 
 Object-store conditional writes are a production prerequisite. Without
 create-if-absent and compare-if-current object operations, this design is not safe.

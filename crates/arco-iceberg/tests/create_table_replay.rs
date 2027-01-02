@@ -77,6 +77,7 @@ struct Fault {
 struct FaultBackend {
     inner: MemoryBackend,
     fault: Mutex<Option<Fault>>,
+    deletes: Mutex<Vec<String>>,
     reached: Notify,
     resume: Notify,
 }
@@ -86,6 +87,7 @@ impl FaultBackend {
         Self {
             inner: MemoryBackend::new(),
             fault: Mutex::new(None),
+            deletes: Mutex::new(Vec::new()),
             reached: Notify::new(),
             resume: Notify::new(),
         }
@@ -154,6 +156,7 @@ impl StorageBackend for FaultBackend {
     }
 
     async fn delete(&self, path: &str) -> CoreResult<()> {
+        self.deletes.lock().unwrap().push(path.to_string());
         self.inner.delete(path).await
     }
 
@@ -541,29 +544,58 @@ async fn keyed_create_that_fails_a_write_is_repaired_by_its_retry() {
 }
 
 #[tokio::test]
-async fn pointer_failure_retains_metadata_outside_the_warehouse() {
-    for location in [
-        "tables/0190f5d4-6a2b-7c3d-8e4f-0123456789ab/_delta_log",
-        "retention/managed-delta-holds/v1",
-    ] {
+async fn custom_location_rollback_only_deletes_its_own_create_only_write() {
+    let location = "tables/0190f5d4-6a2b-7c3d-8e4f-0123456789ab/orders";
+    let neighbors = [
+        format!("{location}/_delta_log/00000000000000000000.json"),
+        format!("{location}/part.parquet"),
+        "retention/managed-delta-holds/v1/current.json".to_string(),
+    ];
+    for occupied in [false, true] {
         let fixture = Fixture::new(false).await;
-        fixture.backend.arm(POINTER, Pause::No, Effect::Fail);
+        let original = Bytes::from_static(b"existing object");
+        for path in &neighbors {
+            fixture
+                .storage
+                .put_raw(path, original.clone(), WritePrecondition::DoesNotExist)
+                .await
+                .unwrap();
+        }
+        fixture.backend.arm(METADATA, Pause::Before, Effect::Write);
         let mut body = orders();
         body["location"] = json!(format!(
             "s3://bucket/tenant=acme/workspace=analytics/{location}"
         ));
-        let (status, response) = fixture.create_with(None, body.to_string()).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
-        assert_eq!(fixture.catalog_id().await, None);
-        assert_eq!(
+        let mut create = fixture.create_with(None, body.to_string());
+        fixture.run_to_pause(&mut create).await;
+        let id = fixture.catalog_id().await.expect("registered table");
+        let metadata = format!("{location}/metadata/00000-{id}.metadata.json");
+        if occupied {
             fixture
                 .storage
-                .list(&format!("{location}/metadata/"))
+                .put_raw(&metadata, original.clone(), WritePrecondition::DoesNotExist)
                 .await
-                .expect("retained metadata")
-                .len(),
-            1
-        );
+                .unwrap();
+        }
+        fixture.backend.arm(POINTER, Pause::No, Effect::Fail);
+        fixture.backend.resume.notify_one();
+        let (status, response) = create.await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+        assert_eq!(fixture.catalog_id().await, None);
+        let deletes = fixture.backend.deletes.lock().unwrap().clone();
+        if occupied {
+            assert!(deletes.is_empty());
+            assert_eq!(fixture.storage.get_raw(&metadata).await.unwrap(), original);
+        } else {
+            assert_eq!(
+                deletes,
+                [format!("tenant=acme/workspace=analytics/{metadata}")]
+            );
+            assert!(fixture.storage.head_raw(&metadata).await.unwrap().is_none());
+        }
+        for path in &neighbors {
+            assert_eq!(fixture.storage.get_raw(path).await.unwrap(), original);
+        }
     }
 }
 

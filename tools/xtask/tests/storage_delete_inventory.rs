@@ -1,6 +1,7 @@
 //! Reviewer reminder, not a guarantee. This scans rustfmt-formatted source,
 //! not expanded macros, dynamic dispatch or a call graph. Review new wrapper
-//! names and key provenance even when the inventory passes.
+//! names and key provenance even when the inventory passes. Multiline method
+//! paths and aliases can evade this line-based check.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,6 +18,7 @@ const REVIEWED: &[(&str, &str)] = &[
     ("arco-api/src/bin/arco_control_store_worker.rs finish_into clear_selected_job(storage, &self.domain, self.kind).await", "Worker wrapper clears a finished job"),
     ("arco-api/src/bin/arco_control_store_worker.rs apply_recovery_disposition clear_selected_job(storage, domain, kind).await?;", "Worker wrapper clears an abandoned job"),
     ("arco-api/src/bin/arco_control_store_worker.rs apply_recovery_disposition clear_selected_job(storage, domain, kind).await?;", "Worker wrapper clears a job abandoned after replay failure"),
+    ("arco-api/src/openapi.rs  crate::routes::namespaces::delete_namespace,", "OpenAPI handler reference only"),
     ("arco-api/src/routes/delta.rs probe_managed_delta_storage storage.delete(&path).await.map_err(backend_failure)?;", "Probe cleanup of the managed storage test key"),
     ("arco-api/src/routes/namespaces.rs delete_namespace .delete_native_namespace(&name, options)", CATALOG),
     ("arco-api/src/routes/namespaces.rs routes get(get_namespace).delete(delete_namespace),", HTTP),
@@ -75,9 +77,10 @@ const REVIEWED: &[(&str, &str)] = &[
     ("arco-flow/src/orchestration/compactor/service.rs compact_events_internal if self.tombstone_mode.emits() && manifest.delete_channel_markers_complete() {", "Logical predicate checks tombstone coverage only"),
     ("arco-iceberg/src/gc.rs clean_receipts_in_prefix match self.storage.delete(&obj.path).await {", "Iceberg receipt expiry checks a direct child of the dated event prefix"),
     ("arco-iceberg/src/pointer.rs delete .delete(&path)", "Iceberg pointer store derives the key from a UUID"),
+    ("arco-iceberg/src/openapi.rs  crate::routes::namespaces::delete_namespace,", "OpenAPI handler reference only"),
     ("arco-iceberg/src/routes/namespaces.rs delete_namespace .delete_native_namespace(&namespace_name, options)", CATALOG),
     ("arco-iceberg/src/routes/namespaces.rs routes .delete(delete_namespace),", HTTP),
-    ("arco-iceberg/src/routes/publish_table.rs roll_back && let Err(e) = self.storage.delete(&self.metadata_path).await", "Create and register rollback only remove newly written warehouse metadata"),
+    ("arco-iceberg/src/routes/publish_table.rs roll_back if wrote_metadata && let Err(e) = self.storage.delete(&self.metadata_path).await {", "Rollback removes only the fresh UUID file this request created with DoesNotExist"),
     ("arco-iceberg/src/routes/tables.rs drop_table if let Err(e) = storage.delete(&pointer_path).await {", "Iceberg drop derives the pointer key from a UUID"),
     ("arco-iceberg/src/routes/tables.rs routes .delete(drop_table),", HTTP),
     ("arco-storage-azure/src/lib.rs delete self.inner.delete(path).await", "Azure wrapper delegates to the object store adapter"),
@@ -85,6 +88,9 @@ const REVIEWED: &[(&str, &str)] = &[
     ("arco-storage-object-store/src/lib.rs delete match self.store.delete(&ObjectStorePath::from(path)).await {", "Object store adapter dispatches a single key"),
     ("arco-storage-s3/src/lib.rs delete self.inner.delete(path).await", "S3 wrapper delegates to the object store adapter"),
     ("arco-storage-s3/src/lib.rs delete_exact_incarnation .delete_version_once(&target.key, &target.version)", "S3 exact deletion sends the key and version once"),
+    ("arco-uc/src/openapi.rs  crate::routes::catalogs::delete_catalog,", "OpenAPI handler reference only"),
+    ("arco-uc/src/openapi.rs  crate::routes::schemas::delete_schema,", "OpenAPI handler reference only"),
+    ("arco-uc/src/openapi.rs  crate::routes::tables::delete_table,", "OpenAPI handler reference only"),
     ("arco-uc/src/routes/catalogs.rs delete_catalog .delete_catalog(&name, force, common::writer_options(&state, &ctx))", CATALOG),
     ("arco-uc/src/routes/catalogs.rs routes .delete(delete_catalog),", HTTP),
     ("arco-uc/src/routes/external_locations.rs routes put(create_managed_root).delete(revoke_managed_root),", HTTP),
@@ -105,11 +111,8 @@ fn scan(dir: &Path, root: &Path, found: &mut BTreeMap<String, usize>) {
             }
             continue;
         }
-        if !name.ends_with(".rs")
-            || name == "tests.rs"
-            || name.ends_with("_tests.rs")
-            || name.starts_with("test_")
-        {
+        // A test_ prefix alone can name a production module. Scan those files too.
+        if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
             continue;
         }
         let file = path
@@ -119,8 +122,11 @@ fn scan(dir: &Path, root: &Path, found: &mut BTreeMap<String, usize>) {
             .unwrap()
             .replace('\\', "/");
         let source = fs::read_to_string(&path).unwrap();
+        // capacity_design is a cfg(test) module. S3 qualification is a feature-gated
+        // test driver outside the deployed binaries and the provider library.
         if file == "arco-catalog/src/state_store/control_mvp/capacity_design.rs"
-            || file.starts_with("arco-storage-s3/src/bin/qualification")
+            || file == "arco-storage-s3/src/bin/qualification.rs"
+            || file.starts_with("arco-storage-s3/src/bin/qualification/")
             || source.starts_with("#![cfg(test)]")
         {
             continue;
@@ -152,32 +158,59 @@ fn scan(dir: &Path, root: &Path, found: &mut BTreeMap<String, usize>) {
             if let Some((_, rest)) = line.split_once("fn ") {
                 function = rest.split(['(', '<', ' ']).next().unwrap();
             }
-            // Include free functions and trait-qualified calls as well as methods.
-            for (offset, _) in line.match_indices('(') {
-                let prefix = line[..offset].trim_end();
-                let method = prefix
-                    .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
-                    .next()
-                    .unwrap();
-                let before = prefix.strip_suffix(method).unwrap().trim_end();
-                if before.ends_with("fn") || before.ends_with('"') {
-                    continue;
-                }
-                if method == "clear_selected_job"
-                    || method == "delete"
-                    || method.starts_with("delete_")
-                    || method.starts_with("batch_delete")
-                    || method.starts_with("bulk_delete")
-                    || method == "remove_file"
-                    || method == "remove_dir_all"
-                    || (file == "arco-core/src/storage.rs" && method == "remove")
-                {
-                    *found
-                        .entry(format!("{file} {function} {}", line.trim()))
-                        .or_default() += 1;
-                }
+            let count = delete_sites(&file, line);
+            if count > 0 {
+                *found
+                    .entry(format!("{file} {function} {}", line.trim()))
+                    .or_default() += count;
             }
         }
+    }
+}
+
+fn delete_sites(file: &str, line: &str) -> usize {
+    let mut count = 0;
+    // Parentheses and turbofish introduce calls. Qualified paths can also be callbacks.
+    for (offset, delimiter) in line
+        .match_indices(['(', ')', ',', ';'])
+        .chain(line.match_indices("::<"))
+    {
+        let prefix = line[..offset].trim_end();
+        let method = prefix
+            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+            .next()
+            .unwrap();
+        let before = prefix.strip_suffix(method).unwrap().trim_end();
+        if !matches!(delimiter, "(" | "::<") && !before.ends_with("::") {
+            continue;
+        }
+        if before.ends_with("fn") || before.ends_with('"') {
+            continue;
+        }
+        if method == "clear_selected_job"
+            || method == "delete"
+            || method.starts_with("delete_")
+            || method.starts_with("batch_delete")
+            || method.starts_with("bulk_delete")
+            || method == "remove_file"
+            || method == "remove_dir_all"
+            || method == "remove_dir"
+            || (file == "arco-core/src/storage.rs" && method == "remove")
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[test]
+fn recognizes_generic_calls_callbacks_and_directory_removal() {
+    for line in [
+        "store.delete::<T>(p)",
+        "items.for_each(StorageBackend::delete)",
+        "fs::remove_dir(path)",
+    ] {
+        assert_eq!(delete_sites("test_driver.rs", line), 1, "{line}");
     }
 }
 

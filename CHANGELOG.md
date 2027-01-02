@@ -562,6 +562,11 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
     `location` only to one who may load the table. Otherwise it gets the same `409`
     as for a deleted object, so a caller who may create tables but not read them no
     longer gets the created table back.
+  - In a workspace with the format-capability marker, the caller who made the create
+    can retry it after losing the create privilege, or after a parent in the request
+    was renamed.
+  - The `409` text, also of Unity Catalog and Iceberg creates, no longer advises to
+    create the object again with a new key.
 
 - The task-completed callback answer shows the state of the task. It had only
   `finalState`, which repeats the outcome that the worker reported, so it said

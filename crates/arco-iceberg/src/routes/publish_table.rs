@@ -13,8 +13,9 @@
 //!   ID. When its key is recorded, a failed write is left for the retry, which
 //!   may already have finished the table.
 
+use arco_catalog::idempotency::replay_target_unavailable;
 use arco_catalog::write_options::WriteOptions;
-use arco_catalog::{CatalogAuthority, CatalogError, Table, TableExpectation, TableRegistration};
+use arco_catalog::{CatalogAuthority, Table, TableExpectation, TableRegistration};
 use arco_core::ScopedStorage;
 use arco_core::error::Error as StorageError;
 use arco_core::storage::{WritePrecondition, WriteResult};
@@ -273,17 +274,7 @@ async fn live_table(
 }
 
 fn table_changed() -> IcebergError {
-    request_failed(
-        "the table created by this request was deleted or replaced since it was created; use a \
-         new Idempotency-Key to create it again",
-    )
-}
-
-fn request_failed(message: &str) -> IcebergError {
-    IcebergError::from(CatalogError::RequestFailed {
-        http_status: 409,
-        message: message.to_string(),
-    })
+    IcebergError::from(replay_target_unavailable())
 }
 
 fn pointer_exists() -> IcebergError {

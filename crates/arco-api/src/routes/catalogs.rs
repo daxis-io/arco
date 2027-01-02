@@ -28,8 +28,9 @@ use utoipa::ToSchema;
 
 use arco_catalog::catalog_authority::LegacyTableSnapshot;
 use arco_catalog::idempotency::{
-    CatalogOperation, IdempotencyCheck, IdempotencyStore, IdempotencyStoreImpl,
-    calculate_retry_after, canonical_request_hash, check_idempotency_bound, replay_target_changed,
+    CatalogIdempotencyMarker, CatalogOperation, IdempotencyCheck, IdempotencyStatus,
+    IdempotencyStore, IdempotencyStoreImpl, calculate_retry_after, canonical_request_hash,
+    check_idempotency_bound, replay_target_unavailable,
 };
 use arco_catalog::manifest::SnapshotInfo;
 use arco_catalog::{CatalogAuthorityKind, CatalogReader};
@@ -75,8 +76,13 @@ struct Replay {
 }
 
 impl Replay {
-    async fn resolve(state: &AppState, ctx: &RequestContext) -> Result<Self, ApiError> {
-        let view = catalog_authz::TableReadView::resolve(state, ctx).await?;
+    /// `view` is the one that admitted the create, so it was read before the
+    /// catalog, whether or not the object exists.
+    async fn resolve(
+        view: catalog_authz::TableReadView,
+        state: &AppState,
+        ctx: &RequestContext,
+    ) -> Result<Self, ApiError> {
         let snapshot = catalog_authority::resolve_read(state, ctx)
             .await?
             .legacy_table_snapshot()
@@ -86,12 +92,60 @@ impl Replay {
         Ok(Self { view, snapshot })
     }
 
+    /// The finished create that this caller made with the same key and request,
+    /// and the ID of its object, for a caller who may not make a new one. That can
+    /// be because the privilege was revoked, or because a parent in the request
+    /// was renamed since.
+    ///
+    /// The record admits the caller (ADR-045 section 7.1), so it must be bound to
+    /// its principal. Records from before the format-capability marker are not.
+    /// Anything else, also a failed read or a caller without any right, is `None`, and the caller gets the
+    /// refusal of an unused key.
+    async fn of_own_create(
+        state: &AppState,
+        ctx: &RequestContext,
+        operation: CatalogOperation,
+        request: &serde_json::Value,
+    ) -> Option<(Self, String)> {
+        let key = ctx.idempotency_key.as_deref()?;
+        if uses_control_v1(state, ctx) {
+            return None;
+        }
+        let storage = ctx.scoped_storage(state.storage_backend().ok()?).ok()?;
+        let hash = canonical_request_hash(request).ok()?;
+        let caller = ctx.catalog_caller();
+        let bindings = arco_catalog::authz::ownership::request_replay_bindings(
+            &storage,
+            caller.as_ref(),
+            operation.as_str(),
+            &hash,
+        )
+        .await
+        .ok()?;
+        let (marker, _) = IdempotencyStoreImpl::scoped(storage)
+            .load(operation, &CatalogIdempotencyMarker::hash_key(key))
+            .await
+            .ok()??;
+        if marker.status != IdempotencyStatus::Committed
+            || marker.binding().is_none()
+            || !marker.admits(&hash, bindings.request.as_ref())
+        {
+            return None;
+        }
+        let view = catalog_authz::TableReadView::resolve(state, ctx)
+            .await
+            .ok()
+            .filter(catalog_authz::TableReadView::is_admitted)?;
+        let replay = Self::resolve(view, state, ctx).await.ok()?;
+        Some((replay, marker.entity_id?))
+    }
+
     fn catalog(&self, id: &str) -> Result<CatalogResponse, ApiError> {
         let catalog = self
             .snapshot
             .catalog_by_id(id)
             .filter(|catalog| self.view.catalog_visible(&catalog.name))
-            .ok_or_else(|| ApiError::from(replay_target_changed("catalog")))?;
+            .ok_or_else(|| ApiError::from(replay_target_unavailable()))?;
         Ok(CatalogResponse {
             id: catalog.id.clone(),
             name: catalog.name.clone(),
@@ -106,7 +160,7 @@ impl Replay {
             .snapshot
             .schema_by_id(id)
             .filter(|(catalog, schema)| self.view.schema_visible(catalog, &schema.name))
-            .ok_or_else(|| ApiError::from(replay_target_changed("schema")))?;
+            .ok_or_else(|| ApiError::from(replay_target_unavailable()))?;
         Ok(SchemaResponse {
             id: schema.id.clone(),
             catalog: catalog.to_string(),
@@ -125,7 +179,7 @@ impl Replay {
             .table_by_id(id)
             .map_err(ApiError::from)?
             .filter(|(catalog, schema, _)| self.view.table_visible(catalog, &schema.name, id))
-            .ok_or_else(|| ApiError::from(replay_target_changed("table")))?;
+            .ok_or_else(|| ApiError::from(replay_target_unavailable()))?;
         let loadable = self.view.table_loadable(catalog, &schema.name, id);
         Ok(SchemaTableResponse {
             id: table.id.clone(),
@@ -226,6 +280,21 @@ pub struct RegisterSchemaTableRequest {
     pub format: Option<String>,
     /// Column definitions.
     pub columns: Vec<ColumnDefinition>,
+}
+
+impl RegisterSchemaTableRequest {
+    /// What a retry with the same key must repeat.
+    fn request_json(&self, catalog: &str, schema: &str, format: &str) -> serde_json::Value {
+        serde_json::json!({
+            "catalog": catalog,
+            "schema": schema,
+            "name": &self.name,
+            "description": &self.description,
+            "location": &self.location,
+            "format": format,
+            "columns": &self.columns,
+        })
+    }
 }
 
 /// Table response (catalog + schema qualified).
@@ -448,13 +517,22 @@ pub(crate) async fn create_catalog(
     // durable effect, including the idempotency claim below: a scope this
     // binary cannot write is refused without leaving a claim behind.
     catalog_authority::require_format_writes(&state, &ctx).await?;
-    catalog_authz::require(
-        &state,
-        &ctx,
-        &CatalogAccess::create_catalog(),
-        "create_catalog_denied",
-    )
-    .await?;
+    let request_json = serde_json::json!({
+        "name": &req.name,
+        "description": &req.description
+    });
+    let access = CatalogAccess::create_catalog();
+    let view =
+        match catalog_authz::require_view(&state, &ctx, &access, "create_catalog_denied").await {
+            Ok(view) => view,
+            Err(denial) => {
+                let operation = CatalogOperation::CreateCatalog;
+                let (replay, id) = Replay::of_own_create(&state, &ctx, operation, &request_json)
+                    .await
+                    .ok_or(denial)?;
+                return Ok((StatusCode::CREATED, Json(replay.catalog(&id)?)));
+            }
+        };
 
     if uses_control_v1(&state, &ctx) {
         let authority = catalog_authority::resolve(&state, &ctx).await?;
@@ -487,10 +565,6 @@ pub(crate) async fn create_catalog(
         return Ok((StatusCode::CREATED, Json(response)));
     }
 
-    let request_json = serde_json::json!({
-        "name": &req.name,
-        "description": &req.description
-    });
     let request_hash = canonical_request_hash(&request_json)
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
@@ -523,7 +597,9 @@ pub(crate) async fn create_catalog(
             ));
         }
         IdempotencyCheck::Replay { entity_id, .. } => {
-            let response = Replay::resolve(&state, &ctx).await?.catalog(&entity_id)?;
+            let response = Replay::resolve(view, &state, &ctx)
+                .await?
+                .catalog(&entity_id)?;
             return Ok((StatusCode::CREATED, Json(response)));
         }
         IdempotencyCheck::Conflict => {
@@ -759,13 +835,23 @@ pub(crate) async fn create_schema(
     // durable effect, including the idempotency claim below: a scope this
     // binary cannot write is refused without leaving a claim behind.
     catalog_authority::require_format_writes(&state, &ctx).await?;
-    catalog_authz::require(
-        &state,
-        &ctx,
-        &CatalogAccess::create_schema(&catalog),
-        "create_schema_denied",
-    )
-    .await?;
+    let request_json = serde_json::json!({
+        "catalog": &catalog,
+        "name": &req.name,
+        "description": &req.description
+    });
+    let access = CatalogAccess::create_schema(&catalog);
+    let view =
+        match catalog_authz::require_view(&state, &ctx, &access, "create_schema_denied").await {
+            Ok(view) => view,
+            Err(denial) => {
+                let operation = CatalogOperation::CreateSchema;
+                let (replay, id) = Replay::of_own_create(&state, &ctx, operation, &request_json)
+                    .await
+                    .ok_or(denial)?;
+                return Ok((StatusCode::CREATED, Json(replay.schema(&id)?)));
+            }
+        };
 
     if uses_control_v1(&state, &ctx) {
         let schema_record = catalog_authority::resolve(&state, &ctx)
@@ -791,11 +877,6 @@ pub(crate) async fn create_schema(
         return Ok((StatusCode::CREATED, Json(response)));
     }
 
-    let request_json = serde_json::json!({
-        "catalog": &catalog,
-        "name": &req.name,
-        "description": &req.description
-    });
     let request_hash = canonical_request_hash(&request_json)
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
@@ -828,7 +909,9 @@ pub(crate) async fn create_schema(
             ));
         }
         IdempotencyCheck::Replay { entity_id, .. } => {
-            let response = Replay::resolve(&state, &ctx).await?.schema(&entity_id)?;
+            let response = Replay::resolve(view, &state, &ctx)
+                .await?
+                .schema(&entity_id)?;
             return Ok((StatusCode::CREATED, Json(response)));
         }
         IdempotencyCheck::Conflict => {
@@ -1026,13 +1109,22 @@ pub(crate) async fn register_table_in_schema(
         "Registering table in schema"
     );
 
-    catalog_authz::require(
-        &state,
-        &ctx,
-        &CatalogAccess::create_table(&catalog, &schema),
-        "create_table_denied",
-    )
-    .await?;
+    let access = CatalogAccess::create_table(&catalog, &schema);
+    let view = match catalog_authz::require_view(&state, &ctx, &access, "create_table_denied").await
+    {
+        Ok(view) => view,
+        Err(denial) => {
+            let Ok(format) = normalize_requested_format(req.format.as_deref()) else {
+                return Err(denial);
+            };
+            let request = req.request_json(&catalog, &schema, &format);
+            let operation = CatalogOperation::RegisterTableInSchema;
+            let (replay, id) = Replay::of_own_create(&state, &ctx, operation, &request)
+                .await
+                .ok_or(denial)?;
+            return Ok((StatusCode::CREATED, Json(replay.table(&id)?)));
+        }
+    };
 
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
@@ -1104,15 +1196,7 @@ pub(crate) async fn register_table_in_schema(
         return Ok((StatusCode::CREATED, Json(response)));
     }
 
-    let request_json = serde_json::json!({
-        "catalog": &catalog,
-        "schema": &schema,
-        "name": &req.name,
-        "description": &req.description,
-        "location": &req.location,
-        "format": &requested_format,
-        "columns": &req.columns,
-    });
+    let request_json = req.request_json(&catalog, &schema, &requested_format);
     let request_hash = canonical_request_hash(&request_json)
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
@@ -1145,7 +1229,9 @@ pub(crate) async fn register_table_in_schema(
             ));
         }
         IdempotencyCheck::Replay { entity_id, .. } => {
-            let response = Replay::resolve(&state, &ctx).await?.table(&entity_id)?;
+            let response = Replay::resolve(view, &state, &ctx)
+                .await?
+                .table(&entity_id)?;
             return Ok((StatusCode::CREATED, Json(response)));
         }
         IdempotencyCheck::Conflict => {

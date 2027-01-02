@@ -1273,20 +1273,19 @@ pub async fn check_idempotency_bound<S: StorageBackend>(
     }
 }
 
-/// The refusal of a replayed create whose object no longer exists.
+/// The refusal of a replayed create whose object this caller cannot get.
 ///
 /// The record of a create holds the ID of the object that it made. A replay
 /// answers only with that object, never with another one that has its name now
-/// (ADR-054, rule 4). An object that the caller may not see answers the same.
+/// (ADR-054, rule 4). An object that the caller may not see answers the same, so
+/// the text does not say that the object is gone, or advise to create it again.
 #[must_use]
-pub fn replay_target_changed(kind: &str) -> CatalogError {
+pub fn replay_target_unavailable() -> CatalogError {
     CatalogError::RequestFailed {
         http_status: 409,
-        message: format!(
-            "the {kind} created by this request was deleted or replaced since it was \
-             created, or the caller may not see it; use a new Idempotency-Key to \
-             create it again"
-        ),
+        message: "The original create completed. Its object is no longer available to this \
+                  caller. Use a new Idempotency-Key only for an intentional new create."
+            .to_string(),
     }
 }
 

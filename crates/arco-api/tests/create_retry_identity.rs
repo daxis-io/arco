@@ -256,10 +256,11 @@ fn new_key() -> String {
 fn assert_target_changed(kind: Kind, (status, body): &(StatusCode, Value)) {
     assert_eq!(*status, StatusCode::CONFLICT, "{kind:?}: {body}");
     assert_eq!(body["code"], "CONFLICT", "{kind:?}: {body}");
-    let message = body["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("was deleted or replaced") && message.contains("new Idempotency-Key"),
-        "{kind:?}: {body}"
+    assert_eq!(
+        body["message"],
+        "The original create completed. Its object is no longer available to this caller. \
+         Use a new Idempotency-Key only for an intentional new create.",
+        "{kind:?}"
     );
     assert!(body.get("id").is_none(), "{kind:?}: {body}");
 }
@@ -539,15 +540,19 @@ async fn a_control_v1_replay_is_the_recorded_outcome(kind: Kind) {
 
 /// What a replay shows to a caller that may create the object but is not the
 /// administrator. The permission view is supplied, so that it can hold
-/// `CREATE_CATALOG`, which the ledger does not compile yet, and can fail between
-/// two reads of one request.
+/// `CREATE_CATALOG`, which the ledger does not compile yet, and can be unavailable or
+/// stale.
 #[cfg(feature = "test-utils")]
 mod access {
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
 
     use arco_api::server::Server;
     use arco_catalog::CatalogError;
     use arco_catalog::authz::compiler::{CompiledPermissionRow, CompiledPermissionSet};
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    };
     use arco_catalog::authz::privileges::Privilege;
     use arco_core::ControlPlaneScope;
     use arco_uc::permissions::CompiledPermissionSource;
@@ -555,18 +560,23 @@ mod access {
     use super::*;
 
     const CREATOR: &str = "creator";
+    /// Holds the same privileges as `CREATOR`.
+    const TWIN: &str = "twin";
 
     for_each_kind!(
         a_hidden_object_answers_like_a_deleted_one,
         an_unavailable_permission_view_does_not_tell_hidden_from_deleted,
         a_replay_needs_current_access,
+        a_replay_is_decided_on_the_view_that_admitted_it,
+        a_replay_without_the_create_privilege_needs_a_record_of_its_caller,
     );
 
-    /// Privileges of `CREATOR`, by object type and ID. Each request may read them
+    /// Privileges of `CREATOR` and `TWIN`, by object type and ID. Each request may read them
     /// `reads` times.
     struct Permissions {
         rows: Mutex<Vec<(&'static str, String, Privilege)>>,
         reads: AtomicUsize,
+        stale: AtomicBool,
     }
 
     impl Permissions {
@@ -578,6 +588,15 @@ mod access {
         fn revoke(&self, privilege: Privilege) {
             let mut rows = self.rows.lock().expect("rows");
             rows.retain(|row| row.2 != privilege);
+        }
+
+        /// Records the grants on a catalog and its schemas under its new name.
+        fn follow_rename(&self, from: &str, to: &str) {
+            for (_, id, _) in self.rows.lock().expect("rows").iter_mut() {
+                if id == from || id.starts_with(&format!("{from}.")) {
+                    id.replace_range(..from.len(), to);
+                }
+            }
         }
     }
 
@@ -599,26 +618,46 @@ mod access {
                 });
             }
             let rows = self.rows.lock().expect("rows").clone();
-            let rows = rows
+            let rows = [CREATOR, TWIN]
                 .iter()
-                .map(|(object_type, id, privilege)| CompiledPermissionRow {
-                    principal_id: CREATOR.into(),
-                    object_id: id.clone(),
-                    object_type: (*object_type).into(),
-                    privilege: *privilege,
-                    source: "grant".into(),
-                    source_grant_id: Some(format!("{object_type}-{id}-{privilege}")),
-                    source_principal_id: CREATOR.into(),
-                    source_object_id: id.clone(),
-                    inheritance_path: id.clone(),
-                    grant_option: false,
-                    group_snapshot_version: "groups".into(),
-                })
+                .flat_map(|principal| rows.iter().map(move |row| (*principal, row)))
+                .map(
+                    |(principal, (object_type, id, privilege))| CompiledPermissionRow {
+                        principal_id: principal.into(),
+                        object_id: id.clone(),
+                        object_type: (*object_type).into(),
+                        privilege: *privilege,
+                        source: "grant".into(),
+                        source_grant_id: Some(format!(
+                            "{principal}-{object_type}-{id}-{privilege}"
+                        )),
+                        source_principal_id: principal.into(),
+                        source_object_id: id.clone(),
+                        inheritance_path: id.clone(),
+                        grant_option: false,
+                        group_snapshot_version: "groups".into(),
+                    },
+                )
                 .collect();
             Ok(Arc::new(CompiledPermissionSet::new(
-                "event_1", "groups", true, rows,
+                "event_1",
+                "groups",
+                !self.stale.load(Ordering::SeqCst),
+                rows,
             )))
         }
+    }
+
+    async fn publish_marker(storage: &ScopedStorage) {
+        let attestation = MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        };
+        let marker = FormatCapabilityMarkerV1::new(storage.scope(), attestation).expect("marker");
+        publish_format_marker(storage, &marker)
+            .await
+            .expect("publish marker");
     }
 
     /// The object that `CREATOR` made with `key`.
@@ -636,10 +675,20 @@ mod access {
         /// `CREATOR` holds what it needs to create `target`, and nothing that
         /// shows it.
         async fn new(kind: Kind, location: Option<&str>) -> Self {
+            Self::new_in(kind, location, false).await
+        }
+
+        /// As [`Self::new`]. With `bound`, the scope has the format-capability
+        /// marker, so its new records name their caller.
+        async fn new_in(kind: Kind, location: Option<&str>, bound: bool) -> Self {
             let fixture = Fixture::new(false).await;
+            if bound {
+                publish_marker(&fixture.storage).await;
+            }
             let permissions = Arc::new(Permissions {
                 rows: Mutex::default(),
                 reads: AtomicUsize::new(usize::MAX),
+                stale: AtomicBool::new(false),
             });
             let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).expect("scope");
             match kind {
@@ -723,29 +772,164 @@ mod access {
         assert_target_changed(kind, &(deleted.0, body));
     }
 
-    /// The right to create is decided on the first view that a request reads. The
-    /// view that decides what the replay shows is unavailable.
     async fn an_unavailable_permission_view_does_not_tell_hidden_from_deleted(kind: Kind) {
         let created = Created::new(kind, None).await;
-        let reads = &created.permissions.reads;
-        reads.store(1, Ordering::SeqCst);
-        let existing = created.replay_raw().await;
-        reads.store(usize::MAX, Ordering::SeqCst);
+        let permissions = &created.permissions;
+        let refusals = async || {
+            permissions.reads.store(0, Ordering::SeqCst);
+            let unavailable = created.replay_raw().await;
+            permissions.reads.store(usize::MAX, Ordering::SeqCst);
+            permissions.stale.store(true, Ordering::SeqCst);
+            let stale = created.replay_raw().await;
+            permissions.stale.store(false, Ordering::SeqCst);
+            [unavailable, stale]
+        };
+        let existing = refusals().await;
         created.fixture.drop_target(kind).await;
-        reads.store(1, Ordering::SeqCst);
-        let deleted = created.replay_raw().await;
-        assert_eq!(existing, deleted, "{kind:?}");
-        assert_eq!(existing.0, StatusCode::SERVICE_UNAVAILABLE, "{kind:?}");
+        assert_eq!(existing, refusals().await, "{kind:?}");
+        for (status, _) in existing {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{kind:?}");
+        }
+    }
+
+    /// The create check and the replay cannot disagree: a request reads one view.
+    async fn a_replay_is_decided_on_the_view_that_admitted_it(kind: Kind) {
+        let created = Created::new(kind, None).await;
+        created.grant(read_privilege(kind));
+        created.permissions.reads.store(1, Ordering::SeqCst);
+        let (status, replay) = created.replay().await;
+        assert_eq!(status, StatusCode::CREATED, "{kind:?}: {replay}");
+        assert_eq!(replay, created.first, "{kind:?}");
+    }
+
+    /// The record of a create in a scope with the format-capability marker names
+    /// its caller and admits that caller's retry (ADR-045 section 7.1). What the
+    /// retry shows still needs current read access. A known limit: an older record
+    /// does not name its caller, so the retry needs the create privilege.
+    async fn a_replay_without_the_create_privilege_needs_a_record_of_its_caller(kind: Kind) {
+        let (privilege, refusal) = match kind {
+            Kind::Catalog => (Privilege::CreateCatalog, "create_catalog_denied"),
+            Kind::Schema => (Privilege::CreateSchema, "create_schema_denied"),
+            Kind::Table => (Privilege::CreateTable, "create_table_denied"),
+        };
+        for bound in [false, true] {
+            let mut created = Created::new_in(kind, None, bound).await;
+            created.grant(read_privilege(kind));
+            let (status, replay) = created.replay().await;
+            assert_eq!(status, StatusCode::CREATED, "{kind:?}: {replay}");
+
+            created.permissions.revoke(privilege);
+            let (status, replay) = created.replay().await;
+            if !bound {
+                assert_refused(&(status, replay), refusal);
+                continue;
+            }
+            assert_eq!(status, StatusCode::CREATED, "{kind:?}: {replay}");
+            assert_eq!(replay, created.first, "{kind:?}");
+
+            // A caller with the same privileges learns nothing about the key, and
+            // neither does the creator with another request.
+            let (uri, body) = (kind.create_uri(), created.body.clone());
+            let unused = new_key();
+            let twin = async |key: &str| {
+                send_raw(
+                    &created.app,
+                    TWIN,
+                    "POST",
+                    uri,
+                    Some(body.clone()),
+                    Some(key),
+                )
+                .await
+            };
+            assert_eq!(twin(&created.key).await, twin(&unused).await, "{kind:?}");
+            let original = created.body.clone();
+            created.body = kind.body("target", "changed");
+            assert_refused(&created.replay().await, refusal);
+            created.body = original;
+
+            created.permissions.revoke(read_privilege(kind));
+            created
+                .permissions
+                .grant("CATALOG", "unrelated", Privilege::UseCatalog);
+            let hidden = created.replay_raw().await;
+            created.fixture.drop_target(kind).await;
+            let deleted = created.replay_raw().await;
+            assert_eq!(hidden, deleted, "{kind:?}");
+            let body = serde_json::from_slice(&deleted.1).expect("JSON");
+            assert_target_changed(kind, &(deleted.0, body));
+
+            // A principal without any right is not admitted.
+            created.permissions.rows.lock().expect("rows").clear();
+            assert_refused(&created.replay().await, refusal);
+        }
+    }
+
+    /// The request names the catalog by its old name, which leads nowhere after the
+    /// rename, so nobody but an administrator holds the create privilege there. The
+    /// same known limit as above applies to an older record.
+    #[tokio::test]
+    async fn a_schema_creator_can_retry_after_a_rename_of_its_catalog() {
+        for bound in [false, true] {
+            let created = Created::new_in(Kind::Catalog, None, bound).await;
+            let permissions = &created.permissions;
+            permissions.grant("CATALOG", "target", Privilege::UseCatalog);
+            permissions.grant("CATALOG", "target", Privilege::CreateSchema);
+            permissions.grant("SCHEMA", "target.child", Privilege::UseSchema);
+            let key = new_key();
+            let uri = "/api/v1/catalogs/target/schemas";
+            let create = async || {
+                let body = Some(Kind::Schema.body("child", "first"));
+                send(&created.app, CREATOR, "POST", uri, body, Some(&key)).await
+            };
+            let first = create().await;
+            assert_eq!(first.0, StatusCode::CREATED, "{}", first.1);
+            assert_eq!(create().await, first);
+
+            created.fixture.rename_target(Kind::Catalog, "moved").await;
+            // Grants are matched by name, so at first they stay with the old one:
+            // they admit the request but do not show the schema.
+            assert_target_changed(Kind::Schema, &create().await);
+            permissions.follow_rename("target", "moved");
+            for name_taken in [false, true] {
+                if name_taken {
+                    let other = Kind::Catalog.body("target", "second");
+                    created
+                        .fixture
+                        .admin("POST", "/api/v1/catalogs", Some(other))
+                        .await;
+                }
+                let (status, replay) = create().await;
+                if !bound {
+                    assert_refused(&(status, replay), "create_schema_denied");
+                    continue;
+                }
+                assert_eq!(status, StatusCode::CREATED, "{replay}");
+                assert_eq!(replay["id"], first.1["id"]);
+                assert_eq!(replay["catalog"], "moved");
+            }
+        }
+    }
+
+    fn assert_refused((status, body): &(StatusCode, Value), refusal: &str) {
+        assert_eq!(*status, StatusCode::FORBIDDEN, "{body}");
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(message.starts_with(refusal), "{body}");
+        assert!(body.get("id").is_none(), "{body}");
+    }
+
+    /// A privilege that shows the created object and is not needed to create it.
+    const fn read_privilege(kind: Kind) -> Privilege {
+        match kind {
+            Kind::Catalog => Privilege::UseCatalog,
+            Kind::Schema => Privilege::UseSchema,
+            Kind::Table => Privilege::Select,
+        }
     }
 
     async fn a_replay_needs_current_access(kind: Kind) {
         let created = Created::new(kind, None).await;
-        // None of these is needed to create `target`.
-        let privilege = match kind {
-            Kind::Catalog => Privilege::UseCatalog,
-            Kind::Schema => Privilege::UseSchema,
-            Kind::Table => Privilege::Select,
-        };
+        let privilege = read_privilege(kind);
         created.grant(privilege);
         let (status, replay) = created.replay().await;
         assert_eq!(status, StatusCode::CREATED, "{kind:?}: {replay}");

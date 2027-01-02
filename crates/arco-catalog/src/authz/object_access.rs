@@ -594,6 +594,14 @@ impl CallerView {
             .is_ok()
     }
 
+    /// Whether the caller still has any right. A disabled principal has none, and
+    /// so cannot have a request answered from its receipt (ADR-045 section 7.1).
+    #[must_use]
+    pub fn is_admitted(&self) -> bool {
+        let mut rows = self.permissions.rows().iter();
+        rows.any(|row| row.principal_id == self.principal_id)
+    }
+
     /// The caller's table visibility.
     #[must_use]
     pub fn tables(&self) -> TableVisibility<'_> {

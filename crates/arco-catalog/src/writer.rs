@@ -53,7 +53,7 @@ use crate::event_writer::EventWriter;
 use crate::idempotency::{
     CatalogIdempotencyMarker, CatalogOperation, DEFAULT_STALE_TIMEOUT, IdempotencyCheck,
     IdempotencyStatus, IdempotencyStore, IdempotencyStoreImpl, MarkerStanding, ObjectVersion,
-    ReplayBindings, canonical_request_hash, check_idempotency_bound, replay_target_changed,
+    ReplayBindings, canonical_request_hash, check_idempotency_bound, replay_target_unavailable,
     validate_uuidv7,
 };
 use crate::lock::DistributedLock;
@@ -2078,7 +2078,7 @@ impl CatalogWriter {
             .get_catalog(name)
             .await?
             .filter(|catalog| catalog.id == entity_id)
-            .ok_or_else(|| replay_target_changed("catalog"))
+            .ok_or_else(replay_target_unavailable)
     }
 
     async fn replay_schema_by_name(
@@ -2092,7 +2092,7 @@ impl CatalogWriter {
             .await?
             .into_iter()
             .find(|candidate| candidate.name == schema && candidate.id == entity_id)
-            .ok_or_else(|| replay_target_changed("schema"))
+            .ok_or_else(replay_target_unavailable)
     }
 
     async fn replay_table_by_name(
@@ -2106,7 +2106,7 @@ impl CatalogWriter {
             .get_table_in_schema(catalog, schema, table)
             .await?
             .filter(|candidate| candidate.id == entity_id)
-            .ok_or_else(|| replay_target_changed("table"))
+            .ok_or_else(replay_target_unavailable)
     }
 
     fn single_event_sync_compact_request(
@@ -8466,7 +8466,7 @@ mod tests {
             .expect_err("a deleted schema must not replay");
         assert!(
             matches!(&deleted, CatalogError::RequestFailed { http_status: 409, message }
-                if message.contains("use a new Idempotency-Key")),
+                if message.contains("only for an intentional new create")),
             "unexpected error: {deleted:?}"
         );
 
@@ -8536,7 +8536,7 @@ mod tests {
             .expect_err("a dropped table must not replay");
         assert!(
             matches!(&dropped, CatalogError::RequestFailed { http_status: 409, message }
-                if message.contains("use a new Idempotency-Key")),
+                if message.contains("only for an intentional new create")),
             "unexpected error: {dropped:?}"
         );
         let recreated = writer
@@ -8592,7 +8592,7 @@ mod tests {
             .expect_err("a deleted catalog must not replay");
         assert!(
             matches!(&deleted, CatalogError::RequestFailed { http_status: 409, message }
-                if message.contains("use a new Idempotency-Key")),
+                if message.contains("only for an intentional new create")),
             "unexpected error: {deleted:?}"
         );
 

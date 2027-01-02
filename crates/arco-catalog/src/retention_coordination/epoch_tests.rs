@@ -103,7 +103,7 @@ fn version_1_and_2_bytes_are_frozen() {
         "restore-apply-09",
     );
     restore.armed_restore_publication = Some(Box::new(restore_intent()));
-    restore.version = ARMED_RESTORE_VERSION;
+    let restore = restore.with_derived_version();
     for (name, record) in [
         ("epoch-v1-claimed.json", gc.clone()),
         ("epoch-v1-idle.json", idle(gc)),
@@ -147,4 +147,69 @@ fn version_1_and_2_records_need_no_canonical_form() {
             "{name}"
         );
     }
+}
+
+/// Changes one vector and keeps it canonical, so that only the change can be refused.
+fn changed(name: &str, change: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut value = serde_json::from_slice(&vector(name)).unwrap();
+    change(&mut value);
+    to_canonical_bytes(&value).unwrap()
+}
+
+#[track_caller]
+fn assert_refused(bytes: &[u8], expected: &str) {
+    let error = decode_record(bytes).unwrap_err().to_string();
+    assert!(error.contains(expected), "{error:?} lacks {expected:?}");
+}
+
+#[test]
+fn unknown_fields_are_refused_in_every_version() {
+    for name in sums().keys() {
+        let unknown = changed(name, |value| value["note"] = Value::from(1));
+        assert_refused(&unknown, "unknown field `note`");
+    }
+}
+
+/// Draft #675 wrote version 3. Its records must never be read as another version.
+#[test]
+fn only_the_version_that_the_content_implies_is_accepted() {
+    for (name, own) in [
+        ("epoch-v1-idle.json", 1),
+        ("epoch-v1-claimed.json", 1),
+        ("epoch-v1-armed-pointer.json", 1),
+        ("epoch-v2-armed-restore.json", 2),
+    ] {
+        for version in 0..=5 {
+            let bytes = changed(name, |value| value["version"] = Value::from(version));
+            if version == own {
+                decode_record(&bytes).unwrap();
+            } else {
+                assert_refused(&bytes, "unsupported retention mutation epoch envelope");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_version_follows_the_armed_restore() {
+    let plain = claimed(
+        9,
+        RetentionMutationKind::WorkspaceRestoreApply,
+        "restore-apply-09",
+    );
+    let armed = RetentionMutationEpochRecord {
+        armed_restore_publication: Some(Box::new(restore_intent())),
+        ..plain.clone()
+    }
+    .with_derived_version();
+    assert_eq!(
+        encode_record(&armed).unwrap(),
+        vector("epoch-v2-armed-restore.json")
+    );
+    let cleared = RetentionMutationEpochRecord {
+        armed_restore_publication: None,
+        ..armed
+    }
+    .with_derived_version();
+    assert_eq!(cleared, plain);
 }

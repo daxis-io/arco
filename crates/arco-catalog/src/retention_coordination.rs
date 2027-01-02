@@ -33,6 +33,7 @@ use crate::workspace_snapshot::{
 const RECORD_TYPE: &str = "arco.retention_mutation_epoch";
 const VERSION: u32 = 1;
 const ARMED_RESTORE_VERSION: u32 = 2;
+// Version 3 belongs to draft #675 and is never accepted.
 
 /// The one workspace-scoped durable exclusion record.
 pub const RETENTION_MUTATION_EPOCH_PATH: &str = "retention/coordination/mutation-epoch.json";
@@ -181,6 +182,7 @@ impl ArmedRetainedPointerIntent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RetentionMutationEpochRecord {
     record_type: String,
     version: u32,
@@ -225,6 +227,21 @@ impl RetentionMutationEpochRecord {
         Ok(record)
     }
 
+    /// The one rule for the version. No path assigns it in another way.
+    const fn derived_version(&self) -> u32 {
+        if self.armed_restore_publication.is_some() {
+            ARMED_RESTORE_VERSION
+        } else {
+            VERSION
+        }
+    }
+
+    /// Call this after every change of an armed intent.
+    fn with_derived_version(mut self) -> Self {
+        self.version = self.derived_version();
+        self
+    }
+
     fn completed(&self) -> Result<Self> {
         if self.has_armed_intent() {
             return Err(validation(
@@ -242,12 +259,7 @@ impl RetentionMutationEpochRecord {
     }
 
     fn validate(&self) -> Result<()> {
-        let expected_version = if self.armed_restore_publication.is_some() {
-            ARMED_RESTORE_VERSION
-        } else {
-            VERSION
-        };
-        if self.record_type != RECORD_TYPE || self.version != expected_version {
+        if self.record_type != RECORD_TYPE || self.version != self.derived_version() {
             return Err(validation("unsupported retention mutation epoch envelope"));
         }
         if self.epoch == 0 {
@@ -894,10 +906,12 @@ async fn recover_stale_epoch_while_locked(
 
     // This explicit operator override requires all remote requests to be
     // independently terminal. Generic and automatic settlement cannot clear it.
-    let mut terminal = record.clone();
-    terminal.armed_retained_pointer = None;
-    terminal.armed_restore_publication = None;
-    terminal.version = VERSION;
+    let terminal = RetentionMutationEpochRecord {
+        armed_retained_pointer: None,
+        armed_restore_publication: None,
+        ..record.clone()
+    }
+    .with_derived_version();
     settle_stale_record(storage, &terminal, &meta.version).await?;
     let recovered = RecoveredRetentionEpoch {
         epoch: record.epoch,

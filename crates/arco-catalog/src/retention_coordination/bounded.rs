@@ -100,7 +100,7 @@ impl BoundedMutation<'_> {
         }
         let mut armed = self.epoch.record.clone();
         armed.armed_restore_publication = Some(Box::new(intent));
-        armed.version = super::ARMED_RESTORE_VERSION;
+        let armed = armed.with_derived_version();
         armed.validate()?;
         // Do not let an interrupted refence followed by a handled error clear
         // the enclosing mutation's uncertainty, or admit another arming call.
@@ -313,7 +313,7 @@ impl RetentionMutationEpoch {
         }
         let mut cleared = self.record.clone();
         cleared.armed_restore_publication = None;
-        cleared.version = super::VERSION;
+        let cleared = cleared.with_derived_version();
         publish_epoch(
             self.bounded_storage()?,
             &cleared.completed()?,

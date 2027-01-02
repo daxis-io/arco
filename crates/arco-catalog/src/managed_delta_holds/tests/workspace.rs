@@ -6,13 +6,16 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use arco_core::storage::{ObjectMeta, StorageBackend};
+use arco_core::storage::{ListPage, ObjectMeta, StorageBackend};
 use arco_core::{WritePrecondition, WriteResult};
 use async_trait::async_trait;
 use bytes::Bytes;
 
 use super::*;
 use crate::managed_delta_holds::{ENROLLMENT_PATH, HOLD_SET_PATH};
+use crate::managed_delta_snapshot::{
+    R2DeletionBoundaryAttestation, R2ReaderHoldProfile, supports_local_reader_holds,
+};
 use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
 
 pub const ENDPOINT: &str = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
@@ -107,14 +110,14 @@ pub fn enrolled(root: Vec<u8>) -> State {
 }
 
 /// The enrolled state of a set in the widest scope, for the fake R2 authority.
-pub fn widest_state(set: &HoldSet) -> State {
+pub fn widest_state(root: Vec<u8>) -> State {
     let enrollment = changed("enrollment-r2.json", |record| {
         record["tenant"] = json!("t".repeat(128));
         record["workspace"] = json!("w".repeat(128));
     });
     State {
         enrollment: Some(enrollment),
-        ..enrolled(canonical(set).unwrap())
+        ..enrolled(root)
     }
 }
 
@@ -557,6 +560,15 @@ impl StorageBackend for Probe {
         self.note("LIST", prefix).await;
         self.inner.list(prefix).await
     }
+    async fn list_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> arco_core::Result<ListPage> {
+        self.note("LIST", prefix).await;
+        self.inner.list_page(prefix, start_after, limit).await
+    }
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
         self.note("HEAD", path).await;
         let mut meta = self.inner.head(path).await?;
@@ -570,4 +582,83 @@ impl StorageBackend for Probe {
     async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
         self.inner.signed_url(path, expiry).await
     }
+}
+
+/// The bytes of a root vector.
+pub fn root_vector(name: &str) -> Vec<u8> {
+    vector(name)
+}
+
+/// Writes a version of `table` with real bytes, which a legacy pin checks.
+pub async fn store_version(storage: &ScopedStorage, table: u128, files: usize) -> DescriptorEntry {
+    let table = Uuid::from_u128(table);
+    let logs = std::iter::once("_delta_log/00000000000000000000.json".to_owned());
+    let paths = logs.chain((0..files).map(|file| format!("part-{file:03}.parquet")));
+    let mut objects = Vec::new();
+    for path in paths {
+        let object = object(&path, path.len() as u64);
+        let root = arco_core::DeltaPaths::legacy(table).table_root().to_owned();
+        put(storage, &format!("{root}/{path}"), path.into_bytes()).await;
+        objects.push(object);
+    }
+    describe(storage, table, 0, objects)
+}
+
+/// A root with one named hold for each version.
+pub fn set_with(storage: &ScopedStorage, versions: &[&DescriptorEntry]) -> Vec<u8> {
+    let mut draft = Draft::new(&stored("01-genesis.json"), 60_000, 70, 71);
+    for (number, entry) in versions.iter().enumerate() {
+        let (id, name) = (hold_id(100 + number as u128), format!("hold:{number}"));
+        draft.acquire(&id, named_owner(), &name, 3_600_000, entry);
+    }
+    let set = draft.finish().unwrap();
+    set.encode(&enrollment(), storage).unwrap()
+}
+
+/// Every log and data file of one version.
+pub fn source_paths(storage: &ScopedStorage, entry: &DescriptorEntry) -> BTreeSet<String> {
+    let reference = entry.descriptor.reference(storage, entry.sha256.clone());
+    let paths = entry.descriptor.source_paths(&reference.unwrap());
+    paths.unwrap().into_iter().collect()
+}
+
+/// Retains the version with a `pin_` hold of the released format.
+pub async fn legacy_pin(storage: &ScopedStorage, entry: &DescriptorEntry) -> String {
+    let descriptor = &entry.descriptor;
+    let attestation = R2DeletionBoundaryAttestation {
+        private_isolated_bucket: true,
+        evidence_ref: "test".into(),
+    };
+    let profile = (!supports_local_reader_holds(storage)).then(|| {
+        R2ReaderHoldProfile::from_operator_attestation(
+            storage.backend().clone(),
+            ENDPOINT,
+            BUCKET,
+            storage.tenant_id(),
+            storage.workspace_id(),
+            &attestation,
+        )
+        .unwrap()
+    });
+    crate::managed_delta_snapshot::retain_verified_snapshot(
+        storage,
+        &Ulid::new().to_string(),
+        descriptor.catalog_id,
+        descriptor.input_identity.clone(),
+        descriptor.objects.clone(),
+        profile.as_ref(),
+    )
+    .await
+    .unwrap()
+    .1
+}
+
+/// The longest legal tenant and workspace names.
+pub fn widest_scope(backend: Arc<dyn StorageBackend>) -> ScopedStorage {
+    limits::wide_scope(backend)
+}
+
+/// A root with 512 files and every limit of section 6 in use.
+pub fn widest_root() -> Vec<u8> {
+    canonical(&limits::widest_set(64)).unwrap()
 }

@@ -1484,7 +1484,9 @@ impl ControlMvpMaintenanceWorker {
                 #[cfg(feature = "experimental-indexed-capture")]
                 RetainedRootKind::ExperimentalIndexedCapture => continue,
                 // A job's own source protection is not a reader pin.
-                RetainedRootKind::Maintenance | RetainedRootKind::ManagedDeltaSnapshot => continue,
+                RetainedRootKind::Maintenance
+                | RetainedRootKind::ManagedDeltaSnapshot
+                | RetainedRootKind::ManagedDeltaHoldSet => continue,
             };
             for reference in root.authorities {
                 if reference.scope() != &store.scope {

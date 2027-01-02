@@ -1,6 +1,6 @@
 //! Legacy catalog reachability and reconciler retention settings.
 
-mod collector;
+pub(crate) mod collector;
 mod policy;
 pub(crate) mod reachability;
 

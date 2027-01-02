@@ -9,16 +9,14 @@
 
 mod barrier;
 mod enrollment;
-// The collectors start to call it in the next commits.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod load;
 mod root;
-mod time;
+pub mod time;
 #[cfg(test)]
 mod transition;
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use arco_core::canonical_json::to_canonical_bytes;
 use serde::Serialize;

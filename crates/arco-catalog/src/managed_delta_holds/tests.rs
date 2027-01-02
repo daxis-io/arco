@@ -4,6 +4,7 @@ mod budget;
 mod limits;
 mod load;
 mod negative;
+mod protection;
 mod time;
 mod transitions;
 mod vectors;

@@ -91,8 +91,9 @@ async fn the_hold_reserve_covers_finalization_and_recovery() {
 async fn the_worst_batch_fits_in_one_budget() {
     let backend = Arc::new(Probe::default());
     let storage = wide_scope(backend.clone());
-    let set = widest_set(16);
-    widest_state(&set).install(&storage).await;
+    widest_state(canonical(&widest_set(16)).unwrap())
+        .install(&storage)
+        .await;
     let mut budget = WorkspaceIoBudget::new();
     let _reserve = budget.reserve_hold_finalization().unwrap();
 

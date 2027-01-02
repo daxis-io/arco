@@ -6,13 +6,15 @@
 
 use std::sync::Arc;
 
-use arco_catalog::managed_delta_snapshot::retain_verified_snapshot;
+use arco_catalog::managed_delta_snapshot::{
+    reader_hold_for_disclosure, release_reader_hold, retain_verified_snapshot,
+};
 use arco_catalog::retention_coordination::{
     RETENTION_MUTATION_EPOCH_PATH, recover_stale_retention_epoch,
 };
 use arco_catalog::{CatalogError, ControlMvpMaintenanceWorker, StateScope};
 use arco_core::canonical_json::to_canonical_bytes;
-use arco_core::managed_delta_snapshot::ManagedDeltaSnapshotObject;
+use arco_core::managed_delta_snapshot::{ManagedDeltaSnapshotObject, ManagedDeltaSnapshotRef};
 use arco_core::{DeltaPaths, MemoryBackend, RootStorage, ScopedStorage, WritePrecondition};
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -72,7 +74,9 @@ async fn assert_refused_and_unchanged<T>(
     assert_eq!(&after, before, "{case}");
 }
 
-async fn retain(storage: &ScopedStorage) -> Result<String, CatalogError> {
+async fn retain(
+    storage: &ScopedStorage,
+) -> Result<(ManagedDeltaSnapshotRef, String), CatalogError> {
     let table = Uuid::from_u128(1);
     let root = DeltaPaths::legacy(table).table_root().to_string();
     let mut objects = Vec::new();
@@ -102,9 +106,7 @@ async fn retain(storage: &ScopedStorage) -> Result<String, CatalogError> {
         .as_object_mut()
         .expect("object")
         .insert("snapshot_id".into(), Value::from(snapshot));
-    retain_verified_snapshot(storage, PLAN, Uuid::from_u128(2), identity, objects, None)
-        .await
-        .map(|(_, pin)| pin)
+    retain_verified_snapshot(storage, PLAN, Uuid::from_u128(2), identity, objects, None).await
 }
 
 async fn collect_page(storage: &ScopedStorage) -> Result<(), CatalogError> {
@@ -140,6 +142,31 @@ async fn a_reader_hold_refuses_version_4() {
         assert_refused_and_unchanged(result, &storage, &before, name).await;
         let pins = storage.list("retention/pins/").await.expect("pins");
         assert!(pins.is_empty(), "{name}: no hold may be published");
+    }
+}
+
+/// A hold from before the enrollment is unavailable evidence, not an expired hold.
+#[tokio::test]
+async fn an_existing_reader_hold_is_unavailable_under_version_4() {
+    for name in VERSION_4 {
+        let (storage, _) = workspace("epoch-v1-idle.json").await;
+        let (reference, pin) = retain(&storage).await.expect("version 1 is readable");
+        let disclosed = reader_hold_for_disclosure(&storage, PLAN, &pin, &reference, None).await;
+        assert!(disclosed.expect("version 1 is readable").is_some());
+
+        let (_, before) = workspace(name).await;
+        storage
+            .put_raw(
+                RETENTION_MUTATION_EPOCH_PATH,
+                before.clone(),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("epoch");
+        let disclosed = reader_hold_for_disclosure(&storage, PLAN, &pin, &reference, None).await;
+        assert_refused_and_unchanged(disclosed, &storage, &before, name).await;
+        let released = release_reader_hold(&storage, PLAN, &pin, &reference, None).await;
+        assert_refused_and_unchanged(released, &storage, &before, name).await;
     }
 }
 

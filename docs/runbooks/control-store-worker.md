@@ -478,7 +478,11 @@ claim, even one with the same operation ID.
 
 This message does not prove that state. The check behind it sees only that an
 enrollment object exists. A malformed enrollment, a rewound epoch or a foreign
-hold set root gives the same message.
+hold set root gives the same message. The retirement check of a managed table claims
+nothing and reads all three records, so its error separates these states: `an older operation must
+finish before the enrollment can` is row 6, `the enrollment is incomplete` is row 5,
+and `the retention mutation epoch was rewound` covers a rewound epoch and a foreign
+root. That error supports step 1 below. It does not replace steps 2 and 3.
 
 Remedy:
 

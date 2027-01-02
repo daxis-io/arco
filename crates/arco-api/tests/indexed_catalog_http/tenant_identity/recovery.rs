@@ -555,11 +555,14 @@ async fn unreadable_history_of_the_original_does_not_stop_other_creates() {
 async fn a_full_pack_list_after_an_unknown_write_asks_for_maintenance() {
     let case = Recovery::new(true).await;
     let engine = case.store.engine();
-    for number in 0..16_u8 {
+    // Maintenance leaves the last place. The ninth commit after it takes that one.
+    for number in 0..24_u8 {
         let mut txn = engine.begin_points().await.unwrap();
         txn.put("seed", vec![number]).await.unwrap();
         txn.publish().await.unwrap();
-        engine.pack().await.unwrap();
+        if number < 15 {
+            engine.pack().await.unwrap();
+        }
     }
     assert_eq!(engine.selected_pack_paths().await.unwrap().1.len(), 16);
     // HEAD keeps eight unpacked revisions. Leave room for one.

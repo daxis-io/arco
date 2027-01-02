@@ -316,7 +316,7 @@ until the access is granted again:
 
 Until then a principal with `MANAGE` on the metastore can do the work.
 
-Three more things change:
+The following also changes:
 
 - Only a metastore administrator can use a catalog or schema name that leads to no
   object. That includes `default` in a workspace whose legacy catalog has schemas
@@ -337,11 +337,30 @@ Three more things change:
   held the table, not on a schema that has its name now.
 - The Iceberg creates, registrations and property updates, and the native and
   Iceberg creates of a namespace, are authorized like a new request. A retry of an
-  Iceberg create or registration also needs read access to the table, and is refused
-  with `403` and `completed_read_access_required` without it.
+  Iceberg create or registration also needs read access to the object that it made,
+  and is refused with `403` and `completed_read_access_required` without it, whether
+  or not the object still exists. A retry of the native create of a namespace is then
+  answered with the status only, or with `409` on the legacy authority.
+- On the legacy authority, a native create of a schema or table is refused with `412`
+  when its catalog or schema was replaced during the request. The refusal is recorded
+  for its `Idempotency-Key`, like every other `4xx`. A retry with that key gets the
+  same `412`, so it cannot create the object in the replacement. Use a new key for a
+  create that is meant for the replacement.
 - A transaction claim from the last releases before the upgrade recorded the
   catalog and schema names without their IDs. Only a metastore administrator can
   read the outcome of such a transaction or retry it.
+
+### Rolling back
+
+On the `control/v1` authority, a release from before this change cannot read the
+receipts that this release writes for a delete of a catalog, schema or table in a
+scope with its format marker. After a rollback, a retry of such a delete with its
+`Idempotency-Key`, and every tool of the older release that decodes that receipt,
+fails. The delete itself stays done. The catalog loads, and other requests and
+receipts are not affected. Go back to this release to retry or inspect those deletes.
+
+An older release also looks up grants by name again, so grants on an ID have no
+effect there, and rows on a name that were not revoked do.
 
 ## Forward-only orphan exception
 

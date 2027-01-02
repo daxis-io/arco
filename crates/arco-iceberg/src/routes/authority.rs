@@ -7,7 +7,9 @@ use arco_catalog::authz::object_access::{CallerView, CatalogAccess, ObjectPath};
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::writer::Table;
-use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
+use arco_catalog::{
+    CatalogAuthority, CatalogAuthorityKind, RecordedCreate, StateScope, Tier1Compactor,
+};
 
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
@@ -114,9 +116,67 @@ pub(super) async fn require_replay_read(
     if view.tables().table_loadable(schema, table) {
         return Ok(());
     }
-    Err(IcebergError::Forbidden {
+    Err(read_access_required())
+}
+
+/// What a retry of a finished create or registration is told instead of a refusal
+/// that depends on whether the table still exists.
+#[derive(Default)]
+pub(super) struct ReplayDenial(Option<IcebergError>);
+
+impl ReplayDenial {
+    /// Decides on the recorded table ID, whether or not the table still exists.
+    pub(super) async fn of(
+        state: &IcebergState,
+        ctx: &IcebergRequestContext,
+        schema: &ObjectPath,
+        recorded: Option<&RecordedCreate>,
+    ) -> IcebergResult<Self> {
+        let Some(recorded) = recorded.filter(|recorded| recorded.committed) else {
+            return Ok(Self(None));
+        };
+        let view = read_view(state, ctx).await?;
+        let readable = view.tables().table_id_loadable(schema, &recorded.id);
+        Ok(Self((!readable).then(read_access_required)))
+    }
+
+    /// Replaces the refusal of a step by the one for a caller without read access. A
+    /// server error stays: the retry can still have a publication to finish, and its
+    /// client has to send it again.
+    pub(super) fn instead_of<T>(&mut self, outcome: IcebergResult<T>) -> IcebergResult<T> {
+        match outcome {
+            Err(error) if !error.status_code().is_server_error() => {
+                Err(self.0.take().unwrap_or(error))
+            }
+            outcome => outcome,
+        }
+    }
+}
+
+/// Requires that the caller may see the namespace that an earlier attempt of its
+/// create made, whether or not it still exists.
+pub(super) async fn require_recorded_namespace_read(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    path: &ObjectPath,
+    namespace: &str,
+    recorded: Option<RecordedCreate>,
+) -> IcebergResult<()> {
+    let Some(recorded) = recorded.filter(|recorded| recorded.committed) else {
+        return Ok(());
+    };
+    let schema = path.clone().with_schema(namespace, Some(recorded.id));
+    let view = read_view(state, ctx).await?;
+    if view.tables().schema_visible(&schema) {
+        return Ok(());
+    }
+    Err(read_access_required())
+}
+
+fn read_access_required() -> IcebergError {
+    IcebergError::Forbidden {
         message: "completed_read_access_required".to_string(),
-    })
+    }
 }
 
 /// Requires `MODIFY` on the table a commit is for. An absent table is decided

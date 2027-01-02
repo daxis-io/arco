@@ -722,9 +722,15 @@ impl<'a> TableVisibility<'a> {
     /// table. `BROWSE` is not enough. A metastore administrator may.
     #[must_use]
     pub fn table_loadable(&self, path: &ObjectPath, table: &Table) -> bool {
-        path.holds(table)
-            && (self.allows(&Securable::Metastore, Privilege::Manage)
-                || (self.gates(path) && self.holds(&table.id)))
+        path.holds(table) && self.table_id_loadable(path, &table.id)
+    }
+
+    /// [`Self::table_loadable`] for the ID of a table that was in the path's schema
+    /// and may be gone. So a caller without access to it does not learn which.
+    #[must_use]
+    pub fn table_id_loadable(&self, path: &ObjectPath, table_id: &str) -> bool {
+        self.allows(&Securable::Metastore, Privilege::Manage)
+            || (self.gates(path) && self.holds(table_id))
     }
 }
 

@@ -48,7 +48,7 @@ use arco_core::{
 
 use crate::authz::object_access::ObjectPath;
 use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
-use crate::catalog_authority::TableExpectation;
+use crate::catalog_authority::{RecordedCreate, TableExpectation};
 use crate::error::{CatalogError, Result};
 use crate::event_writer::EventWriter;
 use crate::idempotency::{
@@ -4327,14 +4327,14 @@ impl CatalogWriter {
         opts: WriteOptions,
     ) -> Result<Schema> {
         opts.reject_legacy_decision()?;
-        let request_hash = Self::idempotency_request_hash(&serde_json::json!({
-            "catalog": catalog,
-            "schema": schema,
-            "description": description,
-            "properties": properties,
-            "storage_root": storage_root,
-            "if_match": opts.if_match.map(|version| version.as_u64()),
-        }))?;
+        let request_hash = Self::idempotency_request_hash(&Self::create_schema_request(
+            catalog,
+            schema,
+            description,
+            properties.as_ref(),
+            storage_root,
+            &opts,
+        ))?;
         // What the create records about its caller (ADR-045 sections 4.1,
         // 7.1 and 14.3). It changes no allow or deny decision.
         let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
@@ -5973,6 +5973,76 @@ impl CatalogWriter {
             .admits(&marker.request_hash, binding.as_ref())
             .then_some(marker.entity_id)
             .flatten())
+    }
+
+    /// The table that an earlier attempt of exactly this registration, by this
+    /// caller, made or reserved an ID for. Reads only.
+    pub(crate) async fn recorded_registration(
+        &self,
+        catalog: &str,
+        schema: &str,
+        req: &RegisterTableInSchemaRequest,
+        opts: &WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        let request = Self::registration_request(catalog, schema, req, opts);
+        self.recorded_create(CatalogOperation::RegisterTableInSchema, &request, opts)
+            .await
+    }
+
+    /// The schema that an earlier attempt of exactly this create, by this caller,
+    /// made or reserved an ID for. Reads only.
+    pub(crate) async fn recorded_schema(
+        &self,
+        catalog: &str,
+        schema: &str,
+        description: Option<&str>,
+        opts: &WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        let request = Self::create_schema_request(catalog, schema, description, None, None, opts);
+        self.recorded_create(CatalogOperation::CreateSchema, &request, opts)
+            .await
+    }
+
+    async fn recorded_create(
+        &self,
+        operation: CatalogOperation,
+        request: &serde_json::Value,
+        opts: &WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        let Some(key) = &opts.idempotency_key else {
+            return Ok(None);
+        };
+        let key = CatalogIdempotencyMarker::hash_key(key.as_str());
+        let Some((marker, _)) = self.idempotency_store().load(operation, &key).await? else {
+            return Ok(None);
+        };
+        let hash = Self::idempotency_request_hash(request)?;
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
+        let binding = identity.request_binding(operation.as_str(), &hash)?;
+        if !marker.admits(&hash, binding.as_ref()) {
+            return Ok(None);
+        }
+        let committed = marker.status == IdempotencyStatus::Committed;
+        Ok(marker.entity_id.map(|id| RecordedCreate { id, committed }))
+    }
+
+    /// The fields that bind the key of a schema create.
+    fn create_schema_request(
+        catalog: &str,
+        schema: &str,
+        description: Option<&str>,
+        properties: Option<&BTreeMap<String, String>>,
+        storage_root: Option<&str>,
+        opts: &WriteOptions,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "catalog": catalog,
+            "schema": schema,
+            "description": description,
+            "properties": properties,
+            "storage_root": storage_root,
+            "if_match": opts.if_match.map(|version| version.as_u64()),
+        })
     }
 
     /// Whether this registration would claim its key and register a table,

@@ -246,12 +246,18 @@ pub(crate) async fn create_namespace(
     .await?;
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = authority::write_options(&state, &ctx).with_expected_path(path);
+    let mut options = authority::write_options(&state, &ctx).with_expected_path(path.clone());
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
     }
     options = authority::with_receipt_access(&state, &ctx, options).await;
+    let recorded = catalog
+        .recorded_native_namespace(&namespace_name, description.as_deref(), &options)
+        .await
+        .map_err(IcebergError::from)?;
+    authority::require_recorded_namespace_read(&state, &ctx, &path, &namespace_name, recorded)
+        .await?;
 
     let ns = catalog
         .create_native_namespace(&namespace_name, description.as_deref(), options)

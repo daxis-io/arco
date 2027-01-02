@@ -13,13 +13,14 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query as AxumQuery, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use arco_catalog::CatalogAuthorityKind;
+use arco_catalog::idempotency::replay_target_unavailable;
 use arco_uc::catalog_access::CatalogAccess;
 
 use crate::context::RequestContext;
@@ -100,7 +101,7 @@ pub(crate) async fn create_namespace(
     ctx: RequestContext,
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateNamespaceRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     tracing::info!(
         tenant = %ctx.tenant,
         workspace = %ctx.workspace,
@@ -123,7 +124,7 @@ pub(crate) async fn create_namespace(
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id)
-        .with_expected_path(path);
+        .with_expected_path(path.clone());
 
     let options = if let Some(key) = ctx.idempotency_key.as_ref() {
         options.with_idempotency_key(key)
@@ -132,8 +133,26 @@ pub(crate) async fn create_namespace(
     };
     let options = catalog_authz::with_receipt_access(&state, &ctx, options).await;
 
-    let ns = catalog_authority::resolve(&state, &ctx)
-        .await?
+    let authority = catalog_authority::resolve(&state, &ctx).await?;
+    let recorded = authority
+        .recorded_native_namespace(&req.name, req.description.as_deref(), &options)
+        .await
+        .map_err(ApiError::from)?;
+    if let Some(recorded) = recorded.filter(|recorded| recorded.committed) {
+        // Decided on the recorded ID, whether or not the namespace still exists.
+        let schema = path.with_schema(&req.name, Some(recorded.id));
+        let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
+        if !view.schema_visible(&schema) {
+            return match authority.kind() {
+                CatalogAuthorityKind::ControlV1 => {
+                    Ok(catalog_authz::completed_create::<NamespaceResponse>(None))
+                }
+                CatalogAuthorityKind::Legacy => Err(ApiError::from(replay_target_unavailable())),
+            };
+        }
+    }
+
+    let ns = authority
         .create_native_namespace(&req.name, req.description.as_deref(), options)
         .await
         .map_err(ApiError::from)?;
@@ -146,7 +165,7 @@ pub(crate) async fn create_namespace(
         updated_at: format_timestamp(ns.updated_at),
     };
 
-    Ok((StatusCode::CREATED, Json(response)))
+    Ok((StatusCode::CREATED, Json(response)).into_response())
 }
 
 /// List all namespaces.

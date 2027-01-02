@@ -328,6 +328,8 @@ struct Fixture {
     storage: ScopedStorage,
     kind: Kind,
     control_v1: bool,
+    /// The format of the table that [`Self::create_child`] makes.
+    table_format: &'static str,
     /// The securables that the ledger has.
     seeded: Arc<Mutex<BTreeSet<(String, String)>>>,
 }
@@ -353,6 +355,7 @@ impl Fixture {
             storage,
             kind,
             control_v1,
+            table_format: "delta",
             seeded: Arc::default(),
         };
         fixture
@@ -389,13 +392,16 @@ impl Fixture {
 
     /// Creates `kept` in the object.
     async fn create_child(&self, name: &str) {
-        let (uri, body) = match self.kind {
+        let (uri, mut body) = match self.kind {
             Kind::Catalog => (format!("{name}/schemas"), json!({"name": "kept"})),
             Kind::Schema => (
                 format!("default/schemas/{name}/tables"),
                 native_table("kept"),
             ),
         };
+        if self.kind == Kind::Schema {
+            body["format"] = json!(self.table_format);
+        }
         self.admin("POST", &format!("/api/v1/catalogs/{uri}"), Some(body))
             .await;
     }
@@ -741,7 +747,7 @@ mod finished_changes {
     const UNUSED_KEY: &str = "0190d6a4-0000-7000-8000-0000000000a2";
 
     /// The Iceberg create and property update are decided by other rules.
-    const KEYED: [&str; 10] = [
+    const KEYED: [&str; 11] = [
         "native create schema",
         "UC create schema",
         "native create table",
@@ -750,6 +756,7 @@ mod finished_changes {
         "UC update",
         "UC rename",
         "UC drop",
+        "UC force drop",
         "native drop",
         "Iceberg drop",
     ];
@@ -922,6 +929,127 @@ mod finished_changes {
         a_retry_is_answered_from_its_own_receipt(Kind::Schema).await;
     }
 
+    /// As the other changes, for a catalog create. Only an administrator may make
+    /// one, so the caller loses that right instead.
+    #[tokio::test]
+    async fn a_catalog_create_retry_is_answered_from_its_own_receipt() {
+        let scope = arco_core::ControlPlaneScope::workspace_alias(TENANT, WORKSPACE);
+        let metastore = scope.expect("scope").metastore_id().to_string();
+        let status_only = json!({"status": "committed", "replayed": true});
+        for uri in ["/api/v1/catalogs".to_string(), format!("{UC}/catalogs")] {
+            let fixture = Fixture::new(Kind::Catalog, true).await;
+            let storage = &fixture.storage;
+            publish_marker(storage).await.expect("marker");
+            seed_principal(storage, TWIN).await.expect("twin");
+            let object = ("METASTORE", metastore.as_str());
+            for user in [OWNER, TWIN] {
+                grant(storage, user, "MANAGE", object).await.expect("grant");
+            }
+            let send = |user: &'static str, key: &'static str| {
+                let (app, uri) = (fixture.app.clone(), uri.clone());
+                async move {
+                    let body = Some(json!({"name": "fresh"}));
+                    let (status, body) =
+                        send_keyed(&app, user, "POST", &uri, body, Some(key)).await;
+                    (status, without_request_id(body))
+                }
+            };
+            let first = send(OWNER, KEY).await;
+            assert!(first.0.is_success(), "{uri}: {first:?}");
+            let created = fixture.catalog_id("fresh").await;
+            fixture.rename("fresh", "elsewhere").await;
+            fixture.create("fresh").await;
+            assert_eq!(send(OWNER, KEY).await, first, "{uri}");
+
+            for user in [OWNER, TWIN] {
+                revoke(storage, user, "MANAGE", object)
+                    .await
+                    .expect("revoke");
+            }
+            let replacement = fixture.catalog_id("fresh").await;
+            fixture.grant_on("CATALOG", &replacement, &["BROWSE"]).await;
+            let reply = send(OWNER, KEY).await;
+            assert_eq!(reply, (StatusCode::OK, status_only.clone()), "{uri}");
+            let refused = send(TWIN, KEY).await;
+            assert_eq!(refused.0, StatusCode::FORBIDDEN, "{uri}: {refused:?}");
+            assert_eq!(refused, send(TWIN, UNUSED_KEY).await, "{uri}");
+            fixture.grant_on("CATALOG", &created, &["BROWSE"]).await;
+            let (status, body) = send(OWNER, KEY).await;
+            assert_eq!(status, first.0, "{uri}: {body}");
+            assert_eq!(body["name"], "fresh", "{uri}: {body}");
+        }
+    }
+
+    /// `BROWSE` shows that the object exists, and not where its data is or what its
+    /// properties say.
+    #[tokio::test]
+    async fn a_retry_with_browse_hides_storage_fields_and_properties() {
+        let mut creates = Kind::Schema.child_creates("sales");
+        creates.retain(|change| ["native create table", "UC create table"].contains(&change.what));
+        for create in &mut creates {
+            let body = create.body.as_mut().expect("body");
+            if create.what == "UC create table" {
+                body["properties"] = json!({"team": "finance"});
+            } else {
+                body["location"] = json!("s3://bucket/native_child");
+            }
+        }
+        let mut cases: Vec<_> = creates.into_iter().map(|c| (Kind::Schema, c)).collect();
+        for kind in [Kind::Catalog, Kind::Schema] {
+            let updates = kind.changes(kind.name()).into_iter();
+            cases.extend(
+                updates
+                    .filter(|change| change.what == "UC update")
+                    .map(|mut change| {
+                        change.body = Some(json!({"properties": {"team": "finance"}}));
+                        (kind, change)
+                    }),
+            );
+        }
+        assert_eq!(cases.len(), 4);
+        for (kind, change) in cases {
+            let what = format!("{kind:?} {}", change.what);
+            let fixture = Fixture::new(kind, true).await;
+            publish_marker(&fixture.storage).await.expect("marker");
+            let parent = if kind == Kind::Schema {
+                "default"
+            } else {
+                "lake"
+            };
+            let catalog = fixture.catalog_id(parent).await;
+            fixture.grant_on("CATALOG", &catalog, &["MANAGE"]).await;
+            let object = fixture.id(kind.name()).await;
+            let mut managed = vec![("CATALOG", &catalog)];
+            if kind == Kind::Schema {
+                fixture.grant_on("SCHEMA", &object, &["MANAGE"]).await;
+                managed.push(("SCHEMA", &object));
+            }
+            let send = || {
+                let body = change.body.clone();
+                let app = &fixture.app;
+                send_keyed(app, OWNER, change.method, &change.uri, body, Some(KEY))
+            };
+            let (status, first) = send().await;
+            assert!(status.is_success(), "{what}: {status} {first}");
+
+            fixture.grant_on("CATALOG", &catalog, &["BROWSE"]).await;
+            for (object_type, id) in managed {
+                revoke(&fixture.storage, OWNER, "MANAGE", (object_type, id))
+                    .await
+                    .expect("revoke");
+            }
+            let (again, shown) = send().await;
+            assert_eq!(again, status, "{what}: {shown}");
+            let text = shown.to_string();
+            assert!(!text.contains("s3://"), "{what}: {shown}");
+            assert!(!text.contains("finance"), "{what}: {shown}");
+            assert_eq!(shown["name"], first["name"], "{what}: {shown}");
+            assert!(shown.get("status").is_none(), "{what}: {shown}");
+            let all = first.to_string();
+            assert!(all.contains("s3://") || all.contains("finance"), "{all}");
+        }
+    }
+
     /// A receipt from before the format-capability marker names no caller. It
     /// admits nobody, and a caller who may change the replacement is not shown the
     /// object that the receipt is about.
@@ -1053,6 +1181,201 @@ async fn an_iceberg_create_retry_needs_read_access() {
     }
 }
 
+const STAGED: &str = "staged/metadata/v1.metadata.json";
+
+/// A schema in which [`OWNER`] may create tables, and one metadata file to register.
+async fn registration_fixture(control_v1: bool) -> Fixture {
+    let fixture = Fixture::new(Kind::Schema, control_v1).await;
+    let catalog = fixture.catalog_id("default").await;
+    let schema = fixture.id("sales").await;
+    fixture
+        .grant_on("CATALOG", &catalog, &["USE_CATALOG"])
+        .await;
+    fixture
+        .grant_on("SCHEMA", &schema, &["USE_SCHEMA", "CREATE_TABLE"])
+        .await;
+    let metadata = json!({
+        "format-version": 2,
+        "table-uuid": "550e8400-e29b-41d4-a716-446655440000",
+        "location": format!("tenant={TENANT}/workspace={WORKSPACE}/warehouse/orders"),
+        "last-sequence-number": 0,
+        "last-updated-ms": 1_700_000_000_000_i64,
+        "last-column-id": 1,
+        "current-schema-id": 0,
+        "schemas": [{"schema-id": 0, "type": "struct", "fields": [
+            {"id": 1, "name": "id", "type": "long", "required": true},
+        ]}],
+        "snapshots": [], "snapshot-log": [], "metadata-log": [],
+        "properties": {"team": "finance"},
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 0,
+        "refs": {},
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}],
+    });
+    fixture
+        .storage
+        .put_raw(
+            STAGED,
+            bytes::Bytes::from(metadata.to_string()),
+            arco_core::storage::WritePrecondition::None,
+        )
+        .await
+        .expect("stage metadata");
+    fixture
+}
+
+async fn register(
+    fixture: &Fixture,
+    user: &str,
+    key: &str,
+    metadata: &str,
+    overwrite: bool,
+) -> (StatusCode, Value) {
+    let uri = format!("{ICEBERG}/namespaces/sales/register");
+    let body = json!({"name": "orders", "metadata-location": metadata, "overwrite": overwrite});
+    let (status, body) = send_keyed(&fixture.app, user, "POST", &uri, Some(body), Some(key)).await;
+    (status, without_request_id(body))
+}
+
+/// The key of a registration lets its request meet the table that it made. It opens
+/// nothing for another caller, for another request of the same caller, or, when the
+/// receipt names no caller, for anyone but an administrator. They get the answers of
+/// an unused key, whatever metadata file they name.
+async fn a_registration_key_admits_only_its_own_request(bound: bool, overwrite: bool) {
+    use support::catalog_grants::publish_marker;
+    const KEY: &str = "0190d6a4-0000-7000-8000-0000000000c1";
+    const UNUSED: &str = "0190d6a4-0000-7000-8000-0000000000c2";
+    const MISSING: &str = "staged/metadata/missing.metadata.json";
+    // A legacy record without a caller follows the rule of the other legacy creates.
+    for (control_v1, creator) in [(true, ADMIN), (true, OWNER), (false, ADMIN), (false, OWNER)] {
+        if !control_v1 && !bound {
+            continue;
+        }
+        let case = format!(
+            "control_v1={control_v1} bound={bound} creator={creator} overwrite={overwrite}"
+        );
+        let fixture = registration_fixture(control_v1).await;
+        if bound {
+            publish_marker(&fixture.storage).await.expect("marker");
+        }
+        let first = register(&fixture, creator, KEY, STAGED, false).await;
+        assert_eq!(first.0, StatusCode::OK, "{case}: {}", first.1);
+        let own = first.1["metadata-location"].as_str().expect("location");
+        let before = fixture.content("sales").await;
+
+        let wanted = if overwrite {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::CONFLICT
+        };
+        for metadata in [STAGED, MISSING, own] {
+            if bound && creator == OWNER && metadata == STAGED {
+                continue;
+            }
+            let reply = register(&fixture, OWNER, KEY, metadata, overwrite).await;
+            assert_eq!(reply.0, wanted, "{case} {metadata}: {}", reply.1);
+            let unused = register(&fixture, OWNER, UNUSED, metadata, overwrite).await;
+            assert_eq!(reply, unused, "{case} {metadata}");
+        }
+        assert_eq!(fixture.content("sales").await, before, "{case}");
+
+        // The request itself is still answered, here to those who may read the table.
+        if !bound || creator == ADMIN {
+            let reply = register(&fixture, ADMIN, KEY, STAGED, overwrite).await;
+            assert_eq!(reply, first, "{case}");
+        } else {
+            let (status, body) = register(&fixture, OWNER, KEY, STAGED, overwrite).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {body}");
+            let text = body.to_string();
+            assert!(text.contains("completed_read_access_required"), "{body}");
+            let tables = "/api/v1/catalogs/default/schemas/sales/tables";
+            let tables = fixture.admin("GET", tables, None).await;
+            let table = id_of(&tables["tables"], "orders");
+            fixture.grant_on("TABLE", &table, &["SELECT"]).await;
+            let reply = register(&fixture, OWNER, KEY, STAGED, overwrite).await;
+            assert_eq!(reply, first, "{case}");
+        }
+        assert_eq!(fixture.content("sales").await, before, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_registration_key_without_a_caller_admits_nobody() {
+    a_registration_key_admits_only_its_own_request(false, false).await;
+}
+
+#[tokio::test]
+async fn a_registration_key_without_a_caller_admits_no_overwrite() {
+    a_registration_key_admits_only_its_own_request(false, true).await;
+}
+
+#[tokio::test]
+async fn a_registration_key_of_a_caller_admits_no_changed_request() {
+    a_registration_key_admits_only_its_own_request(true, false).await;
+}
+
+#[tokio::test]
+async fn a_registration_key_of_a_caller_admits_no_changed_overwrite() {
+    a_registration_key_admits_only_its_own_request(true, true).await;
+}
+
+/// A creator who may not read the table is not told whether it still exists. The retry
+/// still finishes a publication that the first attempt left unfinished.
+#[tokio::test]
+async fn an_iceberg_retry_without_read_access_does_not_tell_that_the_table_is_gone() {
+    use support::catalog_grants::publish_marker;
+    const KEY: &str = "0190d6a4-0000-7000-8000-0000000000c3";
+    for control_v1 in [false, true] {
+        for registers in [false, true] {
+            let case = format!("control_v1={control_v1} registers={registers}");
+            let fixture = registration_fixture(control_v1).await;
+            publish_marker(&fixture.storage).await.expect("marker");
+            let retry = || async {
+                if registers {
+                    return register(&fixture, OWNER, KEY, STAGED, false).await;
+                }
+                let uri = format!("{ICEBERG}/namespaces/sales/tables");
+                let body = Some(json!({
+                    "name": "orders",
+                    "schema": {"type": "struct", "schema-id": 0, "fields": [
+                        {"id": 1, "name": "id", "required": true, "type": "long"},
+                    ]},
+                }));
+                let (status, body) =
+                    send_keyed(&fixture.app, OWNER, "POST", &uri, body, Some(KEY)).await;
+                (status, without_request_id(body))
+            };
+            let (status, first) = retry().await;
+            assert_eq!(status, StatusCode::OK, "{case}: {first}");
+            let id = first["metadata"]["table-uuid"].as_str().expect("ID");
+            let pointer = arco_iceberg::pointer::IcebergTablePointer::storage_path(
+                &id.parse().expect("table UUID"),
+            );
+            fixture.storage.delete(&pointer).await.expect("pointer");
+
+            let live = retry().await;
+            assert_eq!(live.0, StatusCode::FORBIDDEN, "{case}: {}", live.1);
+            let finished = fixture.storage.head_raw(&pointer).await.expect("head");
+            assert!(finished.is_some(), "{case}: the publication is unfinished");
+
+            let table = "/api/v1/namespaces/sales/tables/orders";
+            fixture.admin("DELETE", table, None).await;
+            assert_eq!(retry().await, live, "{case}: dropped");
+            let tables = "/api/v1/namespaces/sales/tables";
+            fixture
+                .admin("POST", tables, Some(native_table("orders")))
+                .await;
+            assert_eq!(retry().await, live, "{case}: replaced");
+
+            fixture.grant_on("TABLE", id, &["SELECT"]).await;
+            let (status, body) = retry().await;
+            assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        }
+    }
+}
+
 /// The refusal of an Iceberg change without a principal does not tell whether the
 /// workspace is ready.
 #[tokio::test]
@@ -1099,6 +1422,100 @@ async fn an_iceberg_change_without_a_principal_is_refused_first() {
     }
 }
 
+/// A retry of a namespace create shows the namespace only to a caller who may see it,
+/// as the other schema creates do. The permission view is supplied: the ledger does
+/// not compile `CREATE_SCHEMA` yet, and every other right to create one also shows it.
+#[cfg(feature = "test-utils")]
+mod namespace_retries {
+    use arco_catalog::authz::compiler::{CompiledPermissionRow, CompiledPermissionSet};
+    use arco_catalog::authz::privileges::Privilege;
+    use arco_uc::permissions::CompiledPermissionSource;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Permissions(Mutex<Vec<(&'static str, String, Privilege)>>);
+
+    #[async_trait::async_trait]
+    impl CompiledPermissionSource for Permissions {
+        async fn compiled_permissions(
+            &self,
+            _tenant: &str,
+            _workspace: &str,
+        ) -> arco_catalog::Result<Arc<CompiledPermissionSet>> {
+            let rows = self.0.lock().expect("rows").clone().into_iter();
+            let rows = rows.map(|(object_type, id, privilege)| CompiledPermissionRow {
+                principal_id: OWNER.into(),
+                object_id: id.clone(),
+                object_type: object_type.into(),
+                privilege,
+                source: "grant".into(),
+                source_grant_id: Some(format!("{object_type}-{id}-{privilege}")),
+                source_principal_id: OWNER.into(),
+                source_object_id: id.clone(),
+                inheritance_path: id,
+                grant_option: false,
+                group_snapshot_version: "groups".into(),
+            });
+            Ok(Arc::new(CompiledPermissionSet::new(
+                "event_1",
+                "groups",
+                true,
+                rows.collect(),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hidden_namespace_answers_like_a_dropped_one() {
+        for control_v1 in [false, true] {
+            for (uri, body) in [
+                ("/api/v1/namespaces".to_string(), json!({"name": "child"})),
+                (
+                    format!("{ICEBERG}/namespaces"),
+                    json!({"namespace": ["child"]}),
+                ),
+            ] {
+                let case = format!("control_v1={control_v1} {uri}");
+                let fixture = Fixture::new(Kind::Schema, control_v1).await;
+                support::catalog_grants::publish_marker(&fixture.storage)
+                    .await
+                    .expect("marker");
+                let catalog = fixture.catalog_id("default").await;
+                let source = Arc::new(Permissions::default());
+                let grant = |row| source.0.lock().expect("rows").push(row);
+                grant(("CATALOG", catalog.clone(), Privilege::UseCatalog));
+                grant(("CATALOG", catalog, Privilege::CreateSchema));
+                let app = server(&fixture.backend, control_v1)
+                    .test_router_with_catalog_permissions(source.clone());
+                let create = || async {
+                    let key = Some("0190d6a4-0000-7000-8000-0000000000d1");
+                    let body = Some(body.clone());
+                    let (status, body) = send_keyed(&app, OWNER, "POST", &uri, body, key).await;
+                    (status, without_request_id(body))
+                };
+                let first = create().await;
+                assert!(first.0.is_success(), "{case}: {first:?}");
+                let id = fixture.id("child").await;
+                let hidden = create().await;
+                let wanted = match (uri.starts_with(ICEBERG), control_v1) {
+                    (true, _) => StatusCode::FORBIDDEN,
+                    (false, true) => StatusCode::OK,
+                    (false, false) => StatusCode::CONFLICT,
+                };
+                assert_eq!(hidden.0, wanted, "{case}: {}", hidden.1);
+                assert!(!hidden.1.to_string().contains(&id), "{case}: {}", hidden.1);
+
+                grant(("SCHEMA", id, Privilege::UseSchema));
+                assert_eq!(create().await, first, "{case}");
+                source.0.lock().expect("rows").pop();
+                fixture.drop_object("child").await;
+                assert_eq!(create().await, hidden, "{case}: dropped");
+            }
+        }
+    }
+}
+
 /// Another object gets the name between the permission check and the commit.
 #[cfg(feature = "test-utils")]
 mod swapped_during_the_request {
@@ -1114,7 +1531,10 @@ mod swapped_during_the_request {
     use arco_uc::permissions::{CompiledPermissionSource, MetastorePermissionSource};
     use bytes::Bytes;
 
-    use super::support::{catalog_create_schema_request, catalog_register_table_request};
+    use super::support::{
+        catalog_create_schema_request, catalog_drop_table_request, catalog_register_table_request,
+        catalog_rename_table_request, catalog_update_table_request,
+    };
     use super::*;
 
     for_each_case!(
@@ -1349,6 +1769,12 @@ mod swapped_during_the_request {
         });
         for (method, uri, body, refusal) in [
             (
+                "DELETE",
+                format!("{ICEBERG}/namespaces/sales/tables/kept"),
+                None,
+                StatusCode::CONFLICT,
+            ),
+            (
                 "PUT",
                 table.to_string(),
                 Some(json!({"description": "changed"})),
@@ -1376,7 +1802,11 @@ mod swapped_during_the_request {
             for control_v1 in [false, true] {
                 for swap in [Swap::BeforeDecision, Swap::BeforeFirstWrite] {
                     let what = format!("{method} {uri} control_v1={control_v1} {swap:?}");
-                    let fixture = Fixture::new(Kind::Schema, control_v1).await;
+                    let mut fixture = Fixture::new(Kind::Schema, control_v1).await;
+                    // The Iceberg drop reaches only Iceberg tables.
+                    if uri.contains("/namespaces/sales/tables/") && uri.starts_with(ICEBERG) {
+                        fixture.table_format = "iceberg";
+                    }
                     fixture.create_child("sales").await;
                     fixture.grant_management().await;
                     let tables = "/api/v1/catalogs/default/schemas/sales/tables";
@@ -1408,15 +1838,37 @@ mod swapped_during_the_request {
     }
 
     /// The transaction service, alone and in a root, creates a child in the
-    /// object that it was authorized on or nowhere. It serves the legacy
-    /// authority only.
+    /// object that it was authorized on or nowhere, and changes a table only in the
+    /// schema that it was authorized on. It serves the legacy authority only.
     #[tokio::test]
     async fn no_transaction_reaches_the_replacement() {
-        for kind in [Kind::Catalog, Kind::Schema] {
-            let request = match kind {
-                Kind::Catalog => catalog_create_schema_request("", "", "lake", "child"),
-                Kind::Schema => catalog_register_table_request("", "", "sales", "child"),
-            };
+        for (kind, changes_table, request) in [
+            (
+                Kind::Catalog,
+                false,
+                catalog_create_schema_request("", "", "lake", "child"),
+            ),
+            (
+                Kind::Schema,
+                false,
+                catalog_register_table_request("", "", "sales", "child"),
+            ),
+            (
+                Kind::Schema,
+                true,
+                catalog_update_table_request("", "", "sales", "kept", Some("changed")),
+            ),
+            (
+                Kind::Schema,
+                true,
+                catalog_rename_table_request("", "", "default", "sales", "kept", "moved"),
+            ),
+            (
+                Kind::Schema,
+                true,
+                catalog_drop_table_request("", "", "sales", "kept"),
+            ),
+        ] {
             let root = CommitRootTransactionRequest {
                 mutations: vec![DomainMutation {
                     kind: request.ddl.clone().map(domain_mutation::Kind::Catalog),
@@ -1428,9 +1880,16 @@ mod swapped_during_the_request {
                 (false, Swap::BeforeFirstWrite),
                 (true, Swap::BeforeFirstWrite),
             ] {
-                let what = format!("{kind:?} in_root={in_root} {swap:?}");
+                let what = format!("{request:?} in_root={in_root} {swap:?}");
                 let fixture = Fixture::new(kind, false).await;
                 fixture.grant_management().await;
+                if changes_table {
+                    fixture.create_child("sales").await;
+                    let tables = "/api/v1/catalogs/default/schemas/sales/tables";
+                    let tables = fixture.admin("GET", tables, None).await;
+                    let id = id_of(&tables["tables"], "kept");
+                    fixture.grant_on("TABLE", &id, &["MANAGE"]).await;
+                }
                 let (app, source) = swapping_router(&fixture, swap);
                 let request = if in_root {
                     let path = "/api/v1/transactions/commitRootTransaction";

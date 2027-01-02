@@ -7,9 +7,9 @@
 
 use super::{
     Catalog, CatalogAuthority, CatalogError, CatalogPatch, ControlCatalogAuthority, FrozenCommand,
-    FrozenMutation, MutationResponseV1, ObjectPath, RegisterTableInSchemaRequest, Result, Schema,
-    SchemaPatch, StoredReceipt, Table, WriteIdentity, WriteOptions, freeze_mutation,
-    idempotency_conflict, response_catalog, response_schema, response_table,
+    FrozenMutation, MutationResponseV1, ObjectPath, RecordedCreate, RegisterTableInSchemaRequest,
+    Result, Schema, SchemaPatch, StoredReceipt, Table, WriteIdentity, WriteOptions,
+    freeze_mutation, idempotency_conflict, response_catalog, response_schema, response_table,
 };
 use crate::state_store::ArcoStateReader;
 use std::collections::BTreeMap;
@@ -44,32 +44,13 @@ impl CompletedChanges {
         &self,
         family: &'static str,
         command: &FrozenCommand,
-        opts: WriteOptions,
+        mut opts: WriteOptions,
     ) -> Result<Option<MutationResponseV1>> {
-        let authority = &self.0;
-        if opts.idempotency_key.is_none() || authority.projection_notifier_v2.is_some() {
+        if opts.caller.is_none() {
             return Ok(None);
         }
-        let frozen = freeze_mutation(family, command, opts)?;
-        let gate = authority.write_format_gate().await?;
-        let identity =
-            WriteIdentity::resolve_with(&authority.authority_scope, frozen.caller.as_ref(), || {
-                std::future::ready(Ok(gate))
-            })
-            .await?;
-        let binding = identity.request_binding(frozen.family, &frozen.digest)?;
-        let Some(bytes) = authority.store.get(&frozen.receipt_key).await? else {
-            return Ok(None);
-        };
-        let receipt = StoredReceipt::decode(&bytes)?;
-        if matches!(receipt, StoredReceipt::Unbound(_)) {
-            return Ok(None);
-        }
-        match receipt.replay(frozen.family, &frozen.digest, binding.as_ref()) {
-            Ok(response) => Ok(Some(response)),
-            Err(CatalogError::PreconditionFailed { .. }) => Ok(None),
-            Err(error) => Err(error),
-        }
+        opts.unattributed_receipts = false;
+        self.0.recorded_response(family, command, opts).await
     }
 
     /// The catalog as the finished create recorded it.
@@ -246,20 +227,111 @@ impl CompletedChanges {
     }
 }
 
+impl ControlCatalogAuthority {
+    /// The response that a receipt records for exactly this request, by this
+    /// caller. `None` for every receipt that the change itself would refuse, so that
+    /// its key looks unused.
+    async fn recorded_response(
+        &self,
+        family: &'static str,
+        command: &FrozenCommand,
+        opts: WriteOptions,
+    ) -> Result<Option<MutationResponseV1>> {
+        if opts.idempotency_key.is_none() || self.projection_notifier_v2.is_some() {
+            return Ok(None);
+        }
+        let frozen = freeze_mutation(family, command, opts)?;
+        let gate = self.write_format_gate().await?;
+        let identity =
+            WriteIdentity::resolve_with(&self.authority_scope, frozen.caller.as_ref(), || {
+                std::future::ready(Ok(gate))
+            })
+            .await?;
+        let binding = identity.request_binding(frozen.family, &frozen.digest)?;
+        let Some(bytes) = self.store.get(&frozen.receipt_key).await? else {
+            return Ok(None);
+        };
+        let receipt = StoredReceipt::decode(&bytes)?;
+        let replay = require_receipt_access(&frozen, &receipt)
+            .and_then(|()| receipt.replay(frozen.family, &frozen.digest, binding.as_ref()));
+        match replay {
+            Ok(response) => Ok(Some(response)),
+            Err(CatalogError::PreconditionFailed { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// See [`CatalogAuthority::recorded_native_registration`].
+    pub(super) async fn recorded_registration(
+        &self,
+        schema: &str,
+        request: &RegisterTableInSchemaRequest,
+        opts: WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        let command = FrozenCommand::RegisterTable {
+            id: String::new(),
+            column_ids: Vec::new(),
+            catalog: "default".to_string(),
+            schema: schema.to_string(),
+            request: request.clone(),
+        };
+        let response = self.recorded_response("register_table", &command, opts);
+        let table = response.await?.map(response_table).transpose()?;
+        Ok(table.map(|table| RecordedCreate {
+            id: table.id,
+            committed: true,
+        }))
+    }
+
+    /// See [`CatalogAuthority::recorded_native_namespace`].
+    pub(super) async fn recorded_namespace(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        opts: WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        let command = FrozenCommand::CreateSchema {
+            id: String::new(),
+            catalog: "default".to_string(),
+            name: name.to_string(),
+            description: description.map(str::to_string),
+            properties: None,
+            storage_root: None,
+        };
+        let response = self.recorded_response("create_schema", &command, opts);
+        let schema = response.await?.map(response_schema).transpose()?;
+        Ok(schema.map(|schema| RecordedCreate {
+            id: schema.id,
+            committed: true,
+        }))
+    }
+}
+
+/// Whether a receipt may answer a named caller at all. One that does not name its
+/// principal answers only a metastore administrator (ADR-045 section 7.5): nobody
+/// else can show that the receipt is theirs.
+pub(super) const fn may_use_receipt(
+    receipt: &StoredReceipt,
+    has_caller: bool,
+    unattributed_receipts: bool,
+) -> bool {
+    matches!(receipt, StoredReceipt::Bound(_)) || !has_caller || unattributed_receipts
+}
+
 /// Refuses a receipt that does not name its principal to a named caller, unless the
-/// caller is a metastore administrator (ADR-045 section 7.5). Nobody else can show
-/// that the receipt is theirs.
+/// caller is a metastore administrator. See [`may_use_receipt`].
 pub(super) fn require_receipt_access(
     frozen: &FrozenMutation,
     receipt: &StoredReceipt,
 ) -> Result<()> {
-    let refused = matches!(receipt, StoredReceipt::Unbound(_))
-        && frozen.caller.is_some()
-        && !frozen.unattributed_receipts;
-    if refused {
-        return Err(idempotency_conflict());
+    if may_use_receipt(
+        receipt,
+        frozen.caller.is_some(),
+        frozen.unattributed_receipts,
+    ) {
+        return Ok(());
     }
-    Ok(())
+    Err(idempotency_conflict())
 }
 
 /// Refuses to answer a request with a receipt for another object than the one the

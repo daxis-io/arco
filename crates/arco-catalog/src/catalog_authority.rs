@@ -2783,6 +2783,15 @@ pub struct TableRegistration {
     pub key_recorded: bool,
 }
 
+/// What an earlier attempt of the same create, by the same caller, recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedCreate {
+    /// The ID of the created object, which may have been dropped since.
+    pub id: String,
+    /// The attempt finished. Otherwise it only reserved the ID.
+    pub committed: bool,
+}
+
 /// The table ID a stored table-mutation response names, if it names one.
 fn response_table_id(response: &MutationResponseV1) -> Option<&str> {
     match response {
@@ -4815,9 +4824,12 @@ impl CatalogAuthority {
     }
 
     /// The table that an earlier native registration with the idempotency key in
-    /// `opts` registered or reserved an ID for, without writing anything. The
-    /// request is not compared with the recorded one. `None` also when that
-    /// attempt failed or belongs to another caller.
+    /// `opts` registered or reserved an ID for, without writing anything. `None`
+    /// also when that attempt failed, belongs to another caller, or names no caller
+    /// and this one may not use such a receipt.
+    ///
+    /// The request is not compared with the recorded one. So the result is only a
+    /// hint to ask [`Self::recorded_native_registration`], and decides nothing.
     ///
     /// # Errors
     ///
@@ -4826,6 +4838,60 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { writer, .. } => writer.keyed_registration(opts).await,
             Self::ControlV1(authority) => authority.keyed_registration(opts).await,
+        }
+    }
+
+    /// The table that an earlier attempt of exactly this registration, by this
+    /// caller, made or reserved an ID for. Writes nothing. `None` also when the key
+    /// is for another request or caller, which the registration itself refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns record decoding and storage errors.
+    pub async fn recorded_native_registration(
+        &self,
+        namespace: &str,
+        request: &RegisterTableInSchemaRequest,
+        opts: &WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        match self {
+            Self::Legacy { writer, .. } => {
+                writer
+                    .recorded_registration("default", namespace, request, opts)
+                    .await
+            }
+            Self::ControlV1(authority) => {
+                authority
+                    .recorded_registration(namespace, request, opts.clone())
+                    .await
+            }
+        }
+    }
+
+    /// The schema that an earlier attempt of exactly this
+    /// [`Self::create_native_namespace`], by this caller, made or reserved an ID for.
+    /// Writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns record decoding and storage errors.
+    pub async fn recorded_native_namespace(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        opts: &WriteOptions,
+    ) -> Result<Option<RecordedCreate>> {
+        match self {
+            Self::Legacy { writer, .. } => {
+                writer
+                    .recorded_schema("default", name, description, opts)
+                    .await
+            }
+            Self::ControlV1(authority) => {
+                authority
+                    .recorded_namespace(name, description, opts.clone())
+                    .await
+            }
         }
     }
 
@@ -7636,6 +7702,13 @@ impl ControlCatalogAuthority {
             return Ok(None);
         };
         let receipt = StoredReceipt::decode(&bytes)?;
+        if !completed_change::may_use_receipt(
+            &receipt,
+            opts.caller.is_some(),
+            opts.unattributed_receipts,
+        ) {
+            return Ok(None);
+        }
         let digest = receipt.request_digest().to_string();
         let gate = self.write_format_gate().await?;
         let identity =

@@ -22,8 +22,12 @@ use tracing::instrument;
 
 use arco_catalog::authz::object_access::{CallerView, CatalogAccess};
 use arco_catalog::table_location::ClaimedFiles;
-use arco_catalog::{MutationTarget, RegisterTableInSchemaRequest, TableExpectation};
-use arco_core::TableFormat;
+use arco_catalog::write_options::WriteOptions;
+use arco_catalog::{
+    CatalogAuthority, MutationTarget, RecordedCreate, RegisterTableInSchemaRequest,
+    TableExpectation,
+};
+use arco_core::{ScopedStorage, TableFormat};
 
 use crate::audit::{
     REASON_COMMIT_CACHED_FAILURE, REASON_COMMIT_CAS_CONFLICT, REASON_COMMIT_IN_PROGRESS,
@@ -43,7 +47,7 @@ use crate::idempotency::canonical_request_hash;
 use crate::paths::resolve_metadata_path;
 use crate::pointer::{IcebergTablePointer, UpdateSource, resolve_effective_metadata_location};
 use crate::pointer_store::IcebergPointerStore;
-use crate::routes::authority::NATIVE_CATALOG;
+use crate::routes::authority::{NATIVE_CATALOG, ReplayDenial};
 use crate::routes::publish_table::{TablePublication, live_replayed_table};
 use crate::routes::utils::{
     catalog_list_request, commit_idempotency_key, ensure_prefix, is_iceberg_table, join_namespace,
@@ -173,7 +177,7 @@ async fn list_tables(
 }
 
 async fn list_control_tables_page(
-    catalog: &arco_catalog::CatalogAuthority,
+    catalog: &CatalogAuthority,
     view: &CallerView,
     namespace_name: &str,
     namespace_ident: &NamespaceIdent,
@@ -334,26 +338,21 @@ async fn create_table(
         message: format!("Failed to hash create request: {e}"),
     })?;
     let options = options.with_request_digest(body_digest);
-
-    let mut registration = catalog
-        .register_native_table_reporting(
-            &namespace_name,
-            RegisterTableInSchemaRequest {
-                name: req.name.clone(),
-                description: None,
-                location: Some(table_location.clone()),
-                format: Some("iceberg".to_string()),
-                table_type: None,
-                properties: Some(req.properties.clone().into_iter().collect()),
-                columns: vec![],
-            },
-            options,
-        )
+    let request = iceberg_registration(&req.name, &table_location, &req.properties);
+    let recorded = catalog
+        .recorded_native_registration(&namespace_name, &request, &options)
         .await
         .map_err(IcebergError::from)?;
+    let mut denial = ReplayDenial::of(&state, &ctx, &schema, recorded.as_ref()).await?;
+
+    let registration = catalog
+        .register_native_table_reporting(&namespace_name, request, options)
+        .await
+        .map_err(IcebergError::from);
+    let mut registration = denial.instead_of(registration)?;
     if registration.replayed {
-        registration.table =
-            live_replayed_table(&catalog, &namespace_name, &registration.table).await?;
+        let live = live_replayed_table(&catalog, &namespace_name, &registration.table).await;
+        registration.table = denial.instead_of(live)?;
     }
     let table_id = registration.table.id.clone();
 
@@ -411,7 +410,8 @@ async fn create_table(
         metadata_location: format!("{table_location}/metadata/00000-{table_uuid}.metadata.json"),
     }
     .publish()
-    .await?;
+    .await;
+    let published = denial.instead_of(published)?;
     // After the publication, which an earlier attempt may have left unfinished.
     if registration.replayed {
         authority::require_replay_read(&state, &ctx, &schema, &registration.table).await?;
@@ -1220,29 +1220,47 @@ async fn register_table(
     }
     options = authority::with_receipt_access(&state, &ctx, options).await;
 
+    // The catalog entry does not record the source file, so the key binds it.
+    let request_digest = canonical_request_hash(&serde_json::json!({
+        "metadata-location": &req.metadata_location,
+    }))
+    .map_err(|e| IcebergError::Internal {
+        message: format!("Failed to hash register request: {e}"),
+    })?;
+    let registration_options = options.clone().with_request_digest(request_digest);
+
     // The table that an earlier attempt of this request registered is not one
     // to replace: the registration below answers with it.
-    let recorded = match &existing {
-        Some(_) => catalog.keyed_native_registration(&options).await,
-        None => Ok(None),
-    };
-    let drops_existing = existing.as_ref().is_some_and(
-        |existing| !matches!(&recorded, Ok(Some(table_id)) if *table_id == existing.id),
-    );
+    let earlier = earlier_registration(
+        &catalog,
+        &storage,
+        &ctx,
+        &namespace_name,
+        &req,
+        &registration_options,
+    )
+    .await;
+    let recorded = earlier.as_ref().ok().and_then(Option::as_ref);
+    let recorded = recorded.map(|(recorded, _)| recorded);
+    let mut denial = ReplayDenial::of(&state, &ctx, &schema, recorded).await?;
+    let drops_existing = existing
+        .as_ref()
+        .is_some_and(|existing| recorded.is_none_or(|recorded| recorded.id != existing.id));
     if let Some(existing) = existing.as_ref().filter(|_| drops_existing) {
         // The Iceberg routes do not show a table of another format, so an
         // overwrite does not drop one either.
         if !req.overwrite || !is_iceberg_table(existing.format.as_deref()) {
-            return Err(IcebergError::Conflict {
+            return denial.instead_of(Err(IcebergError::Conflict {
                 message: format!("Table already exists: {}.{}", namespace_name, req.name),
                 error_type: "AlreadyExistsException",
-            });
+            }));
         }
         // An overwrite also drops the table that has the name now.
         let access = CatalogAccess::manage_table(&schema, &existing.id);
-        authority::require(&state, &ctx, &access, "drop_table_denied").await?;
+        let allowed = authority::require(&state, &ctx, &access, "drop_table_denied").await;
+        denial.instead_of(allowed)?;
     }
-    recorded.map_err(IcebergError::from)?;
+    let earlier = earlier?;
 
     // The response returns this file, so it must not belong to another table.
     // Checked before the read, so the answer does not tell whether it exists.
@@ -1256,21 +1274,10 @@ async fn register_table(
         .require_unclaimed(&req.metadata_location)
         .map_err(IcebergError::from)?;
 
-    let metadata_path = resolve_metadata_path(&req.metadata_location, &ctx.tenant, &ctx.workspace)?;
-    let metadata_bytes =
-        storage
-            .get_raw(&metadata_path)
-            .await
-            .map_err(|e| IcebergError::BadRequest {
-                message: format!("Cannot read metadata at {}: {e}", req.metadata_location),
-                error_type: "BadRequestException",
-            })?;
-
-    let mut metadata: TableMetadata =
-        serde_json::from_slice(&metadata_bytes).map_err(|e| IcebergError::BadRequest {
-            message: format!("Invalid metadata file: {e}"),
-            error_type: "BadRequestException",
-        })?;
+    let mut metadata = match earlier {
+        Some((_, metadata)) => metadata,
+        None => read_source_metadata(&storage, &ctx, &req.metadata_location).await?,
+    };
 
     // #358: a registered metadata file is entirely client-controlled and is
     // persisted wholesale, so both of its location channels must satisfy
@@ -1307,23 +1314,7 @@ async fn register_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    // The catalog entry does not record the source file, so the key binds it.
-    let request_digest = canonical_request_hash(&serde_json::json!({
-        "metadata-location": &req.metadata_location,
-    }))
-    .map_err(|e| IcebergError::Internal {
-        message: format!("Failed to hash register request: {e}"),
-    })?;
-    let request = RegisterTableInSchemaRequest {
-        name: req.name.clone(),
-        description: None,
-        location: Some(metadata.location.clone()),
-        format: Some("iceberg".to_string()),
-        table_type: None,
-        properties: Some(metadata.properties.clone().into_iter().collect()),
-        columns: vec![],
-    };
-    let registration_options = options.clone().with_request_digest(request_digest);
+    let request = iceberg_registration(&req.name, &metadata.location, &metadata.properties);
 
     // A registration that its key answers or refuses drops nothing. The drop and
     // the registration are two commits: if the second one fails, the old entry is
@@ -1348,13 +1339,14 @@ async fn register_table(
             .map_err(IcebergError::from)?;
     }
 
-    let mut registration = catalog
+    let registration = catalog
         .register_native_table_reporting(&namespace_name, request, registration_options)
         .await
-        .map_err(IcebergError::from)?;
+        .map_err(IcebergError::from);
+    let mut registration = denial.instead_of(registration)?;
     if registration.replayed {
-        registration.table =
-            live_replayed_table(&catalog, &namespace_name, &registration.table).await?;
+        let live = live_replayed_table(&catalog, &namespace_name, &registration.table).await;
+        registration.table = denial.instead_of(live)?;
     }
 
     let table_uuid =
@@ -1379,7 +1371,8 @@ async fn register_table(
         metadata,
     }
     .publish()
-    .await?;
+    .await;
+    let published = denial.instead_of(published)?;
     // After the publication, which an earlier attempt may have left unfinished.
     if registration.replayed {
         authority::require_replay_read(&state, &ctx, &schema, &registration.table).await?;
@@ -1393,6 +1386,71 @@ async fn register_table(
     };
 
     Ok(Json(response).into_response())
+}
+
+/// The catalog entry of an Iceberg table.
+fn iceberg_registration(
+    name: &str,
+    location: &str,
+    properties: &HashMap<String, String>,
+) -> RegisterTableInSchemaRequest {
+    RegisterTableInSchemaRequest {
+        name: name.to_string(),
+        description: None,
+        location: Some(location.to_string()),
+        format: Some("iceberg".to_string()),
+        table_type: None,
+        properties: Some(properties.clone().into_iter().collect()),
+        columns: vec![],
+    }
+}
+
+/// What an earlier attempt of exactly this registration recorded, with the metadata
+/// that the request names.
+///
+/// The record binds the content of that file, so the file has to be read to compare
+/// the request. Nothing about the file is reported: a key that is for another
+/// request or caller, or a file that cannot be read, is the same as an unused key.
+async fn earlier_registration(
+    catalog: &CatalogAuthority,
+    storage: &ScopedStorage,
+    ctx: &IcebergRequestContext,
+    namespace: &str,
+    req: &RegisterTableRequest,
+    options: &WriteOptions,
+) -> IcebergResult<Option<(RecordedCreate, TableMetadata)>> {
+    let recorded = catalog.keyed_native_registration(options).await;
+    if recorded.map_err(IcebergError::from)?.is_none() {
+        return Ok(None);
+    }
+    let Ok(metadata) = read_source_metadata(storage, ctx, &req.metadata_location).await else {
+        return Ok(None);
+    };
+    let request = iceberg_registration(&req.name, &metadata.location, &metadata.properties);
+    let recorded = catalog
+        .recorded_native_registration(namespace, &request, options)
+        .await
+        .map_err(IcebergError::from)?;
+    Ok(recorded.map(|recorded| (recorded, metadata)))
+}
+
+async fn read_source_metadata(
+    storage: &ScopedStorage,
+    ctx: &IcebergRequestContext,
+    location: &str,
+) -> IcebergResult<TableMetadata> {
+    let path = resolve_metadata_path(location, &ctx.tenant, &ctx.workspace)?;
+    let bytes = storage
+        .get_raw(&path)
+        .await
+        .map_err(|e| IcebergError::BadRequest {
+            message: format!("Cannot read metadata at {location}: {e}"),
+            error_type: "BadRequestException",
+        })?;
+    serde_json::from_slice(&bytes).map_err(|e| IcebergError::BadRequest {
+        message: format!("Invalid metadata file: {e}"),
+        error_type: "BadRequestException",
+    })
 }
 
 fn ensure_table_crud_enabled(config: &crate::state::IcebergConfig) -> IcebergResult<()> {

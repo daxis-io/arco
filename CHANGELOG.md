@@ -582,7 +582,11 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `{"status": "committed", "replayed": true}`. A receipt that does not name its
   principal, or the object of a delete, answers only a metastore administrator. That
   is every receipt of a scope without the format marker. A retry of an Iceberg create
-  or registration needs read access to the table. A legacy catalog snapshot in which
+  or registration needs read access to the table, and without it does not tell
+  whether the table still exists. The key of an Iceberg registration admits only the
+  same request, so it no longer skips the check on the table that a new request would
+  replace. A retry of a namespace create shows the namespace only to a caller who may
+  see it. A binary from before this change cannot read the new receipts of deletes. A legacy catalog snapshot in which
   a name leads to two objects is refused.
 
 - The task-completed callback answer shows the state of the task. It had only

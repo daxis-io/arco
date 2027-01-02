@@ -1,6 +1,7 @@
 //! Shared fixtures. The writers here are the only ones, and exist only in tests.
 
 mod budget;
+mod history;
 mod limits;
 mod load;
 mod negative;

@@ -9,6 +9,7 @@ use sha2::{Digest as _, Sha256};
 use ulid::Ulid;
 
 use crate::error::{CatalogError, Result};
+use crate::managed_delta_holds::HOLD_RECORD_PREFIX;
 use crate::state_store::PersistedAuthorityReference;
 
 const VERSION: u32 = 1;
@@ -114,6 +115,16 @@ fn validate_relative_path(path: &str, field: &str) -> Result<()> {
         return Err(validation(format!(
             "{field} must be a canonical relative path"
         )));
+    }
+    Ok(())
+}
+
+/// An old hold set would drop the protection of every later hold.
+fn refuse_hold_record(path: &str) -> Result<()> {
+    if path.starts_with(HOLD_RECORD_PREFIX) {
+        return Err(validation(
+            "managed Delta hold records are not part of a retained cut",
+        ));
     }
     Ok(())
 }
@@ -555,6 +566,7 @@ impl RequiredObject {
     /// Returns a validation error for unsafe paths or malformed digests.
     pub fn validate(&self) -> Result<()> {
         validate_relative_path(&self.relative_path, "required object path")?;
+        refuse_hold_record(&self.relative_path)?;
         validate_sha256(&self.sha256, "required object sha256")
     }
 
@@ -614,6 +626,7 @@ impl LegacyCompatibilityArtifact {
     /// Returns a validation error unless the artifact is safe and read-only.
     pub fn validate(&self) -> Result<()> {
         validate_relative_path(&self.relative_path, "compatibility path")?;
+        refuse_hold_record(&self.relative_path)?;
         validate_sha256(&self.sha256, "compatibility sha256")?;
         if !self.read_only {
             return Err(validation("compatibility artifacts must be read-only"));

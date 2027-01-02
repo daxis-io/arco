@@ -9048,4 +9048,66 @@ mod plan7_tests {
             WorkspaceRestoreStatus::RepairRequired
         );
     }
+
+    /// Claim, arm, settlement and terminal recovery of a restore in an enrolled workspace.
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn a_restore_keeps_the_hold_set_and_its_witness() {
+        use crate::managed_delta_holds::tests::workspace::{enrolled, root_vector};
+        use crate::managed_delta_holds::{ENROLLMENT_PATH, HOLD_SET_PATH};
+        use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
+
+        for conflict in [false, true] {
+            let backend = Arc::new(RestoreHeadProbe {
+                inner: arco_core::MemoryBackend::new(),
+                sends: AtomicUsize::new(0),
+                lose_next_response: std::sync::atomic::AtomicBool::new(false),
+                fail_next_send: std::sync::atomic::AtomicBool::new(false),
+                conflict_next_send: std::sync::atomic::AtomicBool::new(false),
+                conditions: std::sync::Mutex::new(Vec::new()),
+            });
+            let fixture = mixed_selected_resume_fixture_with_backend(
+                MixedAInspection::AdvanceNativeUnit,
+                backend.clone(),
+            )
+            .await;
+            fixture.v6.superseded_attempt.store(0, Ordering::SeqCst);
+            install_mixed_selected_attempt(&fixture, false).await;
+            let storage = &fixture.service.storage;
+            let state = enrolled(root_vector("03-renewed.json"));
+            state.install(storage).await;
+            let epoch = async || {
+                let bytes = storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await;
+                serde_json::from_slice::<Value>(&bytes.expect("epoch")).expect("epoch json")
+            };
+            let before = epoch().await;
+
+            backend.conflict_next_send.store(conflict, Ordering::SeqCst);
+            for _ in 0..4 {
+                fixture
+                    .service
+                    .recover_restore(fixture.request.restore_id())
+                    .await
+                    .expect("restore unit");
+                let after = epoch().await;
+                assert_eq!(after["hold_set_witness"], before["hold_set_witness"]);
+            }
+            assert!(
+                !backend.conflict_next_send.load(Ordering::SeqCst),
+                "consumed"
+            );
+            assert!(backend.sends.load(Ordering::SeqCst) > 0, "{conflict}");
+            let after = epoch().await;
+            assert!(after["epoch"].as_u64() > before["epoch"].as_u64());
+            assert_eq!(after["operation_kind"], "workspace_restore_apply");
+            assert_eq!(after["state"], "IDLE", "{conflict}");
+            for (path, bytes) in [
+                (ENROLLMENT_PATH, &state.enrollment),
+                (HOLD_SET_PATH, &state.root),
+            ] {
+                let stored = storage.get_raw(path).await.expect("hold record");
+                assert_eq!(Some(stored.to_vec()), *bytes, "{path}");
+            }
+        }
+    }
 }

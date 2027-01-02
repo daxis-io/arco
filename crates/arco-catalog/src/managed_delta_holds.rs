@@ -27,6 +27,8 @@ use ulid::Ulid;
 
 use crate::error::{CatalogError, Result};
 
+/// No snapshot, export or restore may carry anything below this prefix.
+pub const HOLD_RECORD_PREFIX: &str = "retention/managed-delta-holds/";
 /// The selected hold set of one enrolled workspace.
 pub const HOLD_SET_PATH: &str = "retention/managed-delta-holds/v1/current.json";
 /// The create-only enrollment record beside it.

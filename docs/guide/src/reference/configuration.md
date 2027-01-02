@@ -404,16 +404,19 @@ A create checks permissions twice, and a failed check is not a denial:
   `CATALOG_AUTHORITY_UNKNOWN_OUTCOME`. The create may have happened. Retry with the
   original key and body.
 
-A get answers 404 if the permission view cannot be established, or 503 if the
-permission storage cannot be read. The responses never have the reason. The server
-log has it for a failed admission.
+If a get cannot establish the permission view, it answers 503 when the cause is
+reported as a storage error, and 404 otherwise. The responses never have the
+reason. The server log often has it, but a queued create can log only a general
+message for a storage error.
 
 A short storage failure ends by itself. If `CATALOG_AUTHORITY_UNAVAILABLE`
-persists, retries alone do not help. Read the reason in the server log. Typical
-causes are a permission prefix that was never published or certified, an
-incompatible format marker, a damaged ledger and an unsupported setup. They need
-the permission publisher, a repair or a new root. `metastore-ledger-repair` settles
-an unfinished entry, but it never rebuilds an entry that HEAD already covers.
+persists, retries alone do not help. Start with the server log. Typical causes are
+a permission prefix that was never published or certified, an incompatible format
+marker, a damaged ledger and an unsupported setup. They need the permission
+publisher, a repair, a corrected server configuration or a new root.
+`metastore-ledger-repair` can recreate a missing event from its surviving intent.
+If HEAD covers the entry and both its intent and its event are lost, it refuses,
+and the original objects must be restored.
 
 Create requires an `Idempotency-Key` header with a canonical lowercase UUIDv7.
 Send the same key and body again after a lost reply or a 503 to get the original

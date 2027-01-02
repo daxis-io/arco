@@ -178,7 +178,10 @@ async fn a_second_repair_of_an_old_report_keeps_a_manifest_published_meanwhile()
             )
             .await?;
         let (reconciler, report) = old_report(&storage).await?;
-        assert_eq!(report.orphan_manifest_snapshots, [abandoned.clone()]);
+        assert_eq!(
+            report.orphan_manifest_snapshots.as_slice(),
+            std::slice::from_ref(&abandoned)
+        );
 
         backend.arm(Pause::AfterPointerRead);
         let (second_repair, between) = tokio::time::timeout(Duration::from_secs(10), async {

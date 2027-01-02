@@ -770,9 +770,9 @@ impl OrchestrationReconciler {
     ///
     /// Returns an error if storage reads fail, if the legacy root manifest does
     /// not parse, if the pointer is missing while a full repair gets a report
-    /// that lists any orphan, if the manifest chain revisits a manifest, or if
-    /// it ends at the legacy root while the report lists an older snapshot
-    /// outside it (see [`Self::check`]).
+    /// that lists any orphan, if the manifest chain revisits a
+    /// manifest, or if it ends at the legacy root while the report lists an
+    /// older snapshot outside it (see [`Self::check`]).
     #[allow(clippy::too_many_lines)]
     pub async fn repair_with_scope(
         &self,

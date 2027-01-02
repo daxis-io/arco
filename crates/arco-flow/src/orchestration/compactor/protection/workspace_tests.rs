@@ -220,6 +220,8 @@ enum Broken {
     ManifestOfAnotherOrigin,
     ManifestWithoutCapability,
     ManifestOfAnotherId,
+    /// The pointer has the lower epoch, which would become the floor of a lease.
+    ManifestOfAnotherEpoch,
     /// The last of two origins is the right one, which a lenient parser keeps.
     ManifestWithTwoOrigins,
     /// The same for what admission decides on: the last one is the right one.
@@ -231,7 +233,7 @@ enum Broken {
 }
 
 impl Broken {
-    const ALL: [(Self, Advice, &'static str); 19] = [
+    const ALL: [(Self, Advice, &'static str); 20] = [
         (
             Self::OrdinaryPending,
             Advice::Recreate,
@@ -296,6 +298,11 @@ impl Broken {
             Self::ManifestOfAnotherId,
             Advice::CheckRecovery,
             "does not have the ID",
+        ),
+        (
+            Self::ManifestOfAnotherEpoch,
+            Advice::CheckRecovery,
+            "does not have the epoch of its pointer",
         ),
         (
             Self::ManifestWithTwoOrigins,
@@ -390,6 +397,13 @@ impl Broken {
             Self::ManifestMissing => {
                 let stored = ProtectedPointer::decode(&pointer_bytes(&storage).await).unwrap();
                 storage.delete(&stored.pointer.manifest_path).await.unwrap();
+            }
+            Self::ManifestOfAnotherEpoch => {
+                edit_selected_manifest(&storage, |stored| {
+                    let epoch = stored["epoch"].as_u64().unwrap();
+                    stored["epoch"] = json!(epoch + 40);
+                })
+                .await;
             }
             Self::ManifestWithoutOrigin => {
                 edit_selected_manifest(&storage, |stored| {

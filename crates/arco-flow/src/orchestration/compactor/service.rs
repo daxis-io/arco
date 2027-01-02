@@ -2171,6 +2171,14 @@ impl MicroCompactor {
             })?,
         };
 
+        // One publication writes both with one epoch, and a claim keeps the pointer that
+        // it wraps. The lower of two epochs would become the floor of the next lease.
+        if protected.is_some() && manifest.epoch != pointer.epoch {
+            return Err(protection::damaged_state(
+                "its manifest does not have the epoch of its pointer",
+            ));
+        }
+
         if manifest.uses_worker_pull()
             && (manifest.manifest_id != pointer.manifest_id
                 || manifest.epoch != pointer.epoch

@@ -16,9 +16,9 @@
       "part-v2.parquet": { "numRecords": 3, "minValues": { "id": 4, "name": "d", "score": 40 }, "maxValues": { "id": 6, "name": "f", "score": 60 }, "nullCount": { "id": 0, "name": 0, "score": 1 } }
     },
     "versions": [
-      { "schema": [["id", "long"], ["name", "string"]], "rows": [[1, "a"], [2, "b"], [3, null]], "rows_showing_hidden_values": [[1, "a", 10], [2, "b", 20], [3, null, 30]] },
-      { "schema": [["id", "long"], ["name", "string"], ["score", "integer"]], "rows": [[1, "a", null], [2, "b", null], [3, null, null]], "rows_showing_hidden_values": [[1, "a", 10], [2, "b", 20], [3, null, 30]] },
-      { "schema": [["id", "long"], ["name", "string"], ["score", "integer"]], "rows": [[1, "a", null], [2, "b", null], [3, null, null], [4, "d", 40], [5, "e", null], [6, "f", 60]], "rows_showing_hidden_values": [[1, "a", 10], [2, "b", 20], [3, null, 30], [4, "d", 40], [5, "e", null], [6, "f", 60]] }
+      { "schema": [["id", "long"], ["name", "string"]], "rows": [[1, "a"], [2, "b"], [3, null]], "rows_if_undeclared_column_shown": [[1, "a", 10], [2, "b", 20], [3, null, 30]] },
+      { "schema": [["id", "long"], ["name", "string"], ["score", "integer"]], "rows": [[1, "a", 10], [2, "b", 20], [3, null, 30]] },
+      { "schema": [["id", "long"], ["name", "string"], ["score", "integer"]], "rows": [[1, "a", 10], [2, "b", 20], [3, null, 30], [4, "d", 40], [5, "e", null], [6, "f", 60]] }
     ]
   },
   "column-mapping": {

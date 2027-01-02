@@ -17,10 +17,14 @@ logical name therefore finds the dropped values 10 to 40. In `column-mapping-id`
 are opaque.
 
 `expected.json` is written by hand, not generated. `versions[n]` gives the logical schema and the
-rows that a reader must return at version n; `column-mapping` covers both mapped tables. Old rows are null in an added column. For
-`hidden-column`, `rows` are the rows if the undeclared values stay hidden and
-`rows_showing_hidden_values` are the rows if they leak. Delta matches columns by name when there is
-no column mapping, so the format itself does not prevent the leak after version 0.
+rows that a reader must return at version n; `column-mapping` covers both mapped tables. Old rows are
+null in an added column unless the old file already holds that physical column.
+
+In `hidden-column`, a reader must not show `score` at version 0, because the table does not declare
+it. `rows_if_undeclared_column_shown` holds the rows that a reader with that defect returns. From
+version 1 on, 10, 20 and 30 are the correct values: Delta resolves an unmapped column by name, and
+the old file holds a column with the declared name. That is a table-evolution hazard, not a reader
+leak. The writer must prevent it, by not adding a column whose name an active file already holds.
 
 The logs carry no file statistics, because Arco's bounded reader refuses `stats`. `stats` in
 `expected.json` holds truthful statistics that a test can add to a temporary copy of the log to

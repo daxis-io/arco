@@ -1,14 +1,16 @@
 //! Bounded reads of managed Delta tables whose columns change partway through their history.
 //!
-//! Path covered: the composed API router. Each fixture log is staged and committed through the
-//! native commit route, so the coordinator records its digest, and is then read through the
-//! descriptor and bundle routes. Bypassed: object-store adapters (storage is in memory) and the
-//! external engine that evaluates a bundle.
+//! Path covered: the composed API router. The tests write the data files straight to storage, and
+//! stage and commit each fixture log through the native commit route, so the coordinator records
+//! its digest. They then read through the descriptor and bundle routes. Bypassed: the native append
+//! validator (`validate_native_delta_append`), which this lower-level path does not call,
+//! object-store adapters (storage is in memory) and the external engine that evaluates a bundle.
 //!
 //! The fixtures are described in `tests/fixtures/delta-schema-changes/README.md`.
 
 use std::path::PathBuf;
 
+use arrow::array::Int32Array;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use super::*;
@@ -114,8 +116,8 @@ impl PublishedTable {
 
 /// Publishes a table, and checks that version 0 reads the same before and after the later
 /// versions exist and that each later version, including the latest, is refused. Returns the
-/// column names physically present in the version 0 data file that the bundle discloses.
-async fn version_0_stays_readable_and_later_versions_are_refused(table: &str) -> Vec<String> {
+/// contents of the version 0 data file that the bundle discloses.
+async fn version_0_stays_readable_and_later_versions_are_refused(table: &str) -> RecordBatch {
     let published = PublishedTable::new(table).await;
     published.commit(0).await;
     let before = published.read_version_0().await;
@@ -176,19 +178,28 @@ async fn version_0_stays_readable_and_later_versions_are_refused(table: &str) ->
     );
 
     let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(data)).unwrap();
-    let physical = reader.schema().fields().iter();
-    let physical = physical.map(|field| field.name().clone()).collect();
-    let mut rows = Vec::new();
-    for batch in reader.build().unwrap() {
-        let batch = batch.unwrap();
-        let ids = batch.column(0).as_any().downcast_ref::<Int64Array>();
-        let names = batch.column(1).as_any().downcast_ref::<StringArray>();
-        for (id, name) in ids.unwrap().iter().zip(names.unwrap()) {
-            rows.push(json!([id, name]));
-        }
-    }
+    let mut batches: Vec<_> = reader.build().unwrap().map(Result::unwrap).collect();
+    assert_eq!(batches.len(), 1);
+    let batch = batches.remove(0);
+    let ids = batch.column(0).as_any().downcast_ref::<Int64Array>();
+    let names = batch.column(1).as_any().downcast_ref::<StringArray>();
+    let rows: Vec<Value> = ids
+        .unwrap()
+        .iter()
+        .zip(names.unwrap())
+        .map(|(id, name)| json!([id, name]))
+        .collect();
     assert_eq!(json!(rows), case["rows"]);
-    physical
+    batch
+}
+
+fn column_names(batch: &RecordBatch) -> Vec<String> {
+    let schema = batch.schema();
+    schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect()
 }
 
 #[test]
@@ -204,16 +215,22 @@ fn delta_schema_change_fixture_bytes_match_their_recorded_sha256() {
 
 #[tokio::test]
 async fn bounded_delta_reader_refuses_versions_after_an_added_column_and_keeps_version_0() {
-    let physical = version_0_stays_readable_and_later_versions_are_refused("added-column").await;
-    assert_eq!(physical, ["id", "name"]);
+    let file = version_0_stays_readable_and_later_versions_are_refused("added-column").await;
+    assert_eq!(column_names(&file), ["id", "name"]);
 }
 
-/// The reader does not compare a data file's columns with the log. The descriptor omits the
-/// undeclared column, but the bundle passes on the original file, which still holds it.
+/// The descriptor omits the undeclared column, but the bundle holds the original file with that
+/// column's values. This is the documented contract: a table read requires full-table `SELECT` and
+/// discloses complete files. An engine that reads the file must leave the column out.
+///
+/// The test publishes through the lower-level storage and commit path, which bypasses the native
+/// append validator, so it does not show that a validated append can produce this table.
 #[tokio::test]
 async fn bounded_delta_reader_discloses_an_undeclared_column_only_inside_the_version_0_file() {
-    let physical = version_0_stays_readable_and_later_versions_are_refused("hidden-column").await;
-    assert_eq!(physical, ["id", "name", "score"]);
+    let file = version_0_stays_readable_and_later_versions_are_refused("hidden-column").await;
+    assert_eq!(column_names(&file), ["id", "name", "score"]);
+    let scores = file.column(2).as_any().downcast_ref::<Int32Array>();
+    assert_eq!(scores.unwrap(), &Int32Array::from(vec![10, 20, 30]));
 }
 
 /// Every version is refused, including version 0, because the protocol is not (1, 2). The native

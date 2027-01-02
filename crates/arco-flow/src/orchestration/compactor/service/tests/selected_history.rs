@@ -296,7 +296,8 @@ async fn restore_replays_pruning_and_a_nondefault_base_merge_after_aged_repair()
     assert_eq!(report.orphan_manifest_snapshots, vec![orphan]);
     assert!(report.orphan_l0_dirs.is_empty());
     report.checked_at -= chrono::Duration::days(1);
-    assert_eq!(reconciler.repair(&report).await?.deleted_objects, 1);
+    let repaired = reconciler.repair(&report).await?;
+    assert_eq!((repaired.deferred_paths, repaired.deleted_objects), (1, 0));
 
     let (exact, target) = create_test_compactor().await?;
     let exact = exact

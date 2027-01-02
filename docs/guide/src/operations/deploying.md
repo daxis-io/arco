@@ -235,8 +235,10 @@ that rely on periodic diagnostics, or `enforce` on hosts that rely on the
 existing periodic repair attempts. Before switching such a host to
 `disabled`, verify the activation can reach the private route with the right
 identity and cover any periodic diagnostics the deployment relies on.
-Both resident and on-demand repair passes create a fresh report. The existing
-one-hour report quarantine defers deletion of newly reported orphan artifacts.
+Neither resident nor on-demand repair deletes an orphan. Both count orphans as
+deferred, and the orphans stay in storage.
+`docs/runbooks/control-plane-repair-and-dark-launch.md` lists the two conditions
+before deletion may return.
 
 ## Monitoring
 

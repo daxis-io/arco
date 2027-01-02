@@ -85,9 +85,9 @@ impl IndexedCatalog {
     ///
     /// `load` must return the enforcing authorizer for exactly the given scope
     /// and ledger position. It runs at admission and disclosure after HEAD is pinned
-    /// and before any other read of the indexed root. Only a
-    /// [`CatalogError::Storage`] from it is reported to the caller; other
-    /// evidence errors refuse.
+    /// and before any other read of the indexed root. If it fails at admission,
+    /// nobody is admitted and nothing is written. The caller gets
+    /// [`CatalogError::Storage`] without the reason, which is no denial.
     ///
     /// # Errors
     /// Refuses an invalid name or key, a denied or unverifiable caller, a taken

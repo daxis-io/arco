@@ -2,11 +2,15 @@
 //! No authority lives here. Another process can always win the HEAD CAS.
 //!
 //! No attempt is held after a HEAD write with an unknown outcome. The next group
-//! pins HEAD again. If HEAD has not moved, both writes name the same version and
-//! the store accepts at most one. HEAD bytes never repeat, so the loser can never
-//! land later. If the original won, the group conflicts and then sees its
-//! receipts. The original callers keep the unknown outcome and retry with their
-//! keys. Direct creates and a restarted server rely on the same argument.
+//! pins HEAD again and sees one of two states:
+//! - The original has landed. The group starts from its state and receipts.
+//! - HEAD has not moved. Both writes then name the same version, and the store
+//!   accepts at most one. If the original lands first, the group conflicts and
+//!   starts again. If the group lands first, the original can never land, because
+//!   HEAD bytes never repeat.
+//!
+//! The original callers keep the unknown outcome and retry with their keys. Direct
+//! creates and a restarted server rely on the same argument.
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -310,7 +314,7 @@ impl IndexedCatalogQueue {
 }
 
 // An error outside the ordered outcomes belongs to the entire remaining
-// submission. Never copy caller-specific diagnostics to another member.
+// submission. A denial is always an outcome of one member. Never copy caller-specific diagnostics to another member.
 fn group_error(error: &CatalogError) -> CatalogError {
     match error {
         CatalogError::ConflictBudgetExhausted { .. } => CatalogError::ConflictBudgetExhausted {
@@ -320,9 +324,6 @@ fn group_error(error: &CatalogError) -> CatalogError {
         CatalogError::MaintenanceBackpressure { .. } => CatalogError::MaintenanceBackpressure {
             message: "indexed authority needs maintenance".into(),
         },
-        CatalogError::RequestFailed {
-            http_status: 403, ..
-        } => super::catalog_create_forbidden(),
         CatalogError::RequestFailed {
             http_status: 503, ..
         } => CatalogError::RequestFailed {
@@ -415,7 +416,7 @@ mod tests {
                 })
                 .unzip()
         };
-        let (backend, catalog) = open_catalog().await;
+        let (backend, catalog) = Box::pin(open_catalog()).await;
         let catalog = Arc::new(catalog);
         let loads = Arc::new(AtomicUsize::new(0));
         let queue = IndexedCatalogQueue {

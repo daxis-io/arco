@@ -506,17 +506,7 @@ async fn unavailable_permissions_are_no_answer_about_the_original() {
     case.store.take_calls();
     for server in [&case.server, &direct] {
         let retried = create(server, SUBJECT, "k1", "sales").await;
-        assert_eq!(
-            retried.status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{}",
-            retried.body
-        );
-        assert_eq!(
-            retried.body.get("code").unwrap(),
-            "CATALOG_AUTHORITY_UNAVAILABLE"
-        );
-        assert!(retried.retry_after);
+        assert_unavailable(&retried);
         // A caller without any access gets the same answer.
         assert_eq!(create(server, "stranger", "k2", "new").await, retried);
     }

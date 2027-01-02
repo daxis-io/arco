@@ -496,7 +496,7 @@ async fn serving_requires_the_exact_tenant_setup_bootstrap_and_credential_config
         assert_eq!(hidden.status, StatusCode::NOT_FOUND);
         assert!(!hidden.raw.contains(created.body["id"].as_str().unwrap()));
         let denied = create(&router, ADMIN, "k1", "sales").await;
-        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+        assert_unavailable(&denied);
         assert_eq!(create(&router, ADMIN, "k2", "new").await, denied);
     }
     store.assert_read_only();

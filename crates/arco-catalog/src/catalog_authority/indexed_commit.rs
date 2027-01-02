@@ -538,9 +538,14 @@ impl<'a> Publisher<'a> {
             let policy = match policy {
                 Ok(policy) => policy,
                 Err(error @ CatalogError::Storage { .. }) => return Err(error),
+                // Missing evidence decides nothing. An earlier write with the same
+                // key can still land, so this is never the answer of a denial. The
+                // reason is only logged.
                 Err(error) if matches!(first.create, Create::Catalog(_)) => {
                     tracing::warn!(%error, "enforcing authorization is unavailable");
-                    return Err(catalog_create_forbidden());
+                    return Err(CatalogError::Storage {
+                        message: "enforcing authorization is unavailable".into(),
+                    });
                 }
                 Err(error) => return Err(error),
             };

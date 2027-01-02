@@ -1069,6 +1069,7 @@ impl WorkerPull {
     /// Refuses a missing or incompatible authority and a visibly exhausted budget.
     /// If this key became selected during planning, retry through reservation lookup.
     pub async fn preflight_new_run(&self, run_key: &str, tasks: usize) -> PullResult<()> {
+        self.compactor.require_unprotected_mode("worker pull")?;
         if !(1..=MAX_TASKS).contains(&tasks) {
             return Err(PullError::Invalid(
                 "invalid local Flow plan or native output requirement",
@@ -1122,6 +1123,8 @@ impl WorkerPull {
     /// Returns retryable errors for uncertain selection or storage failure.
     #[allow(clippy::too_many_lines)]
     pub async fn accept_plan(&self, plan: &AcceptedRunPlan) -> PullResult<String> {
+        // The plan is stored before the transaction, so the refusal comes first.
+        self.compactor.require_unprotected_mode("worker pull")?;
         let deadline = Self::invocation_deadline();
         let PullPlan {
             run_id,
@@ -1733,6 +1736,8 @@ impl WorkerPull {
             u64,
         ) -> PullResult<Decision<T>>,
     ) -> PullResult<SelectedPull<T>> {
+        // Recovering the lock floor and claiming the pointer both write.
+        self.compactor.require_unprotected_mode("worker pull")?;
         let lock = DistributedLock::new(
             self.storage.backend().clone(),
             orchestration_compaction_lock_path(),

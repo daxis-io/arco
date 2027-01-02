@@ -864,27 +864,59 @@ impl StorageBackend for FaultBackend {
 }
 
 /// Protected mode is for push workspaces. Worker pull gets nothing there, whether
-/// the workspace is an ordinary one or a protected one.
+/// the workspace is an ordinary one or a protected one, and leaves nothing behind:
+/// no plan, no lock record and no claim.
 #[tokio::test]
-async fn worker_pull_refuses_protected_mode() {
+async fn worker_pull_refuses_protected_mode_before_any_write() {
     use crate::orchestration::compactor::protection::{WorkspaceMode, fixtures::activate};
     use crate::orchestration::fold_capabilities::test_admission::admit_completion_record;
-    use crate::paths::orchestration_manifest_pointer_path;
+
+    async fn inventory(storage: &ScopedStorage) -> BTreeMap<String, String> {
+        let objects = storage.backend().list("").await.unwrap();
+        objects
+            .into_iter()
+            .map(|object| (object.path, object.version))
+            .collect()
+    }
 
     let _admission = admit_completion_record();
     let protected = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "pull").unwrap();
     activate(&protected).await;
-    for storage in [storage(), protected] {
-        let path = orchestration_manifest_pointer_path();
-        let before = storage.get_raw(path).await.unwrap();
-        let mut host = WorkerPull::new(storage.clone(), config()).unwrap();
-        host.compactor = host.compactor.with_workspace_mode(WorkspaceMode::PROTECTED);
-        let error = host
-            .accept_plan(&plan("run", 1))
-            .await
-            .expect_err("an accepted plan");
-        assert!(error.workspace_refusal_message().is_some(), "{error:?}");
-        assert_eq!(storage.get_raw(path).await.unwrap(), before);
+    // This one is in use, so a takeover could recover its lock floor and claim it.
+    let used = storage();
+    let host = WorkerPull::new(used.clone(), config()).unwrap();
+    host.accept_plan(&plan("earlier", 1)).await.unwrap();
+    for storage in [storage(), used, protected] {
+        for takeover in [false, true] {
+            let before = inventory(&storage).await;
+            let mut host = WorkerPull::new(storage.clone(), config()).unwrap();
+            if takeover {
+                host = host.with_pointer_takeover_fence();
+            }
+            host.compactor = host.compactor.with_workspace_mode(WorkspaceMode::PROTECTED);
+            let direct = host
+                .transact(
+                    WorkerPull::invocation_deadline(),
+                    false,
+                    None,
+                    |_, _, _, _| Ok(Decision::unchanged(())),
+                )
+                .await;
+            for (name, result) in [
+                ("transaction", direct.map(drop)),
+                ("preflight", host.preflight_new_run("run", 1).await),
+                ("plan", host.accept_plan(&plan("run", 1)).await.map(drop)),
+                ("claim", host.claim("left", "one").await.map(drop)),
+            ] {
+                let error = result.expect_err(name);
+                let refused = error.workspace_refusal_message();
+                assert!(
+                    refused.is_some_and(|message| message.contains("refused worker pull")),
+                    "{name}, takeover {takeover}: {error:?}"
+                );
+            }
+            assert_eq!(inventory(&storage).await, before, "takeover {takeover}");
+        }
     }
 }
 

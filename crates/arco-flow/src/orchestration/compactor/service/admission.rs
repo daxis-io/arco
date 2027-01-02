@@ -135,7 +135,7 @@ impl MicroCompactor {
 
     /// Refuses an operation that protected mode does not have, whatever the
     /// workspace holds.
-    pub(super) fn require_unprotected_mode(&self, operation: &str) -> Result<()> {
+    pub(in crate::orchestration) fn require_unprotected_mode(&self, operation: &str) -> Result<()> {
         if self.workspace.is_protected() {
             return Err(Error::ProtectedWorkspace {
                 message: format!("{PROTECTED_WORKSPACE}: refused {operation}"),

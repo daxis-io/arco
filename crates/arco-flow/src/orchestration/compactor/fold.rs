@@ -1501,8 +1501,9 @@ pub struct FoldState {
 
     /// Transient fold mode selected by `completion_record.v1` as the folded publication records it.
     /// If set, a run's counters are taken from these counts of its task rows once an event is
-    /// folded completely, instead of being raised with each task change.
-    task_counts: Option<WorkspaceTaskCounts>,
+    /// folded completely, instead of being raised with each task change. Boxed, because every
+    /// future that holds a fold state grows with it.
+    task_counts: Option<Box<WorkspaceTaskCounts>>,
 
     /// Whether the run of the event being folded had already finished before that event, with
     /// counters that disagreed with its task rows. Set only while an event is folded.
@@ -1564,7 +1565,7 @@ impl FoldState {
     /// Until then, task rows change only through the fold and
     /// [`Self::forget_task_counts`].
     pub(crate) fn begin_recount(&mut self) {
-        self.task_counts = Some(WorkspaceTaskCounts::of_rows(self.tasks.values()));
+        self.task_counts = Some(Box::new(WorkspaceTaskCounts::of_rows(self.tasks.values())));
     }
 
     pub(crate) fn end_recount(&mut self) {

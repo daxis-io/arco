@@ -92,7 +92,7 @@ pub(super) fn recounted_twin(
 fn assert_counts_follow_rows(state: &FoldState, event: &OrchestrationEvent) {
     assert_eq!(
         state.task_counts,
-        Some(WorkspaceTaskCounts::of_rows(state.tasks.values())),
+        Some(Box::new(WorkspaceTaskCounts::of_rows(state.tasks.values()))),
         "{} {}",
         event.event_type,
         event.event_id
@@ -1019,7 +1019,7 @@ fn retention_drops_the_counts_of_the_runs_it_removes() {
     assert_eq!(state.count_run_tasks(RUN).rows, 2);
     state.tasks.clear();
     state.forget_task_counts(&BTreeSet::from([RUN.to_string()]));
-    assert_eq!(state.task_counts, Some(WorkspaceTaskCounts::default()));
+    assert_eq!(state.task_counts, Some(Box::default()));
 }
 
 /// `extract` succeeded and was counted, and its row went back to `RUNNING`.

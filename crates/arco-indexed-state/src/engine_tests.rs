@@ -92,6 +92,22 @@ async fn first_head_has_two_empty_trees_and_is_never_overwritten() {
 }
 
 #[tokio::test]
+async fn filling_and_splitting_a_leaf_each_take_one_get_and_one_put() {
+    let (backend, _, authority) = open().await;
+    let mut txn = authority.begin_points().await.unwrap();
+    for i in 0..format::WIDTH - 1 {
+        txn.put(&format!("kv/{i:02}"), vec![1]).await.unwrap();
+    }
+    txn.publish().await.unwrap();
+    for (key, level) in [("kv/x", 0), ("kv/y", 1)] {
+        backend.counts.reset();
+        let token = put(&authority, key, "v").await;
+        assert_eq!(token.root.catalog.level, level);
+        assert_eq!(backend.counts.snapshot()[..5], [1, 0, 0, 0, 1]);
+    }
+}
+
+#[tokio::test]
 async fn a_small_commit_is_one_get_and_one_put_and_old_reads_stay_exact() {
     let (backend, _, authority) = open().await;
     let first = put(&authority, "kv/a", "1").await;

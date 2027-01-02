@@ -1,14 +1,14 @@
 //! Correctly hashed pages whose parent describes a child wrongly.
 //!
-//! | Fault | A lookup of a stored key | Publication, if this revision wrote the child |
+//! | Fault | A lookup of a stored key | Publication |
 //! |---|---|---|
 //! | range too narrow or shifted | refused inside the range, a false absence outside | refused |
 //! | range too wide, or two children swapped | refused | refused |
 //! | wrong count | refused | refused |
-//! | child left out | a false absence | not refused |
+//! | child left out | a false absence | refused |
 //!
 //! So no single lookup can detect a range that hides a key, and publication is the
-//! last place that can. The ignored tests at the end are the cases that it lets pass.
+//! last place that can.
 //! No known writer makes them: they need a parent page that was put together wrongly.
 
 use super::pages::children;
@@ -241,24 +241,20 @@ async fn children_that_overlap_or_are_out_of_order_are_never_encoded() {
     assert!(refused(&Vec::clear));
 }
 
-/// Publishes a root made of `children`, and fails with what a reader then gets for a
-/// stored `key`.
-async fn must_be_refused(mut txn: PointTxn, children: Vec<Ref>, key: &str) {
-    let authority = txn.authority.clone();
+async fn must_be_refused(backend: &Backend, mut txn: PointTxn, children: Vec<Ref>, reason: &str) {
     stage_root(&mut txn, children);
-    if let Ok((token, _)) = txn.publish().await {
-        let found = authority.cold().get_at(&token, key).await;
-        let found = found.map(|(value, _)| value);
-        panic!("published, and the stored key {key} then reads as {found:?}");
-    }
+    backend.counts.reset();
+    let result = txn.publish().await;
+    assert_eq!(backend.counts.snapshot(), [0; 7], "refused before storage");
+    assert!(
+        matches!(result, Err(Error::Invalid(message)) if message == reason),
+        "{result:?}"
+    );
 }
 
-/// Publication compares only pages of its own revision with their parent. Here the
-/// wrong range belongs to an older page that the new root takes over.
 #[tokio::test]
-#[ignore = "open gap: publication does not check references to older pages"]
 async fn a_wrong_range_of_an_older_page_is_refused() {
-    let (_, _, authority, keys) = catalog(48).await;
+    let (backend, _, authority, keys) = catalog(48).await;
     let mut txn = authority.begin_points().await.unwrap();
     txn.put(&keys[0], b"new".to_vec()).await.unwrap();
     let root = txn.trees[CATALOG].clone();
@@ -266,29 +262,32 @@ async fn a_wrong_range_of_an_older_page_is_refused() {
     assert!(children[CHILD].revision < txn.revision);
     let inside = below(&children[CHILD], &keys);
     Fault::Narrow.apply(&mut children, &inside);
-    must_be_refused(txn, children, inside.last().unwrap()).await;
+    must_be_refused(
+        &backend,
+        txn,
+        children,
+        "reused page differs from its reference",
+    )
+    .await;
 }
 
 /// The count of a parent is the sum over the children it lists, so it agrees.
 #[tokio::test]
-#[ignore = "open gap: publication does not compare the count with the changes"]
 async fn a_child_that_was_left_out_is_refused() {
-    let (_, _, authority, keys) = catalog(48).await;
+    let (backend, _, authority, keys) = catalog(48).await;
     let mut txn = authority.begin_points().await.unwrap();
     txn.put(&keys[0], b"new".to_vec()).await.unwrap();
     let root = txn.trees[CATALOG].clone();
     let mut children = children_of(&mut txn, &root).await;
     let inside = below(&children[CHILD], &keys);
     Fault::Omitted.apply(&mut children, &inside);
-    must_be_refused(txn, children, &inside[0]).await;
+    must_be_refused(&backend, txn, children, "tree count differs from changes").await;
 }
 
-/// Publication checks a digest once. A second reference to it with another range is
-/// passed over, also when this revision wrote the page.
+/// The correct reference is visited first in the staged walk.
 #[tokio::test]
-#[ignore = "open gap: publication checks only one reference to each digest"]
 async fn a_second_reference_to_one_page_with_another_range_is_refused() {
-    let (_, _, authority, keys) = catalog(48).await;
+    let (backend, _, authority, keys) = catalog(48).await;
     let mut txn = authority.begin_points().await.unwrap();
     let root = txn.trees[CATALOG].clone();
     let children = children_of(&mut txn, &root).await;
@@ -302,5 +301,5 @@ async fn a_second_reference_to_one_page_with_another_range_is_refused() {
         last: inside[inside.len() - 2].clone(),
         ..children[CHILD + 1].clone()
     };
-    must_be_refused(txn, children, inside.last().unwrap()).await;
+    must_be_refused(&backend, txn, children, "page differs from its reference").await;
 }

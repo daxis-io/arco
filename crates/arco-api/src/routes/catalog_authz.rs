@@ -56,6 +56,20 @@ pub async fn require(
     access: &CatalogAccess,
     operation: &str,
 ) -> Result<(), ApiError> {
+    require_view(state, ctx, access, operation).await.map(drop)
+}
+
+/// As [`require`], and returns the permission view that admitted the request, for
+/// what the same request shows afterwards.
+///
+/// A stale view admits nothing, so the returned one meets the rule of
+/// [`TableReadView::resolve`].
+pub async fn require_view(
+    state: &AppState,
+    ctx: &RequestContext,
+    access: &CatalogAccess,
+    operation: &str,
+) -> Result<TableReadView, ApiError> {
     let denied = |reason: &str| ApiError::forbidden(format!("{operation}:{reason}"));
     let principal = require_principal(ctx, operation)?;
     let scope = scope_of(ctx)?;
@@ -84,7 +98,13 @@ pub async fn require(
             | "rename_table_denied"
             | "commit_table_denied" => denied(denial.mutation_reason()),
             _ => denied(&denial.reason()),
-        })
+        })?;
+    Ok(TableReadView(CallerView::new(
+        permissions,
+        principal,
+        scope.metastore_id(),
+        &ctx.request_id,
+    )))
 }
 
 /// The permission view a table read or listing is evaluated on.
@@ -130,6 +150,30 @@ impl TableReadView {
     #[must_use]
     pub fn may_list(&self, catalog: &str, schema: &str) -> bool {
         self.0.tables().may_list(catalog, schema)
+    }
+
+    /// Whether the caller may see the catalog.
+    #[must_use]
+    pub fn catalog_visible(&self, catalog: &str) -> bool {
+        self.0.tables().catalog_visible(catalog)
+    }
+
+    /// Whether the caller may see the schema.
+    #[must_use]
+    pub fn schema_visible(&self, catalog: &str, schema: &str) -> bool {
+        self.0.tables().schema_visible(catalog, schema)
+    }
+
+    /// Whether the caller still has any right in the workspace.
+    #[must_use]
+    pub fn is_admitted(&self) -> bool {
+        self.0.is_admitted()
+    }
+
+    /// Whether the caller may see the table's storage fields too.
+    #[must_use]
+    pub fn table_loadable(&self, catalog: &str, schema: &str, table_id: &str) -> bool {
+        self.0.tables().table_loadable(catalog, schema, table_id)
     }
 
     /// Whether the caller may see the table on a point read or listing.

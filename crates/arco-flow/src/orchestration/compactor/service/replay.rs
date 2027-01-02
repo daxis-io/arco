@@ -66,6 +66,33 @@ fn in_cut(error: Error) -> Error {
     }
 }
 
+/// Refuses to change the selection of a protected destination that is not already
+/// that of the cut, unless the cut continues exactly its history.
+///
+/// A record that was saved under the history ID of the destination can contradict a
+/// continuation under another ID. Then the saved result would be lost silently.
+fn require_same_history(
+    destination: &DecodedPointer,
+    cut: &DecodedPointer,
+    extends: bool,
+) -> Result<()> {
+    let (Some(ids), Some(cut_ids)) = (destination.protected, cut.protected) else {
+        return Ok(());
+    };
+    if !extends {
+        return Err(invalid(
+            "the destination selects the same publication with another pointer",
+        ));
+    }
+    if ids != cut_ids {
+        return Err(invalid(
+            "the cut continues another history than the destination has; it can be restored \
+             only into a fresh, empty destination",
+        ));
+    }
+    Ok(())
+}
+
 /// Refuses a history whose projection holds a time that only the original fold knew.
 ///
 /// The recorded processing time is a later clock read and the event's own
@@ -375,6 +402,9 @@ impl MicroCompactor {
                 }
             }
             installed = start == chain.len() && cursor.same_selection(&input);
+            if !installed {
+                require_same_history(cursor, &input, start < chain.len())?;
+            }
             if start < chain.len() {
                 for (_, _, artifact) in projection_artifacts(selected)? {
                     let data = objects

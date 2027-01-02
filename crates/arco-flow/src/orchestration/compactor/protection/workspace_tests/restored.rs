@@ -5,7 +5,8 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use arco_core::{ObjectMeta, WritePrecondition, WriteResult};
+use arco_core::storage::ListPage;
+use arco_core::{ControlPlaneScope, ObjectMeta, WritePrecondition, WriteResult};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -148,6 +149,15 @@ impl StorageBackend for EventfulBackend {
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
         self.inner.list(prefix).await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> arco_core::Result<ListPage> {
+        self.inner.list_page(prefix, start_after, limit).await
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
@@ -831,26 +841,28 @@ async fn a_workspace_that_lost_its_reservation_does_not_confirm_an_installed_cut
     assert_eq!(objects(&storage).await, before);
 }
 
+/// The pointer went back to an earlier publication of its own history, for example
+/// from a backup of the object.
 #[tokio::test]
-async fn a_live_history_is_extended_under_its_own_id() {
+async fn a_cut_of_the_same_history_extends_it() {
     let _admission = admit_completion_record();
-    let source = memory();
-    history(&source).await;
-    let short = export(&source).await;
-    for run in ["four", "five"] {
-        publish(&source, run).await;
-    }
-    let long = export(&source).await;
-
     let storage = memory();
-    restore(&storage, &short, None).await.unwrap();
+    history(&storage).await;
     let ids = stored_ids(&storage).await;
+    let earlier = pointer_bytes(&storage).await;
+    for run in ["four", "five"] {
+        publish(&storage, run).await;
+    }
+    let long = export(&storage).await;
+    let head = pointer_bytes(&storage).await;
+    overwrite(&storage, orchestration_manifest_pointer_path(), earlier).await;
+
     assert!(head_changed(restore(&storage, &long, None).await));
     let version = pointer_version(&storage).await;
     let result = restore(&storage, &long, version.as_deref()).await.unwrap();
     assert_eq!(result.events_processed, 2);
     assert_eq!(stored_ids(&storage).await, ids);
-    assert_eq!(manifests(&storage).await, manifests(&source).await);
+    assert_eq!(pointer_bytes(&storage).await, head);
     publish(&storage, "six").await;
     assert_eq!(stored_ids(&storage).await, ids);
 
@@ -861,6 +873,127 @@ async fn a_live_history_is_extended_under_its_own_id() {
         message.contains("outside the selected ancestry"),
         "{message}"
     );
+}
+
+/// A result can be saved under the new history and not be published yet. In the
+/// longer cut of the lost history, the same attempt can have another end.
+#[tokio::test]
+async fn a_longer_cut_of_another_history_needs_a_fresh_destination() {
+    let _admission = admit_completion_record();
+    let source = memory();
+    history(&source).await;
+    let short = export(&source).await;
+    publish(&source, "four").await;
+    let long = export(&source).await;
+
+    let storage = memory();
+    restore(&storage, &short, None).await.unwrap();
+    let ids = stored_ids(&storage).await;
+    let before = objects(&storage).await;
+    let version = pointer_version(&storage).await;
+    for expected in [version.as_deref(), None] {
+        let message = wrong_cut(restore(&storage, &long, expected).await);
+        assert!(
+            message.contains("only into a fresh, empty destination"),
+            "{message}"
+        );
+    }
+    assert_eq!(objects(&storage).await, before);
+    // The installed one is still confirmed.
+    restore(&storage, &short, None).await.unwrap();
+    assert_eq!(stored_ids(&storage).await, ids);
+
+    let fresh = memory();
+    restore(&fresh, &long, None).await.unwrap();
+    assert_eq!(manifests(&fresh).await, manifests(&source).await);
+}
+
+#[tokio::test]
+async fn the_same_publication_under_another_pointer_is_not_replaced() {
+    let _admission = admit_completion_record();
+    let (cut, _) = protected_cut().await;
+    let storage = memory();
+    restore(&storage, &cut, None).await.unwrap();
+    let ids = stored_ids(&storage).await.unwrap();
+    let mut pointer = ProtectedPointer::decode(&cut_pointer(&cut))
+        .unwrap()
+        .pointer;
+    pointer.parent_pointer_hash = Some(format!("sha256:{}", "ab".repeat(32)));
+    let stored = encode_pointer(ids, &pointer).unwrap();
+    overwrite(&storage, orchestration_manifest_pointer_path(), stored).await;
+    let before = objects(&storage).await;
+    let version = pointer_version(&storage).await;
+    let message = wrong_cut(restore(&storage, &cut, version.as_deref()).await);
+    assert!(message.contains("with another pointer"), "{message}");
+    assert_eq!(objects(&storage).await, before);
+}
+
+/// Each of these can outlive a lost history. Some answer a later request from it.
+#[tokio::test]
+async fn anything_unexpected_makes_a_scope_without_a_reservation_not_empty() {
+    let _admission = admit_completion_record();
+    let (cut, _) = protected_cut().await;
+    let many = ["", "-long".repeat(100).as_str()].map(|suffix| format!("zz/object{suffix}"));
+    for path in [
+        "orchestration/backfills/idempotency/a2V5.json",
+        "transactions/orchestration/tx.json",
+        "transactions/idempotency/orchestration/00/hash.json",
+        "transactions/idempotency/root/00/hash.json",
+        "transactions/root/tx.manifest.json",
+        "commits/orchestration/commit.json",
+        "run_keys/00.json",
+        "accepted_plans/plan.json",
+        "backfill_planning/backfill.json",
+        "automation_rejections/digest.json",
+        "outputs/run/task/attempt-1-a/part-00000.parquet",
+        "logs/run/task/attempt-1.log",
+        "claims/orchestration/recovery/history.json",
+        "claims/orchestration/evidence/history/record.json",
+        "claims/orchestration/checks",
+        "ledger/flow/domain/2027-01-01/event.json",
+        "manifests/catalog.pointer.json",
+        "unknown.json",
+        &many[0],
+        &many[1],
+    ] {
+        let storage = memory();
+        // For the last paths, more than one page of expected objects comes first.
+        let expected = if path.starts_with("zz") { 1_001 } else { 1 };
+        for check in 0..expected {
+            let check = format!("claims/orchestration/checks/{check:04}.json");
+            overwrite(&storage, &check, "check").await;
+        }
+        overwrite(&storage, path, "content").await;
+        let before = objects(&storage).await;
+        let (advice, message) = refusal(restore(&storage, &cut, None).await);
+        assert_eq!(advice, Advice::CheckRecovery, "{path}: {message}");
+        assert!(message.contains(&path[..path.len().min(256)]), "{message}");
+        assert!(message.len() < 600, "{message}");
+        assert_eq!(objects(&storage).await, before, "{path}");
+        // Once the object is gone, nothing else stands in the way.
+        storage.delete(path).await.unwrap();
+        restore(&storage, &cut, None).await.unwrap();
+    }
+}
+
+/// Storage of another root still names a workspace as its context.
+#[tokio::test]
+async fn a_protected_cut_is_restored_only_into_a_workspace_root() {
+    let _admission = admit_completion_record();
+    let (cut, _) = protected_cut().await;
+    let scope = ControlPlaneScope::new("tenant", "workspace", "metastore").unwrap();
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new_metastore_scoped(backend, &scope).unwrap();
+    assert_eq!(storage.workspace_id(), "workspace");
+    let error = restore(&storage, &cut, None).await.expect_err("no root");
+    assert!(
+        matches!(&error, Error::Configuration { message }
+            if message.contains("requires a workspace root")),
+        "{error:?}"
+    );
+    let mut stored = inventory(&storage).await;
+    stored.remove(orchestration_compaction_lock_path());
+    assert!(stored.is_empty(), "{stored:?}");
 }
 
 /// Claims raise the epoch, and a claim alone raises only that of the lock. The cut

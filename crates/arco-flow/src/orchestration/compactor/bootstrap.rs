@@ -18,13 +18,12 @@ const RESERVATION: &str = "state/orchestration/bootstrap-reservation.v1";
 const MANIFESTS: &str = "state/orchestration/manifests/";
 /// Operators put retained cuts here before a restore, also in an empty scope.
 const RETAINED_CUTS: &str = "state/orchestration/recovery-cuts/";
-/// Everything that a protected history leaves in its scope. No released build
-/// lists the last two, and the compactor identity needs that right first.
-const HISTORY_PREFIXES: [&str; 3] = [
-    "state/orchestration/",
-    "ledger/orchestration/",
-    "claims/orchestration/attempts/",
-];
+/// An activation puts the results of its checks here before it reserves the scope.
+const ACTIVATION_CHECKS: &str = "claims/orchestration/checks/";
+/// Objects in one page of the search for something that is not one of these.
+const SCOPE_PAGE: usize = 1_000;
+/// Most bytes of a stored path that a refusal names.
+const MAX_NAMED_PATH: usize = 256;
 
 impl MicroCompactor {
     /// Authorizes first publication in an independently allocated, unused scope. The caller
@@ -35,11 +34,7 @@ impl MicroCompactor {
     /// Refuses an occupied reservation, legacy manifest, or other observed orchestration state.
     /// An uncertain write outcome requires operator inspection.
     pub async fn provision_workspace(storage: &ScopedStorage) -> Result<()> {
-        if storage.scope().workspace_id().is_none() {
-            return Err(Error::configuration(
-                "Flow provisioning requires a workspace root",
-            ));
-        }
+        require_workspace_root(storage, "Flow provisioning")?;
         let pointer = orchestration_manifest_pointer_path();
         if storage.head_raw(pointer).await?.is_some() {
             return Err(Error::configuration(
@@ -121,21 +116,22 @@ pub(super) struct ProtectedTarget {
 
 /// Decides whether a protected cut may be restored here, before anything is written.
 ///
-/// The reservation decides. It is rebuilt only if the scope holds nothing of any
-/// history, because nothing else can show that the scope was never ordinary.
+/// The reservation decides. It is rebuilt only in an empty scope, because nothing
+/// else can show that the scope was never ordinary.
 ///
 /// A scope that has a pointer keeps its history ID. Without one, the history is
 /// new, so no record of the lost one can be found under it.
 ///
 /// # Errors
 ///
-/// Refuses a scope that was ever ordinary, one whose stored forms do not agree,
+/// Refuses storage without a workspace root, a scope that was ever ordinary, one whose stored forms do not agree,
 /// and one that is reserved for another origin than the cut has.
 pub(super) async fn judge_protected_restore(
     storage: &ScopedStorage,
     cut_origin: Ulid,
     destination: Option<&DecodedPointer>,
 ) -> Result<ProtectedTarget> {
+    require_workspace_root(storage, "a restore of a protected cut")?;
     let reserved = match storage.get_raw(RESERVATION).await {
         Ok(bytes) => Some(reserved_origin(storage, &bytes)?),
         Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => None,
@@ -160,7 +156,7 @@ pub(super) async fn judge_protected_restore(
         Some(None) => return Err(refuse_ordinary_pointer(storage).await),
         None => {
             if reserved.is_none() {
-                require_no_history(storage).await?;
+                require_empty_scope(storage).await?;
             }
             ProtectedIds {
                 origin_id: cut_origin,
@@ -220,17 +216,45 @@ fn require_cut_origin(reserved: Ulid, cut: Ulid) -> Result<()> {
     )))
 }
 
-async fn require_no_history(storage: &ScopedStorage) -> Result<()> {
-    for prefix in HISTORY_PREFIXES {
-        let retained = storage.list(prefix).await?;
-        if retained
+/// Requires that the workspace root holds only what is put there before a restore.
+///
+/// Everything else counts, whatever wrote it: many records outside
+/// `state/orchestration/` answer a later request from a history that would not be
+/// there. The search stops at the first such object.
+///
+/// It proves nothing about a write that is still on its way. The operator stops all
+/// writers before it and until the restore ends.
+async fn require_empty_scope(storage: &ScopedStorage) -> Result<()> {
+    let mut after = None;
+    loop {
+        let page = storage
+            .list_page_meta("", after.as_deref(), SCOPE_PAGE)
+            .await?;
+        let unexpected = page
+            .objects
             .iter()
-            .any(|path| !path.as_str().starts_with(RETAINED_CUTS))
-        {
-            return Err(damaged_state(
-                "its reservation is missing, but the scope is not empty",
-            ));
+            .map(|object| object.path.as_str())
+            .find(|path| !path.starts_with(RETAINED_CUTS) && !path.starts_with(ACTIVATION_CHECKS));
+        if let Some(path) = unexpected {
+            let named = &path[..path.floor_char_boundary(MAX_NAMED_PATH)];
+            return Err(damaged_state(format!(
+                "its reservation is missing, but the scope is not empty: it has {named:?}"
+            )));
         }
+        after = page.next_start_after;
+        if after.is_none() {
+            return Ok(());
+        }
+    }
+}
+
+fn require_workspace_root(storage: &ScopedStorage, operation: &str) -> Result<()> {
+    // The workspace ID of the storage itself also names the context of a request
+    // that works on another root.
+    if storage.scope().workspace_id().is_none() {
+        return Err(Error::configuration(format!(
+            "{operation} requires a workspace root"
+        )));
     }
     Ok(())
 }

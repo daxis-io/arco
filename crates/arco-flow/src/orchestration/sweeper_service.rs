@@ -884,6 +884,7 @@ mod tests {
     use crate::error::Result as FlowResult;
 
     mod lost_completion;
+    mod protected_workspace;
     mod unused_evidence;
 
     use crate::orchestration::OrchestrationLedgerWriter;

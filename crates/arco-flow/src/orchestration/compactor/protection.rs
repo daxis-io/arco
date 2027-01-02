@@ -16,6 +16,8 @@
 //! first, because nothing else in an unknown version has a meaning.
 
 #[cfg(test)]
+pub(in crate::orchestration) mod fixtures;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod workspace_tests;

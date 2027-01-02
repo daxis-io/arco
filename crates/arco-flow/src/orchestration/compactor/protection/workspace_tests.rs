@@ -1,0 +1,747 @@
+//! What a component in protected mode does with protected and other workspaces,
+//! and what an ordinary component does with a protected one.
+
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock, LockGuard};
+use arco_core::{FlowPaths, MemoryBackend, StorageBackend};
+use bytes::Bytes;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use super::fixtures::{
+    RESERVATION_PATH, activate, overwrite, protected_component, reservation, stored_ids,
+};
+use super::*;
+use crate::orchestration::LedgerWriter;
+use crate::orchestration::compactor::manifest::{LedgerRebuildManifest, manifest_supports};
+use crate::orchestration::compactor::{CompactionResult, MicroCompactor};
+use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TriggerInfo};
+use crate::orchestration::flow_service::test_support::ListDeniedBackend;
+use crate::orchestration::flow_service::{
+    append_events_and_compact, append_events_at_epoch, establish_fold_capability_barrier,
+    publish_lease_expiry_marker, publish_unless_hiding,
+};
+use crate::orchestration::fold_capabilities::test_admission::admit_completion_record;
+use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
+
+fn memory() -> ScopedStorage {
+    ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap()
+}
+
+fn triggered(run_id: &str) -> OrchestrationEvent {
+    OrchestrationEvent::new(
+        "tenant",
+        "workspace",
+        OrchestrationEventData::RunTriggered {
+            run_id: run_id.into(),
+            plan_id: format!("plan_{run_id}"),
+            trigger: TriggerInfo::Manual {
+                user_id: "tester".into(),
+            },
+            root_assets: Vec::new(),
+            run_key: None,
+            labels: HashMap::new(),
+            code_version: None,
+        },
+    )
+}
+
+fn lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
+    DistributedLock::new(
+        storage.backend().clone(),
+        orchestration_compaction_lock_path(),
+    )
+}
+
+async fn hold(storage: &ScopedStorage) -> LockGuard<dyn StorageBackend> {
+    lock(storage).acquire(DEFAULT_LOCK_TTL, 1).await.unwrap()
+}
+
+async fn pointer_bytes(storage: &ScopedStorage) -> Bytes {
+    storage
+        .get_raw(orchestration_manifest_pointer_path())
+        .await
+        .unwrap()
+}
+
+async fn ledger_len(storage: &ScopedStorage) -> usize {
+    let prefix = FlowPaths::ORCHESTRATION_LEDGER_PREFIX;
+    storage.list(prefix).await.unwrap().len()
+}
+
+/// Compacts nothing under a fresh lock, with exactly these capabilities named.
+async fn compact_naming(
+    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
+    named: &[&str],
+) -> Result<CompactionResult> {
+    let named = named.iter().map(|name| (*name).to_owned()).collect();
+    let guard = hold(storage).await;
+    let result = compactor
+        .compact_events_fenced_requiring(
+            Vec::new(),
+            &named,
+            guard.fencing_token().sequence(),
+            orchestration_compaction_lock_path(),
+        )
+        .await;
+    guard.release().await.unwrap();
+    result
+}
+
+fn requires_recreation_message<T>(result: Result<T>) -> String {
+    match result {
+        Err(error @ Error::WorkspaceRequiresRecreation { .. }) => {
+            assert!(error.refuses_legacy_pointer_effects());
+            let message = error.workspace_refusal_message().unwrap();
+            assert!(message.starts_with(WORKSPACE_REQUIRES_RECREATION));
+            message
+        }
+        Err(other) => panic!("another refusal: {other:?}"),
+        Ok(_) => panic!("the workspace was admitted"),
+    }
+}
+
+/// Changes the manifest that the stored protected pointer selects.
+async fn edit_selected_manifest(storage: &ScopedStorage, edit: impl FnOnce(&mut Value)) {
+    let pointer = ProtectedPointer::decode(&pointer_bytes(storage).await).unwrap();
+    let path = pointer.pointer.manifest_path;
+    let mut stored = serde_json::from_slice(&storage.get_raw(&path).await.unwrap()).unwrap();
+    edit(&mut stored);
+    overwrite(storage, &path, serde_json::to_vec(&stored).unwrap()).await;
+}
+
+#[tokio::test]
+async fn every_publication_keeps_the_ids_and_both_capabilities() {
+    let _admission = admit_completion_record();
+    let storage = memory();
+    let ids = activate(&storage).await;
+    let (compactor, ledger) = protected_component(&storage);
+    let mut merged = false;
+    for run in 0..50 {
+        let before = pointer_bytes(&storage).await;
+        append_events_and_compact(&ledger, None, vec![triggered(&format!("run_{run:02}"))])
+            .await
+            .unwrap();
+
+        let stored = ProtectedPointer::decode(&pointer_bytes(&storage).await).unwrap();
+        assert_eq!(stored.ids(), ids);
+        // The first publication has no selected predecessor.
+        let parent = (run > 0).then(|| format!("sha256:{:x}", Sha256::digest(&before)));
+        assert_eq!(stored.pointer.parent_pointer_hash, parent);
+        let manifest = compactor.load_current_manifest_only().await.unwrap();
+        assert_eq!(manifest.protected_origin_id, Some(ids.origin_id));
+        for capability in protected_capabilities() {
+            assert!(manifest_supports(&manifest, &capability), "{capability}");
+        }
+        merged |= manifest.base_snapshot.snapshot_id.is_some();
+    }
+    assert!(merged, "no publication merged the deltas");
+    let (_, state) = compactor.load_state_for_legacy_effects().await.unwrap();
+    assert_eq!(state.runs.len(), 50);
+}
+
+/// Each of these stands for a workspace that was not protected from its start,
+/// or whose stored forms do not agree.
+#[derive(Debug, Clone, Copy)]
+enum Broken {
+    OrdinaryPending,
+    /// It ran without protection and then recorded both capabilities.
+    OrdinarySelected,
+    OrdinaryPointerPutBack,
+    ReservationMissing,
+    ReservationOrdinary,
+    ReservationOfAnotherOrigin,
+    ReservationOfAnotherWorkspace,
+    PendingWithLegacyManifest,
+    ManifestWithoutOrigin,
+    ManifestOfAnotherOrigin,
+    ManifestWithoutCapability,
+}
+
+impl Broken {
+    const ALL: [(Self, &'static str); 11] = [
+        (Self::OrdinaryPending, "its pointer is an ordinary one"),
+        (Self::OrdinarySelected, "its pointer is an ordinary one"),
+        (
+            Self::OrdinaryPointerPutBack,
+            "its pointer is an ordinary one",
+        ),
+        (Self::ReservationMissing, "it has no reservation"),
+        (
+            Self::ReservationOrdinary,
+            "its reservation is an ordinary one",
+        ),
+        (
+            Self::ReservationOfAnotherOrigin,
+            "its pointer does not have the origin of its reservation",
+        ),
+        (Self::ReservationOfAnotherWorkspace, "another workspace"),
+        (Self::PendingWithLegacyManifest, "legacy manifest"),
+        (Self::ManifestWithoutOrigin, "its manifest does not have"),
+        (Self::ManifestOfAnotherOrigin, "its manifest does not have"),
+        (
+            Self::ManifestWithoutCapability,
+            "does not record 'completion_record.v1'",
+        ),
+    ];
+
+    #[allow(clippy::too_many_lines)]
+    async fn build(self) -> ScopedStorage {
+        let storage = memory();
+        match self {
+            Self::OrdinaryPending => {
+                MicroCompactor::provision_workspace(&storage).await.unwrap();
+                return storage;
+            }
+            Self::OrdinarySelected => {
+                MicroCompactor::provision_workspace(&storage).await.unwrap();
+                let compactor =
+                    MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(true);
+                let ledger = LedgerWriter::new(storage.clone());
+                append_events_and_compact(&ledger, None, vec![triggered("unprotected")])
+                    .await
+                    .unwrap();
+                compact_naming(
+                    &storage,
+                    &compactor,
+                    &[COMPLETION_RECORD_V1, LEASE_EXPIRY_V1],
+                )
+                .await
+                .unwrap();
+                return storage;
+            }
+            _ => {}
+        }
+        activate(&storage).await;
+        if matches!(self, Self::PendingWithLegacyManifest) {
+            let path = FlowPaths::orchestration_manifest_path();
+            let legacy = OrchestrationManifest::new(Ulid::new().to_string());
+            overwrite(&storage, path, serde_json::to_vec(&legacy).unwrap()).await;
+            return storage;
+        }
+        let (_, ledger) = protected_component(&storage);
+        append_events_and_compact(&ledger, None, vec![triggered("protected")])
+            .await
+            .unwrap();
+        match self {
+            Self::OrdinaryPointerPutBack => {
+                let stored = ProtectedPointer::decode(&pointer_bytes(&storage).await).unwrap();
+                let ordinary = serde_json::to_vec_pretty(&stored.pointer).unwrap();
+                overwrite(&storage, orchestration_manifest_pointer_path(), ordinary).await;
+            }
+            Self::ReservationMissing => storage.delete(RESERVATION_PATH).await.unwrap(),
+            Self::ReservationOrdinary => {
+                overwrite(&storage, RESERVATION_PATH, ORDINARY_RESERVATION).await;
+            }
+            Self::ReservationOfAnotherOrigin => {
+                let other = reservation(&storage, Ulid::new());
+                overwrite(&storage, RESERVATION_PATH, other).await;
+            }
+            Self::ReservationOfAnotherWorkspace => {
+                let ids = stored_ids(&storage).await.unwrap();
+                let other = ScopedStorage::new(storage.backend().clone(), "tenant", "other");
+                let other = reservation(&other.unwrap(), ids.origin_id);
+                overwrite(&storage, RESERVATION_PATH, other).await;
+            }
+            Self::ManifestWithoutOrigin => {
+                edit_selected_manifest(&storage, |stored| {
+                    let fields = stored.as_object_mut().unwrap();
+                    fields.remove("protected_origin_id").unwrap();
+                })
+                .await;
+            }
+            Self::ManifestOfAnotherOrigin => {
+                edit_selected_manifest(&storage, |stored| {
+                    stored["protected_origin_id"] = json!(Ulid::new().to_string());
+                })
+                .await;
+            }
+            Self::ManifestWithoutCapability => {
+                edit_selected_manifest(&storage, |stored| {
+                    stored["fold_capabilities"] = json!([LEASE_EXPIRY_V1]);
+                })
+                .await;
+            }
+            _ => unreachable!("built above"),
+        }
+        storage
+    }
+}
+
+#[tokio::test]
+async fn a_workspace_that_is_not_protected_throughout_gets_no_effect() {
+    let _admission = admit_completion_record();
+    for (broken, why) in Broken::ALL {
+        let storage = broken.build().await;
+        let (compactor, ledger) = protected_component(&storage);
+        let (pointer, events) = (pointer_bytes(&storage).await, ledger_len(&storage).await);
+        let check = |result: Result<()>, path: &str| {
+            let message = requires_recreation_message(result);
+            assert!(message.contains(why), "{broken:?}, {path}: {message}");
+        };
+
+        let loaded = compactor.load_state_for_legacy_effects().await;
+        check(loaded.map(drop), "load for effects");
+        check(compactor.admit_effects().await.map(drop), "admission");
+        let event = || vec![triggered("refused")];
+        check(
+            append_events_and_compact(&ledger, None, event()).await,
+            "append",
+        );
+        let guarded =
+            publish_unless_hiding(&ledger, &compactor, None, event(), event(), |_| true).await;
+        check(guarded.map(drop), "guarded append");
+        let none = BTreeSet::new();
+        check(
+            establish_fold_capability_barrier(&storage, &compactor, None, &none).await,
+            "barrier",
+        );
+        let marker = publish_lease_expiry_marker(&storage, &compactor).await;
+        check(marker.map_err(|(_, error)| error), "marker");
+        let named = [COMPLETION_RECORD_V1, LEASE_EXPIRY_V1];
+        let compacted = compact_naming(&storage, &compactor, &named).await;
+        check(compacted.map(drop), "compaction");
+        // Every refusal above released the lock.
+        let sequence = lock(&storage).read_lock_info().await.unwrap().unwrap();
+        let sequence = sequence.sequence_number;
+        let at_epoch = append_events_at_epoch(&ledger, None, event(), sequence).await;
+        check(at_epoch.map(drop), "append at an epoch");
+
+        assert_eq!(pointer_bytes(&storage).await, pointer, "{broken:?}");
+        assert_eq!(ledger_len(&storage).await, events, "{broken:?}");
+    }
+}
+
+/// The history stays readable, because it must outlive the cutover.
+#[tokio::test]
+async fn protected_mode_still_reads_an_ordinary_workspace() {
+    let _admission = admit_completion_record();
+    let storage = Broken::OrdinarySelected.build().await;
+    let (compactor, _) = protected_component(&storage);
+    let (_, state) = compactor.load_state().await.unwrap();
+    assert!(state.runs.contains_key("unprotected"));
+}
+
+#[tokio::test]
+async fn a_pointer_replaced_before_the_lock_is_refused_under_it() {
+    let _admission = admit_completion_record();
+    let backend = Arc::new(ListDeniedBackend::default());
+    let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+    let inspection = ScopedStorage::new(backend.full_access(), "tenant", "workspace").unwrap();
+    activate(&inspection).await;
+    let (compactor, ledger) = protected_component(&storage);
+    append_events_and_compact(&ledger, None, vec![triggered("first")])
+        .await
+        .unwrap();
+    let _ = compactor.load_state_for_legacy_effects().await.unwrap();
+    let events = ledger_len(&inspection).await;
+
+    let (reached, release) = backend.pause_next_lock_read();
+    let (appended, ()) = tokio::join!(
+        append_events_and_compact(&ledger, None, vec![triggered("second")]),
+        async {
+            reached.notified().await;
+            let stored = ProtectedPointer::decode(&pointer_bytes(&inspection).await).unwrap();
+            let ordinary = serde_json::to_vec_pretty(&stored.pointer).unwrap();
+            overwrite(&inspection, orchestration_manifest_pointer_path(), ordinary).await;
+            release.notify_one();
+        }
+    );
+    let message = requires_recreation_message(appended);
+    assert!(message.contains("its pointer is an ordinary one"));
+    assert_eq!(ledger_len(&inspection).await, events);
+}
+
+#[tokio::test]
+async fn nothing_is_appended_or_selected_before_the_reservation_is_read() {
+    let _admission = admit_completion_record();
+    let backend = Arc::new(ListDeniedBackend::default());
+    let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+    activate(&storage).await;
+    let (compactor, ledger) = protected_component(&storage);
+    for operation in ["append", "guarded append", "marker"] {
+        backend.take_operations();
+        match operation {
+            "append" => append_events_and_compact(&ledger, None, vec![triggered("one")])
+                .await
+                .unwrap(),
+            "marker" => publish_lease_expiry_marker(&storage, &compactor)
+                .await
+                .map_err(|(_, error)| error)
+                .unwrap(),
+            _ => {
+                let event = vec![triggered("two")];
+                let admitted =
+                    publish_unless_hiding(&ledger, &compactor, None, event, Vec::new(), |_| true);
+                assert!(admitted.await.unwrap());
+            }
+        }
+        let operations = backend.take_operations();
+        let first = |found: &dyn Fn(&str) -> bool| operations.iter().position(|op| found(op));
+        let read = first(&|op| op.starts_with("get ") && op.ends_with(RESERVATION_PATH)).unwrap();
+        let written = first(&|op| {
+            op.starts_with("put ")
+                && (op.contains(FlowPaths::ORCHESTRATION_LEDGER_PREFIX)
+                    || op.ends_with(orchestration_manifest_pointer_path()))
+        })
+        .unwrap();
+        assert!(read < written, "{operation}: {operations:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_compaction_request_must_name_the_protection() {
+    let _admission = admit_completion_record();
+    let storage = memory();
+    let ids = activate(&storage).await;
+    let (compactor, _) = protected_component(&storage);
+    let refused = |result: Result<CompactionResult>, missing: &str| {
+        let error = result.expect_err("an incomplete request");
+        assert!(
+            matches!(&error, Error::Core(arco_core::Error::Validation { message })
+                if message.contains(missing)),
+            "{error:?}"
+        );
+    };
+
+    // The first publication needs both, and the empty one has no exception.
+    let pending = pointer_bytes(&storage).await;
+    let both = [COMPLETION_RECORD_V1, LEASE_EXPIRY_V1];
+    for (named, missing) in [
+        (&[][..], COMPLETION_RECORD_V1),
+        (&both[..1], LEASE_EXPIRY_V1),
+        (&both[1..], COMPLETION_RECORD_V1),
+    ] {
+        refused(compact_naming(&storage, &compactor, named).await, missing);
+    }
+    refused(
+        compactor.compact_events(Vec::new()).await,
+        COMPLETION_RECORD_V1,
+    );
+    assert_eq!(pointer_bytes(&storage).await, pending);
+
+    compact_naming(&storage, &compactor, &both).await.unwrap();
+    assert_eq!(stored_ids(&storage).await, Some(ids));
+    let selected = pointer_bytes(&storage).await;
+    for named in [&[][..], &both[1..]] {
+        let result = compact_naming(&storage, &compactor, named).await;
+        refused(result, COMPLETION_RECORD_V1);
+    }
+    assert_eq!(pointer_bytes(&storage).await, selected);
+    compact_naming(&storage, &compactor, &both[..1])
+        .await
+        .unwrap();
+}
+
+/// No production build lists the capability, so protected mode is unusable there
+/// even if something could select it.
+#[tokio::test]
+async fn a_build_without_the_capability_refuses_before_the_append() {
+    let storage = memory();
+    activate(&storage).await;
+    let pending = pointer_bytes(&storage).await;
+    let (_, ledger) = protected_component(&storage);
+    let error = append_events_and_compact(&ledger, None, vec![triggered("run")])
+        .await
+        .expect_err("an unsupported capability");
+    assert!(matches!(error, Error::Configuration { .. }), "{error:?}");
+    assert!(error.to_string().contains(COMPLETION_RECORD_V1));
+    assert_eq!(ledger_len(&storage).await, 0);
+    assert_eq!(pointer_bytes(&storage).await, pending);
+}
+
+#[tokio::test]
+async fn a_protected_ledger_writer_appends_only_what_was_admitted() {
+    let _admission = admit_completion_record();
+    let storage = memory();
+    activate(&storage).await;
+    let (compactor, ledger) = protected_component(&storage);
+    let ordinary = MicroCompactor::new(storage.clone());
+    assert!(ledger.append(triggered("one")).await.is_err());
+    assert!(ledger.append_all(vec![triggered("two")]).await.is_err());
+    let other = ordinary.admit_effects().await.unwrap();
+    let appended = ledger.append_admitted(vec![triggered("three")], &other);
+    assert!(appended.await.is_err());
+    assert_eq!(ledger_len(&storage).await, 0);
+
+    let admission = compactor.admit_effects().await.unwrap();
+    let appended = ledger.append_admitted(vec![triggered("four")], &admission);
+    appended.await.unwrap();
+    assert_eq!(ledger_len(&storage).await, 1);
+}
+
+/// The configuration of every released build. It reads no pointer before its
+/// append, so the event stays in the ledger, but nothing ever selects it.
+#[tokio::test]
+async fn an_ordinary_component_never_publishes_into_a_protected_workspace() {
+    let _admission = admit_completion_record();
+    for selected in [false, true] {
+        let storage = memory();
+        activate(&storage).await;
+        if selected {
+            let (_, ledger) = protected_component(&storage);
+            let seed = vec![triggered("seed")];
+            append_events_and_compact(&ledger, None, seed)
+                .await
+                .unwrap();
+        }
+        let pointer = pointer_bytes(&storage).await;
+        let compactor = MicroCompactor::new(storage.clone());
+        let ledger = LedgerWriter::new(storage.clone());
+        let both = [COMPLETION_RECORD_V1, LEASE_EXPIRY_V1];
+        for result in [
+            compactor.load_state_for_legacy_effects().await.map(drop),
+            append_events_and_compact(&ledger, None, vec![triggered("run")]).await,
+            compact_naming(&storage, &compactor, &both).await.map(drop),
+        ] {
+            assert!(
+                matches!(result, Err(Error::ProtectedWorkspace { .. })),
+                "{result:?}"
+            );
+        }
+        assert_eq!(pointer_bytes(&storage).await, pointer);
+    }
+}
+
+/// Protected mode does not have these operations yet, or never will. They refuse
+/// before they read the workspace, so an ordinary workspace cannot pass either.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One row for each operation.
+async fn operations_outside_this_mode_refuse_every_workspace() {
+    let _admission = admit_completion_record();
+    for protected in [false, true] {
+        let storage = memory();
+        if protected {
+            activate(&storage).await;
+        } else {
+            MicroCompactor::provision_workspace(&storage).await.unwrap();
+        }
+        let pointer = pointer_bytes(&storage).await;
+        let (compactor, _) = protected_component(&storage);
+        let none = BTreeSet::new();
+        let path = orchestration_compaction_lock_path();
+        let rebuild = LedgerRebuildManifest::default;
+        let claim = || async {
+            lock(&storage)
+                .with_acquisition_identity()
+                .acquire(DEFAULT_LOCK_TTL, 1)
+                .await
+                .unwrap()
+        };
+        let guard = claim().await;
+        let claimed = compactor
+            .compact_events_claimed_requiring(Vec::new(), &none, &guard)
+            .await;
+        guard.release().await.unwrap();
+        // These two release the lease themselves.
+        let guard = claim().await;
+        let renewing = compactor
+            .compact_events_claimed_renewing_requiring(Vec::new(), &none, guard)
+            .await;
+        let guard = claim().await;
+        let recovering = compactor
+            .compact_events_claimed_recovering_requiring(Vec::new(), &none, guard)
+            .await;
+        let operation = Ulid::new();
+        let started = compactor
+            .start_durable_claimed_push(operation, Vec::new(), &none)
+            .await;
+        for (name, result) in [
+            (
+                "lease",
+                compactor.acquire_push_compaction_lease().await.map(drop),
+            ),
+            ("claimed", claimed.map(drop)),
+            ("renewing", renewing.map(drop)),
+            ("recovering", recovering.map(drop)),
+            ("durable start", started.map(drop)),
+            (
+                "durable recovery",
+                compactor
+                    .recover_durable_claimed_push(operation)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "durable abandonment",
+                compactor.abandon_durable_claimed_push(operation).await,
+            ),
+            (
+                "salvage",
+                compactor
+                    .salvage_from_ledger_manifest(rebuild())
+                    .await
+                    .map(drop),
+            ),
+            (
+                "fenced salvage",
+                compactor
+                    .salvage_from_ledger_manifest_fenced(rebuild(), 1, path)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "salvage by path",
+                compactor
+                    .salvage_from_ledger_manifest_path("missing.json")
+                    .await
+                    .map(drop),
+            ),
+            (
+                "fenced salvage by path",
+                compactor
+                    .salvage_from_ledger_manifest_path_fenced("missing.json", 1, path)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "restore",
+                compactor
+                    .restore_selected_cut(b"{}", None, 1, path)
+                    .await
+                    .map(drop),
+            ),
+        ] {
+            assert!(
+                matches!(&result, Err(Error::ProtectedWorkspace { message })
+                    if message.contains("refused")),
+                "{name}: {result:?}"
+            );
+        }
+        assert_eq!(pointer_bytes(&storage).await, pointer);
+    }
+}
+
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+#[tokio::test]
+async fn a_remote_compactor_gives_the_same_protected_result() {
+    use arco_core::{
+        OrchestrationCompactRequest, OrchestrationCompactionResponse, VisibilityStatus,
+    };
+    use axum::{Json, Router, routing::post};
+
+    let _admission = admit_completion_record();
+    let storage = memory();
+    let ids = activate(&storage).await;
+    let (compactor, ledger) = protected_component(&storage);
+    let remote = compactor.clone();
+    let route = post(move |Json(request): Json<OrchestrationCompactRequest>| {
+        let remote = remote.clone();
+        async move {
+            let named: BTreeSet<_> = request.required_fold_capabilities.into_iter().collect();
+            assert_eq!(named, protected_capabilities());
+            let result = remote
+                .compact_events_fenced_requiring(
+                    request.event_paths,
+                    &named,
+                    request.fencing_token,
+                    &request.lock_path,
+                )
+                .await
+                .unwrap();
+            Json(OrchestrationCompactionResponse {
+                events_processed: result.events_processed,
+                delta_id: result.delta_id,
+                manifest_id: result.manifest_id,
+                manifest_revision: result.manifest_revision,
+                pointer_version: result.pointer_version,
+                visibility_status: VisibilityStatus::Visible,
+                repair_pending: result.repair_pending,
+                published: result.published,
+            })
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/compact", route);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for (run, url) in [
+        ("remote_first", Some(&*url)),
+        ("local", None),
+        ("remote", Some(&*url)),
+    ] {
+        append_events_and_compact(&ledger, url, vec![triggered(run)])
+            .await
+            .unwrap();
+        assert_eq!(stored_ids(&storage).await, Some(ids), "{run}");
+    }
+    server.abort();
+    let (manifest, state) = compactor.load_state_for_legacy_effects().await.unwrap();
+    assert_eq!(manifest.protected_origin_id, Some(ids.origin_id));
+    assert_eq!(state.runs.len(), 3);
+}
+
+/// The code of `source` before its unit tests.
+fn product_code(source: &str) -> &str {
+    source.split("\nmod tests {").next().unwrap()
+}
+
+/// Counts `LedgerWriter::new`, but not the constructors of types whose names end
+/// with it.
+fn built_writers(source: &str) -> usize {
+    source
+        .match_indices("LedgerWriter::new(")
+        .filter(|(at, _)| !source[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+        .count()
+}
+
+/// Every place that can append must be known here, with the reason why it is safe.
+#[test]
+fn every_product_writer_of_the_ledger_is_known() {
+    // (file, writers it builds, direct appends)
+    const KNOWN: &[(&str, usize, usize)] = &[
+        // It builds none. Its one append needs an admission.
+        ("arco-flow/src/orchestration/flow_service.rs", 0, 1),
+        // These pass their writer to the functions of `flow_service`.
+        ("arco-flow/src/bin/arco_flow_automation_reconciler.rs", 1, 0),
+        ("arco-flow/src/bin/arco_flow_timer_ingest.rs", 1, 0),
+        ("arco-flow/src/orchestration/dispatcher_service.rs", 1, 0),
+        ("arco-flow/src/orchestration/sweeper_service.rs", 1, 0),
+        // These have no protected mode yet. A cancellation loads for effects
+        // under the lock first, which refuses a protected workspace. The API
+        // append reads nothing first, and its compaction refuses.
+        ("arco-flow/src/orchestration/state.rs", 1, 1),
+        ("arco-api/src/orchestration_compaction.rs", 1, 1),
+    ];
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut pending = vec![crates.join("arco-flow/src"), crates.join("arco-api/src")];
+    let mut found = Vec::new();
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if name.contains("tests") || name == "fixtures.rs" {
+                continue;
+            }
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            // `outbox.rs` has another writer, for another ledger.
+            if !name.ends_with(".rs") || name == "outbox.rs" {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let source = product_code(&source);
+            let appends = source.matches("ledger.append").count();
+            let writers = built_writers(source);
+            if appends + writers > 0 {
+                let file = path.strip_prefix(&crates).unwrap().to_str().unwrap();
+                found.push((file.replace('\\', "/"), writers, appends));
+            }
+        }
+    }
+    found.sort();
+    let mut known: Vec<_> = KNOWN
+        .iter()
+        .map(|(file, writers, appends)| ((*file).to_owned(), *writers, *appends))
+        .collect();
+    known.sort();
+    assert_eq!(found, known);
+}

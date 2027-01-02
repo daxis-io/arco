@@ -863,6 +863,31 @@ impl StorageBackend for FaultBackend {
     }
 }
 
+/// Protected mode is for push workspaces. Worker pull gets nothing there, whether
+/// the workspace is an ordinary one or a protected one.
+#[tokio::test]
+async fn worker_pull_refuses_protected_mode() {
+    use crate::orchestration::compactor::protection::{WorkspaceMode, fixtures::activate};
+    use crate::orchestration::fold_capabilities::test_admission::admit_completion_record;
+    use crate::paths::orchestration_manifest_pointer_path;
+
+    let _admission = admit_completion_record();
+    let protected = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "pull").unwrap();
+    activate(&protected).await;
+    for storage in [storage(), protected] {
+        let path = orchestration_manifest_pointer_path();
+        let before = storage.get_raw(path).await.unwrap();
+        let mut host = WorkerPull::new(storage.clone(), config()).unwrap();
+        host.compactor = host.compactor.with_workspace_mode(WorkspaceMode::PROTECTED);
+        let error = host
+            .accept_plan(&plan("run", 1))
+            .await
+            .expect_err("an accepted plan");
+        assert!(error.workspace_refusal_message().is_some(), "{error:?}");
+        assert_eq!(storage.get_raw(path).await.unwrap(), before);
+    }
+}
+
 #[tokio::test]
 async fn missing_pointer_refuses_push_and_idle_pull_even_when_list_omits_history() {
     use crate::orchestration::compactor::OrchestrationReconciler;

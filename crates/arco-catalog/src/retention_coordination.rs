@@ -20,11 +20,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use arco_core::lock::{DistributedLock, LockGuard};
+use arco_core::managed_delta_snapshot::is_snapshot_digest;
 use arco_core::{
     AuthorityRoot, RootStorage, ScopedStorage, StorageBackend, WritePrecondition, WriteResult,
 };
 
 use crate::error::{CatalogError, Result};
+use crate::managed_delta_holds::{MAX_INTEGER, has_portable_integers, is_ulid, require};
 use crate::workspace_io_budget::WorkspaceIoBudget;
 use crate::workspace_snapshot::{
     RETENTION_GC_LOCK_MAX_RETRIES, RETENTION_GC_LOCK_PATH, RETENTION_GC_LOCK_TTL,
@@ -34,6 +36,13 @@ const RECORD_TYPE: &str = "arco.retention_mutation_epoch";
 const VERSION: u32 = 1;
 const ARMED_RESTORE_VERSION: u32 = 2;
 // Version 3 belongs to draft #675 and is never accepted.
+const WITNESS_VERSION: u32 = 4;
+/// Whether this build may read a version 4 epoch.
+///
+/// A build that accepts the witness but ignores the hold set could delete held files.
+/// The last task of PR 1A turns this on, when every collector reads the hold set. It is
+/// never a Cargo feature. `tests/managed_delta_hold_gate.rs` proves the refusal.
+const READS_WITNESS_VERSION: bool = cfg!(test);
 
 /// The one workspace-scoped durable exclusion record.
 pub const RETENTION_MUTATION_EPOCH_PATH: &str = "retention/coordination/mutation-epoch.json";
@@ -181,6 +190,31 @@ impl ArmedRetainedPointerIntent {
     }
 }
 
+/// The identity of the last settled hold set of an enrolled workspace.
+///
+/// Every path copies it. Only enrollment and the settlement of a hold publication,
+/// which do not exist yet, may set another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HoldSetWitness {
+    allocation_id: uuid::Uuid,
+    generation: u64,
+    publication_id: String,
+    root_sha256: String,
+}
+
+impl HoldSetWitness {
+    fn validate(&self) -> Result<()> {
+        require(
+            !self.allocation_id.is_nil()
+                && (1..=MAX_INTEGER).contains(&self.generation)
+                && is_ulid(&self.publication_id)
+                && is_snapshot_digest(&self.root_sha256),
+            "invalid hold set witness in the retention mutation epoch",
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetentionMutationEpochRecord {
@@ -197,10 +231,12 @@ struct RetentionMutationEpochRecord {
     armed_retained_pointer: Option<ArmedRetainedPointerIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     armed_restore_publication: Option<Box<ArmedRestorePublicationIntent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold_set_witness: Option<HoldSetWitness>,
 }
 
 impl RetentionMutationEpochRecord {
-    fn has_armed_intent(&self) -> bool {
+    const fn has_armed_intent(&self) -> bool {
         self.armed_retained_pointer.is_some() || self.armed_restore_publication.is_some()
     }
 
@@ -209,6 +245,7 @@ impl RetentionMutationEpochRecord {
         holder_id: impl Into<String>,
         operation_kind: RetentionMutationKind,
         operation_id: impl Into<String>,
+        hold_set_witness: Option<HoldSetWitness>,
     ) -> Result<Self> {
         let record = Self {
             record_type: RECORD_TYPE.to_string(),
@@ -222,14 +259,23 @@ impl RetentionMutationEpochRecord {
             completed_at: None,
             armed_retained_pointer: None,
             armed_restore_publication: None,
-        };
+            hold_set_witness,
+        }
+        .with_derived_version();
         record.validate()?;
         Ok(record)
     }
 
+    /// Plain version 1 records have no limit here, as before.
+    const fn is_bounded(&self) -> bool {
+        self.has_armed_intent() || self.hold_set_witness.is_some()
+    }
+
     /// The one rule for the version. No path assigns it in another way.
     const fn derived_version(&self) -> u32 {
-        if self.armed_restore_publication.is_some() {
+        if self.hold_set_witness.is_some() {
+            WITNESS_VERSION
+        } else if self.armed_restore_publication.is_some() {
             ARMED_RESTORE_VERSION
         } else {
             VERSION
@@ -264,6 +310,9 @@ impl RetentionMutationEpochRecord {
         }
         if self.epoch == 0 {
             return Err(validation("retention mutation epoch must be positive"));
+        }
+        if let Some(witness) = &self.hold_set_witness {
+            witness.validate()?;
         }
         if let Some(intent) = &self.armed_restore_publication {
             if self.state != RetentionMutationState::InFlight
@@ -452,6 +501,7 @@ impl RetentionMutationEpoch {
             guard.holder_id(),
             operation_kind,
             operation_id,
+            None,
         )?;
         // New maintenance claims use the same effective clock as worker admission.
         // Repeated exact repair retains proof of the original submission.
@@ -1057,11 +1107,20 @@ pub(crate) async fn settled_epoch_version(
 
 fn encode_record(record: &RetentionMutationEpochRecord) -> Result<Vec<u8>> {
     record.validate()?;
+    if record.hold_set_witness.is_some() {
+        let tree = serde_json::to_value(record).map_err(|error| CatalogError::Serialization {
+            message: format!("failed to serialize retention mutation epoch: {error}"),
+        })?;
+        require(
+            has_portable_integers(&tree),
+            "retention mutation epoch has a number outside 0 to 2^53 - 1",
+        )?;
+    }
     let bytes = serde_jcs::to_vec(record).map_err(|error| CatalogError::Serialization {
         message: format!("failed to serialize retention mutation epoch: {error}"),
     })?;
-    if record.has_armed_intent() && bytes.len() > ARMED_EPOCH_LIMIT {
-        return Err(validation("armed retention epoch exceeds 256 KiB"));
+    if record.is_bounded() && bytes.len() > ARMED_EPOCH_LIMIT {
+        return Err(validation("bounded retention epoch exceeds 256 KiB"));
     }
     Ok(bytes)
 }
@@ -1071,9 +1130,18 @@ fn decode_record(bytes: &[u8]) -> Result<RetentionMutationEpochRecord> {
         serde_json::from_slice(bytes).map_err(|error| CatalogError::Serialization {
             message: format!("failed to deserialize retention mutation epoch: {error}"),
         })?;
+    if record.version == WITNESS_VERSION && !READS_WITNESS_VERSION {
+        return Err(validation(
+            "retention mutation epoch version 4 is not readable by this build",
+        ));
+    }
     record.validate()?;
-    if record.has_armed_intent() && bytes.len() > ARMED_EPOCH_LIMIT {
-        return Err(validation("armed retention epoch exceeds 256 KiB"));
+    if record.is_bounded() && bytes.len() > ARMED_EPOCH_LIMIT {
+        return Err(validation("bounded retention epoch exceeds 256 KiB"));
+    }
+    // Released binaries accepted versions 1 and 2 in any layout.
+    if record.hold_set_witness.is_some() && encode_record(&record)? != bytes {
+        return Err(validation("retention mutation epoch is not canonical"));
     }
     Ok(record)
 }
@@ -1130,6 +1198,7 @@ mod tests {
             "holder",
             RetentionMutationKind::WorkspaceRestoreApply,
             "restore",
+            None,
         )
         .expect("record");
         let plain = encode_record(&record).expect("plain record");
@@ -1199,6 +1268,7 @@ mod tests {
             "holder",
             RetentionMutationKind::WorkspaceSnapshotFinalize,
             "snapshot",
+            None,
         )
         .expect("record");
         let plain = encode_record(&record).expect("plain record");
@@ -1607,6 +1677,7 @@ mod tests {
             "previous-holder",
             RetentionMutationKind::CatalogGc,
             "previous-operation",
+            None,
         )
         .expect("max in-flight record")
         .completed()
@@ -1768,6 +1839,7 @@ mod tests {
             completed_at: None,
             armed_retained_pointer: None,
             armed_restore_publication: None,
+            hold_set_witness: None,
         };
         let result = storage
             .put_raw(

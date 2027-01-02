@@ -644,6 +644,7 @@ impl RetentionMutationEpoch {
             guard.holder_id(),
             operation_kind,
             operation_id,
+            None,
         )?;
         budget.extend_retention_lock(guard).await?;
         let claimed_version = publish_epoch(&storage, &record, precondition, budget).await?;
@@ -1149,6 +1150,7 @@ mod tests {
             "previous",
             RetentionMutationKind::WorkspaceSnapshotFinalize,
             "old",
+            None,
         )
         .expect("old epoch")
         .completed()

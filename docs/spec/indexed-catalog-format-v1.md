@@ -4,8 +4,8 @@
 > [ADR-049](../adr/adr-049-indexed-catalog-authority.md).
 > Implementation status: the engine reads and writes this format. The rules for
 > servers are only partly implemented; section 13 lists what each step adds. In
-> particular, **no server checks the tenant identity yet**, neither at admission nor
-> before the answer. Existing roots are recreated, not migrated.
+> particular, **only a server of a metastore that is bound to tenant identity checks
+> it**, at admission and before the answer. Existing roots are recreated, not migrated.
 
 "Must" is a rule of the format. "Writer rule" is a rule that version 1 writers
 follow but readers do not check. Section 14 lists where this text reads,
@@ -465,8 +465,10 @@ read, needs the same check, started after its last command arrived. ADR-049 sect
 the complete rule. It belongs to the HEAD publisher and not to the shared checks.
 
 The experimental create adapter checks the caller binding and enforcing
-permission view again, even when the position stayed the same. It does not yet
-read tenant identity (item 1.5). A catalog create can be denied at metastore
+permission view again, even when the position stayed the same. On a metastore that
+is bound to tenant identity, it also reads the identity of each caller after the
+pin, at admission and at this final check. Without that binding it reads no tenant
+identity (item 1.5). A catalog create can be denied at metastore
 scope before reading packed root pages. The HEAD witness still checks ancestry.
 The adapter authenticates both root pages before using the trees.
 

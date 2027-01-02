@@ -775,7 +775,9 @@ async fn only_an_outcome_that_stays_unknown_is_counted() {
         "the proof read no HEAD"
     );
     assert_eq!(counted().as_deref(), Some("3"));
+    let sent = case.writes().len();
     assert_created(&case.create(SUBJECT, "k5", "stock").await);
+    assert_eq!(case.writes().len(), sent, "the replay wrote");
     case.assert_committed(&["k0", "k2", "k5"]).await;
     assert_eq!(counted().as_deref(), Some("3"));
 }

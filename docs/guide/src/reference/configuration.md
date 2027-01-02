@@ -357,9 +357,10 @@ must retry with the original key and body. Later creates do not wait. The
 next group reads HEAD again and writes on the condition of that version. If
 it is the version that the uncertain write also needs, at most one of the two
 writes takes effect. If the uncertain write takes effect first, the group
-starts from its result, and both can succeed. Each such outcome is logged and
-counted in `arco_state_store_ambiguous_outcomes_total` with the domain
-`indexed_catalog`. Never reset the HEAD to clear the queue. No idle
+starts from its result, and both can succeed. A write that stays unproved
+after that read is logged and counted once in
+`arco_state_store_ambiguous_outcomes_total` with the domain `indexed_catalog`.
+A write that the read proves is not counted. Never reset the HEAD to clear the queue. No idle
 poller or distributed lease is installed. See the
 [queue benchmark](../operations/indexed-tenant-benchmark.md#measure-the-optional-create-queue).
 
@@ -389,12 +390,30 @@ This server mounts only `POST /api/v1/catalogs`, `GET /api/v1/catalogs/{name}`
 and the health checks. Every other path returns 501, and no gRPC listener
 starts. The create body accepts only `name`. A caller who may not create
 catalogs gets the same 403 whatever is stored, even when the indexed root has no
-valid format marker. If the permissions cannot be loaded or proven, or were never
-published, every create gets a 503 with code `CATALOG_AUTHORITY_UNAVAILABLE`
-instead, and the server log has the reason. That is no denial, and it says nothing
-about an earlier request with the same key. A get then answers 404, or 503 if the
-permission storage cannot be read. Do not run a server without this setting for
-the same workspace: it would serve the separate legacy catalog.
+valid format marker. Do not run a server without this setting for the same
+workspace: it would serve the separate legacy catalog.
+
+A create checks permissions twice, and a failed check is not a denial:
+
+- **At admission.** If the permission view cannot be established, also because
+  permissions were never published, the answer is 503 with code
+  `CATALOG_AUTHORITY_UNAVAILABLE`. This request wrote nothing. The answer does not
+  settle an earlier request with the same key.
+- **Before the answer,** after preparation or publication. If this final check
+  fails, the result is withheld and the answer is 503 with code
+  `CATALOG_AUTHORITY_UNKNOWN_OUTCOME`. The create may have happened. Retry with the
+  original key and body.
+
+A get answers 404 if the permission view cannot be established, or 503 if the
+permission storage cannot be read. The responses never have the reason. The server
+log has it for a failed admission.
+
+A short storage failure ends by itself. If `CATALOG_AUTHORITY_UNAVAILABLE`
+persists, retries alone do not help. Read the reason in the server log. Typical
+causes are a permission prefix that was never published or certified, an
+incompatible format marker, a damaged ledger and an unsupported setup. They need
+the permission publisher, a repair or a new root. `metastore-ledger-repair` settles
+an unfinished entry, but it never rebuilds an entry that HEAD already covers.
 
 Create requires an `Idempotency-Key` header with a canonical lowercase UUIDv7.
 Send the same key and body again after a lost reply or a 503 to get the original

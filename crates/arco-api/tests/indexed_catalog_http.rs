@@ -3220,7 +3220,7 @@ async fn every_other_route_is_refused_without_touching_storage() {
 }
 
 #[tokio::test]
-async fn an_unauthorized_caller_gets_one_refusal_whatever_the_state() {
+async fn an_unauthorized_caller_never_learns_what_is_stored() {
     let ready = Metastore::ready().await;
     let usable = ready.server().await;
     create(&usable, ADMIN, "k0", "sales").await;

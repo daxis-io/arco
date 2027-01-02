@@ -498,7 +498,7 @@ async fn a_manifest_that_contradicts_its_delete_channel_is_damaged() {
         }
     }
     assert!(ready, "no publication followed a merge");
-    compactor.admit_effects().await.unwrap();
+    let _ = compactor.admit_effects().await.unwrap();
 
     let pointer = ProtectedPointer::decode(&pointer_bytes(&storage).await).unwrap();
     let path = pointer.pointer.manifest_path;
@@ -522,7 +522,7 @@ async fn a_manifest_that_contradicts_its_delete_channel_is_damaged() {
         assert_eq!(inventory(&storage).await, before);
     }
     overwrite(&storage, &path, healthy.to_owned()).await;
-    compactor.admit_effects().await.unwrap();
+    let _ = compactor.admit_effects().await.unwrap();
 }
 
 /// The history stays readable, because it must outlive the cutover.

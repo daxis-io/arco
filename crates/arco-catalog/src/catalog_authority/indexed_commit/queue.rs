@@ -28,6 +28,9 @@ use super::{
 use crate::catalog_authority::validate_name;
 use crate::idempotency::validate_uuidv7;
 
+#[path = "../../diagnostic.rs"]
+mod diagnostic;
+
 const CAPACITY: usize = 64;
 const MEMBERS: usize = 16;
 const GROUP_BYTES: usize = 16 * 1024;
@@ -303,9 +306,7 @@ impl IndexedCatalogQueue {
                     commands = group.not_taken;
                 }
                 Err(error) => {
-                    for reply in senders {
-                        let _ = reply.send(Err(group_error(&error)));
-                    }
+                    fail_group(&error, senders);
                     return Ok(());
                 }
             }
@@ -317,31 +318,48 @@ impl IndexedCatalogQueue {
 // An error outside the ordered outcomes belongs to the entire remaining
 // submission. A denial is always an outcome of one member. Never copy
 // caller-specific diagnostics to another member.
-fn group_error(error: &CatalogError) -> CatalogError {
-    match error {
-        CatalogError::ConflictBudgetExhausted { .. } => CatalogError::ConflictBudgetExhausted {
+fn fail_group(error: &CatalogError, senders: VecDeque<oneshot::Sender<Reply>>) {
+    let response: fn() -> CatalogError = match error {
+        CatalogError::ConflictBudgetExhausted { .. } => || CatalogError::ConflictBudgetExhausted {
             message: "indexed group conflict budget exhausted".into(),
         },
-        CatalogError::LockContended { .. } => busy(),
-        CatalogError::MaintenanceBackpressure { .. } => CatalogError::MaintenanceBackpressure {
+        CatalogError::LockContended { .. } => busy,
+        CatalogError::MaintenanceBackpressure { .. } => || CatalogError::MaintenanceBackpressure {
             message: "indexed authority needs maintenance".into(),
         },
         CatalogError::RequestFailed {
             http_status: 503, ..
-        } => CatalogError::RequestFailed {
+        } => || CatalogError::RequestFailed {
             http_status: 503,
             message: "scope_not_ready".into(),
         },
-        CatalogError::AmbiguousAuthorityOutcome { .. } => unknown(),
-        _ => CatalogError::Storage {
-            message: "indexed group publication failed".into(),
-        },
+        CatalogError::AmbiguousAuthorityOutcome { .. } => unknown,
+        _ => {
+            // The publisher already logged the cause of this placeholder.
+            if !matches!(error, CatalogError::Storage { message } if message == super::AUTHORIZATION_UNAVAILABLE)
+            {
+                tracing::warn!(
+                    internal_error = %diagnostic::redact_diagnostic(&error.to_string(), |_| None),
+                    "indexed catalog group failed"
+                );
+            }
+            || CatalogError::Storage {
+                message: "indexed group publication failed".into(),
+            }
+        }
+    };
+    for reply in senders {
+        let _ = reply.send(Err(response()));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "test-utils")]
+    use crate::catalog_authority::indexed_schema::tests::{
+        caller, catalog_creator, key_of, open_catalog,
+    };
 
     #[test]
     fn seal_only_the_first_fitting_prefix_and_keep_the_original_deadline() {
@@ -390,34 +408,136 @@ mod tests {
         assert_eq!(state.active, 0);
     }
 
+    #[cfg(feature = "test-utils")]
+    fn batch(labels: &[&str]) -> (Vec<Entry>, Vec<oneshot::Receiver<Reply>>) {
+        labels
+            .iter()
+            .map(|label| {
+                let (reply, answer) = oneshot::channel();
+                let entry = Entry {
+                    name: (*label).into(),
+                    key: key_of(label),
+                    caller: caller("alice"),
+                    bytes: 0,
+                    deadline: Instant::now(),
+                    reply,
+                };
+                (entry, answer)
+            })
+            .unzip()
+    }
+
+    #[cfg(feature = "test-utils")]
+    async fn group_logs(fail: impl AsyncFnOnce(Arc<IndexedCatalog>, Vec<Entry>)) -> String {
+        use std::io::{Read, Seek};
+
+        let (backend, catalog) = Box::pin(open_catalog()).await;
+        let mut file = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(file.try_clone().unwrap())
+            .without_time()
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (mut entries, answers) = batch(&["private_sales", "private_orders"]);
+        entries.last_mut().unwrap().caller = caller("bob");
+        backend.counts.reset();
+        fail(Arc::new(catalog), entries).await;
+        assert_eq!(backend.counts.snapshot()[4], 0);
+        for mut answer in answers {
+            assert!(
+                matches!(answer.try_recv().unwrap(), Err(CatalogError::Storage { message }) if message == "indexed group publication failed")
+            );
+        }
+        let mut logs = String::new();
+        file.rewind().unwrap();
+        file.read_to_string(&mut logs).unwrap();
+        for secret in [
+            "alice",
+            "bob",
+            "private_sales",
+            "private_orders",
+            &key_of("private_sales"),
+            &key_of("private_orders"),
+            "signature-sentinel",
+            "header-sentinel",
+        ] {
+            assert!(!logs.contains(secret));
+        }
+        logs
+    }
+
+    #[cfg(feature = "test-utils")]
+    async fn loader_logs(error: fn() -> CatalogError) -> String {
+        group_logs(async move |catalog, entries| {
+            let queue = IndexedCatalogQueue {
+                catalog,
+                loader: Box::new(move || {
+                    Box::new(move |_, _| Box::pin(std::future::ready(Err(error()))))
+                }),
+                state: Mutex::default(),
+                wake: Notify::new(),
+            };
+            queue
+                .publish(&queue.catalog.publisher(), entries)
+                .await
+                .unwrap();
+        })
+        .await
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn a_permission_failure_is_warned_about_only_once() {
+        let logs = loader_logs(|| CatalogError::PreconditionFailed {
+            message: "permission prefix unavailable".into(),
+        })
+        .await;
+        assert_eq!(logs.matches("permission prefix unavailable").count(), 1);
+        assert_eq!(
+            logs.matches("enforcing authorization is unavailable")
+                .count(),
+            1
+        );
+        assert_eq!(logs.matches("WARN").count(), 1);
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn group_integrity_reason_is_logged_once_and_redacted() {
+        let logs = group_logs(async |_, entries| {
+            let error = CatalogError::InvariantViolation {
+                message: "invalid root https://storage.example/object?sig=signature-sentinel Authorization: Bearer header-sentinel".into(),
+            };
+            fail_group(&error, entries.into_iter().map(|entry| entry.reply).collect());
+        }).await;
+        assert_eq!(
+            logs.matches("invalid root").count(),
+            1,
+            "missing or repeated group integrity reason"
+        );
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn group_storage_reason_is_logged_once_without_member_or_provider_secrets() {
+        let logs = loader_logs(|| CatalogError::Storage {
+            message: "provider denied GET https://storage.example/object?sig=signature-sentinel Authorization: Bearer header-sentinel".into(),
+        }).await;
+        assert_eq!(
+            logs.matches("provider denied GET").count(),
+            1,
+            "missing or repeated group storage reason"
+        );
+    }
+
     /// The worker never seals more than `MEMBERS`, and small creates do not fill
     /// a revision. A longer batch splits at the publisher's limit of 64 results.
     /// The replies then take the same path as after a split on a full revision.
     #[cfg(feature = "test-utils")]
     #[tokio::test]
     async fn an_unknown_second_part_keeps_the_first_results_and_the_next_batch_recovers() {
-        use crate::catalog_authority::indexed_schema::tests::{
-            caller, catalog_creator, key_of, open_catalog,
-        };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let batch = |labels: &[&str]| -> (Vec<Entry>, Vec<oneshot::Receiver<Reply>>) {
-            labels
-                .iter()
-                .map(|label| {
-                    let (reply, answer) = oneshot::channel();
-                    let entry = Entry {
-                        name: (*label).into(),
-                        key: key_of(label),
-                        caller: caller("alice"),
-                        bytes: 0,
-                        deadline: Instant::now(),
-                        reply,
-                    };
-                    (entry, answer)
-                })
-                .unzip()
-        };
         let (backend, catalog) = Box::pin(open_catalog()).await;
         let catalog = Arc::new(catalog);
         let loads = Arc::new(AtomicUsize::new(0));

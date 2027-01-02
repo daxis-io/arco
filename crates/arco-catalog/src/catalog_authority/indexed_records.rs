@@ -41,6 +41,11 @@ const KEY_WINDOW_MS: i64 = CATALOG_RECEIPT_RETENTION_MS - 60 * 60 * 1000;
 /// How far ahead of the server clock a key's timestamp may be.
 const KEY_FUTURE_MS: i64 = 5 * 60 * 1000;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static KEY_WINDOW_NOW_MS: i64;
+}
+
 pub fn engine_error(error: Error) -> CatalogError {
     match error {
         Error::Storage(source) => source.into(),
@@ -338,10 +343,10 @@ impl Request {
 
     /// Refuses a key without a receipt whose result may be gone.
     pub(super) fn check_key_window(&self) -> Result<()> {
-        if self
-            .key
-            .is_none_or(|key| key_starts_new_work(key, Utc::now().timestamp_millis()))
-        {
+        let now = Utc::now().timestamp_millis();
+        #[cfg(test)]
+        let now = KEY_WINDOW_NOW_MS.try_with(|time| *time).unwrap_or(now);
+        if self.key.is_none_or(|key| key_starts_new_work(key, now)) {
             return Ok(());
         }
         Err(CatalogError::OutcomeUnavailable {

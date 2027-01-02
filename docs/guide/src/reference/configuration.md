@@ -406,8 +406,10 @@ A create checks permissions twice, and a failed check is not a denial:
 
 If a get cannot establish the permission view, it answers 503 when the cause is
 reported as a storage error, and 404 otherwise. The responses never have the
-reason. The server log often has it, but a queued create can log only a general
-message for a storage error.
+reason. The server log often has it. When a queued group fails with the general
+storage error, the server logs the cause once for the group. Maintenance
+backpressure, a failed identity read or a failed final check can leave only a
+general message in the log.
 
 A short storage failure ends by itself. If `CATALOG_AUTHORITY_UNAVAILABLE`
 persists, retries alone do not help. Start with the server log. Typical causes are

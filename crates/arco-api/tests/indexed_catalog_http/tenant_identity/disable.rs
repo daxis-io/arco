@@ -2,7 +2,7 @@
 //! the metastore publication and the tenant cursor CAS.
 use super::*;
 
-fn advance(revision: u64) -> IdentityRequest {
+pub(super) fn advance(revision: u64) -> IdentityRequest {
     IdentityRequest {
         tenant: TENANT.into(),
         operator: "operator".into(),

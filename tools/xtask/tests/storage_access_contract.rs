@@ -166,7 +166,9 @@ const NOTIFICATION_CONSUMER: &str = "crates/arco-compactor/src/notification_cons
 const ORCHESTRATION_ROUTES: &str = "crates/arco-api/src/routes/orchestration.rs";
 const RETENTION_COORDINATION: &str = "crates/arco-catalog/src/retention_coordination.rs";
 const MANAGED_DELTA_HOLDS: &str = "crates/arco-catalog/src/managed_delta_holds.rs";
+const HOLD_SET_LOADER: &str = "crates/arco-catalog/src/managed_delta_holds/load.rs";
 const ENROLLMENT_PATH: &str = "retention/managed-delta-holds/v1/enrollment.json";
+const HOLD_SET_PATH: &str = "retention/managed-delta-holds/v1/current.json";
 const RUN_KEY: &str = "crates/arco-flow/src/orchestration/run_key.rs";
 const SCOPED_STORAGE: &str = "crates/arco-core/src/scoped_storage.rs";
 const SHADOW_REPLAY: &str = "crates/arco-catalog/src/state_store/shadow_replay.rs";
@@ -3752,8 +3754,53 @@ fn retention_families() -> Vec<Family> {
                     Item::Fn("claim_inner"),
                     "require_no_enrollment(storage.head_raw(ENROLLMENT_PATH).await?.as_ref())?;",
                 ),
+                does(
+                    Read,
+                    HOLD_SET_LOADER,
+                    Item::Fn("load_hold_set"),
+                    ".read_optional_exact_record(storage, ENROLLMENT_PATH, MAX_ENROLLMENT_BYTES)",
+                ),
             ],
-            note: "a retention epoch claim without a hold set witness checks that the workspace is not enrolled; nothing writes the enrollment yet",
+            note: "a retention epoch claim without a hold set witness checks that the workspace is not enrolled, and every collector reads the record before it deletes; nothing writes it yet",
+        },
+        Family {
+            id: "managed-delta-hold-set",
+            root: Root::Workspace,
+            prefix: HOLD_SET_PATH.into(),
+            key_template: "retention/managed-delta-holds/v1/current.json",
+            samples: strings([HOLD_SET_PATH]),
+            access: vec![
+                always(ControlStoreWorker, &[Read]),
+                gated(Compactor, &[Read], &[Gate::CatalogRepair]),
+            ],
+            create: NONE,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    MANAGED_DELTA_HOLDS,
+                    Item::Const("HOLD_SET_PATH"),
+                    r#""retention/managed-delta-holds/v1/current.json""#,
+                ),
+                does(
+                    Read,
+                    HOLD_SET_LOADER,
+                    Item::Fn("load_hold_set"),
+                    ".read_optional_exact_record(storage, HOLD_SET_PATH, MAX_HOLD_SET_BYTES)",
+                ),
+                caller(
+                    GC_REACHABILITY,
+                    Item::Fn("load_hold_set_once"),
+                    "self.hold_set = load_hold_set(storage, io).await?.map(Box::new);",
+                ),
+                caller(
+                    GC_COLLECTOR,
+                    Item::Fn("load_protection_set_at"),
+                    "let hold_set = load_hold_set(storage, &mut WorkspaceIoBudget::new()).await?;",
+                ),
+            ],
+            note: "every collector reads the selected hold set before its first delete; nothing writes it yet",
         },
         Family {
             id: "maintenance-retention-pins",

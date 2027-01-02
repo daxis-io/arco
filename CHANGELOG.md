@@ -552,6 +552,22 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Fixed
 
+- A retried create of a catalog, schema or table through `/api/v1/catalogs` on
+  the legacy authority never describes another object (ADR-054). The created object
+  is found by its ID, also after it or a parent was renamed.
+  - If the object was deleted or replaced, the retry gets `409` instead of `500` or
+    the details of the object that has the name now. If its catalog or schema was
+    dropped, it gets `409` instead of `404`.
+  - The retry shows the object only to a caller who may see it now, and a table's
+    `location` only to one who may load the table. Otherwise it gets the same `409`
+    as for a deleted object, so a caller who may create tables but not read them no
+    longer gets the created table back.
+  - In a workspace with the format-capability marker, the caller who made the create
+    can retry it after losing the create privilege, or after a parent in the request
+    was renamed.
+  - The `409` text, also of Unity Catalog and Iceberg creates, no longer advises to
+    create the object again with a new key.
+
 - The task-completed callback answer shows the state of the task. It had only
   `finalState`, which repeats the outcome that the worker reported, so it said
   `SUCCEEDED` even when a required output failed verification and the task failed.

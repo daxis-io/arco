@@ -17,7 +17,9 @@ use super::fixtures::{
 };
 use super::*;
 use crate::orchestration::LedgerWriter;
-use crate::orchestration::compactor::manifest::{LedgerRebuildManifest, manifest_supports};
+use crate::orchestration::compactor::manifest::{
+    LedgerRebuildManifest, MANIFEST_SCHEMA_VERSION_WORKER_PULL, manifest_supports,
+};
 use crate::orchestration::compactor::{CompactionResult, MicroCompactor};
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TriggerInfo};
 use crate::orchestration::flow_service::test_support::ListDeniedBackend;
@@ -40,7 +42,7 @@ fn triggered(run_id: &str) -> OrchestrationEvent {
 fn triggered_in(workspace: &str, run_id: &str) -> OrchestrationEvent {
     OrchestrationEvent::new(
         "tenant",
-        "workspace",
+        workspace,
         OrchestrationEventData::RunTriggered {
             run_id: run_id.into(),
             plan_id: format!("plan_{run_id}"),
@@ -112,8 +114,8 @@ async fn compact_naming(
 enum Advice {
     /// The workspace was never protected.
     Recreate,
-    /// It is protected and something is wrong, so a restore may recover it.
-    TryRestore,
+    /// It is protected and something is wrong, and recovery may be possible.
+    CheckRecovery,
 }
 
 fn refusal<T>(result: Result<T>) -> (Advice, String) {
@@ -124,7 +126,7 @@ fn refusal<T>(result: Result<T>) -> (Advice, String) {
         Error::WorkspaceRequiresRecreation { .. } => {
             (Advice::Recreate, WORKSPACE_REQUIRES_RECREATION)
         }
-        Error::ProtectedWorkspaceDamaged { .. } => (Advice::TryRestore, PROTECTED_STATE_DAMAGED),
+        Error::ProtectedWorkspaceDamaged { .. } => (Advice::CheckRecovery, PROTECTED_STATE_DAMAGED),
         other => panic!("another refusal: {other:?}"),
     };
     assert!(error.refuses_legacy_pointer_effects());
@@ -145,6 +147,21 @@ async fn edit_selected_manifest(storage: &ScopedStorage, edit: impl FnOnce(&mut 
     let mut stored = serde_json::from_slice(&storage.get_raw(&path).await.unwrap()).unwrap();
     edit(&mut stored);
     overwrite(storage, &path, serde_json::to_vec(&stored).unwrap()).await;
+}
+
+/// Puts another value of a field that the selected manifest has in front of it.
+/// A lenient parser keeps the last one and accepts the manifest as it was.
+async fn contradict_manifest(storage: &ScopedStorage, field: &str, other: &Value) {
+    let pointer = ProtectedPointer::decode(&pointer_bytes(storage).await).unwrap();
+    let path = pointer.pointer.manifest_path;
+    let stored = storage.get_raw(&path).await.unwrap();
+    let lenient: Value = serde_json::from_slice(&stored).unwrap();
+    assert_ne!(lenient.get(field).expect("a stored field"), other);
+    let fields = std::str::from_utf8(&stored).unwrap().trim_start();
+    let fields = fields.strip_prefix('{').unwrap();
+    let twice = format!(r#"{{"{field}":{other},{fields}"#);
+    assert_eq!(serde_json::from_str::<Value>(&twice).unwrap(), lenient);
+    overwrite(storage, &path, twice).await;
 }
 
 #[tokio::test]
@@ -196,12 +213,16 @@ enum Broken {
     ManifestOfAnotherId,
     /// The last of two origins is the right one, which a lenient parser keeps.
     ManifestWithTwoOrigins,
+    /// The same for what admission decides on: the last one is the right one.
+    ManifestWithTwoCapabilityLists,
+    ManifestWithTwoSchemas,
+    ManifestWithTwoBaseSchemas,
     PointerDamaged,
     PointerOfUnknownVersion,
 }
 
 impl Broken {
-    const ALL: [(Self, Advice, &'static str); 15] = [
+    const ALL: [(Self, Advice, &'static str); 18] = [
         (
             Self::OrdinaryPending,
             Advice::Recreate,
@@ -214,12 +235,12 @@ impl Broken {
         ),
         (
             Self::OrdinaryPointerPutBack,
-            Advice::TryRestore,
+            Advice::CheckRecovery,
             "its pointer is an ordinary one, but its reservation is not",
         ),
         (
             Self::ReservationMissing,
-            Advice::TryRestore,
+            Advice::CheckRecovery,
             "its reservation is missing",
         ),
         (
@@ -229,12 +250,12 @@ impl Broken {
         ),
         (
             Self::ReservationOfAnotherOrigin,
-            Advice::TryRestore,
+            Advice::CheckRecovery,
             "its pointer does not have the origin of its reservation",
         ),
         (
             Self::ReservationOfAnotherWorkspace,
-            Advice::TryRestore,
+            Advice::CheckRecovery,
             "another workspace",
         ),
         (
@@ -244,33 +265,52 @@ impl Broken {
         ),
         (
             Self::ManifestWithoutOrigin,
-            Advice::TryRestore,
+            Advice::CheckRecovery,
             "does not have the origin",
         ),
         (
             Self::ManifestOfAnotherOrigin,
-            Advice::TryRestore,
+            Advice::CheckRecovery,
             "does not have the origin",
         ),
         (
             Self::ManifestWithoutCapability,
-            Advice::TryRestore,
+            Advice::CheckRecovery,
             "does not record 'completion_record.v1'",
         ),
         (
             Self::ManifestOfAnotherId,
-            Advice::TryRestore,
+            Advice::CheckRecovery,
             "does not have the ID",
         ),
-        (Self::ManifestWithTwoOrigins, Advice::TryRestore, "repeated"),
+        (
+            Self::ManifestWithTwoOrigins,
+            Advice::CheckRecovery,
+            "the field 'protected_origin_id' more than once",
+        ),
+        (
+            Self::ManifestWithTwoCapabilityLists,
+            Advice::CheckRecovery,
+            "the field 'fold_capabilities' more than once",
+        ),
+        (
+            Self::ManifestWithTwoSchemas,
+            Advice::CheckRecovery,
+            "the field 'schema_version' more than once",
+        ),
+        (
+            Self::ManifestWithTwoBaseSchemas,
+            Advice::CheckRecovery,
+            "the field 'fold_capability_base_schema_version' more than once",
+        ),
         (
             Self::PointerDamaged,
-            Advice::TryRestore,
+            Advice::CheckRecovery,
             "its pointer is refused, it is damaged",
         ),
         (
             Self::PointerOfUnknownVersion,
-            Advice::TryRestore,
+            Advice::CheckRecovery,
             "its format version is unknown",
         ),
     ];
@@ -359,13 +399,19 @@ impl Broken {
                 .await;
             }
             Self::ManifestWithTwoOrigins => {
-                let pointer = ProtectedPointer::decode(&pointer_bytes(&storage).await).unwrap();
-                let path = pointer.pointer.manifest_path;
-                let stored = storage.get_raw(&path).await.unwrap();
-                let stored = std::str::from_utf8(&stored).unwrap();
-                let fields = stored.trim_start().strip_prefix('{').unwrap();
-                let twice = format!(r#"{{"protected_origin_id":"{}",{fields}"#, Ulid::new());
-                overwrite(&storage, &path, twice).await;
+                let other = json!(Ulid::new().to_string());
+                contradict_manifest(&storage, "protected_origin_id", &other).await;
+            }
+            Self::ManifestWithTwoCapabilityLists => {
+                contradict_manifest(&storage, "fold_capabilities", &json!([])).await;
+            }
+            Self::ManifestWithTwoSchemas => {
+                contradict_manifest(&storage, "schema_version", &json!(1)).await;
+            }
+            Self::ManifestWithTwoBaseSchemas => {
+                let worker_pull = json!(MANIFEST_SCHEMA_VERSION_WORKER_PULL);
+                let field = "fold_capability_base_schema_version";
+                contradict_manifest(&storage, field, &worker_pull).await;
             }
             Self::PointerDamaged | Self::PointerOfUnknownVersion => {
                 let mut stored: Value =
@@ -464,7 +510,7 @@ async fn a_pointer_replaced_before_the_lock_is_refused_under_it() {
         }
     );
     let (advice, message) = refusal(appended);
-    assert_eq!(advice, Advice::TryRestore);
+    assert_eq!(advice, Advice::CheckRecovery);
     assert!(message.contains("its pointer is an ordinary one"));
     assert_eq!(ledger_len(&inspection).await, events);
 }

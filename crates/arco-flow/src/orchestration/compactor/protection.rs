@@ -24,7 +24,7 @@ mod workspace_tests;
 
 use arco_core::ScopedStorage;
 use arco_core::canonical_json::to_canonical_bytes;
-use serde::de::{DeserializeOwned, Error as _};
+use serde::de::{DeserializeOwned, Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -353,12 +353,45 @@ pub(in crate::orchestration) fn parse_manifest(
     })
 }
 
-/// The fields that say which manifest this is. Serde refuses one that occurs
-/// twice, where [`Value`] would keep the last one.
-#[derive(Deserialize)]
-struct ManifestIdentity {
-    protected_origin_id: Option<String>,
-    manifest_id: String,
+/// The top-level fields of a stored manifest, and one that occurs twice.
+///
+/// [`Value`] would silently keep the last of them. Then a manifest could be
+/// admitted for a capability, a schema or an origin that it also contradicts.
+struct ManifestFields {
+    fields: serde_json::Map<String, Value>,
+    repeated: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ManifestFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Fields;
+
+        impl<'de> Visitor<'de> for Fields {
+            type Value = ManifestFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a manifest object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut found = ManifestFields {
+                    fields: serde_json::Map::new(),
+                    repeated: None,
+                };
+                while let Some((name, value)) = map.next_entry::<String, Value>()? {
+                    if found.fields.insert(name.clone(), value).is_some() {
+                        found.repeated = Some(name);
+                    }
+                }
+                Ok(found)
+            }
+        }
+
+        deserializer.deserialize_map(Fields)
+    }
 }
 
 /// Parses the manifest that a protected pointer selects.
@@ -366,35 +399,39 @@ struct ManifestIdentity {
 /// # Errors
 ///
 /// Refuses a manifest without the origin of that pointer, with another ID than
-/// the pointer names, or with either of them twice. Returns what `damaged` makes
-/// of a parser error.
+/// the pointer names, or with any top-level field twice. Returns what `damaged`
+/// makes of a parser error.
 pub(super) fn parse_protected_manifest(
     bytes: &[u8],
     origin_id: Ulid,
     manifest_id: &str,
     damaged: impl FnOnce(serde_json::Error) -> Error,
 ) -> Result<OrchestrationManifest> {
-    let mut manifest = serde_json::from_slice::<Value>(bytes)
-        .and_then(|mut stored| {
-            // The field itself refuses every other reader.
-            if let Some(fields) = stored.as_object_mut() {
-                fields.remove("protected_origin_id");
-            }
-            serde_json::from_value::<OrchestrationManifest>(stored)
-        })
-        .map_err(damaged)?;
-    let identity: ManifestIdentity = serde_json::from_slice(bytes)
-        .map_err(|_| damaged_state("its manifest has a missing, repeated or malformed ID"))?;
-    if identity.protected_origin_id != Some(origin_id.to_string()) {
+    let stored: ManifestFields = match serde_json::from_slice(bytes) {
+        Ok(stored) => stored,
+        Err(error) => return Err(damaged(error)),
+    };
+    if let Some(name) = stored.repeated {
+        return Err(damaged_state(format!(
+            "its manifest has the field '{}' more than once",
+            name.escape_debug()
+        )));
+    }
+    let mut fields = stored.fields;
+    // The field itself refuses every other reader.
+    let origin = fields.remove("protected_origin_id");
+    if origin != Some(Value::String(origin_id.to_string())) {
         return Err(damaged_state(
             "its manifest does not have the origin of its pointer",
         ));
     }
-    if identity.manifest_id != manifest_id {
+    if fields.get("manifest_id").and_then(Value::as_str) != Some(manifest_id) {
         return Err(damaged_state(
             "its manifest does not have the ID that its pointer names",
         ));
     }
+    let mut manifest: OrchestrationManifest =
+        serde_json::from_value(Value::Object(fields)).map_err(damaged)?;
     manifest.protected_origin_id = Some(origin_id);
     Ok(manifest)
 }

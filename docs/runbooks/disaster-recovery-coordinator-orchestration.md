@@ -100,6 +100,10 @@ key for each replayed batch. It cannot export a chain containing a pre-format
 revision or a legacy salvage publication. There is no legacy checkpoint importer
 in version 1. Cuts from preview writers that omitted batch origin also lack
 provenance. Retain a compatible compactor binary with the backup.
+Restore refuses a history as unsupported if a timer row took its fire time from
+the clock of the original fold. This needs a timer ID whose epoch is out of range
+and whose `TimerEnqueued` or `TimerFired` was published before its
+`TimerRequested`. Export does not detect it, so test each backup with a restore.
 Supply the current key through `ARCO_TENANT_SECRET_B64`.
 For rotations, supply earlier keys to the recovery compactor as a JSON array
 of base64 strings in `ARCO_FLOW_REPLAY_KEYS_B64`. The cut carries fingerprints.

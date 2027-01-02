@@ -105,7 +105,8 @@ pub(super) async fn reserve_for_restore(storage: &ScopedStorage) -> Result<()> {
 /// Explains an ordinary pointer to a component in protected mode.
 ///
 /// An ordinary workspace must be created again. But if the scope was reserved for
-/// protection, the pointer is the part that is wrong, and a restore may recover it.
+/// protection, the pointer is the part that is wrong, and an operator must check
+/// whether recovery is possible.
 pub(super) async fn refuse_ordinary_pointer(storage: &ScopedStorage) -> Error {
     match storage.get_raw(RESERVATION).await {
         Ok(bytes) if bytes.as_ref() != ORDINARY_RESERVATION => {

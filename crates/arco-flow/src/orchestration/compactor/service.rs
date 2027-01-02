@@ -1959,7 +1959,8 @@ impl MicroCompactor {
     ) -> Result<()> {
         let (Some(fencing_token), Some(lock_path)) = (fencing_token, lock_path) else {
             // Each publication comes through here before its first read and again
-            // before its pointer write.
+            // before it writes its manifest snapshot. Push has no later check. From
+            // there only the pointer's version stops a publisher that lost its lease.
             if self.workspace.is_protected() {
                 return Err(Error::Core(arco_core::Error::Validation {
                     message: "compaction of a protected workspace requires the compaction lock"

@@ -207,6 +207,29 @@ with the same 409 and sends no request. The message of such an answer ends with
 A message without these words is a fresh refusal. After you repair a workspace,
 wait one minute before you judge the result, or restart the process.
 
+### Refused protected workspaces
+
+No released build serves protected workspaces yet. A component that does serve
+them refuses every other workspace, and its message says what to do:
+
+- `orchestration workspace requires recreation`: the workspace was not protected
+  from its start. Nothing can add the protection later.
+- `protected orchestration state is damaged or incomplete`: stop the writers and
+  **check whether recovery is possible**. It may not be. Create nothing until you
+  know.
+
+A damaged workspace stays refused at restore in these cases:
+
+- its reservation is missing and the scope is not empty. A reservation is created
+  again only in an empty scope;
+- its reservation belongs to another workspace;
+- its reservation has another origin than the cut.
+
+Do not write or edit a reservation, a pointer or a manifest by hand. If a manifest
+does not record a required capability, do not add the capability to it: that would
+only relabel a history that was made without it. Recovery then needs a protected
+cut that was verified separately.
+
 ### After activation
 
 The capability schema causes older compactors to halt on rollback. Other older

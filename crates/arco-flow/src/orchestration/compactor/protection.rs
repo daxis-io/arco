@@ -474,7 +474,10 @@ pub(super) fn requires_recreation(why: impl std::fmt::Display) -> Error {
 }
 
 /// Refuses a protected workspace whose stored forms are damaged, missing or do
-/// not match. A restore may recover it, so this never asks for a new one.
+/// not match. Recovery may be possible and is not certain: a restore itself
+/// refuses a scope whose reservation is foreign, has another origin, or is missing
+/// while the scope holds data. So this asks the operator to check, and never to
+/// create a new workspace.
 pub(super) fn damaged_state(why: impl std::fmt::Display) -> Error {
     Error::ProtectedWorkspaceDamaged {
         message: format!("{PROTECTED_STATE_DAMAGED}: {why}"),

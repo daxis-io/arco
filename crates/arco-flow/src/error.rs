@@ -17,7 +17,7 @@ pub(crate) const WORKSPACE_REQUIRES_RECREATION: &str =
 /// Starts every refusal of a protected workspace whose stored forms are damaged,
 /// missing or do not match.
 pub(crate) const PROTECTED_STATE_DAMAGED: &str = "protected orchestration state is damaged or \
-     incomplete; check whether a restore can recover it before anything is created again";
+     incomplete; check whether recovery is possible before anything is created again";
 pub(crate) const INVALID_POINTER_ENVELOPE_PREFIX: &str = "invalid orchestration pointer envelope: ";
 
 /// Response code of a conflict caused by [`Error::ProtectedWorkspace`].
@@ -135,7 +135,8 @@ pub enum Error {
 
     /// A component that serves only protected workspaces refuses this one,
     /// because something shows that it is protected, but its reservation, pointer
-    /// and manifest do not agree. A restore may recover it.
+    /// and manifest do not agree. An operator must check whether recovery is
+    /// possible. It is not certain.
     #[error("{message}")]
     ProtectedWorkspaceDamaged {
         /// Says what is damaged, missing or does not match.

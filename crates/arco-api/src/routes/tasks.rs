@@ -627,8 +627,8 @@ where
         CallbackResult::MissingManifestPointer(message) => {
             return Err(ApiError::missing_flow_pointer(message));
         }
-        CallbackResult::ProtectedWorkspace(message) => {
-            return Err(ApiError::protected_flow_workspace(message));
+        CallbackResult::RefusedWorkspace(refusal, message) => {
+            return Err(ApiError::refused_flow_workspace(refusal, message));
         }
         CallbackResult::InternalError(message) => return Err(ApiError::internal(message)),
     };
@@ -648,7 +648,9 @@ fn without_payload<T>(result: CallbackResult<T>) -> CallbackResult<()> {
         CallbackResult::MissingManifestPointer(message) => {
             CallbackResult::MissingManifestPointer(message)
         }
-        CallbackResult::ProtectedWorkspace(message) => CallbackResult::ProtectedWorkspace(message),
+        CallbackResult::RefusedWorkspace(refusal, message) => {
+            CallbackResult::RefusedWorkspace(refusal, message)
+        }
         CallbackResult::InternalError(message) => CallbackResult::InternalError(message),
     }
 }

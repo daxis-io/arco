@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 use std::time::Duration;
 
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+use crate::error::WorkspaceRefusal;
 use crate::error::{Error, Result};
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 use crate::orchestration::flow_service::{LEASE_EXPIRY_REFRESH_HEADER, LeaseExpiryRefresh};
@@ -59,7 +61,7 @@ pub(crate) async fn refresh_remote_capability(url: &str, route: &str) -> Result<
     // Callers go on without the capability after any other failure. Only a refused
     // workspace must stop them, so only that answer keeps its type.
     let body = response.text().await.unwrap_or_default();
-    if is_conflict_with_code(status, &body, crate::error::PROTECTED_WORKSPACE_CODE) {
+    if workspace_refusal(status, &body).is_some() {
         return Err(map_http_error(status, &body));
     }
     Err(Error::dispatch(format!(
@@ -89,8 +91,8 @@ impl std::fmt::Display for LeaseExpiryRefreshAnswer {
 ///
 /// Neither the answer nor an error carries text the remote side chose, because
 /// callers log both. No decision may depend on the code in the answer. The one
-/// exception is a compactor that refuses the workspace as protected: that is
-/// [`Error::ProtectedWorkspace`], in fixed words, and it must stop the caller.
+/// exception is a compactor that refuses the whole workspace: that is the error
+/// of its [`WorkspaceRefusal`], in fixed words, and it must stop the caller.
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 pub(crate) async fn refresh_remote_lease_expiry(url: &str) -> Result<LeaseExpiryRefreshAnswer> {
     let response = capability_refresh_request(url, "refresh-fold-capability")
@@ -120,13 +122,9 @@ pub(crate) async fn refresh_remote_lease_expiry(url: &str) -> Result<LeaseExpiry
         return Ok(answer);
     }
     let body = response.text().await.unwrap_or_default();
-    if is_conflict_with_code(status, &body, crate::error::PROTECTED_WORKSPACE_CODE) {
-        return Err(Error::ProtectedWorkspace {
-            message: format!(
-                "{}: the compactor refused the workspace",
-                crate::error::PROTECTED_WORKSPACE
-            ),
-        });
+    if let Some(refusal) = workspace_refusal(status, &body) {
+        let words = refusal.words();
+        return Err(refusal.error(format!("{words}: the compactor refused the workspace")));
     }
     Err(Error::dispatch(format!(
         "the compactor answered the lease expiry refresh with {answer}"
@@ -346,16 +344,24 @@ fn shared_http_client() -> Result<&'static reqwest::Client> {
     }
 }
 
+/// The code of a 409 answer. Another status never has a meaning by its code.
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-fn is_conflict_with_code(status: reqwest::StatusCode, body: &str, code: &str) -> bool {
-    status == reqwest::StatusCode::CONFLICT
-        && serde_json::from_str::<serde_json::Value>(body)
-            .is_ok_and(|body| body.get("code").and_then(serde_json::Value::as_str) == Some(code))
+fn conflict_code(status: reqwest::StatusCode, body: &str) -> Option<String> {
+    if status != reqwest::StatusCode::CONFLICT {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    Some(body.get("code")?.as_str()?.to_owned())
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 fn is_concurrent_publish(status: reqwest::StatusCode, body: &str) -> bool {
-    is_conflict_with_code(status, body, crate::error::CONCURRENT_PUBLISH_CODE)
+    conflict_code(status, body).as_deref() == Some(crate::error::CONCURRENT_PUBLISH_CODE)
+}
+
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+fn workspace_refusal(status: reqwest::StatusCode, body: &str) -> Option<WorkspaceRefusal> {
+    WorkspaceRefusal::from_code(&conflict_code(status, body)?)
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
@@ -364,8 +370,8 @@ fn map_http_error(status: reqwest::StatusCode, body: &str) -> Error {
         return Error::ConcurrentPublish;
     }
     let message = extract_error_message(status, body);
-    if is_conflict_with_code(status, body, crate::error::PROTECTED_WORKSPACE_CODE) {
-        return Error::ProtectedWorkspace { message };
+    if let Some(refusal) = workspace_refusal(status, body) {
+        return refusal.received(message);
     }
 
     match status.as_u16() {
@@ -476,27 +482,30 @@ mod tests {
     }
 
     #[test]
-    fn a_protected_workspace_keeps_its_type_and_other_conflicts_do_not_gain_it() {
+    fn a_refused_workspace_keeps_its_type_and_other_conflicts_do_not_gain_it() {
         let map = |status: u16, code: &str| {
             // The three fields that `flow_conflict_response_with_code` writes.
             let body = serde_json::json!({
                 "code": code,
-                "message": "protected",
-                "error": "protected",
+                "message": "refused",
+                "error": "refused",
             })
             .to_string();
             map_http_error(reqwest::StatusCode::from_u16(status).unwrap(), &body)
         };
-        let code = crate::error::PROTECTED_WORKSPACE_CODE;
-        assert!(matches!(
-            map(409, code),
-            Error::ProtectedWorkspace { message } if message == "protected"
-        ));
+        for refusal in WorkspaceRefusal::ALL {
+            let error = map(409, refusal.code());
+            assert_eq!(error.workspace_refusal(), Some(refusal), "{error:?}");
+            assert_eq!(error.to_string(), "refused");
+            for status in [400, 404, 500, 503] {
+                let error = map(status, refusal.code());
+                assert_eq!(error.workspace_refusal(), None, "{status}: {error:?}");
+            }
+        }
         assert!(matches!(
             map(409, "CONFLICT"),
             Error::Core(arco_core::Error::PreconditionFailed { .. })
         ));
-        assert!(!matches!(map(500, code), Error::ProtectedWorkspace { .. }));
     }
 
     #[tokio::test]
@@ -510,6 +519,9 @@ mod tests {
             (1, crate::error::CONCURRENT_PUBLISH_CODE, 2),
             (9, crate::error::CONCURRENT_PUBLISH_CODE, 3),
             (9, "CONFLICT", 1),
+            (9, crate::error::PROTECTED_WORKSPACE_CODE, 1),
+            (9, crate::error::WORKSPACE_REQUIRES_RECREATION_CODE, 1),
+            (9, crate::error::PROTECTED_WORKSPACE_DAMAGED_CODE, 1),
         ] {
             let served = Arc::new(AtomicUsize::new(0));
             let seen = served.clone();
@@ -563,6 +575,8 @@ mod tests {
                 result.unwrap();
             } else if code == crate::error::CONCURRENT_PUBLISH_CODE {
                 assert!(matches!(result, Err(Error::ConcurrentPublish)));
+            } else if let Some(refusal) = WorkspaceRefusal::from_code(code) {
+                assert_eq!(result.unwrap_err().workspace_refusal(), Some(refusal));
             } else {
                 assert!(matches!(
                     result,

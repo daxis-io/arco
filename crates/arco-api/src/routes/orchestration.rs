@@ -3017,6 +3017,9 @@ fn api_error_from_state_service_error(error: FlowStateServiceError) -> ApiError 
 }
 
 fn api_error_from_flow_error(error: FlowError) -> ApiError {
+    if let Some(refused) = ApiError::from_flow_refusal(&error) {
+        return refused;
+    }
     match error {
         FlowError::RunNotFound { run_id } => {
             ApiError::not_found(format!("run not found: {run_id}"))
@@ -3024,7 +3027,6 @@ fn api_error_from_flow_error(error: FlowError) -> ApiError {
         FlowError::TaskNotFound { task_id } => {
             ApiError::not_found(format!("task not found: {task_id}"))
         }
-        FlowError::ProtectedWorkspace { message } => ApiError::protected_flow_workspace(message),
         FlowError::MissingManifestPointer { .. }
         | FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
@@ -4298,14 +4300,16 @@ pub(crate) fn pilot_acceptance_error(
     if let Some(message) = error.missing_manifest_pointer_message() {
         return ApiError::conflict(message);
     }
+    if let PullError::Authority(error) = error
+        && let Some(refused) = ApiError::from_flow_refusal(error)
+    {
+        return refused;
+    }
     match error {
         PullError::Invalid(message) => ApiError::bad_request(*message),
         PullError::RunNotFound => ApiError::not_found("run not found"),
         PullError::Conflict(message) => ApiError::conflict(*message),
         PullError::Unauthorized => ApiError::unauthorized("worker-pull acceptance is unauthorized"),
-        PullError::Authority(FlowError::ProtectedWorkspace { message }) => {
-            ApiError::protected_flow_workspace(message.clone())
-        }
         PullError::Authority(error) if error.refuses_legacy_pointer_effects() => {
             ApiError::conflict(error.to_string())
         }
@@ -5209,9 +5213,8 @@ pub(crate) async fn rerun_run(
         dependency_release(&state.config, &compactor),
     )
     .await
-    .map_err(|error| match error {
-        FlowError::ProtectedWorkspace { message } => ApiError::protected_flow_workspace(message),
-        error => ApiError::internal(error.to_string()),
+    .map_err(|error| {
+        ApiError::from_flow_refusal(&error).unwrap_or_else(|| ApiError::internal(error.to_string()))
     })?;
     let reservation = RunKeyReservation {
         run_key: run_key.clone(),
@@ -6535,9 +6538,11 @@ pub(crate) async fn list_sensor_evals(
 // ============================================================================
 
 fn backfill_manifest_load_error(error: FlowError) -> ApiError {
+    if let Some(refused) = ApiError::from_flow_refusal(&error) {
+        return refused;
+    }
     match error {
         error @ FlowError::MissingManifestPointer { .. } => ApiError::conflict(error.to_string()),
-        FlowError::ProtectedWorkspace { message } => ApiError::protected_flow_workspace(message),
         FlowError::Configuration { message } | FlowError::Serialization { message } => {
             ApiError::bad_request(format!("cannot use deployed manifest: {message}"))
         }
@@ -11544,7 +11549,10 @@ mod tests {
     // 500. Its refusal of a claimed ordinary pointer stays one.
     #[tokio::test]
     async fn rerun_returns_only_a_remote_protected_refusal_as_conflict() -> Result<()> {
-        use arco_flow::error::PROTECTED_WORKSPACE_CODE;
+        use arco_flow::error::{
+            PROTECTED_WORKSPACE_CODE, PROTECTED_WORKSPACE_DAMAGED_CODE,
+            WORKSPACE_REQUIRES_RECREATION_CODE,
+        };
 
         let cutoff = Utc::now() - Duration::days(1);
         let (state, ctx, storage) = partition_scope_fixture(Some(cutoff)).await?;
@@ -11575,6 +11583,18 @@ mod tests {
                 "it is protected",
                 StatusCode::CONFLICT,
                 PROTECTED_WORKSPACE_CODE,
+            ),
+            (
+                WORKSPACE_REQUIRES_RECREATION_CODE,
+                "create it again",
+                StatusCode::CONFLICT,
+                WORKSPACE_REQUIRES_RECREATION_CODE,
+            ),
+            (
+                PROTECTED_WORKSPACE_DAMAGED_CODE,
+                "it is damaged",
+                StatusCode::CONFLICT,
+                PROTECTED_WORKSPACE_DAMAGED_CODE,
             ),
             (
                 "CONFLICT",

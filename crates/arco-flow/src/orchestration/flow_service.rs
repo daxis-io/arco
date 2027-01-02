@@ -27,7 +27,7 @@ use crate::compaction_client::{
     compact_orchestration_events_fenced_requiring, publish_fenced_compaction,
     refresh_remote_lease_expiry,
 };
-use crate::error::Result;
+use crate::error::{Result, WorkspaceRefusal};
 use crate::orchestration::LedgerWriter;
 use crate::orchestration::compactor::manifest::OrchestrationManifest;
 use crate::orchestration::compactor::{
@@ -43,8 +43,11 @@ static NEXT_REFRESH: AtomicU64 = AtomicU64::new(0);
 /// The tenant, the workspace and the compactor URL of a remote refresh.
 type RefreshTarget = (String, String, String);
 
-/// Refused refreshes, with the end of the wait and the words of the refusal.
-static REFUSED_REFRESHES: std::sync::Mutex<BTreeMap<RefreshTarget, (Instant, String)>> =
+/// Why a refresh was refused, with the words of the refusal.
+type RefusedRefresh = (WorkspaceRefusal, String);
+
+/// Refused refreshes, with the end of the wait.
+static REFUSED_REFRESHES: std::sync::Mutex<BTreeMap<RefreshTarget, (Instant, RefusedRefresh)>> =
     std::sync::Mutex::new(BTreeMap::new());
 
 /// How long a refusal answers for the compactor.
@@ -54,25 +57,24 @@ const REFUSED_REFRESH_WAIT: Duration = Duration::from_mins(1);
 const REPEATED_REFUSAL: &str =
     " (repeated from a refusal in the last minute; the compactor was not asked again)";
 
-/// Returns the refusal that still counts for `target` at `now`. Its words say
-/// that it is a repeated one. A fresh refusal does not have them.
+/// Returns the refusal that still counts for `target` at `now`, for the same
+/// reason as the first one. Its words say that it is a repeated one. A fresh
+/// refusal does not have them.
 fn remembered_refusal(target: &RefreshTarget, now: Instant) -> Option<crate::error::Error> {
     let mut refusals = REFUSED_REFRESHES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     refusals.retain(|_, (until, _)| now < *until);
-    let message = refusals.get(target).map(|(_, message)| message.clone());
+    let remembered = refusals.get(target).map(|(_, refused)| refused.clone());
     drop(refusals);
-    message.map(|message| crate::error::Error::ProtectedWorkspace {
-        message: format!("{message}{REPEATED_REFUSAL}"),
-    })
+    remembered.map(|(refusal, message)| refusal.error(format!("{message}{REPEATED_REFUSAL}")))
 }
 
-fn remember_refusal(target: RefreshTarget, now: Instant, message: String) {
+fn remember_refusal(target: RefreshTarget, now: Instant, refused: RefusedRefresh) {
     REFUSED_REFRESHES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(target, (now + REFUSED_REFRESH_WAIT, message));
+        .insert(target, (now + REFUSED_REFRESH_WAIT, refused));
 }
 
 /// Builds the canonical orchestration compaction lock.
@@ -173,8 +175,8 @@ impl LeaseExpiryRefresh {
 ///
 /// # Errors
 ///
-/// Returns [`crate::error::Error::ProtectedWorkspace`] if the compactor or the
-/// reload refuses the workspace. The caller must stop before it appends or
+/// Returns the error of a [`WorkspaceRefusal`] if the compactor or the reload
+/// refuses the workspace. The caller must stop before it appends or
 /// enqueues anything. For a minute, later calls return the same refusal without
 /// a request, and its message says so. This is not admission: a call that overlaps the refused one skips
 /// its refresh and returns `None`. A component that serves protected workspaces
@@ -239,15 +241,9 @@ pub async fn refresh_lease_expiry_support(
         Ok((manifest, _)) if manifest_supports(manifest, LEASE_EXPIRY_V1) => {
             return refreshed.map(Some);
         }
-        Err(
-            error @ (crate::error::Error::ProtectedWorkspace { message }
-            | crate::error::Error::WorkspaceRequiresRecreation { message }
-            | crate::error::Error::ProtectedWorkspaceDamaged { message }),
-        ) => {
-            if let Some(target) = target
-                && matches!(error, crate::error::Error::ProtectedWorkspace { .. })
-            {
-                remember_refusal(target, Instant::now(), message.clone());
+        Err(error) if error.workspace_refusal().is_some() => {
+            if let Some((target, refusal)) = target.zip(error.workspace_refusal()) {
+                remember_refusal(target, Instant::now(), (refusal, error.to_string()));
             }
             // The refusal is for this target. Another one may ask at once.
             NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
@@ -2014,8 +2010,15 @@ mod tests {
     #[tokio::test]
     #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
     async fn a_protected_refresh_answer_stops_every_pass() {
-        const SENTINEL: &str = "remote-text-7f3a";
         let _slot = REFRESH_SLOT.lock().await;
+        for refusal in WorkspaceRefusal::ALL {
+            assert_refresh_refusal_stops_every_pass(refusal).await;
+        }
+    }
+
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    async fn assert_refresh_refusal_stops_every_pass(refusal: WorkspaceRefusal) {
+        const SENTINEL: &str = "remote-text-7f3a";
         let storage = memory_storage();
         let manifest = publish(&storage, "protected-answer").await;
         let lock = lock_record(&storage).await;
@@ -2024,12 +2027,7 @@ mod tests {
         let counter = requests.clone();
         let app = axum::Router::new().fallback(move || {
             counter.fetch_add(1, AtomicOrdering::SeqCst);
-            async {
-                crate::service::flow_conflict_response_with_code(
-                    crate::error::PROTECTED_WORKSPACE_CODE,
-                    SENTINEL,
-                )
-            }
+            async { crate::service::flow_conflict_response_with_code(refusal.code(), SENTINEL) }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2040,10 +2038,9 @@ mod tests {
             let error = refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest)
                 .await
                 .expect_err("the compactor refused the workspace");
-            assert!(
-                matches!(error, crate::error::Error::ProtectedWorkspace { .. }),
-                "{error:?}"
-            );
+            // A repeated refusal has the reason of the first one.
+            assert_eq!(error.workspace_refusal(), Some(refusal), "{error:?}");
+            assert!(error.to_string().starts_with(refusal.words()), "{error}");
             assert!(!error.to_string().contains(SENTINEL), "{error}");
             // Only the first one is fresh, and the words are added once.
             let repeated = error.to_string().matches(REPEATED_REFUSAL).count();

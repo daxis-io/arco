@@ -7,7 +7,7 @@ use arco_core::{ScopedStorage, VisibilityStatus};
 use std::collections::BTreeSet;
 
 use arco_flow::compaction_client::compact_orchestration_events_fenced_requiring;
-use arco_flow::error::Error as FlowError;
+use arco_flow::error::{Error as FlowError, WorkspaceRefusal};
 use arco_flow::orchestration::OrchestrationLedgerWriter;
 use arco_flow::orchestration::callbacks::CallbackStorageError;
 use arco_flow::orchestration::compactor::MicroCompactor;
@@ -576,8 +576,10 @@ fn map_flow_compaction_error(error: FlowError) -> ApiError {
     if let Some(message) = error.missing_manifest_pointer_message() {
         return ApiError::missing_flow_pointer(message);
     }
+    if let Some(refused) = ApiError::from_flow_refusal(&error) {
+        return refused;
+    }
     match error {
-        FlowError::ProtectedWorkspace { message } => ApiError::protected_flow_workspace(message),
         FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
         | FlowError::ConcurrentPublish
@@ -598,8 +600,8 @@ pub fn map_flow_state_load_error(
     error: FlowError,
     fallback: impl FnOnce(FlowError) -> ApiError,
 ) -> ApiError {
-    if let FlowError::ProtectedWorkspace { message } = error {
-        return ApiError::protected_flow_workspace(message);
+    if let Some(refused) = ApiError::from_flow_refusal(&error) {
+        return refused;
     }
     error.missing_manifest_pointer_message().map_or_else(
         || {
@@ -618,8 +620,8 @@ pub fn callback_storage_error(
     error: ApiError,
     fallback: impl FnOnce(ApiError) -> String,
 ) -> CallbackStorageError {
-    if error.code() == arco_flow::error::PROTECTED_WORKSPACE_CODE {
-        return CallbackStorageError::ProtectedWorkspace(error.message().to_owned());
+    if let Some(refusal) = WorkspaceRefusal::from_code(error.code()) {
+        return CallbackStorageError::RefusedWorkspace(refusal, error.message().to_owned());
     }
     match error.into_missing_flow_pointer() {
         Ok(message) => CallbackStorageError::MissingManifestPointer(message),
@@ -1184,9 +1186,55 @@ mod tests {
             // A worker retries a 500 from a callback for ever.
             let callback = callback_storage_error(error, |error| format!("{error:?}"));
             assert!(
-                matches!(&callback, CallbackStorageError::ProtectedWorkspace(message) if message == refusal),
+                matches!(
+                    &callback,
+                    CallbackStorageError::RefusedWorkspace(WorkspaceRefusal::Unsupported, message)
+                        if message == refusal
+                ),
                 "{callback:?}"
             );
+        }
+    }
+
+    /// Every way from a remote answer to an API answer keeps the reason.
+    #[tokio::test]
+    async fn each_workspace_refusal_keeps_its_code_from_the_remote_compactor() {
+        for refusal in WorkspaceRefusal::ALL {
+            let url = spawn_error_server(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "code": refusal.code(),
+                    "message": "refused",
+                    "error": "refused",
+                }),
+            )
+            .await;
+            let config = Config {
+                orchestration_compactor_url: Some(url.into()),
+                ..Config::default()
+            };
+            let appended = append_events_and_compact(
+                &config,
+                sample_storage(),
+                vec![run_triggered("refused")],
+                None,
+            )
+            .await
+            .expect_err("a refused workspace");
+            let loaded = map_flow_state_load_error(refusal.received("refused".into()), |error| {
+                ApiError::internal(error.to_string())
+            });
+            for error in [appended, loaded] {
+                assert_eq!(error.status(), StatusCode::CONFLICT);
+                assert_eq!(error.code(), refusal.code());
+                assert_eq!(error.message(), "refused");
+                let callback = callback_storage_error(error, |error| format!("{error:?}"));
+                assert!(
+                    matches!(&callback, CallbackStorageError::RefusedWorkspace(kept, message)
+                        if *kept == refusal && message == "refused"),
+                    "{callback:?}"
+                );
+            }
         }
     }
 

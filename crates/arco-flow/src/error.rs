@@ -23,8 +23,89 @@ pub(crate) const INVALID_POINTER_ENVELOPE_PREFIX: &str = "invalid orchestration 
 /// Response code of a conflict caused by [`Error::ProtectedWorkspace`].
 pub const PROTECTED_WORKSPACE_CODE: &str = "PROTECTED_WORKSPACE";
 
+/// Response code of a conflict caused by [`Error::WorkspaceRequiresRecreation`].
+pub const WORKSPACE_REQUIRES_RECREATION_CODE: &str = "WORKSPACE_REQUIRES_RECREATION";
+
+/// Response code of a conflict caused by [`Error::ProtectedWorkspaceDamaged`].
+pub const PROTECTED_WORKSPACE_DAMAGED_CODE: &str = "PROTECTED_WORKSPACE_DAMAGED";
+
+/// Most bytes of a refusal message that are kept from another service.
+const MAX_RECEIVED_REFUSAL_BYTES: usize = 1024;
+
 /// Response code of a compactor conflict caused by [`Error::ConcurrentPublish`].
 pub const CONCURRENT_PUBLISH_CODE: &str = "CONCURRENT_PUBLISH";
+
+/// Why a whole workspace is refused. Each reason has its own response code, which
+/// services send with a 409 and read back.
+///
+/// None of them ends by itself, so no caller may retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceRefusal {
+    /// See [`Error::ProtectedWorkspace`].
+    Unsupported,
+    /// See [`Error::WorkspaceRequiresRecreation`].
+    RequiresRecreation,
+    /// See [`Error::ProtectedWorkspaceDamaged`].
+    Damaged,
+}
+
+impl WorkspaceRefusal {
+    /// Every reason.
+    pub const ALL: [Self; 3] = [Self::Unsupported, Self::RequiresRecreation, Self::Damaged];
+
+    /// The stable response code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Unsupported => PROTECTED_WORKSPACE_CODE,
+            Self::RequiresRecreation => WORKSPACE_REQUIRES_RECREATION_CODE,
+            Self::Damaged => PROTECTED_WORKSPACE_DAMAGED_CODE,
+        }
+    }
+
+    /// The reason with this response code, if it is one.
+    #[must_use]
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|refusal| refusal.code() == code)
+    }
+
+    /// The fixed words that start every message of this refusal.
+    #[cfg_attr(
+        not(any(feature = "gcp", feature = "test-utils", feature = "http-client")),
+        allow(dead_code)
+    )]
+    pub(crate) const fn words(self) -> &'static str {
+        match self {
+            Self::Unsupported => PROTECTED_WORKSPACE,
+            Self::RequiresRecreation => WORKSPACE_REQUIRES_RECREATION,
+            Self::Damaged => PROTECTED_STATE_DAMAGED,
+        }
+    }
+
+    /// Restores the error that another service answered with. A message that is
+    /// too long is cut.
+    #[must_use]
+    pub fn received(self, mut message: String) -> Error {
+        if message.len() > MAX_RECEIVED_REFUSAL_BYTES {
+            let end = (0..=MAX_RECEIVED_REFUSAL_BYTES)
+                .rev()
+                .find(|end| message.is_char_boundary(*end))
+                .unwrap_or_default();
+            message.truncate(end);
+            message.push_str(" (cut)");
+        }
+        self.error(message)
+    }
+
+    /// The error of this refusal, with `message` as it is.
+    pub(crate) const fn error(self, message: String) -> Error {
+        match self {
+            Self::Unsupported => Error::ProtectedWorkspace { message },
+            Self::RequiresRecreation => Error::WorkspaceRequiresRecreation { message },
+            Self::Damaged => Error::ProtectedWorkspaceDamaged { message },
+        }
+    }
+}
 
 /// Evidence available when a missing Flow pointer prevents bootstrap.
 #[derive(Debug, thiserror::Error)]
@@ -303,6 +384,18 @@ impl Error {
         }
     }
 
+    /// Returns why this error refuses the whole workspace, if it does and the
+    /// reason has its own response code. A missing pointer has none.
+    #[must_use]
+    pub const fn workspace_refusal(&self) -> Option<WorkspaceRefusal> {
+        match self {
+            Self::ProtectedWorkspace { .. } => Some(WorkspaceRefusal::Unsupported),
+            Self::WorkspaceRequiresRecreation { .. } => Some(WorkspaceRefusal::RequiresRecreation),
+            Self::ProtectedWorkspaceDamaged { .. } => Some(WorkspaceRefusal::Damaged),
+            _ => None,
+        }
+    }
+
     /// Returns the refusal of a workspace that stays refused until an operator
     /// acts: its pointer is missing, this build does not support it, its
     /// protected state is damaged, or it must be created again.
@@ -438,6 +531,45 @@ impl Error {
 mod tests {
     use super::*;
     use std::error::Error as StdError;
+
+    /// Operators and older callers know the codes as written here.
+    #[test]
+    fn each_workspace_refusal_keeps_its_type_through_its_own_code() {
+        for (refusal, code) in [
+            (WorkspaceRefusal::Unsupported, "PROTECTED_WORKSPACE"),
+            (
+                WorkspaceRefusal::RequiresRecreation,
+                "WORKSPACE_REQUIRES_RECREATION",
+            ),
+            (WorkspaceRefusal::Damaged, "PROTECTED_WORKSPACE_DAMAGED"),
+        ] {
+            assert_eq!(refusal.code(), code);
+            assert_eq!(WorkspaceRefusal::from_code(code), Some(refusal));
+            let error = refusal.received("refused".into());
+            assert_eq!(error.workspace_refusal(), Some(refusal));
+            assert_eq!(error.to_string(), "refused");
+            assert_eq!(error.workspace_refusal_message(), Some("refused".into()));
+            assert!(error.refuses_legacy_pointer_effects());
+        }
+        for code in ["CONFLICT", CONCURRENT_PUBLISH_CODE, ""] {
+            assert_eq!(WorkspaceRefusal::from_code(code), None);
+        }
+        assert_eq!(Error::ConcurrentPublish.workspace_refusal(), None);
+    }
+
+    /// The cut falls inside a character of two bytes.
+    #[test]
+    fn a_received_refusal_message_is_bounded() {
+        let fits = "a".repeat(MAX_RECEIVED_REFUSAL_BYTES);
+        let refusal = WorkspaceRefusal::Damaged;
+        assert_eq!(refusal.received(fits.clone()).to_string(), fits);
+
+        let long = format!("a{}", "\u{e9}".repeat(MAX_RECEIVED_REFUSAL_BYTES));
+        let cut = refusal.received(long.clone()).to_string();
+        let kept = cut.strip_suffix(" (cut)").unwrap();
+        assert_eq!(kept.len(), MAX_RECEIVED_REFUSAL_BYTES - 1);
+        assert!(long.starts_with(kept));
+    }
 
     #[test]
     fn plan_error_display() {

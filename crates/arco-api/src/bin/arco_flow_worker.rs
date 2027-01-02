@@ -48,7 +48,7 @@ use arco_core::ScopedStorage;
 use arco_core::lifecycle::Lifecycle;
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::storage::WritePrecondition;
-use arco_flow::error::{Error as FlowError, PROTECTED_WORKSPACE_CODE};
+use arco_flow::error::{Error as FlowError, WorkspaceRefusal};
 use arco_flow::orchestration::worker_contract::WorkerDispatchEnvelope;
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve};
 use arco_storage::from_bucket;
@@ -106,12 +106,13 @@ impl WorkerError {
 
 impl IntoResponse for WorkerError {
     fn into_response(self) -> Response {
-        if let Some(message) = self
-            .error
-            .downcast_ref::<FlowError>()
-            .and_then(FlowError::workspace_refusal_message)
+        if let Some(error) = self.error.downcast_ref::<FlowError>()
+            && let Some(message) = error.workspace_refusal_message()
         {
-            return arco_flow::service::flow_conflict_response(&message);
+            let code = error
+                .workspace_refusal()
+                .map_or("CONFLICT", WorkspaceRefusal::code);
+            return arco_flow::service::flow_conflict_response_with_code(code, &message);
         }
         if self.status == StatusCode::SERVICE_UNAVAILABLE {
             tracing::warn!(error = %self.error, "flow worker refused a dispatch");
@@ -840,10 +841,12 @@ async fn post_json(
             && let Some(message) = body.get("message").and_then(Value::as_str)
         {
             let message = message.to_owned();
-            let error = match code {
-                PROTECTED_WORKSPACE_CODE => Some(FlowError::ProtectedWorkspace { message }),
-                "CONFLICT" => Some(arco_core::Error::PreconditionFailed { message }.into()),
-                _ => None,
+            let error = match WorkspaceRefusal::from_code(code) {
+                Some(refusal) => Some(refusal.received(message)),
+                None if code == "CONFLICT" => {
+                    Some(arco_core::Error::PreconditionFailed { message }.into())
+                }
+                None => None,
             };
             if let Some(error) = error
                 && error.workspace_refusal_message().is_some()
@@ -1562,8 +1565,18 @@ mod tests {
         for (code, message, expected) in [
             ("CONFLICT", missing, StatusCode::CONFLICT),
             (
-                PROTECTED_WORKSPACE_CODE,
+                WorkspaceRefusal::Unsupported.code(),
                 "the workspace is protected",
+                StatusCode::CONFLICT,
+            ),
+            (
+                WorkspaceRefusal::RequiresRecreation.code(),
+                "the workspace must be created again",
+                StatusCode::CONFLICT,
+            ),
+            (
+                WorkspaceRefusal::Damaged.code(),
+                "the workspace is damaged",
                 StatusCode::CONFLICT,
             ),
             (
@@ -1603,7 +1616,7 @@ mod tests {
                 .expect("body");
             let body: Value = serde_json::from_slice(&bytes).expect("JSON");
             if expected == StatusCode::CONFLICT {
-                assert_eq!(body["code"], "CONFLICT");
+                assert_eq!(body["code"], code);
                 assert_eq!(body["message"], message);
             }
             assert_eq!(api.callbacks.lock().expect("callbacks").len(), 1);

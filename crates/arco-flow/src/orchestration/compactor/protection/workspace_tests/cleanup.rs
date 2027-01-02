@@ -317,10 +317,8 @@ async fn a_manifest_that_names_another_directory_is_damaged() {
         let stored = storage.get_raw(path).await.unwrap();
         let stored: Value = serde_json::from_slice(&stored).unwrap();
         let old = stored.pointer(id).unwrap().as_str().unwrap();
-        let (old, new) = (
-            format!(r#"_id": "{old}""#),
-            format!(r#"_id": "{}""#, Ulid::new()),
-        );
+        // The closing quotes keep this away from the paths, which contain the ID too.
+        let (old, new) = (format!(r#""{old}""#), format!(r#""{}""#, Ulid::new()));
         let mut changed = 0;
         for path in &paths {
             let stored = storage.get_raw(path).await.unwrap();
@@ -475,6 +473,27 @@ async fn a_pending_or_claimed_pointer_gets_a_report() {
         let report = reconciler(&storage).check().await.unwrap();
         assert_eq!(reported(&report).len(), 3, "{report:?}");
     }
+}
+
+/// Neighbouring manifests agree here, so only the pointer shows that the history is
+/// another one. An export does not ask the reservation.
+#[tokio::test]
+async fn a_whole_history_of_another_origin_is_not_exported() {
+    let _admission = admit_completion_record();
+    let storage = memory();
+    let history = history(&storage).await;
+    let (compactor, _) = protected_component(&storage);
+    compactor.export_selected_cut().await.unwrap();
+    let other = Ulid::new().to_string();
+    for path in &history {
+        let stored = storage.get_raw(path).await.unwrap();
+        let mut stored: Value = serde_json::from_slice(&stored).unwrap();
+        stored["protected_origin_id"] = json!(other);
+        overwrite(&storage, path, serde_json::to_vec(&stored).unwrap()).await;
+    }
+    let (advice, message) = refusal(compactor.export_selected_cut().await);
+    assert_eq!(advice, Advice::CheckRecovery);
+    assert!(message.contains("does not have the origin"), "{message}");
 }
 
 /// A cut keeps the protected pointer, so only a restore that knows it can use it.

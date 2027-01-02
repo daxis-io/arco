@@ -75,6 +75,7 @@ use crate::paths::{
 
 use super::manifest::{OrchestrationManifest, parse_manifest_id};
 use super::pointer::{self, LogicalPointer, ReadPointer};
+use super::protection;
 
 const ORCHESTRATION_BASE_PREFIX: &str = "state/orchestration/base";
 const ORCHESTRATION_L0_PREFIX: &str = "state/orchestration/l0";
@@ -1073,8 +1074,8 @@ impl OrchestrationReconciler {
     }
 
     fn parse_manifest(path: &str, bytes: &[u8]) -> Result<OrchestrationManifest> {
-        serde_json::from_slice(bytes).map_err(|e| Error::Serialization {
-            message: format!("failed to parse manifest at {path}: {e}"),
+        protection::parse_manifest(bytes, |e| {
+            Error::serialization(format!("failed to parse manifest at {path}: {e}"))
         })
     }
 
@@ -1093,10 +1094,9 @@ impl OrchestrationReconciler {
             )));
         };
         let manifest_bytes = self.storage.get_raw(&pointer.manifest_path).await?;
-        let manifest: OrchestrationManifest =
-            serde_json::from_slice(&manifest_bytes).map_err(|e| Error::Serialization {
-                message: format!("failed to parse manifest: {e}"),
-            })?;
+        let manifest = protection::parse_manifest(&manifest_bytes, |e| {
+            Error::serialization(format!("failed to parse manifest: {e}"))
+        })?;
         Ok(Some((Some(pointer.manifest_path), manifest)))
     }
 
@@ -1423,6 +1423,7 @@ mod tests {
             publication_witness: None,
             replay: None,
             worker_pull: None,
+            protected_origin_id: None,
         };
 
         storage

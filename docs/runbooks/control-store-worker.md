@@ -183,6 +183,35 @@ descriptor lifetime (24 h) and pin retention (8 days) expire. If a rotation has
 already happened, restore the previous binding value from the secret store's
 version history and re-run the job.
 
+## Before rollout: the enrollment key must be readable
+
+Every retention epoch claim without a hold set witness sends one HEAD request for
+`retention/managed-delta-holds/v1/enrollment.json` below the workspace root. This
+applies to each role that claims the epoch, not only to this worker: GC,
+maintenance, catalog repair, checkpoints, snapshots, exports, restores and reader
+holds. The key is missing in every workspace today, and the role must get a real
+**404** for it.
+
+- On Amazon S3, that requires `s3:ListBucket` as well as `s3:GetObject`. Without
+  the list permission, S3 answers 403 for a missing key. A HEAD request carries no
+  `prefix` parameter, so a list grant with an `s3:prefix` condition may still
+  give 403.
+- A 403, throttling or a timeout is not absence. The claim fails before it writes
+  its own epoch. If the previous epoch was a stale `control_gc`, the claim may
+  already have settled that one. This is safe.
+- Bounded operations charge the request to their budget. One that used its exact
+  budget before can now fail one operation earlier.
+
+Before rollout, probe the missing key with the credentials of each role, for each
+distinct policy, and expect 404:
+
+```bash
+aws s3api head-object --bucket "$BUCKET" \
+  --key "tenant=$TENANT/workspace=$WORKSPACE/retention/managed-delta-holds/v1/enrollment.json"
+```
+
+Do not roll out to a role that gets 403.
+
 ## Running it manually
 
 Trigger one execution through the job runner and wait for it to finish. To
@@ -242,7 +271,9 @@ Epoch `outcome` values:
   usual.
 - `recoverable`: a stale `maintenance_root_publish` epoch whose `operation_id`
   matches a persisted job identity. The maintenance phase of the same run
-  replays that job (`recovered=true`), which settles the epoch.
+  replays that job (`recovered=true`), which normally settles the epoch. In a
+  workspace that is enrolled for managed Delta holds but has no witness in its
+  epoch, the replay is refused; see "Recoverable, but the replay fails" below.
 - `stuck_epoch`: a stale, non-`control_gc` epoch that no persisted job can
   replay (its holder died between claiming and settling, and the identity was
   lost or belongs to another operation). **The run exits non-zero.** Every
@@ -418,7 +449,8 @@ Remedy, in order:
 2. If `operation_kind="maintenance_root_publish"`, check whether
    `locks/control-store-worker/<domain>/selected-job.json` exists for any
    domain with `job_id` equal to the epoch's `operation_id`. If it does, the
-   worker reports `recoverable`, not `stuck_epoch`; simply re-run the job.
+   worker reports `recoverable`, not `stuck_epoch`; simply re-run the job,
+   unless the replay fails as described in the next section.
 3. Otherwise settle it with the operator override
    `arco_catalog::recover_stale_retention_epoch(&storage, "<reason>")` (see
    `docs/runbooks/control-plane-repair-and-dark-launch.md` for the invocation
@@ -426,6 +458,26 @@ Remedy, in order:
    holder still owns it, and logs `arco_retention_epoch_recovered_total` with
    the discarded holder identity.
 4. Re-run the job; the next `epoch` line must report `idle`.
+
+### Recoverable, but the replay fails
+
+Symptom: `phase="epoch"` reports `outcome="recoverable"`, but the run exits
+non-zero with a `maintenance[<domain>]` failure that contains "workspace is
+enrolled for managed Delta holds, but its retention mutation epoch has no hold
+set witness". Every later run does the same, also after the job expires.
+
+Cause: the worker classifies the epoch by its job ID alone. The replay needs a
+fresh claim, and an enrolled workspace without a witness refuses every fresh
+claim, even one with the same operation ID.
+
+Remedy:
+
+1. Confirm the holder is dead, as in step 1 above. A live holder may still
+   finish and settle its epoch by itself.
+2. Settle the epoch with the operator override, as in step 3 above.
+3. Finish or escalate the enrollment (#910). Until then, every claim in this
+   workspace still fails, although the `epoch` line reports `idle`. Do not delete
+   the enrollment object.
 
 ### Hold recovery required
 

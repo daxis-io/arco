@@ -351,12 +351,13 @@ fn version_4_requires_a_valid_witness_and_canonical_bytes() {
 }
 
 /// Records every request except those for the lease. It can replace the epoch just before
-/// a write, as a competing process would.
+/// a write, as a competing process would, and make the enrollment key unreadable.
 #[derive(Debug, Default)]
 struct Recorder {
     inner: MemoryBackend,
     requests: Mutex<Vec<String>>,
     competing_epoch: Mutex<Option<Bytes>>,
+    enrollment_error: Mutex<Option<std::io::ErrorKind>>,
 }
 
 impl Recorder {
@@ -415,6 +416,15 @@ impl StorageBackend for Recorder {
     }
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
         self.note("HEAD", path);
+        if path.ends_with(ENROLLMENT_PATH) {
+            let error = *self.enrollment_error.lock().unwrap();
+            if let Some(kind) = error {
+                return Err(arco_core::Error::storage_with_source(
+                    "enrollment is unreadable",
+                    std::io::Error::from(kind),
+                ));
+            }
+        }
         self.inner.head(path).await
     }
     async fn signed_url(
@@ -621,6 +631,90 @@ async fn claim_maintenance_root_copies_the_witness_or_requires_no_enrollment() {
 #[tokio::test]
 async fn claim_bounded_copies_the_witness_or_requires_no_enrollment() {
     assert_claim(Claim::Bounded).await;
+}
+
+/// A denied or failed enrollment request proves nothing about the enrollment. It is not
+/// absence, so the claim ends before its write.
+#[tokio::test]
+async fn every_claim_fails_when_the_enrollment_is_unreadable() {
+    use std::io::ErrorKind::{PermissionDenied, TimedOut};
+    for claim in [
+        Claim::Root,
+        Claim::Workspace,
+        Claim::MaintenanceRoot,
+        Claim::Bounded,
+    ] {
+        for previous in [None, Some("epoch-v1-idle.json")] {
+            for kind in [PermissionDenied, TimedOut] {
+                let case = format!("{claim:?} after {previous:?}, {kind:?}");
+                let (backend, storage) = workspace();
+                let root = RootStorage::from(storage.clone());
+                if let Some(name) = previous {
+                    store(&root, RETENTION_MUTATION_EPOCH_PATH, vector(name)).await;
+                }
+                let before = stored_bytes(&root).await;
+                *backend.enrollment_error.lock().unwrap() = Some(kind);
+                backend.take();
+
+                let Err(error) = claim.run(&storage).await else {
+                    panic!("{case}: claimed");
+                };
+                assert!(
+                    error.to_string().contains("enrollment is unreadable"),
+                    "{case}: {error}"
+                );
+                let mut expected = claim.requests(previous.is_some(), true);
+                assert_eq!(expected.pop(), Some("PUT epoch"));
+                assert_eq!(backend.take(), expected, "{case}");
+                assert_eq!(stored_bytes(&root).await, before, "{case}");
+            }
+        }
+    }
+}
+
+/// Row 6 of the truth table. The holder of an older epoch may finish after enrollment. A
+/// replay with the same ID needs a fresh claim, so only the operator override settles it.
+#[tokio::test]
+async fn an_enrolled_maintenance_root_replay_needs_the_operator_override() {
+    for holder_lives in [true, false] {
+        let (backend, storage) = workspace();
+        let root = RootStorage::from(storage.clone());
+        let epoch = Claim::MaintenanceRoot.run(&storage).await.unwrap();
+        store(&root, ENROLLMENT_PATH, vector("enrollment-memory.json")).await;
+        make_stale_unless(holder_lives, &root).await;
+        let before = stored_bytes(&root).await;
+        backend.take();
+
+        // The same operation ID as the epoch in flight.
+        let Err(error) = Claim::MaintenanceRoot.run(&storage).await else {
+            panic!("an enrolled workspace admitted a fresh claim");
+        };
+        assert!(
+            matches!(&error, CatalogError::InvariantViolation { .. }),
+            "{error}"
+        );
+        assert!(!backend.take().contains(&"PUT epoch".to_owned()));
+        assert_eq!(stored_bytes(&root).await, before);
+
+        if holder_lives {
+            epoch.settle().await.unwrap();
+        } else {
+            recover_stale_retention_epoch(&root, "the holder is dead")
+                .await
+                .unwrap()
+                .expect("recovered");
+        }
+        let record = stored(&root).await;
+        assert_eq!((record.epoch, record.version, record.state), (1, 1, IDLE));
+        // Now row 5: only provisioning may continue.
+        assert!(Claim::MaintenanceRoot.run(&storage).await.is_err());
+    }
+}
+
+async fn make_stale_unless(live: bool, storage: &RootStorage) {
+    if !live {
+        make_stale(storage).await;
+    }
 }
 
 /// The bounded claim charges the enrollment request to its budget.
@@ -1319,6 +1413,47 @@ fn an_armed_hold_must_have_a_valid_intent() {
     ];
     for (change, expected) in cases {
         assert_refused(&edit(change), expected);
+    }
+}
+
+/// The operation ID is the batch ID of the root, so recovery can rebuild a legal barrier
+/// only from a canonical ULID.
+#[tokio::test]
+async fn a_hold_publication_needs_a_canonical_ulid_as_its_operation() {
+    const INVALID: &str = "hold publication needs a canonical ULID";
+    let lowercase = BATCH.to_lowercase();
+    for id in ["batch-1", lowercase.as_str()] {
+        for name in ["epoch-v4-claimed.json", "epoch-v4-armed-hold.json"] {
+            let bytes = changed(name, |value| value["operation_id"] = id.into());
+            assert_refused(&bytes, INVALID);
+        }
+        let mut record = claimed(11, HOLD, BATCH);
+        record.operation_id = id.to_owned();
+        for record in [
+            record.clone(),
+            idle(record.clone()),
+            with_witness(record.clone()),
+        ] {
+            let error = encode_record(&record).unwrap_err().to_string();
+            assert!(error.contains(INVALID), "{id}: {error}");
+        }
+
+        let mut fixture = Enrolled::new().await;
+        let before = stored_bytes(&fixture.root).await;
+        let claim = RetentionMutationEpoch::claim_bounded(
+            fixture.storage.clone(),
+            &mut fixture.guard,
+            HOLD,
+            id,
+            &mut fixture.budget,
+        )
+        .await;
+        assert!(claim.is_err(), "{id} was claimed");
+        assert_eq!(stored_bytes(&fixture.root).await, before);
+
+        // Other kinds keep their free-form identifiers.
+        let other = claimed(11, RetentionMutationKind::ManagedDeltaReaderHold, id);
+        encode_record(&other).unwrap();
     }
 }
 

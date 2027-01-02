@@ -3593,7 +3593,7 @@ fn orchestration_families() -> Vec<Family> {
             prefix: "state/orchestration/bootstrap-reservation.v1".into(),
             key_template: "state/orchestration/bootstrap-reservation.v1",
             samples: strings(["state/orchestration/bootstrap-reservation.v1"]),
-            access: vec![always(FlowCompactor, &[Create])],
+            access: vec![always(FlowCompactor, &[Read, Create])],
             create: CREATE_ONLY,
             overwrite: NONE,
             unreached: None,
@@ -3603,6 +3603,12 @@ fn orchestration_families() -> Vec<Family> {
                     FLOW_BOOTSTRAP,
                     Item::Const("RESERVATION"),
                     r#""state/orchestration/bootstrap-reservation.v1""#,
+                ),
+                does(
+                    Read,
+                    FLOW_BOOTSTRAP,
+                    Item::Fn("reserve_for_restore"),
+                    "storage.get_raw(RESERVATION).await?",
                 ),
                 does(
                     Create,

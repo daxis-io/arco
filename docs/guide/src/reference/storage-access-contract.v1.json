@@ -3744,6 +3744,7 @@
         {
           "component": "flow-compactor",
           "operations": [
+            "read",
             "create"
           ],
           "when": []
@@ -3757,6 +3758,13 @@
           "item": "const RESERVATION",
           "shows": [
             "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/bootstrap.rs",
+          "item": "fn reserve_for_restore",
+          "shows": [
+            "read"
           ]
         },
         {

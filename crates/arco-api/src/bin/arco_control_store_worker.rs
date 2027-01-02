@@ -2711,6 +2711,79 @@ mod tests {
         Ok(())
     }
 
+    /// The replay of a maintenance root needs a fresh claim. An enrolled workspace without
+    /// a witness refuses it, so `recoverable` does not promise that the run recovers.
+    #[tokio::test]
+    async fn run_once_reports_recoverable_while_an_enrolled_workspace_refuses_the_replay()
+    -> Result<()> {
+        // The worker decides from its own record whether the job expired.
+        for record_age in [Duration::minutes(20), Duration::hours(25)] {
+            let age = Duration::minutes(20);
+            let storage = test_storage()?;
+            seed_plain_commits(&storage, 16).await?;
+            storage
+                .put_raw(
+                    "retention/managed-delta-holds/v1/enrollment.json",
+                    Bytes::from_static(b"{}"),
+                    WritePrecondition::None,
+                )
+                .await?;
+            // A previous run wrote its descriptor and claimed the epoch, then died.
+            let dead = DurableMaintenanceWorker::new(storage.clone(), catalog_scope(), BINDING)?;
+            let then = Utc::now() - age;
+            let plan = dead
+                .prepare_at(then)
+                .await?
+                .ok_or_else(|| anyhow!("16 L0 segments must select a maintenance intent"))?;
+            let job_id = plan.job_id().as_str().to_owned();
+            persist_selected_job(
+                &storage,
+                &catalog_job_record(
+                    &job_id,
+                    MaintenanceKind::Consolidation,
+                    Utc::now() - record_age,
+                ),
+            )
+            .await?;
+            assert!(dead.start_at(&plan, then).await.is_err());
+            let epoch_bytes = epoch_record("maintenance_root_publish", &job_id, age)?;
+            storage
+                .put_raw(
+                    RETENTION_MUTATION_EPOCH_PATH,
+                    epoch_bytes.clone(),
+                    WritePrecondition::None,
+                )
+                .await?;
+
+            for _ in 0..2 {
+                let summary = run(&storage).await?;
+
+                let epoch = summary
+                    .epoch
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("epoch phase missing"))?;
+                assert_eq!(epoch.outcome, EpochOutcome::Recoverable);
+                assert!(
+                    summary.failures.iter().any(|failure| {
+                        failure.starts_with("maintenance[catalog]:")
+                            && failure.contains("enrolled for managed Delta holds")
+                    }),
+                    "record age {record_age}: {:?}",
+                    summary.failures
+                );
+                assert_eq!(
+                    storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await?,
+                    epoch_bytes
+                );
+                assert!(
+                    load_selected_job(&storage, "catalog").await?.is_some(),
+                    "the record stays, also after the job expired"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn run_once_reports_hold_recovery_and_never_recommends_the_override() -> Result<()> {
         // The worker's own decoder only reports, so it also reads the version 4 epoch that
@@ -2722,7 +2795,11 @@ mod tests {
         let age = Duration::seconds(STALE_RECLAMATION_EPOCH_MIN_AGE_SECS * 2);
         armed["started_at"] = (Utc::now() - age).to_rfc3339().into();
         for epoch_bytes in [
-            epoch_record("managed_delta_hold_publish", "batch-1", age)?,
+            epoch_record(
+                "managed_delta_hold_publish",
+                "01ARZ3NDEKTSV4RRFFQ69G5014",
+                age,
+            )?,
             Bytes::from(serde_json::to_vec(&armed)?),
         ] {
             let storage = test_storage()?;
@@ -3132,13 +3209,13 @@ mod tests {
             EpochOutcome::HoldRecoveryRequired,
             "a persisted job never replays a hold publication"
         );
-        let mut young_hold = hold("batch-1");
+        let mut young_hold = hold("01ARZ3NDEKTSV4RRFFQ69G5014");
         young_hold.started_at = now;
         assert_eq!(
             classify_epoch(Some(&young_hold), &[], now),
             EpochOutcome::InFlight
         );
-        let mut idle_hold = hold("batch-1");
+        let mut idle_hold = hold("01ARZ3NDEKTSV4RRFFQ69G5014");
         idle_hold.state = "IDLE".to_owned();
         assert_eq!(
             classify_epoch(Some(&idle_hold), &[], now),

@@ -1,5 +1,6 @@
 //! Flow pointer decoding. Hashes and retained cuts identify the logical bytes.
 //! A storage version identifies the physical object, including any claim.
+//! Every reader decodes here, so a protected pointer is refused here.
 
 use std::num::NonZeroU64;
 
@@ -112,6 +113,7 @@ fn decode_logical(bytes: &[u8]) -> serde_json::Result<LogicalPointer> {
 pub(in crate::orchestration) fn decode(bytes: Bytes) -> Result<DecodedPointer> {
     let value = serde_json::from_slice(&bytes).map_err(invalid)?;
     if !has_envelope_fields(&value) {
+        super::protection::refuse_pointer(&value, &bytes)?;
         let logical = decode_logical(&bytes).map_err(invalid)?;
         return Ok(DecodedPointer {
             logical_bytes: bytes,
@@ -130,9 +132,11 @@ pub(in crate::orchestration) fn decode(bytes: Bytes) -> Result<DecodedPointer> {
             .decode(envelope.logical_pointer_base64)
             .map_err(invalid_envelope)?,
     );
-    if has_envelope_fields(&serde_json::from_slice(&inner).map_err(invalid_envelope)?) {
+    let value = serde_json::from_slice(&inner).map_err(invalid_envelope)?;
+    if has_envelope_fields(&value) {
         return Err(invalid_envelope("nested pointer envelope"));
     }
+    super::protection::refuse_pointer(&value, &inner)?;
     let logical = decode_logical(&inner).map_err(invalid_envelope)?;
     Ok(DecodedPointer {
         logical_bytes: inner,

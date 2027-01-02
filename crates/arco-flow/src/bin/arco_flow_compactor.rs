@@ -32,7 +32,7 @@ use arco_core::orchestration_compaction::{
 };
 use arco_core::repair_backlog::RepairBacklogEntry;
 use arco_core::{InternalOidcConfig, InternalOidcError, InternalOidcVerifier, ScopedStorage};
-use arco_flow::error::{CONCURRENT_PUBLISH_CODE, Error, Result};
+use arco_flow::error::{CONCURRENT_PUBLISH_CODE, Error, PROTECTED_WORKSPACE_CODE, Result};
 use arco_flow::metrics::{
     record_orch_compactor_contract_rejection, record_orch_repair_automation_findings,
     record_orch_repair_automation_run, record_orch_repair_completion_latency,
@@ -215,6 +215,7 @@ impl From<Error> for ApiError {
             | Error::StaleFencingToken { .. }
             | Error::FencingLockUnavailable { .. }
             | Error::ConcurrentPublish
+            | Error::ProtectedWorkspace { .. }
             | Error::Core(arco_core::Error::PreconditionFailed { .. }) => StatusCode::CONFLICT,
             Error::Core(
                 arco_core::Error::InvalidInput(_)
@@ -229,10 +230,10 @@ impl From<Error> for ApiError {
         Self {
             status,
             message: error.to_string(),
-            conflict_code: if matches!(error, Error::ConcurrentPublish) {
-                CONCURRENT_PUBLISH_CODE
-            } else {
-                "CONFLICT"
+            conflict_code: match error {
+                Error::ConcurrentPublish => CONCURRENT_PUBLISH_CODE,
+                Error::ProtectedWorkspace { .. } => PROTECTED_WORKSPACE_CODE,
+                _ => "CONFLICT",
             },
         }
     }
@@ -2187,6 +2188,13 @@ mod tests {
     }
 
     async fn post_restore_cut(storage: &ScopedStorage) -> (StatusCode, serde_json::Value) {
+        post_edited_restore_cut(storage, |_| {}).await
+    }
+
+    async fn post_edited_restore_cut(
+        storage: &ScopedStorage,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> (StatusCode, serde_json::Value) {
         use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
         use arco_flow::orchestration::events::{
             OrchestrationEvent, OrchestrationEventData, TriggerInfo,
@@ -2218,7 +2226,10 @@ mod tests {
             .compact_events(vec![event_path])
             .await
             .unwrap();
-        let cut = Bytes::from(source.compactor.export_selected_cut().await.unwrap());
+        let cut = source.compactor.export_selected_cut().await.unwrap();
+        let mut cut: serde_json::Value = serde_json::from_slice(&cut).unwrap();
+        edit(&mut cut);
+        let cut = Bytes::from(serde_json::to_vec(&cut).unwrap());
         let digest = format!("sha256:{}", hex::encode(Sha256::digest(&cut)));
         let cut_path = "state/orchestration/recovery-cuts/fixture.json";
         storage
@@ -2276,6 +2287,95 @@ mod tests {
                 .await,
             Err(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. })
         ));
+    }
+
+    fn assert_protected_conflict(status: StatusCode, body: &serde_json::Value) {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], PROTECTED_WORKSPACE_CODE);
+        assert_eq!(
+            body["message"],
+            "this build does not support protected orchestration workspaces: refused its manifest"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_of_a_cut_with_a_protected_manifest_is_a_conflict() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "prod").unwrap();
+        let (status, body) = post_edited_restore_cut(&storage, |cut| {
+            let decode = |text: &serde_json::Value| -> serde_json::Value {
+                serde_json::from_slice(&STANDARD.decode(text.as_str().unwrap()).unwrap()).unwrap()
+            };
+            let pointer = decode(&cut["pointer"]);
+            let path = pointer["manifest_path"].as_str().unwrap();
+            let mut manifest = decode(&cut["objects"][path]);
+            manifest["protected_origin_id"] = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+            cut["objects"][path] = STANDARD.encode(manifest.to_string()).into();
+        })
+        .await;
+        assert_protected_conflict(status, &body);
+        // Only the uploaded cut is there.
+        assert_eq!(storage.list_meta("").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn compact_below_a_protected_manifest_is_a_conflict() {
+        use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
+        use arco_flow::orchestration_compaction_lock_path;
+
+        let state = test_state();
+        let storage = state.storage.clone();
+        state.compactor.compact_events(Vec::new()).await.unwrap();
+        let pointer_path = arco_flow::orchestration_manifest_pointer_path();
+        let pointer = storage.get_raw(pointer_path).await.unwrap();
+        let selected: serde_json::Value = serde_json::from_slice(&pointer).unwrap();
+        let path = selected["manifest_path"].as_str().unwrap();
+        let stored = storage.get_raw(path).await.unwrap();
+        let mut protected: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        protected["protected_origin_id"] = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+        let mut damaged = protected.clone();
+        damaged
+            .as_object_mut()
+            .unwrap()
+            .remove("protected_origin_id");
+        damaged["epoch"] = "nine".into();
+
+        let lock_path = orchestration_compaction_lock_path();
+        let lock = DistributedLock::new(storage.backend().clone(), lock_path);
+        let router = build_router(state, test_report_only_internal_auth_state());
+        for (manifest, is_protected) in [(protected, true), (damaged, false)] {
+            storage
+                .put_raw(path, manifest.to_string().into(), WritePrecondition::None)
+                .await
+                .unwrap();
+            let guard = lock.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+            let request = serde_json::json!({
+                "event_paths": [],
+                "fencing_token": guard.fencing_token().sequence(),
+                "lock_path": lock_path,
+            });
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post("/compact")
+                        .header("content-type", "application/json")
+                        .body(Body::from(request.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            guard.release().await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if is_protected {
+                assert_protected_conflict(status, &body);
+            } else {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            }
+            assert_eq!(storage.get_raw(pointer_path).await.unwrap(), pointer);
+        }
     }
 
     #[tokio::test]

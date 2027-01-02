@@ -1,6 +1,7 @@
 use super::*;
 use crate::orchestration::compactor::pointer::{DecodedPointer, LogicalPointer, ReadPointer, read};
 use crate::orchestration_manifest_pointer_path;
+use axum::response::IntoResponse as _;
 use sha2::Digest as _;
 
 fn fixture() -> (Arc<FaultBackend>, WorkerPull, WorkerPull) {
@@ -816,5 +817,83 @@ async fn claimed_worker_pull_selection_refuses_push_before_claim() {
         .unwrap();
     assert_eq!(after, before);
     assert_eq!(after_meta.version, meta.version);
+    guard.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn pointer_takeover_refuses_a_protected_manifest_before_it_claims() {
+    let (backend, host, second) = fixture();
+    let stable = plan("stable", 1);
+    host.accept_plan(&stable).await.unwrap();
+    let pointer = orchestration_manifest_pointer_path();
+    let (selected, version) = current(&host.storage).await;
+    let LogicalPointer::Selected(logical) = &selected.logical else {
+        panic!("no manifest is selected");
+    };
+    let stored = host.storage.get_raw(&logical.manifest_path).await.unwrap();
+    let mut manifest: Value = serde_json::from_slice(&stored).unwrap();
+    manifest["protected_origin_id"] = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+    host.storage
+        .put_raw(
+            &logical.manifest_path,
+            manifest.to_string().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    let bytes = host.storage.get_raw(pointer).await.unwrap();
+    backend.pointer_writes.lock().unwrap().clear();
+
+    let refusals = [
+        host.accept_plan(&stable).await.map(drop),
+        host.accept_plan(&plan("later", 1)).await.map(drop),
+        host.advance().await.map(drop),
+        second.advance().await.map(drop),
+    ];
+    for refusal in refusals {
+        let error = refusal.expect_err("changed a protected workspace");
+        assert!(
+            matches!(
+                &error,
+                PullError::Authority(Error::ProtectedWorkspace { .. })
+            ),
+            "{error:?}"
+        );
+        // 503 would ask the worker to retry for ever.
+        assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+    }
+    assert!(backend.pointer_writes.lock().unwrap().is_empty());
+    assert_eq!(host.storage.get_raw(pointer).await.unwrap(), bytes);
+    assert_eq!(current(&host.storage).await.1, version);
+}
+
+#[tokio::test]
+async fn pointer_takeover_reads_the_manifest_once_and_before_the_claim() {
+    let (backend, host, _) = fixture();
+    host.accept_plan(&plan("stable", 1)).await.unwrap();
+    let guard = lock(&host.storage)
+        .acquire(DEFAULT_LOCK_TTL, 1)
+        .await
+        .unwrap();
+    backend.take_authority_calls();
+
+    let (claim, manifest) = host.claim_pointer(&guard).await.unwrap();
+    assert_eq!(
+        backend.take_authority_calls(),
+        [
+            "read pointer",
+            "read manifest",
+            "write pointer",
+            "read pointer"
+        ]
+    );
+    let revision = manifest.revision_ulid.clone();
+    let (loaded, fold) = Box::pin(host.load_locked_projection(None, Some((&claim, manifest))))
+        .await
+        .unwrap();
+    // The claim's manifest is used again, so only the claim itself is checked.
+    assert_eq!(backend.take_authority_calls(), ["read pointer"]);
+    assert_eq!(loaded.revision_ulid, revision);
+    assert!(fold.runs.contains_key("stable"));
     guard.release().await.unwrap();
 }

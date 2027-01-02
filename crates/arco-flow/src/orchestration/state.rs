@@ -11,8 +11,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::orchestration::compactor::pointer::{self, ReadPointer};
-use crate::orchestration::compactor::protection::WorkspaceMode;
+use crate::orchestration::compactor::pointer::{self, DecodedPointer, ReadPointer};
+use crate::orchestration::compactor::protection::{
+    ProtectedIds, WorkspaceMode, damaged_state, parse_manifest, parse_protected_manifest,
+};
 use crate::orchestration::compactor::{
     DepResolution, FoldState, MicroCompactor, OrchestrationManifest, OrchestrationManifestPointer,
     RunRow, RunState as FoldRunState, TaskRow, TaskState as FoldTaskState,
@@ -65,6 +67,10 @@ pub async fn require_claim_aware_workspace_pointer(
 /// The target may be historical. Validation follows only exact predecessor
 /// paths from the current pointer. Listing is used only to diagnose pointer loss.
 ///
+/// Pass the compactor of the component that published. It decides whether the
+/// workspace must be protected, so a component cannot publish and then refuse its
+/// own publication.
+///
 /// # Errors
 ///
 /// Returns an error when the pointer or lineage is missing, corrupt, cyclic,
@@ -72,7 +78,7 @@ pub async fn require_claim_aware_workspace_pointer(
 /// lacks the exact event-batch witness at or before the target revision.
 #[allow(clippy::too_many_lines)]
 pub async fn validate_selected_orchestration_publication(
-    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
     target_manifest_id: &str,
     target_revision: &str,
     target_epoch: u64,
@@ -85,8 +91,12 @@ pub async fn validate_selected_orchestration_publication(
         ));
     }
 
-    let pointer = pointer::read(storage, ReadPointer::Logical).await?;
-    let mut ancestry = SelectedAncestry::new(storage, pointer.decoded.selected()?)?;
+    let (storage, workspace) = (compactor.scoped_storage(), compactor.workspace_mode());
+    let pointer = pointer::read_as(storage, workspace, ReadPointer::Logical)
+        .await?
+        .decoded;
+    pointer.require_kind(storage, workspace).await?;
+    let mut ancestry = SelectedAncestry::new(storage, &pointer)?;
     let target_path = orchestration_manifest_snapshot_path(target_manifest_id);
     let mut target_published_at = None;
     while let Some((current_path, _, manifest)) = ancestry.next().await? {
@@ -130,19 +140,24 @@ pub async fn validate_selected_orchestration_publication(
 
 /// Reads only canonical predecessor paths below a pinned pointer. Receipt
 /// validation stops at its witness; retained cuts exhaust the same walk.
+///
+/// The walk from a protected pointer accepts only manifests of its origin. There,
+/// a manifest that is missing or cannot be read is damage of the workspace.
 pub(crate) struct SelectedAncestry<'a> {
     storage: &'a ScopedStorage,
     pointer: OrchestrationManifestPointer,
+    protected: Option<ProtectedIds>,
     path: Option<String>,
     child: Option<OrchestrationManifest>,
 }
 
 impl<'a> SelectedAncestry<'a> {
-    pub(crate) fn new(
+    pub(in crate::orchestration) fn new(
         storage: &'a ScopedStorage,
-        pointer: &OrchestrationManifestPointer,
+        decoded: &DecodedPointer,
     ) -> crate::error::Result<Self> {
         use crate::error::Error;
+        let pointer = decoded.selected()?;
         if pointer.manifest_path != orchestration_manifest_snapshot_path(&pointer.manifest_id) {
             return Err(Error::serialization(
                 "orchestration manifest pointer path is non-canonical",
@@ -152,6 +167,7 @@ impl<'a> SelectedAncestry<'a> {
             storage,
             path: Some(pointer.manifest_path.clone()),
             pointer: pointer.clone(),
+            protected: decoded.protected,
             child: None,
         })
     }
@@ -163,6 +179,29 @@ impl<'a> SelectedAncestry<'a> {
     }
 
     pub(crate) async fn next_with_limit(
+        &mut self,
+        max_snapshot_bytes: Option<usize>,
+    ) -> crate::error::Result<Option<(String, bytes::Bytes, OrchestrationManifest)>> {
+        use crate::error::Error;
+        use arco_core::Error as CoreError;
+        let protected = self.protected.is_some();
+        self.step(max_snapshot_bytes)
+            .await
+            .map_err(|error| match error {
+                Error::Core(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. })
+                    if protected =>
+                {
+                    damaged_state("a manifest of its history is missing")
+                }
+                // The text can quote a stored path or value of any length.
+                Error::Serialization { .. } if protected => {
+                    damaged_state("its manifests do not form one history")
+                }
+                error => error,
+            })
+    }
+
+    async fn step(
         &mut self,
         max_snapshot_bytes: Option<usize>,
     ) -> crate::error::Result<Option<(String, bytes::Bytes, OrchestrationManifest)>> {
@@ -192,9 +231,12 @@ impl<'a> SelectedAncestry<'a> {
         } else {
             self.storage.get_raw(&path).await?
         };
-        let manifest = crate::orchestration::compactor::protection::parse_manifest(&bytes, |e| {
-            Error::serialization(format!("invalid selected manifest at {path}: {e}"))
-        })?;
+        let manifest = match self.protected {
+            Some(ids) => parse_protected_manifest(&bytes, ids.origin_id, id)?,
+            None => parse_manifest(&bytes, |e| {
+                Error::serialization(format!("invalid selected manifest at {path}: {e}"))
+            })?,
+        };
         if id != manifest.manifest_id {
             return Err(Error::serialization(
                 "orchestration manifest lineage contains a non-canonical path binding",
@@ -1560,7 +1602,7 @@ mod tests {
             .expect("reviewed witness");
 
         validate_selected_orchestration_publication(
-            &storage,
+            &MicroCompactor::new(storage.clone()),
             &published.manifest_id,
             &published.manifest_revision,
             0,
@@ -1587,7 +1629,7 @@ mod tests {
             .expect("seed immutable orphan manifest");
 
         validate_selected_orchestration_publication(
-            &storage,
+            &MicroCompactor::new(storage.clone()),
             &orphan.manifest_id,
             &orphan.revision_ulid,
             orphan.epoch,
@@ -1633,7 +1675,7 @@ mod tests {
             .expect("publish successor manifest");
 
         validate_selected_orchestration_publication(
-            &storage,
+            &MicroCompactor::new(storage.clone()),
             &historical.manifest_id,
             &historical.manifest_revision,
             0,

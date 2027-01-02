@@ -11,10 +11,11 @@ use ulid::Ulid;
 
 use super::{
     ClaimedPushPublishStatus, CompactionResult, CompactionVisibility, Error, MicroCompactor,
-    OrchestrationManifest, OrchestrationManifestPointer, OrchestrationPublicationWitness,
-    PublicationAuthority, PublicationOrigin, Result, next_manifest_id,
+    OrchestrationManifest, OrchestrationPublicationWitness, PublicationAuthority,
+    PublicationOrigin, Result, next_manifest_id,
 };
-use crate::orchestration::compactor::pointer::{self, ReadPointer, claim};
+use crate::orchestration::compactor::pointer::{self, DecodedPointer, ReadPointer, claim};
+use crate::orchestration::compactor::protection::parse_protected_manifest;
 use crate::orchestration::state::SelectedAncestry;
 use crate::paths::{
     orchestration_compaction_lock_path, orchestration_manifest_pointer_path,
@@ -281,7 +282,7 @@ impl MicroCompactor {
             ));
         }
         claim::validate_lock(&self.storage, guard).await?;
-        let observed = pointer::read(&self.storage, ReadPointer::Claim).await?;
+        let observed = pointer::read_as(&self.storage, self.workspace, ReadPointer::Claim).await?;
         if observed.decoded.claim() != Some((put.acquisition.0, put.acquisition.1.as_str())) {
             return Err(refused("original acquisition no longer claims the pointer"));
         }
@@ -314,7 +315,7 @@ impl MicroCompactor {
                 .await?;
             Some(
                 self.prove_batch_fresh(
-                    observed.decoded.selected()?,
+                    &observed.decoded,
                     Some(&put.predecessor_snapshot),
                     &event_ids,
                     false,
@@ -322,8 +323,17 @@ impl MicroCompactor {
                 .await?,
             )
         };
-        let claimed =
-            claim::ClaimedPointer::acquire_for_recovery(&self.storage, guard, observed).await?;
+        if self.workspace.is_protected() {
+            // Like every claim of a protected workspace, this one follows an admission.
+            self.validate_push_predecessor(&observed.decoded).await?;
+        }
+        let claimed = claim::ClaimedPointer::acquire_for_recovery(
+            &self.storage,
+            self.workspace,
+            guard,
+            observed,
+        )
+        .await?;
         // A successful CAS and body-bound readback at a distinct non-reusable
         // version permanently disable the exact old predicate, even across ABA.
         if claimed.version == *original_version {
@@ -339,8 +349,8 @@ impl MicroCompactor {
     }
 
     async fn read_exact_candidate(&self, put: &OriginalPushPut) -> Result<OrchestrationManifest> {
-        let proposed = pointer::decode(put.candidate_logical.clone())?;
-        let proposed = proposed.selected()?;
+        let decoded = pointer::decode_as(self.workspace, put.candidate_logical.clone())?;
+        let proposed = decoded.selected()?;
         let (snapshot, meta) = self
             .storage
             .get_bounded_with_meta(&put.snapshot_path, put.snapshot_bytes.len())
@@ -354,8 +364,12 @@ impl MicroCompactor {
                 "canonical staged snapshot differs from the original PUT",
             ));
         }
-        let manifest =
-            super::parse_manifest(&snapshot, |error| Error::serialization(error.to_string()))?;
+        let manifest = match decoded.protected {
+            Some(ids) => parse_protected_manifest(&snapshot, ids.origin_id, &proposed.manifest_id)?,
+            None => {
+                super::parse_manifest(&snapshot, |error| Error::serialization(error.to_string()))?
+            }
+        };
         if manifest.manifest_id != proposed.manifest_id || manifest.epoch != proposed.epoch {
             return Err(refused(
                 "staged snapshot identity differs from the original pointer",
@@ -397,12 +411,12 @@ impl MicroCompactor {
 
     pub(super) async fn prove_batch_fresh(
         &self,
-        pointer: &OrchestrationManifestPointer,
+        predecessor: &DecodedPointer,
         expected_head: Option<&Bytes>,
         batch_ids: &BTreeSet<String>,
         bounded: bool,
     ) -> Result<OrchestrationManifest> {
-        let mut ancestry = SelectedAncestry::new(&self.storage, pointer)?;
+        let mut ancestry = SelectedAncestry::new(&self.storage, predecessor)?;
         let mut head = None;
         let mut remaining_events = MAX_PREDECESSOR_EVENTS;
         for _ in 0..MAX_PREDECESSOR_SNAPSHOTS {

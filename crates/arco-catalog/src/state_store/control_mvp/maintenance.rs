@@ -740,6 +740,8 @@ impl PlanPage {
     }
 }
 
+#[cfg(test)]
+mod hold_set_tests;
 #[cfg(all(test, feature = "test-utils"))]
 mod tests;
 
@@ -3461,6 +3463,7 @@ pub(super) async fn expired_pin_page(
     worker: &ControlMvpMaintenanceWorker,
     now: DateTime<Utc>,
     cursor: &str,
+    roots: &mut RetainedAuthorityRoots<'_>,
 ) -> Result<Option<ControlMvpGcPlan>> {
     if worker.lifecycle.as_legacy_scoped().is_none() {
         return Err(validation_failed(
@@ -3592,7 +3595,6 @@ pub(super) async fn expired_pin_page(
                 });
             }
         }
-        let mut roots = RetainedAuthorityRoots::new(&worker.lifecycle, now);
         while let Some(root) = roots.next().await? {
             candidates.retain(|candidate| {
                 !root.required_paths.contains(&candidate.path)

@@ -324,6 +324,21 @@ impl<'a> RetainedAuthorityRoots<'a> {
         Ok(())
     }
 
+    /// Loads the hold set before an early return, so that an empty page also stops at a state
+    /// that blocks collection. A later [`Self::next`] does not read it again.
+    pub(crate) async fn require_hold_set(&mut self) -> Result<()> {
+        self.load_hold_set_once(None).await
+    }
+
+    /// Like [`Self::require_hold_set`], on the caller's budget.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) async fn require_hold_set_bounded(
+        &mut self,
+        budget: &mut WorkspaceIoBudget,
+    ) -> Result<()> {
+        self.load_hold_set_once(Some(budget)).await
+    }
+
     /// The one root of all live holds. It names its two records even without a hold.
     fn hold_set_root(
         &mut self,

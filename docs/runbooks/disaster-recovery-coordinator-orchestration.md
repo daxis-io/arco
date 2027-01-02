@@ -226,9 +226,12 @@ Before a restore after a lost pointer:
   again if they have retries left, so their effects outside Arco can be repeated.
 - Everything published after the cut is not in the restored history.
 
-If a restore stops, repeat it with the same cut. Before the pointer is written, the
-workspace refuses all work. After the pointer is written, a repeated restore confirms it and
-keeps its history ID.
+If a restore stops, repeat it with the same cut. Keep all writers stopped through every
+retry, until a restore has succeeded. Only a workspace without a selected pointer refuses all
+work in the meantime. If a restore that extends a workspace stops, the earlier part of the
+history is still selected. It is valid, and the workspace accepts work. New work would then
+move the workspace off the history of the cut, and the retry would be refused. After the
+pointer is written, a repeated restore confirms it and keeps its history ID.
 
 A longer cut can extend a workspace only if both have the same history ID. After a restore
 the workspace has an ID of its own, so a longer cut of the lost history no longer fits it.

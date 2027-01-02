@@ -24,7 +24,8 @@ In `hidden-column`, a reader must not show `score` at version 0, because the tab
 it. `rows_if_undeclared_column_shown` holds the rows that a reader with that defect returns. From
 version 1 on, 10, 20 and 30 are the correct values: Delta resolves an unmapped column by name, and
 the old file holds a column with the declared name. That is a table-evolution hazard, not a reader
-leak. The writer must prevent it, by not adding a column whose name an active file already holds.
+leak. Writers can prevent it by checking active files for conflicting physical column names before
+adding a column.
 
 The logs carry no file statistics, because Arco's bounded reader refuses `stats`. `stats` in
 `expected.json` holds truthful statistics that a test can add to a temporary copy of the log to

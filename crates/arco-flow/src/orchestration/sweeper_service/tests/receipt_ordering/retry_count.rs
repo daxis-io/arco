@@ -345,7 +345,7 @@ async fn cancel_overtaken_by_dispatch(capability: Option<&str>) -> (Cut, Cut) {
         enable(&state, capability).await;
     }
     append_and_compact(&state, vec![run_triggered()]).await;
-    // An hour, so that the running task is not silent at the sweep however slow the test is.
+    // An hour, so that a slow test does not make the running task silent at the sweep.
     let plan = plan_created_for(&[TASK_KEY, PEER_TASK_KEY], 3600);
     append_and_compact(&state, vec![plan]).await;
 

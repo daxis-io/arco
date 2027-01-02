@@ -306,23 +306,27 @@ impl IndexedCatalogQueue {
                     commands = group.not_taken;
                 }
                 Err(error) => {
-                    if let CatalogError::Storage { message } = &error
-                        && message != super::AUTHORIZATION_UNAVAILABLE
-                    {
-                        // Storage sources may include signed URLs. Omit the entire URL here.
-                        tracing::warn!(
-                            internal_error = %diagnostic::redact_diagnostic(message, |_| None),
-                            "catalog storage error"
-                        );
-                    }
-                    for reply in senders {
-                        let _ = reply.send(Err(group_error(&error)));
-                    }
+                    fail_group(&error, senders);
                     return Ok(());
                 }
             }
         }
         Ok(())
+    }
+}
+
+fn fail_group(error: &CatalogError, senders: VecDeque<oneshot::Sender<Reply>>) {
+    if let CatalogError::Storage { message } = error
+        && message != super::AUTHORIZATION_UNAVAILABLE
+    {
+        // Storage sources may include signed URLs. Omit the entire URL here.
+        tracing::warn!(
+            internal_error = %diagnostic::redact_diagnostic(message, |_| None),
+            "catalog storage error"
+        );
+    }
+    for reply in senders {
+        let _ = reply.send(Err(group_error(error)));
     }
 }
 
@@ -426,24 +430,10 @@ mod tests {
     }
 
     #[cfg(feature = "test-utils")]
-    #[tokio::test]
-    async fn group_storage_reason_is_logged_once_without_member_or_provider_secrets() {
+    async fn group_logs(fail: impl AsyncFnOnce(Arc<IndexedCatalog>, Vec<Entry>)) -> String {
         use std::io::{Read, Seek};
 
         let (backend, catalog) = Box::pin(open_catalog()).await;
-        let queue = IndexedCatalogQueue {
-            catalog: Arc::new(catalog),
-            loader: Box::new(|| {
-                Box::new(|_, _| {
-                    let message = "provider denied GET https://storage.example/object?sig=signature-sentinel Authorization: Bearer header-sentinel";
-                    Box::pin(std::future::ready(Err(CatalogError::Storage {
-                        message: message.into(),
-                    })))
-                })
-            }),
-            state: Mutex::default(),
-            wake: Notify::new(),
-        };
         let mut file = tempfile::tempfile().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(file.try_clone().unwrap())
@@ -453,10 +443,7 @@ mod tests {
         let (mut entries, answers) = batch(&["private_sales", "private_orders"]);
         entries.last_mut().unwrap().caller = caller("bob");
         backend.counts.reset();
-        queue
-            .publish(&queue.catalog.publisher(), entries)
-            .await
-            .unwrap();
+        fail(Arc::new(catalog), entries).await;
         assert_eq!(backend.counts.snapshot()[4], 0);
         for mut answer in answers {
             assert!(
@@ -478,6 +465,50 @@ mod tests {
         ] {
             assert!(!logs.contains(secret));
         }
+        logs
+    }
+
+    #[cfg(feature = "test-utils")]
+    async fn loader_logs(error: fn() -> CatalogError) -> String {
+        group_logs(async move |catalog, entries| {
+            let queue = IndexedCatalogQueue {
+                catalog,
+                loader: Box::new(move || {
+                    Box::new(move |_, _| Box::pin(std::future::ready(Err(error()))))
+                }),
+                state: Mutex::default(),
+                wake: Notify::new(),
+            };
+            queue
+                .publish(&queue.catalog.publisher(), entries)
+                .await
+                .unwrap();
+        })
+        .await
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn group_integrity_reason_is_logged_once_and_redacted() {
+        let logs = group_logs(async |_, entries| {
+            let error = CatalogError::InvariantViolation {
+                message: "invalid root https://storage.example/object?sig=signature-sentinel Authorization: Bearer header-sentinel".into(),
+            };
+            fail_group(&error, entries.into_iter().map(|entry| entry.reply).collect());
+        }).await;
+        assert_eq!(
+            logs.matches("invalid root").count(),
+            1,
+            "missing or repeated group integrity reason"
+        );
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn group_storage_reason_is_logged_once_without_member_or_provider_secrets() {
+        let logs = loader_logs(|| CatalogError::Storage {
+            message: "provider denied GET https://storage.example/object?sig=signature-sentinel Authorization: Bearer header-sentinel".into(),
+        }).await;
         assert_eq!(
             logs.matches("provider denied GET").count(),
             1,

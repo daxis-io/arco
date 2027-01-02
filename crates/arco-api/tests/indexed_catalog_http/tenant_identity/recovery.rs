@@ -450,16 +450,19 @@ async fn another_caller_can_take_the_name_in_the_group_of_the_retry() {
 async fn one_key_twice_in_the_next_group_creates_once() {
     let case = Recovery::new(true).await;
     let mut original = case.lose(SUBJECT, "k1", "sales").await;
+    // The last member always writes. A split group would need one more PUT.
     let answers = join_all([
         case.create(SUBJECT, "k1", "sales"),
         case.create(SUBJECT, "k1", "sales"),
+        case.create(SUBJECT, "k2", "extra"),
     ])
     .await;
     assert_created(&answers[0]);
     assert_eq!(answers[0], answers[1]);
+    assert_created(&answers[2]);
     original.land().await.unwrap();
     assert_eq!(case.writes(), ["refused", "landed"]);
-    case.assert_committed(&["k1"]).await;
+    case.assert_committed(&["k1", "k2"]).await;
 }
 
 // ============================================================================
@@ -489,6 +492,51 @@ async fn a_revoke_kills_the_original_and_refuses_only_its_caller() {
     assert_created(&case.create(SUBJECT, "k2", "inventory").await);
     assert_eq!(case.writes(), ["refused", "landed"]);
     case.assert_committed(&["k2"]).await;
+}
+
+/// Only the evidence is missing, so nobody is told that the create is refused.
+#[tokio::test]
+async fn unavailable_permissions_are_no_answer_about_the_original() {
+    let case = Recovery::new(true).await;
+    let direct = case.store.tenant_server().await;
+    let mut original = case.lose(SUBJECT, "k1", "sales").await;
+    let workspace = ScopedStorage::new(case.store.data.clone(), TENANT, WORKSPACE).unwrap();
+    let marker = workspace.get_raw(FORMAT_MARKER_PATH).await.unwrap();
+    workspace.delete(FORMAT_MARKER_PATH).await.unwrap();
+    case.store.take_calls();
+    for server in [&case.server, &direct] {
+        let retried = create(server, SUBJECT, "k1", "sales").await;
+        assert_eq!(
+            retried.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            retried.body
+        );
+        assert_eq!(
+            retried.body.get("code").unwrap(),
+            "CATALOG_AUTHORITY_UNAVAILABLE"
+        );
+        assert!(retried.retry_after);
+        // A caller without any access gets the same answer.
+        assert_eq!(create(server, "stranger", "k2", "new").await, retried);
+    }
+    case.store.assert_read_only();
+    assert_eq!(case.writes(), ["undelivered"]);
+
+    original.land().await.unwrap();
+    workspace
+        .put_raw(FORMAT_MARKER_PATH, marker, WritePrecondition::DoesNotExist)
+        .await
+        .unwrap();
+    let replay = case.create(SUBJECT, "k1", "sales").await;
+    assert_created(&replay);
+    assert_eq!(
+        create(&direct, SUBJECT, "k1", "sales").await.raw,
+        replay.raw
+    );
+    assert_eq!(get(&direct, SUBJECT, "sales").await.raw, replay.raw);
+    assert_eq!(case.writes(), ["landed"]);
+    case.assert_committed(&["k1"]).await;
 }
 
 /// The documented exception. Identity has its own HEAD, so a disable does not
@@ -701,9 +749,43 @@ async fn only_an_outcome_that_stays_unknown_is_counted() {
     let case = Recovery::new(true).await;
     case.faults.lose_reply(HEAD, 1);
     assert_created(&case.create(SUBJECT, "k0", "proved").await);
+    assert!(case.faults.unfired().is_empty());
     assert_eq!(counted(), None);
     let _original = case.lose(SUBJECT, "k1", "sales").await;
     assert_eq!(counted().as_deref(), Some("1"));
     assert_created(&case.create(SUBJECT, "k2", "inventory").await);
     assert_eq!(counted().as_deref(), Some("1"));
+
+    // One write for two callers is one outcome.
+    let _group = case.faults.fail_write_and_land_later(HEAD, 1);
+    let sent = case.writes().len();
+    for answer in join_all([
+        case.create(SUBJECT, "k3", "orders"),
+        case.create(COLLEAGUE, "k4", "returns"),
+    ])
+    .await
+    {
+        assert_unknown(&answer);
+    }
+    assert_eq!(case.writes().len(), sent + 1);
+    assert_eq!(counted().as_deref(), Some("2"));
+
+    // The write landed and its reply was lost. Then the read of HEAD for the
+    // proof fails.
+    let unreadable = &case.store.data.fail_next_head;
+    let mut hold = case.faults.pause_before_write(HEAD, 1);
+    let mut request = Box::pin(case.create(SUBJECT, "k5", "stock"));
+    held(&mut hold, &mut request).await;
+    case.store.data.arm(Fault::LostAnswer);
+    unreadable.store(true, Ordering::Relaxed);
+    hold.release();
+    assert_unknown(&request.await);
+    assert!(
+        !unreadable.load(Ordering::Relaxed),
+        "the proof read no HEAD"
+    );
+    assert_eq!(counted().as_deref(), Some("3"));
+    assert_created(&case.create(SUBJECT, "k5", "stock").await);
+    case.assert_committed(&["k0", "k2", "k5"]).await;
+    assert_eq!(counted().as_deref(), Some("3"));
 }

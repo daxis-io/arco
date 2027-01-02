@@ -386,4 +386,90 @@ mod tests {
         assert!(!state.running);
         assert_eq!(state.active, 0);
     }
+
+    /// The worker never seals more than `MEMBERS`, and small creates do not fill
+    /// a revision. A longer batch splits at the publisher's limit of 64 results.
+    /// The replies then take the same path as after a split on a full revision.
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn an_unknown_second_part_keeps_the_first_results_and_the_next_batch_recovers() {
+        use crate::catalog_authority::indexed_schema::tests::{
+            caller, catalog_creator, key_of, open_catalog,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let batch = |labels: &[&str]| -> (Vec<Entry>, Vec<oneshot::Receiver<Reply>>) {
+            labels
+                .iter()
+                .map(|label| {
+                    let (reply, answer) = oneshot::channel();
+                    let entry = Entry {
+                        name: (*label).into(),
+                        key: key_of(label),
+                        caller: caller("alice"),
+                        bytes: 0,
+                        deadline: Instant::now(),
+                        reply,
+                    };
+                    (entry, answer)
+                })
+                .unzip()
+        };
+        let (backend, catalog) = open_catalog().await;
+        let catalog = Arc::new(catalog);
+        let loads = Arc::new(AtomicUsize::new(0));
+        let queue = IndexedCatalogQueue {
+            catalog: Arc::clone(&catalog),
+            loader: Box::new({
+                let (backend, loads) = (Arc::clone(&backend), Arc::clone(&loads));
+                move || {
+                    let (backend, loads) = (Arc::clone(&backend), Arc::clone(&loads));
+                    Box::new(move |_, pin| {
+                        // The first part loads at admission and at disclosure.
+                        // The third load admits the second part.
+                        if loads.fetch_add(1, Ordering::SeqCst) == 2 {
+                            backend.lose("/indexed/head", false);
+                        }
+                        Box::pin(std::future::ready(Ok(catalog_creator(pin.position()))))
+                    })
+                }
+            }),
+            state: Mutex::default(),
+            wake: Notify::new(),
+        };
+        let publisher = catalog.publisher();
+        backend.counts.reset();
+
+        let mut labels = vec!["sales"; 64];
+        labels.extend(["inventory", "orders"]);
+        let (entries, answers) = batch(&labels);
+        queue.publish(&publisher, entries).await.unwrap();
+        let mut settled = Vec::new();
+        for (place, mut answer) in answers.into_iter().enumerate() {
+            let answer = answer.try_recv().unwrap();
+            if place < 64 {
+                settled.push(answer.unwrap().get().to_owned());
+            } else {
+                assert!(
+                    matches!(answer, Err(CatalogError::AmbiguousAuthorityOutcome { .. })),
+                    "{place}: {answer:?}"
+                );
+            }
+        }
+        assert!(settled.first().unwrap().contains("sales"));
+        assert!(settled.iter().all(|one| Some(one) == settled.first()));
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+        assert_eq!(backend.counts.snapshot()[4], 2);
+
+        let (entries, answers) = batch(&["orders", "inventory", "sales"]);
+        queue.publish(&publisher, entries).await.unwrap();
+        for (mut answer, name) in answers.into_iter().zip(["orders", "inventory", "sales"]) {
+            let created = answer.try_recv().unwrap().unwrap();
+            assert!(created.get().contains(name), "{created}");
+            if name == "sales" {
+                assert_eq!(Some(created.get()), settled.first().map(String::as_str));
+            }
+        }
+        assert_eq!(backend.counts.snapshot()[4], 3);
+    }
 }

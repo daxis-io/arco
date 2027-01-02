@@ -406,8 +406,9 @@ A create checks permissions twice, and a failed check is not a denial:
 
 If a get cannot establish the permission view, it answers 503 when the cause is
 reported as a storage error, and 404 otherwise. The responses never have the
-reason. For queued creates, the server logs the redacted storage error once
-per failed group.
+reason. The server log often has it. When the queue replaces a group error
+with a general message, the server logs the redacted error once for the group.
+A failed identity read or final check can leave no specific reason in the log.
 
 A short storage failure ends by itself. If `CATALOG_AUTHORITY_UNAVAILABLE`
 persists, retries alone do not help. Start with the server log. Typical causes are

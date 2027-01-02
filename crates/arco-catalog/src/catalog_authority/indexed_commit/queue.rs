@@ -315,43 +315,41 @@ impl IndexedCatalogQueue {
     }
 }
 
-fn fail_group(error: &CatalogError, senders: VecDeque<oneshot::Sender<Reply>>) {
-    if let CatalogError::Storage { message } = error
-        && message != super::AUTHORIZATION_UNAVAILABLE
-    {
-        // Storage sources may include signed URLs. Omit the entire URL here.
-        tracing::warn!(
-            internal_error = %diagnostic::redact_diagnostic(message, |_| None),
-            "catalog storage error"
-        );
-    }
-    for reply in senders {
-        let _ = reply.send(Err(group_error(error)));
-    }
-}
-
 // An error outside the ordered outcomes belongs to the entire remaining
 // submission. A denial is always an outcome of one member. Never copy
 // caller-specific diagnostics to another member.
-fn group_error(error: &CatalogError) -> CatalogError {
-    match error {
-        CatalogError::ConflictBudgetExhausted { .. } => CatalogError::ConflictBudgetExhausted {
+fn fail_group(error: &CatalogError, senders: VecDeque<oneshot::Sender<Reply>>) {
+    let response: fn() -> CatalogError = match error {
+        CatalogError::ConflictBudgetExhausted { .. } => || CatalogError::ConflictBudgetExhausted {
             message: "indexed group conflict budget exhausted".into(),
         },
-        CatalogError::LockContended { .. } => busy(),
-        CatalogError::MaintenanceBackpressure { .. } => CatalogError::MaintenanceBackpressure {
+        CatalogError::LockContended { .. } => busy,
+        CatalogError::MaintenanceBackpressure { .. } => || CatalogError::MaintenanceBackpressure {
             message: "indexed authority needs maintenance".into(),
         },
         CatalogError::RequestFailed {
             http_status: 503, ..
-        } => CatalogError::RequestFailed {
+        } => || CatalogError::RequestFailed {
             http_status: 503,
             message: "scope_not_ready".into(),
         },
-        CatalogError::AmbiguousAuthorityOutcome { .. } => unknown(),
-        _ => CatalogError::Storage {
-            message: "indexed group publication failed".into(),
-        },
+        CatalogError::AmbiguousAuthorityOutcome { .. } => unknown,
+        _ => {
+            // The permission loader already logged the cause of this placeholder.
+            if !matches!(error, CatalogError::Storage { message } if message == super::AUTHORIZATION_UNAVAILABLE)
+            {
+                tracing::warn!(
+                    internal_error = %diagnostic::redact_diagnostic(&error.to_string(), |_| None),
+                    "indexed catalog group failed"
+                );
+            }
+            || CatalogError::Storage {
+                message: "indexed group publication failed".into(),
+            }
+        }
+    };
+    for reply in senders {
+        let _ = reply.send(Err(response()));
     }
 }
 
@@ -485,6 +483,22 @@ mod tests {
                 .unwrap();
         })
         .await
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn a_permission_failure_is_warned_about_only_once() {
+        let logs = loader_logs(|| CatalogError::PreconditionFailed {
+            message: "permission prefix unavailable".into(),
+        })
+        .await;
+        assert_eq!(logs.matches("permission prefix unavailable").count(), 1);
+        assert_eq!(
+            logs.matches("enforcing authorization is unavailable")
+                .count(),
+            1
+        );
+        assert_eq!(logs.matches("WARN").count(), 1);
     }
 
     #[cfg(feature = "test-utils")]

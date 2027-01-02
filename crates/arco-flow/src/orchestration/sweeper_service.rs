@@ -898,12 +898,14 @@ mod tests {
     use crate::orchestration::flow_service::test_support::ListDeniedBackend;
     use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
     use arco_core::{FlowPaths, MemoryBackend, StorageBackend, WritePrecondition};
-    use arco_worker_contract::WorkerDispatchEnvelope;
+    use arco_worker_contract::{WorkerDispatchEnvelope, parse_callback_task_id};
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use std::future::Future;
     use std::sync::Mutex;
     use tower::ServiceExt;
+
+    mod receipt_ordering;
 
     const TENANT: &str = "tenant-wiring";
     const WORKSPACE: &str = "workspace-wiring";
@@ -966,18 +968,15 @@ mod tests {
     impl TaskStateLookup for FoldStateLookup {
         fn get_task_state(
             &self,
-            _task_id: &str,
+            task_id: &str,
         ) -> impl Future<Output = Result<Option<CallbackTaskState>, String>> + Send {
-            let row = self
-                .state
-                .tasks
-                .get(&(RUN_ID.to_string(), TASK_KEY.to_string()))
-                .cloned();
+            let task = parse_callback_task_id(task_id).expect("callback task ID");
             let cancel_requested = self
                 .state
                 .runs
-                .get(RUN_ID)
+                .get(&task.run_id)
                 .is_some_and(|run| run.cancel_requested);
+            let row = self.state.tasks.get(&(task.run_id, task.task_key)).cloned();
             async move {
                 Ok(row.map(|row| CallbackTaskState {
                     state: match row.state {

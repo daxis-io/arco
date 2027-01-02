@@ -33,7 +33,9 @@ use crate::orchestration::events::{
 };
 
 /// Event type, up to the size, in the idempotency row of a plan that folded before its run.
-const PLAN_SIZE_PREFIX: &str = "PlanCreated:";
+///
+/// The row has it only until the run folds, and is not expired before that.
+pub(super) const PLAN_SIZE_PREFIX: &str = "PlanCreated:";
 
 /// Task state machine states.
 ///
@@ -2252,7 +2254,7 @@ impl FoldState {
             {
                 row.event_type = format!("RunRequestRejected:{reason}");
             }
-            self.remember_plan_size(event);
+            self.track_plan_size(event);
             let chunk_id = match &event.data {
                 OrchestrationEventData::RunRequestRejected { run_key, .. } => {
                     Self::partitioned_chunk_id(run_key)
@@ -2423,23 +2425,48 @@ impl FoldState {
     }
 
     /// Keeps the size of a plan that folds before its run, for
-    /// [`Self::expected_run_tasks`].
+    /// [`Self::expected_run_tasks`], until the run row has it.
     ///
     /// Without a run row no other row says how many tasks the plan has, so the
     /// loss of a task row would go unseen. The size is appended to the event type
     /// of the plan's idempotency row, as the reason of a rejected run request is.
-    fn remember_plan_size(&mut self, event: &OrchestrationEvent) {
+    /// The run's trigger removes it again, and the row then expires as any other.
+    ///
+    /// The size is the number of rows the plan creates. Only the worker-pull path
+    /// rejects a plan that names a task twice before it is folded. Such a plan has
+    /// fewer rows than definitions, so a late run could not finish by the latter.
+    fn track_plan_size(&mut self, event: &OrchestrationEvent) {
         if self.task_counts.is_none() {
             return;
         }
-        if let OrchestrationEventData::PlanCreated { run_id, .. } = &event.data
-            && !self.runs.contains_key(run_id)
-        {
-            let size = self.count_run_tasks(run_id).rows;
-            if let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key) {
-                row.event_type = format!("{PLAN_SIZE_PREFIX}{size}");
+        match &event.data {
+            OrchestrationEventData::PlanCreated { run_id, .. }
+                if !self.runs.contains_key(run_id) =>
+            {
+                let size = self.count_run_tasks(run_id).rows;
+                if let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key) {
+                    row.event_type = format!("{PLAN_SIZE_PREFIX}{size}");
+                }
             }
+            OrchestrationEventData::RunTriggered { run_id, .. } => {
+                if let Some(row) = self.idempotency_keys.get_mut(&format!("plan:{run_id}"))
+                    && row.event_type.starts_with(PLAN_SIZE_PREFIX)
+                {
+                    row.event_type = "PlanCreated".to_string();
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// The size of a plan that folded before its run.
+    fn waiting_plan_size(&self, run_id: &str) -> Option<u32> {
+        self.idempotency_keys
+            .get(&format!("plan:{run_id}"))?
+            .event_type
+            .strip_prefix(PLAN_SIZE_PREFIX)?
+            .parse()
+            .ok()
     }
 
     /// How many tasks a run without a run row must have, given its task rows.
@@ -2447,14 +2474,16 @@ impl FoldState {
     /// If the size of the plan is not known, a lost row cannot be excluded. One
     /// more task than there are rows is then expected, so the run stays open.
     fn expected_run_tasks(&self, run_id: &str, rows: u32) -> u32 {
-        let plan = self.idempotency_keys.get(&format!("plan:{run_id}"));
-        let size = plan
-            .and_then(|plan| plan.event_type.strip_prefix(PLAN_SIZE_PREFIX))
-            .and_then(|size| size.parse::<u32>().ok());
-        match size {
-            Some(size) => size.max(rows),
-            None if plan.is_none() && rows == 0 => 0,
-            None => rows.saturating_add(1),
+        if let Some(size) = self.waiting_plan_size(run_id) {
+            size.max(rows)
+        } else if rows == 0
+            && !self
+                .idempotency_keys
+                .contains_key(&format!("plan:{run_id}"))
+        {
+            0
+        } else {
+            rows.saturating_add(1)
         }
     }
 
@@ -2912,6 +2941,14 @@ impl FoldState {
         timestamp: DateTime<Utc>,
     ) -> bool {
         if self.tasks.keys().any(|(r, _)| r == run_id) {
+            return false;
+        }
+        // Without task rows the run may still have had a plan. Another plan, or
+        // the same one again, must not hide that the rows were lost.
+        if self.task_counts.is_some()
+            && (self.runs.get(run_id).is_some_and(|run| run.tasks_total > 0)
+                || self.waiting_plan_size(run_id).is_some())
+        {
             return false;
         }
         // Update run with task count

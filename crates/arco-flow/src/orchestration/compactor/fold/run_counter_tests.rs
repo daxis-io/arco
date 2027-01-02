@@ -820,6 +820,84 @@ fn a_late_trigger_keeps_a_run_open_when_the_size_of_its_plan_is_not_known() {
 }
 
 #[test]
+fn a_plan_that_names_a_task_twice_still_lets_its_late_run_finish() {
+    let twice: &[Task<'_>] = &[("up", &[], false), ("up", &[], false)];
+    let mut events = vec![plan_created(twice)];
+    events.extend(started("up"));
+    events.extend([succeeded("up", 1), run_triggered(false, HashMap::new())]);
+    let events = numbered(1, events);
+    let (mut legacy, mut state) = (FoldState::new(), FoldState::new());
+    fold_legacy(&mut legacy, &events);
+    assert_eq!(fold_recounted(&mut state, &events), 0);
+    assert_eq!(summary(&state), (RunState::Succeeded, 1, 1));
+    // The trigger has removed the size of the plan, so nothing differs.
+    assert_eq!(state, legacy);
+}
+
+#[test]
+fn a_second_plan_does_not_replace_a_plan_that_lost_its_rows() {
+    let same: &[Task<'_>] = &[("up", &[], false), ("down", &[], false)];
+    let smaller = &same[..1];
+    let mut before = FoldState::new();
+    fold_legacy(&mut before, &history(false, same, []));
+    before.tasks.clear();
+    // The ordinary retention window has passed.
+    before.idempotency_keys.remove(&format!("plan:{RUN}"));
+
+    for (name, tasks) in [("same", same), ("smaller", smaller)] {
+        let plan = with_id(plan_created(tasks), 100);
+        let mut state = before.clone();
+        assert_eq!(fold_recounted(&mut state, &[plan]), 1, "{name}");
+        assert_eq!(state, before, "{name}: the plan must not apply");
+
+        let [dispatch, start] = started("up");
+        let work = numbered(101, vec![dispatch, start, succeeded("up", 1)]);
+        fold_recounted(&mut state, &work);
+        assert_eq!(summary(&state), (RunState::Running, 0, 2), "{name}");
+        assert!(state.tasks.is_empty(), "{name}");
+    }
+
+    // Without the recount the smaller plan replaces the first, and its task ends the run.
+    let [dispatch, start] = started("up");
+    let replaced = vec![plan_created(smaller), dispatch, start, succeeded("up", 1)];
+    let mut legacy = before;
+    fold_legacy(&mut legacy, &numbered(100, replaced));
+    assert_eq!(summary(&legacy), (RunState::Succeeded, 1, 1));
+}
+
+#[test]
+fn a_second_plan_before_the_trigger_does_not_replace_the_kept_size() {
+    let smaller: &[Task<'_>] = &[("up", &[], false)];
+    let mut before = FoldState::new();
+    fold_recounted(&mut before, &plan_before_its_run());
+    before.tasks.clear();
+
+    let plan = with_id(plan_created(smaller), 100);
+    // The kept row stops the plan by its key. The size stops a plan with any other key.
+    let mut other_key = plan.clone();
+    other_key.idempotency_key = "another key".into();
+    for plan in [plan, other_key] {
+        let mut state = before.clone();
+        fold_recounted(&mut state, &[plan]);
+        assert_eq!(state, before);
+        let trigger = with_id(run_triggered(false, HashMap::new()), 101);
+        fold_recounted(&mut state, &[trigger]);
+        assert_eq!(summary(&state), (RunState::Running, 0, 2));
+    }
+}
+
+#[test]
+fn a_run_without_a_plan_accepts_its_first_plan() {
+    let mut state = FoldState::new();
+    let trigger = with_id(run_triggered(false, HashMap::new()), 1);
+    assert_eq!(fold_recounted(&mut state, &[trigger]), 0);
+    assert_eq!(summary(&state), (RunState::Triggered, 0, 0));
+    let plan = with_id(plan_created(UP_DOWN), 2);
+    assert_eq!(fold_recounted(&mut state, &[plan]), 0);
+    assert_eq!(summary(&state), (RunState::Running, 0, 2));
+}
+
+#[test]
 fn retention_drops_the_counts_of_the_runs_it_removes() {
     let mut state = FoldState::new();
     fold_legacy(&mut state, &history(false, UP_DOWN, [cancel()]));

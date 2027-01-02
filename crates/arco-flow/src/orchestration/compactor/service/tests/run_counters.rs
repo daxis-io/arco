@@ -3,7 +3,7 @@
 //! No production build admits `completion_record.v1`. The tests here admit it for their thread.
 
 use super::recorded_settings::{heartbeat, publish};
-use super::selected_history::{assert_restores, event, expiry, finish};
+use super::selected_history::{assert_restores, at, event, expiry, finish};
 use super::*;
 use crate::orchestration::compactor::fold::RunState;
 use crate::orchestration::compactor::manifest::next_manifest_id;
@@ -125,6 +125,21 @@ async fn the_recorded_capability_decides_how_a_counted_task_is_retried() -> Resu
     Ok(())
 }
 
+/// A plan of two tasks, and both of them finished, without the trigger of the run.
+fn finished_plan() -> Vec<OrchestrationEvent> {
+    let mut start = make_task_started_event("attempt1").data;
+    if let OrchestrationEventData::TaskStarted { task_key, .. } = &mut start {
+        *task_key = "transform".into();
+    }
+    vec![
+        event(make_plan_created_event().data, 2),
+        event(make_task_started_event("attempt1").data, 10),
+        finished("extract", 1, 20),
+        event(start, 30),
+        finished("transform", 1, 40),
+    ]
+}
+
 /// Publishes the selected projection again without the row of `task_key`.
 async fn lose_task_row(compactor: &MicroCompactor, task_key: &str) -> Result<()> {
     let (previous, version, pointer, pointer_bytes) = compactor
@@ -167,17 +182,7 @@ async fn a_late_trigger_knows_the_size_of_a_plan_from_an_earlier_publication() -
         compactor
             .require_fold_capabilities(&BTreeSet::from([COMPLETION_RECORD_V1.to_owned()]))
             .await?;
-        let mut start = make_task_started_event("attempt1").data;
-        if let OrchestrationEventData::TaskStarted { task_key, .. } = &mut start {
-            *task_key = "transform".into();
-        }
-        for accepted in [
-            event(make_plan_created_event().data, 2),
-            event(make_task_started_event("attempt1").data, 10),
-            finished("extract", 1, 20),
-            event(start, 30),
-            finished("transform", 1, 40),
-        ] {
+        for accepted in finished_plan() {
             publish(&compactor, vec![accepted]).await?;
         }
         if lost {
@@ -200,6 +205,72 @@ async fn a_late_trigger_knows_the_size_of_a_plan_from_an_earlier_publication() -
             let (exact, _) = create_test_compactor().await?;
             assert_restores(&compactor, &exact).await?;
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_size_of_a_plan_outlives_the_retention_window_until_its_run_exists() -> Result<()> {
+    const DAY: i64 = 86_400_000;
+    let _admission = test_admission::admit_completion_record();
+    let other_run = |name: &str, day: i64| {
+        event(
+            make_run_triggered_event_at(name, None, at(0), 1).data,
+            day * DAY,
+        )
+    };
+    let plan_type = |state: &FoldState| {
+        state
+            .idempotency_keys
+            .get("plan:run_01")
+            .map(|row| row.event_type.clone())
+    };
+    for (capability, kept) in [(CONTROL, false), (COMPLETION_RECORD_V1, true)] {
+        let (compactor, _) = create_emitting_test_compactor().await?;
+        compactor
+            .require_fold_capabilities(&BTreeSet::from([capability.to_owned()]))
+            .await?;
+        for accepted in finished_plan() {
+            publish(&compactor, vec![accepted]).await?;
+        }
+
+        // The window passes while the run has not been triggered.
+        publish(&compactor, vec![other_run("other_1", 31)]).await?;
+        let (_, state) = compactor.load_state().await?;
+        assert!(
+            !state
+                .idempotency_keys
+                .contains_key("finished:run_01:extract:1"),
+            "{capability}: other rows expire as before"
+        );
+        assert_eq!(
+            plan_type(&state),
+            kept.then(|| "PlanCreated:2".to_string()),
+            "{capability}"
+        );
+        assert_eq!(state.tasks.len(), 2, "{capability}");
+
+        publish(
+            &compactor,
+            vec![event(make_run_triggered_event().data, 31 * DAY + 1_000)],
+        )
+        .await?;
+        let (_, state) = compactor.load_state().await?;
+        assert_eq!(run_of(&state), (RunState::Succeeded, 2, 2), "{capability}");
+        assert_eq!(
+            plan_type(&state),
+            kept.then(|| "PlanCreated".to_string()),
+            "{capability}"
+        );
+
+        // With the run in place, the row expires with the next step of the frontier.
+        publish(&compactor, vec![other_run("other_2", 32)]).await?;
+        let (_, state) = compactor.load_state().await?;
+        assert_eq!(plan_type(&state), None, "{capability}");
+        assert_eq!(run_of(&state), (RunState::Succeeded, 2, 2), "{capability}");
+
+        let (exact, _) = create_emitting_test_compactor().await?;
+        assert_restores(&compactor, &exact).await?;
     }
     Ok(())
 }

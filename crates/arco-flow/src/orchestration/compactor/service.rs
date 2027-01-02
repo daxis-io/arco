@@ -3691,12 +3691,17 @@ fn prune_sensor_evals(state: &mut FoldState, retention_now: DateTime<Utc>) {
 /// chain written before emission was enabled still needs a ledger rebuild.
 /// Row timestamps are producer-supplied; only the reference time is
 /// server-derived.
+///
+/// A row that carries the size of a plan is kept until the run of that plan has
+/// folded, because the run cannot be settled without it. Only publications that
+/// record `completion_record.v1` write such rows.
 fn prune_idempotency_keys(state: &mut FoldState, retention_now: DateTime<Utc>) {
     let cutoff = retention_now - chrono::Duration::days(IDEMPOTENCY_KEY_RETENTION_DAYS);
     let mut task_versions: Option<BTreeSet<&str>> = None;
     let tasks = &state.tasks;
     state.idempotency_keys.retain(|_, row| {
         row.recorded_at >= cutoff
+            || row.event_type.starts_with(super::fold::PLAN_SIZE_PREFIX)
             || (row.event_type == "TaskLeaseExpired"
                 && task_versions
                     .get_or_insert_with(|| {

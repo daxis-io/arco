@@ -888,8 +888,7 @@ async fn pointer_takeover_reads_the_manifest_once_and_before_the_claim() {
         ]
     );
     let revision = manifest.revision_ulid.clone();
-    let (loaded, fold) = host
-        .load_locked_projection(None, Some((&claim, manifest)))
+    let (loaded, fold) = Box::pin(host.load_locked_projection(None, Some((&claim, manifest))))
         .await
         .unwrap();
     // The claim's manifest is used again, so only the claim itself is checked.

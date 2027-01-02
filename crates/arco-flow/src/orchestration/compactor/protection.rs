@@ -74,6 +74,8 @@ pub(super) struct ProtectedPending {
 /// `manifest_path` at the top level, so they fail instead of following it.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+// The stored name. No other pointer form may have a field called this.
+#[allow(clippy::struct_field_names)]
 pub(super) struct ProtectedPointer {
     protected_pointer_version: u64,
     origin_id: Ulid,
@@ -191,10 +193,10 @@ pub(in crate::orchestration) fn parse_manifest(
         let origin = serde_json::from_slice::<Value>(bytes)
             .ok()
             .and_then(|manifest| manifest.get("protected_origin_id").cloned());
-        match origin {
-            Some(origin) => refusal("manifest", check_manifest_origin(&origin)),
-            None => damaged(error),
-        }
+        origin.map_or_else(
+            || damaged(error),
+            |origin| refusal("manifest", check_manifest_origin(&origin)),
+        )
     })
 }
 

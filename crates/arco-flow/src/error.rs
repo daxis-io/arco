@@ -290,11 +290,11 @@ impl Error {
     #[must_use]
     pub fn refuses_legacy_pointer_effects(&self) -> bool {
         match self {
-            Self::ProtectedWorkspace { .. } => true,
             Self::Core(arco_core::Error::PreconditionFailed { message }) => {
                 message == CLAIMED_MANIFEST_POINTER
             }
-            Self::Core(arco_core::Error::UnsupportedOperation {
+            Self::ProtectedWorkspace { .. }
+            | Self::Core(arco_core::Error::UnsupportedOperation {
                 operation: "get_bounded_with_meta",
             }) => true,
             Self::Serialization { message } => message.starts_with(INVALID_POINTER_ENVELOPE_PREFIX),

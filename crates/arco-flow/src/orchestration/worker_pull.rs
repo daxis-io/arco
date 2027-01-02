@@ -1881,9 +1881,8 @@ impl WorkerPull {
     ) -> PullResult<SelectedPull<T>> {
         let (claim, claimed_manifest) = claimed.unzip();
         let claim = claim.as_ref();
-        let (manifest, fold) = self
-            .load_locked_projection(preloaded, claim.zip(claimed_manifest))
-            .await?;
+        let (manifest, fold) =
+            Box::pin(self.load_locked_projection(preloaded, claim.zip(claimed_manifest))).await?;
         let mut authority = manifest
             .worker_pull
             .clone()

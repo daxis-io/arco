@@ -2198,4 +2198,72 @@ mod tests {
             .await
             .expect("no candidate may be deleted while a foreign epoch is in flight");
     }
+
+    /// Repair reads the hold set after its claim and before its first delete.
+    #[tokio::test]
+    async fn repair_sees_a_hold_that_arrives_after_its_report() {
+        use crate::managed_delta_holds::tests::workspace::{Probe, enrolled_r2, root_vector};
+
+        let (backend, storage) = Probe::workspace();
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        let stale = seed_unversioned_orphan(&storage, "stale.parquet").await;
+        enrolled_r2(root_vector("01-genesis.json"))
+            .install(&storage)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let reconciler = reconciler_without_minimum_age(storage.clone());
+        let report = reconciler.check(CatalogDomain::Catalog).await.unwrap();
+
+        let next = enrolled_r2(root_vector("03-renewed.json"));
+        next.install(&storage).await;
+        backend.take();
+        let result = reconciler
+            .repair_with_scope(&report, RepairScope::Full)
+            .await
+            .unwrap();
+        assert_eq!(result.repaired_count, 1);
+        let requests = backend.take();
+        let at = |wanted: &str| {
+            let position = requests.iter().position(|request| request == wanted);
+            position.unwrap_or_else(|| panic!("{wanted} is missing from {requests:?}"))
+        };
+        let delete = requests
+            .iter()
+            .position(|request| request.starts_with("DELETE ") && request.ends_with(&stale))
+            .expect("deleted");
+        assert!(at("PUT epoch") < at("HEAD enrollment"));
+        assert!(at("GET root") < delete);
+        let root = storage
+            .get_raw(crate::managed_delta_holds::HOLD_SET_PATH)
+            .await
+            .unwrap();
+        assert_eq!(Some(root.to_vec()), next.root);
+    }
+
+    #[tokio::test]
+    async fn repair_deletes_nothing_in_any_block_state() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        let stale = seed_unversioned_orphan(&storage, "stale.parquet").await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let reconciler = reconciler_without_minimum_age(storage.clone());
+        let report = reconciler.check(CatalogDomain::Catalog).await.unwrap();
+        for state in crate::managed_delta_holds::tests::workspace::block_states() {
+            state.install(&storage).await;
+            let Err(error) = reconciler
+                .repair_with_scope(&report, RepairScope::Full)
+                .await
+            else {
+                panic!("{}: repaired", state.name);
+            };
+            // These rows have an epoch that the claim accepts.
+            if [2, 11, 12].contains(&state.row) {
+                let error = error.to_string();
+                assert!(error.contains(state.refusal), "{}: {error}", state.name);
+            }
+            let kept = storage.head_raw(&stale).await.unwrap();
+            assert!(kept.is_some(), "{}: deleted", state.name);
+        }
+    }
 }

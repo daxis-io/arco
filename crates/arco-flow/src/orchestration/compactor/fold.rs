@@ -2529,12 +2529,10 @@ impl FoldState {
     /// If the size of the plan is not known, a lost row cannot be excluded. One
     /// more task than there are rows is then expected, so the run stays open.
     fn expected_run_tasks(&self, run_id: &str, rows: u32) -> u32 {
-        if let Some(size) = self.waiting_plan_size(run_id) {
-            size.max(rows)
-        } else if rows == 0 && !self.idempotency_keys.contains_key(&plan_key(run_id)) {
-            0
-        } else {
-            rows.saturating_add(1)
+        match self.waiting_plan_size(run_id) {
+            Some(size) => size.max(rows),
+            None if rows == 0 && !self.idempotency_keys.contains_key(&plan_key(run_id)) => 0,
+            None => rows.saturating_add(1),
         }
     }
 

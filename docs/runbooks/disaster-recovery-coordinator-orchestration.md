@@ -176,7 +176,55 @@ snapshot is outside the selected cut.
 For a divergent prefix or conflicting immutable bytes, preserve the existing
 destination and use a clean destination with the same tenant and workspace IDs.
 
-### 2.3 Fenced legacy salvage
+### 2.3 Protected workspaces
+
+No released build serves protected workspaces. Each one answers 409 `PROTECTED_WORKSPACE`
+to a restore of a protected cut, over a protected pointer, or into a scope without a
+pointer that has a protected reservation. The rules below apply to a later build that
+serves protected workspaces.
+
+Whether a workspace is protected is decided once, before anything else exists in it, by
+`state/orchestration/bootstrap-reservation.v1`. **Never create, edit or delete this object
+by hand.** It is the only proof that the workspace was protected from its start.
+
+A restore is not always possible. It checks the cut and the destination before its first
+write, and it refuses in these cases:
+
+| Destination | Protected cut |
+|---|---|
+| Reserved for the origin of the cut | allowed |
+| No reservation, and nothing under `state/orchestration/`, `ledger/orchestration/` or `claims/orchestration/attempts/`, except `state/orchestration/recovery-cuts/` | allowed, and the reservation is created again |
+| No reservation, but any of these objects | refused, 409 `PROTECTED_WORKSPACE_DAMAGED` |
+| Ordinary reservation or pointer, or a legacy manifest | refused, 409 `WORKSPACE_REQUIRES_RECREATION` |
+| Ordinary pointer, but a reservation that is not ordinary | refused, 409 `PROTECTED_WORKSPACE_DAMAGED` |
+| Reserved for another origin than the cut has | refused as an invalid request. The destination can be healthy, and the cut belongs to another workspace |
+| Reservation that is damaged or of another workspace, or a pointer with another origin than the reservation | refused, 409 `PROTECTED_WORKSPACE_DAMAGED` |
+
+An ordinary history never becomes protected. A component that serves protected workspaces
+refuses an ordinary cut, also if the cut recorded every capability later. Every manifest of
+a protected cut must have its origin and both capabilities, back to the first publication.
+
+`PROTECTED_WORKSPACE_DAMAGED` asks for a check, and neither promises nor authorizes a
+restore. If no intact cut matches the destination, no procedure here recovers the
+workspace. Keep its objects, stop, and report it. Do not remove objects to make the scope
+look empty: that destroys the evidence which the check protects.
+
+Before a restore after a lost pointer:
+
+- Stop all writers and controllers, as for every restore.
+- Expect lost work. The restored pointer has a new history ID. Completions that were saved
+  but not published in the cut cannot be found under it. Those attempts expire and run
+  again if they have retries left, so their effects outside Arco can be repeated.
+- Everything published after the cut is not in the restored history.
+
+If a restore stops, repeat it with the same cut. Before the pointer is written, the
+workspace refuses all work. After the pointer is written, a repeated restore confirms it and
+keeps its history ID. A restore that extends a live workspace keeps the history ID too.
+
+When the installed pointer is compared with the cut, `history_id` is expected to differ.
+Every other field must be equal.
+
+### 2.4 Fenced legacy salvage
 
 `POST /legacy/salvage-rebuild` accepts an explicit ledger-path manifest with
 the same fencing fields. It is an operator-directed legacy salvage mode and

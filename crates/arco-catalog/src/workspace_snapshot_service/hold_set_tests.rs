@@ -115,7 +115,7 @@ fn sound() -> State {
 fn at_floor() -> State {
     let state = sound();
     let enrollment: Value = serde_json::from_slice(state.enrollment().unwrap()).unwrap();
-    let floor = enrollment["epoch_floor"].as_u64().unwrap();
+    let floor = enrollment.get("epoch_floor").unwrap().as_u64().unwrap();
     state.with_epoch(witnessed(floor, &root_vector("03-renewed.json")))
 }
 

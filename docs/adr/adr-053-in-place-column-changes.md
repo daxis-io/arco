@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Nothing here is implemented. Accepting this ADR approves the rules and the first slice only. Rename, drop, column mapping and Iceberg changes each need a later decision.
+Accepted for the rules and the design of the first slice. Nothing here is implemented. Only step 1, the reader fixtures, is approved to build. Steps 2 to 7 wait until a customer needs column changes or ADR-049 is ready, and need the owner's approval first. Rename, drop, column mapping and Iceberg changes each need a later decision.
 
 ## Context
 
@@ -136,7 +136,7 @@ Append one nullable, top-level column of type `boolean`, `integer`, `long`, `str
 
 Step 1 tests the riskiest assumption, that the execution engines handle a second `metaData` action and fill in nulls correctly. It needs no product code.
 
-Step 2 changes a public write contract, so it needs its own decision and a notice to clients. It checks the exact staged bytes of every new commit before a version is reserved, including bytes staged before the rollout. Completed commits keep their original outcome under the ADR-045 replay rules, and commits already reserved finish under the old rule.
+Step 2 changes a public write contract, so it needs its own approval and a notice to clients. It checks the exact staged bytes of every new commit before a version is reserved, including bytes staged before the rollout. Completed commits keep their original outcome under the ADR-045 replay rules, and commits already reserved finish under the old rule.
 
 ## Consequences
 
@@ -144,9 +144,9 @@ Step 2 changes a public write contract, so it needs its own decision and a notic
 - Between finalization and settlement, reads of the latest version return a conflict. This is normally brief, but a failed recovery can make that version unavailable until an authorized repair.
 - Work on the legacy authority is temporary. Intents and schema records must not depend on it, so that they can move to the ADR-049 format.
 
-## Decisions needed
+## Owner decisions
 
-| Question | Recommendation |
+| Question | Decision |
 |---|---|
 | Build on the legacy authority although ADR-049 would retire it? | Only if a customer needs column changes soon, and then as a thin adapter. Otherwise do step 1 and wait |
 | Refuse schema changes through the native commit route (step 2)? | Yes, after checking whether any client relies on it. Until then a client can bypass column identity |

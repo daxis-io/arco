@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. This change exposes existing registrations. It adds no column mutation, physical mapping, branch or merge operation.
+Accepted. The opt-in descriptor extension is implemented. No column change, physical mapping, branch or merge operation exists yet.
 
 ## Decision
 
@@ -20,4 +20,4 @@ The [descriptor extension](../guide/src/reference/table-read-extension.md#catalo
 
 Version 1 covers top-level columns only. Nested identity is deferred. Delta already fills `schema[].meaning` from the description of the first catalog column with the same name. This text is descriptive only and never establishes identity.
 
-Schema mutation remains deferred until the format writer and every admitted reader agree on the change. [ADR-053](adr-053-in-place-column-changes.md) proposes the rules. A consumer may use IDs for comparison and impact analysis. A stable ID alone establishes neither semantic compatibility nor approval to promote an edit.
+Schema mutation remains deferred until the format writer and every admitted reader agree on the change. [ADR-053](adr-053-in-place-column-changes.md) sets the rules. A consumer may use IDs for comparison and impact analysis. A stable ID alone establishes neither semantic compatibility nor approval to promote an edit.

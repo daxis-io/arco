@@ -20,7 +20,7 @@ Nested fields use the same rule where the format gives them an ID. Iceberg does 
 A field ID read from one table version says what that field is at that version. It identifies the same column across versions only if Arco has checked that the history between them is continuous:
 
 - the highest field ID ever assigned never goes down, including after a restore
-- a new field never takes an ID or a physical name that an earlier field used
+- a new field never takes an ID that an earlier field used. In a mapped Delta table it also never takes an earlier field's physical path, meaning its physical name together with those of its parents
 - the table's own format ID does not change
 
 A valid current schema does not prove this. If the history cannot be checked, the ID is good for that version only.
@@ -47,7 +47,7 @@ Arco already stores a UUIDv7 for each registered column, and an opt-in descripto
 
 The [Iceberg projector](../../crates/arco-iceberg/src/schema_projection.rs) derives a UUID from a table UUID and field ID. It has no production caller, and the pair it is derived from is the identity.
 
-Delta fills `schema[].meaning` by matching the catalog column name. This text is descriptive only. It is left out when Arco cannot show that the description belongs to that field.
+Today Delta fills `schema[].meaning` by matching the catalog column name. This text is descriptive only. Under this decision, Arco leaves it out unless it can show that the description belongs to that field.
 
 ## Consequences
 

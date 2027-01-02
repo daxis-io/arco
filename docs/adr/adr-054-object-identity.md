@@ -77,7 +77,7 @@ A field ID is unique only inside one table history, so a column reference always
 | 6 | A metastore ID can be an alias of the workspace ID, and a metastore has no separate name | Each metastore has its own permanent ID and a name that can change. Old aliases map to it through a recorded migration. Its storage allocation keeps its own identity under [ADR-048](adr-048-independent-catalog-storage-identity.md) |
 | 7 | A table cannot move between schemas, or a schema between catalogs | A move inside one metastore keeps the ID, checks permission at both ends and recalculates inherited permissions in one step. Moves between metastores are out of scope |
 
-Gaps 1 and 2 are correctness problems in current code, so they come first and do not wait for the rest.
+Gaps 1 and 2 are correctness problems in current code, so they come first and do not wait for the rest. No production code in this repository writes the catalog object records that catalog and schema grants need to take effect. Gap 1 must be closed before any code does.
 
 ## Consequences
 

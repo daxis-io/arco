@@ -28,7 +28,7 @@ Once the coordinator has reserved a version for a change, recovery completes it.
 
 - The caller may alter the table and commit to it.
 - The request names the table ID and the version it is based on. If another commit got there first, the request fails with a conflict. Nothing is merged automatically.
-- The change follows the format's rules: existing fields keep their IDs, a new field gets an ID above the highest ever assigned and a physical name never used before, and the table's own ID does not change. A restore, schema overwrite or replacement must pass the same checks.
+- The change follows the format's rules. Where the format assigns field IDs, existing fields keep theirs and a new field gets an ID above the highest ever assigned. In a mapped Delta table, a new field also gets a physical path never used before. The format's own table ID does not change. A restore, schema overwrite or replacement must pass the same checks.
 - Every reader the table requires supports the result.
 - No live Flow read hold would be broken. Starting a change and taking a hold use the same fence. Named-owner holds from ADR-051 keep their files, even though their pin stops matching.
 

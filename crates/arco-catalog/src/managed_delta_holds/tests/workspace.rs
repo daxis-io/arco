@@ -106,6 +106,18 @@ pub fn enrolled(root: Vec<u8>) -> State {
     )
 }
 
+/// The enrolled state of a set in the widest scope, for the fake R2 authority.
+pub fn widest_state(set: &HoldSet) -> State {
+    let enrollment = changed("enrollment-r2.json", |record| {
+        record["tenant"] = json!("t".repeat(128));
+        record["workspace"] = json!("w".repeat(128));
+    });
+    State {
+        enrollment: Some(enrollment),
+        ..enrolled(canonical(set).unwrap())
+    }
+}
+
 /// The enrolled state for the fake R2 authority of [`Probe`].
 pub fn enrolled_r2(root: Vec<u8>) -> State {
     State {

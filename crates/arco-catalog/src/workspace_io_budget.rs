@@ -150,8 +150,17 @@ impl WorkspaceIoBudget {
     }
 
     pub(crate) fn reserve_retention_finalization(&mut self) -> Result<Self> {
-        let byte_limit = 4 * EPOCH_BYTES + 4 * SELECTOR_BYTES;
-        let operation_limit = 32;
+        self.reserve(4 * EPOCH_BYTES + 4 * SELECTOR_BYTES, 32)
+    }
+
+    /// What a hold batch sets aside before its source check: the settlement and the recovery of
+    /// two roots of 1 MiB. No production code publishes holds before PR 2.
+    #[cfg(test)]
+    pub(crate) fn reserve_hold_finalization(&mut self) -> Result<Self> {
+        self.reserve(6 * 1024 * 1024 + 512 * 1024, 64)
+    }
+
+    fn reserve(&mut self, byte_limit: usize, operation_limit: usize) -> Result<Self> {
         self.reserve_bytes(byte_limit)?;
         self.charge_operations(operation_limit)?;
         Ok(Self {

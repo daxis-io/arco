@@ -13,10 +13,9 @@ use super::{
 };
 use crate::error::PROTECTED_WORKSPACE;
 use crate::orchestration::compactor::bootstrap::{read_protected_origin, refuse_ordinary_pointer};
-use crate::orchestration::compactor::manifest::manifest_supports;
 use crate::orchestration::compactor::protection::{
-    Admission, ProtectedIds, WorkspaceMode, damaged_state, protected_capabilities,
-    requires_recreation,
+    Admission, ProtectedIds, WorkspaceMode, damaged_state, missing_capability,
+    protected_capabilities, requires_recreation,
 };
 
 impl MicroCompactor {
@@ -116,10 +115,7 @@ impl MicroCompactor {
                     "its manifest does not have the origin of its reservation",
                 ));
             }
-            if let Some(capability) = required
-                .iter()
-                .find(|capability| !manifest_supports(manifest, capability))
-            {
+            if let Some(capability) = missing_capability(manifest) {
                 return Err(damaged_state(format!(
                     "its manifest does not record '{capability}'"
                 )));

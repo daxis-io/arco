@@ -17,10 +17,12 @@ use super::{
     Redacted, RetentionLimits, TableArtifact, TablePaths, catalog_run_index_org_file,
     hash_suffixed_artifact_path, sha256_prefixed,
 };
-use crate::error::{Error, Result};
+use crate::error::{Error, PROTECTED_STATE_DAMAGED, Result};
 use crate::orchestration::compactor::bootstrap;
 use crate::orchestration::compactor::pointer::{self, DecodedPointer, LogicalPointer, ReadPointer};
-use crate::orchestration::compactor::protection::WorkspaceMode;
+use crate::orchestration::compactor::protection::{
+    damaged_state, encode_pointer, missing_capability, requires_recreation,
+};
 use crate::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
 use crate::orchestration::events::OrchestrationEvent;
 use crate::orchestration::fold_capabilities::{
@@ -49,6 +51,19 @@ fn invalid(error: impl std::fmt::Display) -> Error {
     Error::from(arco_core::Error::InvalidInput(format!(
         "invalid selected cut: {error}"
     )))
+}
+
+/// Blames the cut, and not the destination, for a protected form that is wrong in
+/// the cut.
+fn in_cut(error: Error) -> Error {
+    match error {
+        Error::ProtectedWorkspaceDamaged { message } => invalid(
+            message
+                .strip_prefix(PROTECTED_STATE_DAMAGED)
+                .map_or(message.as_str(), |why| why.trim_start_matches(": ")),
+        ),
+        error => error,
+    }
 }
 
 /// Refuses a history whose projection holds a time that only the original fold knew.
@@ -100,6 +115,13 @@ impl MicroCompactor {
         .map_err(invalid)
     }
 
+    /// Returns the publications that `pointer` selects, oldest first, and every
+    /// object that they refer to.
+    ///
+    /// Every manifest has the origin of a protected `pointer` and both capabilities,
+    /// back to the first publication. Below an ordinary one, no manifest has an
+    /// origin. So a mixed history is refused, and the pointer names the origin of
+    /// the whole history.
     async fn cut_inventory(
         &self,
         pointer: &DecodedPointer,
@@ -111,6 +133,13 @@ impl MicroCompactor {
             manifest.validate_delete_channel().map_err(invalid)?;
             if manifest.uses_worker_pull() {
                 return Err(invalid("worker pull owns this workspace"));
+            }
+            if pointer.protected.is_some()
+                && let Some(capability) = missing_capability(&manifest)
+            {
+                return Err(damaged_state(format!(
+                    "a manifest of its history does not record '{capability}'"
+                )));
             }
             let inputs = manifest
                 .replay
@@ -196,6 +225,7 @@ impl MicroCompactor {
     /// instead of copying the live compactor, so a new live setting does not
     /// compile until its recorded value is chosen here.
     fn for_recorded_publication(
+        &self,
         stage: &ScopedStorage,
         tenant_secret: &Redacted<Vec<u8>>,
         selected: &OrchestrationManifest,
@@ -227,14 +257,17 @@ impl MicroCompactor {
                 selected,
                 WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1,
             ),
-            // A cut of a protected workspace is refused before it is staged.
-            workspace: WorkspaceMode::UNPROTECTED,
+            // The mode is never recorded. The cut already has the kind that it serves.
+            workspace: self.workspace,
         }
     }
 
     /// Verifies a trusted, externally pinned backup offline and installs the
     /// selected immutable history using a single fenced destination pointer CAS.
     /// Supply the destination pointer version, or `None` for an empty destination.
+    ///
+    /// A protected cut stays protected with the same origin, and an ordinary cut
+    /// never becomes protected. Each kind needs a component that serves it.
     ///
     /// # Errors
     ///
@@ -248,7 +281,6 @@ impl MicroCompactor {
         fence: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
-        self.require_unprotected_mode("a restore")?;
         self.validate_fencing_lock(Some(fence), Some(lock_path))
             .await?;
         let cut: RetainedCut = serde_json::from_slice(bytes).map_err(invalid)?;
@@ -262,8 +294,14 @@ impl MicroCompactor {
             return Err(invalid("unsupported format or wrong scope"));
         }
         let pointer_path = orchestration_manifest_pointer_path();
-        let input = pointer::decode(Bytes::from(STANDARD.decode(&cut.pointer).map_err(invalid)?))?;
+        let pointer = Bytes::from(STANDARD.decode(&cut.pointer).map_err(invalid)?);
+        let input = pointer::decode_as(self.workspace, pointer).map_err(in_cut)?;
         input.require_unclaimed()?;
+        if self.workspace.is_protected() && input.protected.is_none() {
+            return Err(requires_recreation(
+                "the retained cut has an ordinary history, which cannot become protected",
+            ));
+        }
         input.selected()?;
         let originals = self.offline_stage()?;
         let inventory_len = cut.objects.len();
@@ -271,8 +309,7 @@ impl MicroCompactor {
             let data = Bytes::from(STANDARD.decode(encoded).map_err(invalid)?);
             put_immutable(&originals.storage, &path, data).await?;
         }
-        let (chain, mut objects) = originals.cut_inventory(&input).await?;
-        let pointer = input.logical_bytes;
+        let (chain, mut objects) = originals.cut_inventory(&input).await.map_err(in_cut)?;
         if objects.len() != inventory_len {
             return Err(invalid("unselected objects in inventory"));
         }
@@ -288,7 +325,21 @@ impl MicroCompactor {
         if originals.cold_digest(head).await? != cut.projection_sha256 {
             return Err(invalid("sealed projection digest mismatch"));
         }
-        let destination = pointer::read_if_present(&self.storage, ReadPointer::LegacyWrite).await?;
+        let destination =
+            pointer::read_if_present_as(&self.storage, self.workspace, ReadPointer::LegacyWrite)
+                .await?;
+        let target = match input.protected {
+            Some(ids) => {
+                let found = destination.as_ref().map(|head| &head.decoded);
+                let origin_id = ids.origin_id;
+                Some(bootstrap::judge_protected_restore(&self.storage, origin_id, found).await?)
+            }
+            None => None,
+        };
+        let pointer = match &target {
+            Some(target) => encode_pointer(target.ids, input.selected()?)?.into(),
+            None => input.logical_bytes.clone(),
+        };
         let physical_version = destination
             .as_ref()
             .and_then(|head| head.physical_version.as_deref());
@@ -322,7 +373,7 @@ impl MicroCompactor {
                     return Err(invalid("destination prefix diverges from retained cut"));
                 }
             }
-            installed = start == chain.len() && current == &pointer;
+            installed = start == chain.len() && cursor.same_selection(&input);
             if start < chain.len() {
                 for (_, _, artifact) in projection_artifacts(selected)? {
                     let data = objects
@@ -352,7 +403,9 @@ impl MicroCompactor {
                 message: "destination head changed".into(),
             }));
         }
-        if start == 0 {
+        if let Some(target) = &target {
+            target.stage(&stage, start == 0).await?;
+        } else if start == 0 {
             Self::provision_workspace(&stage).await?;
         }
         let current_key = sha256_prefixed(self.tenant_secret.expose());
@@ -369,7 +422,7 @@ impl MicroCompactor {
                     .get(&inputs.tenant_key_version)
                     .ok_or_else(|| invalid("unavailable tenant key version"))?
             };
-            let replay = Self::for_recorded_publication(&stage, key, selected, inputs);
+            let replay = self.for_recorded_publication(&stage, key, selected, inputs);
             let witness = selected
                 .publication_witness
                 .as_ref()
@@ -406,10 +459,14 @@ impl MicroCompactor {
         if installed {
             // A reply may have been lost after the CAS. Recheck the observed head
             // after verification before acknowledging the existing publication.
-            let current = pointer::read_if_present(&self.storage, ReadPointer::LegacyWrite).await?;
+            let current = pointer::read_if_present_as(
+                &self.storage,
+                self.workspace,
+                ReadPointer::LegacyWrite,
+            )
+            .await?;
             if !current.is_some_and(|head| {
-                head.physical_version.as_deref() == observed
-                    && head.decoded.logical_bytes == pointer
+                head.physical_version.as_deref() == observed && head.decoded.same_selection(&input)
             }) {
                 return Err(Error::from(arco_core::Error::PreconditionFailed {
                     message: "destination head changed".into(),
@@ -417,7 +474,9 @@ impl MicroCompactor {
             }
             return Ok(restored(head, observed.unwrap_or_default().into(), 0));
         }
-        if destination.is_none() {
+        if let Some(target) = &target {
+            target.reserve(&self.storage).await?;
+        } else if destination.is_none() {
             // A verified, fenced cut can restore a lost head even if its permanent reservation survived,
             // unless that reservation makes the scope protected.
             bootstrap::reserve_for_restore(&self.storage).await?;

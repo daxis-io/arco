@@ -79,6 +79,25 @@ impl DecodedPointer {
         Ok(())
     }
 
+    /// Returns whether both pointers select the same publication in the same way.
+    ///
+    /// Ordinary pointers must have the same bytes. Protected ones may differ only in
+    /// the history ID, which a restore of a lost pointer changes.
+    pub(super) fn same_selection(&self, other: &Self) -> bool {
+        match (self.protected, other.protected) {
+            (None, None) => self.logical_bytes == other.logical_bytes,
+            (Some(ids), Some(others)) => {
+                ids.origin_id == others.origin_id
+                    && matches!(
+                        (&self.logical, &other.logical),
+                        (LogicalPointer::Selected(pointer), LogicalPointer::Selected(others))
+                            if pointer == others
+                    )
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn require_unclaimed(&self) -> Result<()> {
         if self.claim().is_some() {
             return Err(CoreError::PreconditionFailed {
@@ -236,7 +255,7 @@ pub(super) async fn read_if_present(
     read_if_present_as(storage, WorkspaceMode::UNPROTECTED, mode).await
 }
 
-async fn read_if_present_as(
+pub(super) async fn read_if_present_as(
     storage: &ScopedStorage,
     workspace: WorkspaceMode,
     mode: ReadPointer,

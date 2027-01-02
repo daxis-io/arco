@@ -588,6 +588,20 @@ fn the_shared_decoder_refuses_valid_protected_pointers_with_and_without_a_claim(
     }
 }
 
+#[test]
+fn a_restore_writes_the_same_bytes_as_the_fixtures() {
+    let ids = ProtectedIds {
+        origin_id: id(ORIGIN),
+        history_id: id(HISTORY),
+    };
+    let reservation = encode_reservation(&storage(), ids.origin_id).unwrap();
+    assert_eq!(reservation, RESERVATION.as_bytes());
+    assert_eq!(encode_pending(ids).unwrap(), PENDING.as_bytes());
+    let pointer = ProtectedPointer::decode(POINTER.as_bytes()).unwrap();
+    let encoded = encode_pointer(ids, &pointer.pointer).unwrap();
+    assert_eq!(encoded, POINTER.as_bytes());
+}
+
 /// A derived decoder also takes the fields of a struct as an array, by position.
 #[test]
 fn no_protected_form_and_no_claim_can_be_an_array() {

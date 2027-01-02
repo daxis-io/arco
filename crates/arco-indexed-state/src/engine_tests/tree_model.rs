@@ -243,7 +243,8 @@ struct History {
     finishing: bool,
     seen: BTreeMap<&'static str, u64>,
     /// Events of the open transaction, which count once it is published.
-    staged: Vec<&'static str>,
+    staged: Vec<(&'static str, Option<usize>)>,
+    structural: [BTreeMap<&'static str, u64>; 2],
 }
 
 impl History {
@@ -270,6 +271,7 @@ impl History {
             finishing: false,
             seen: BTreeMap::new(),
             staged: Vec::new(),
+            structural: Default::default(),
         }
     }
 
@@ -389,25 +391,29 @@ impl History {
                     expiry,
                 };
                 model[at].insert(key.clone(), row);
-                self.staged.push(if had { "overwrite" } else { "insert" });
+                self.staged
+                    .push((if had { "overwrite" } else { "insert" }, None));
                 let names = [
                     ["smallest catalog key", "largest catalog key"],
                     ["smallest record key", "largest record key"],
                 ];
                 for (extreme, name) in extremes(at).iter().zip(names[at]) {
                     if *extreme == key {
-                        self.staged.push(name);
+                        self.staged.push((name, None));
                     }
                 }
             }
             None => {
                 assert_eq!(txn.remove(&key).await.unwrap(), had);
                 model[at].remove(&key);
-                self.staged.push(if had {
-                    "remove"
-                } else {
-                    "remove of a missing key"
-                });
+                self.staged.push((
+                    if had {
+                        "remove"
+                    } else {
+                        "remove of a missing key"
+                    },
+                    None,
+                ));
             }
         }
         if removal && !had {
@@ -419,29 +425,24 @@ impl History {
         if old.level.max(new.level) < 2 {
             return;
         }
+        let mut record = |event| self.staged.push((event, Some(at)));
         for (level, [gone, made]) in self.pages.replaced(&old, &new) {
             let leaf = level == 0;
             match (gone.len(), made.len()) {
                 (0, 0) | (1, 1) => {}
-                (0, 1) => self.staged.push("root growth"),
-                (1, 0) => self.staged.push("root collapse"),
-                (1, 2) => self
-                    .staged
-                    .push(if leaf { "leaf split" } else { "branch split" }),
-                (2, 1) => self
-                    .staged
-                    .push(if leaf { "leaf join" } else { "branch join" }),
-                (2, 2) => self
-                    .staged
-                    .push(if leaf { "leaf borrow" } else { "branch borrow" }),
+                (0, 1) => record("root growth"),
+                (1, 0) => record("root collapse"),
+                (1, 2) => record(if leaf { "leaf split" } else { "branch split" }),
+                (2, 1) => record(if leaf { "leaf join" } else { "branch join" }),
+                (2, 2) => record(if leaf { "leaf borrow" } else { "branch borrow" }),
                 other => panic!("one change replaced {other:?} pages of level {level}"),
             }
             for page in gone.iter().filter(|_| leaf && removal) {
                 if page.first == key {
-                    self.staged.push("first key of a page removed");
+                    record("first key of a page removed");
                 }
                 if page.last == key {
-                    self.staged.push("last key of a page removed");
+                    record("last key of a page removed");
                 }
             }
         }
@@ -506,7 +507,7 @@ impl History {
         let mut warm = true;
         self.step("begin".into());
         let mut txn = if !self.finishing && self.rng.chance(6) {
-            self.staged.push("restore");
+            self.staged.push(("restore", None));
             let at = self.rng.below(self.revisions.len());
             let (source, old) = self.revisions[at].clone();
             model[CATALOG] = old[CATALOG].clone();
@@ -516,7 +517,7 @@ impl History {
         } else if self.rng.chance(60) {
             self.warm.begin_points().await.unwrap()
         } else {
-            self.staged.push("write from a cold authority");
+            self.staged.push(("write from a cold authority", None));
             warm = false;
             self.warm.cold().begin_points().await.unwrap()
         };
@@ -568,9 +569,12 @@ impl History {
         };
         assert_eq!(token.revision(), revision);
         if commands > 1 {
-            self.staged.push("several commands in one revision");
+            self.staged.push(("several commands in one revision", None));
         }
-        for event in std::mem::take(&mut self.staged) {
+        for (event, tree) in std::mem::take(&mut self.staged) {
+            if let Some(at) = tree {
+                *self.structural[at].entry(event).or_default() += 1;
+            }
             self.saw(event);
         }
         self.pages.forget_staged();
@@ -756,13 +760,23 @@ async fn run(seed: u64) {
         history.revisions.len(),
         history.trace.operation,
         began.elapsed(),
-        history.seen
+        (history.seen, history.structural)
     );
 }
 
 #[tokio::test]
 async fn random_history_1_matches_the_model() {
     run(1).await;
+}
+
+#[tokio::test]
+async fn random_history_2_matches_the_model() {
+    run(2).await;
+}
+
+#[tokio::test]
+async fn random_history_3_matches_the_model() {
+    run(3).await;
 }
 
 #[tokio::test]

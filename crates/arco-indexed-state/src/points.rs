@@ -11,27 +11,41 @@ const MAX_CELLS: u64 = 16_000_000;
 const JOIN_BYTES: usize = 950_272;
 const JOIN_PAGES: usize = 670;
 
-/// Evidence from the pinned tree survives per-command read cache resets.
-struct TreeChanges {
+/// One change stays private until its new root can be installed.
+#[derive(Default)]
+struct Rewrite {
     count: u64,
-    base: Vec<Ref>,
+    /// Digest of each replaced base page and the child references it exposed.
+    replaced: Vec<(String, Vec<Ref>)>,
+}
+
+impl Rewrite {
+    fn replace(&mut self, page: &Ref, node: &Node, staging: Option<u64>) {
+        if Some(page.revision) != staging {
+            let children = match node {
+                Node::Leaf(_) => Vec::new(),
+                Node::Branch(children) => children.clone(),
+            };
+            self.replaced.push((page.digest.clone(), children));
+        }
+    }
+}
+
+struct TreeChanges {
+    base: Ref,
+    applied: Rewrite,
     accepted: usize,
 }
 
 impl TreeChanges {
     fn new(root: &Ref) -> Self {
         Self {
-            count: root.count,
-            base: vec![root.clone()],
-            accepted: 1,
-        }
-    }
-
-    fn remember(&mut self, page: &Ref, node: &Node, staging: Option<u64>) {
-        if Some(page.revision) != staging
-            && let Node::Branch(children) = node
-        {
-            self.base.extend_from_slice(children);
+            base: root.clone(),
+            applied: Rewrite {
+                count: root.count,
+                replaced: Vec::new(),
+            },
+            accepted: 0,
         }
     }
 }
@@ -181,7 +195,7 @@ impl Authority {
         page: &Ref,
         key: &str,
         cell: Option<Cell>,
-        changes: &mut TreeChanges,
+        changes: &mut Rewrite,
         session: &mut Session,
     ) -> Result<Option<Vec<Node>>> {
         let node = self.page(page, session).await?;
@@ -202,6 +216,7 @@ impl Authority {
                     }
                     (Err(_), None) => return Ok(None),
                 }
+                changes.replace(page, &node, session.staging);
                 Ok(Some(tree::cut(Node::Leaf(cells))?))
             }
             Node::Branch(children) => {
@@ -212,7 +227,7 @@ impl Authority {
                 let Some(mut parts) = change.await? else {
                     return Ok(None);
                 };
-                changes.remember(page, &node, session.staging);
+                changes.replace(page, &node, session.staging);
                 let mut replaced = at..at + 1;
                 if children.len() > 1
                     && parts.len() == 1
@@ -221,7 +236,7 @@ impl Authority {
                     let right = at + 1 < children.len();
                     let other = if right { at + 1 } else { at - 1 };
                     let sibling = self.page(&children[other], session).await?;
-                    changes.remember(&children[other], &sibling, session.staging);
+                    changes.replace(&children[other], &sibling, session.staging);
                     let sibling = sibling.as_ref().clone();
                     let union = if right {
                         tree::join(small, sibling)?
@@ -258,7 +273,7 @@ impl Authority {
         root: &Ref,
         key: &str,
         cell: Option<Cell>,
-        changes: &mut TreeChanges,
+        changes: &mut Rewrite,
         session: &mut Session,
     ) -> Result<Option<Ref>> {
         let Some(mut parts) = self.rewrite(root, key, cell, changes, session).await? else {
@@ -278,8 +293,12 @@ impl Authority {
             node => return self.stage(node, session).map(Some),
         };
         loop {
-            match self.page(&only, session).await?.as_ref() {
-                Node::Branch(children) if children.len() == 1 => only = children[0].clone(),
+            let node = self.page(&only, session).await?;
+            match node.as_ref() {
+                Node::Branch(children) if children.len() == 1 => {
+                    changes.replace(&only, &node, session.staging);
+                    only = children[0].clone();
+                }
                 _ => return Ok(Some(only)),
             }
         }
@@ -287,23 +306,29 @@ impl Authority {
 }
 
 impl PointTxn {
-    /// Every reused edge must match a pinned parent entry. The independent
-    /// leaf count catches omissions even when all remaining edges agree.
+    /// A base page exposed by a replaced parent (or the base root) must be
+    /// replaced or reached unchanged, exactly once. The leaf count also catches
+    /// omissions of new pages that change the total.
     pub(super) fn staged_pages(&self) -> Result<Pages> {
         let mut pages = Pages::new();
         for (root, changes) in self.trees.iter().zip(&self.changes) {
-            let base: BTreeMap<_, _> = changes
-                .base
-                .iter()
-                .map(|page| (&page.digest, page))
-                .collect();
+            let mut base = BTreeMap::from([(&changes.base.digest, Some(&changes.base))]);
+            for (_, children) in &changes.applied.replaced {
+                base.extend(children.iter().map(|page| (&page.digest, Some(page))));
+            }
+            for (digest, _) in &changes.applied.replaced {
+                if !matches!(base.insert(digest, None), Some(Some(_))) {
+                    return Err(invalid("unexpected base page replacement"));
+                }
+            }
             let mut open = vec![root.clone()];
             while let Some(page) = open.pop() {
                 if page.revision != self.revision {
-                    if base.get(&page.digest).copied() != Some(&page) {
-                        return Err(invalid("reused page differs from its reference"));
+                    match base.remove(&page.digest) {
+                        Some(Some(expected)) if *expected == page => continue,
+                        Some(None) => return Err(invalid("replaced page is still referenced")),
+                        _ => return Err(invalid("reused page differs from its reference")),
                     }
-                    continue;
                 }
                 let bytes = self
                     .session
@@ -317,8 +342,11 @@ impl PointTxn {
                 }
                 pages.insert(page.digest, bytes.clone());
             }
-            if root.count != changes.count {
+            if root.count != changes.applied.count {
                 return Err(invalid("tree count differs from changes"));
+            }
+            if base.values().any(Option::is_some) {
+                return Err(invalid("unreplaced base page is missing"));
             }
         }
         Ok(pages)
@@ -533,9 +561,13 @@ impl PointTxn {
             self.charge(key, if cell.is_some() { 1 } else { 2 })?;
             let at = tree_of(key);
             let tree = self.trees[at].clone();
+            let mut rewrite = Rewrite {
+                count: self.changes[at].applied.count,
+                ..Rewrite::default()
+            };
             let changed = self
                 .authority
-                .change(&tree, key, cell, &mut self.changes[at], &mut self.session)
+                .change(&tree, key, cell, &mut rewrite, &mut self.session)
                 .await?;
             let Some(changed) = changed else {
                 return Ok(false);
@@ -543,6 +575,9 @@ impl PointTxn {
             if changed.count > tree.count && changed.count > MAX_CELLS {
                 return Err(Error::Backpressure("the tree is full"));
             }
+            let applied = &mut self.changes[at].applied;
+            applied.count = rewrite.count;
+            applied.replaced.extend(rewrite.replaced);
             self.trees[at] = changed;
             Ok(true)
         }
@@ -570,7 +605,8 @@ impl PointTxn {
     ///
     /// `NextRevision` means that the revision has no room for a largest command.
     /// Tenant identity always takes one command per revision.
-    /// The closed commands can still be published.
+    /// The closed commands can still be published. After a validation error,
+    /// use [`Self::exclude_command`] to discard the open command and continue.
     pub fn next_command(&mut self) -> Result<u8> {
         if self.failed {
             return Err(invalid("poisoned transaction"));
@@ -596,7 +632,7 @@ impl PointTxn {
         self.session.pending = staged.clone();
         self.accepted = staged;
         for changes in &mut self.changes {
-            changes.accepted = changes.base.len();
+            changes.accepted = changes.applied.replaced.len();
         }
         self.units = 0;
         self.session.next_command();
@@ -613,8 +649,8 @@ impl PointTxn {
     pub fn exclude_command(&mut self) {
         self.trees = self.start.clone();
         for (changes, root) in self.changes.iter_mut().zip(&self.start) {
-            changes.base.truncate(changes.accepted);
-            changes.count = root.count;
+            changes.applied.replaced.truncate(changes.accepted);
+            changes.applied.count = root.count;
         }
         self.keys.clear();
         self.units = 0;

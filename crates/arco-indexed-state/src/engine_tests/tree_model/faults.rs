@@ -361,6 +361,37 @@ async fn an_overwrite_cannot_be_lost_by_reusing_the_original_children() {
     }
 }
 
+/// Relabelling an untouched leaf as new preserves the count and reaches no
+/// replaced page, but leaves its base reference unaccounted for.
+#[tokio::test]
+async fn an_unreplaced_leaf_must_still_be_reached() {
+    for (rows, level) in SIZES {
+        let (backend, _, authority, keys) = catalog(rows).await;
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put(&keys[0], vec![1]).await.unwrap();
+        let root = txn.trees[CATALOG].clone();
+        let mut children = children_of(&mut txn, &root).await;
+        let mut leaves = if level == 1 {
+            children.clone()
+        } else {
+            children_of(&mut txn, &children[0]).await
+        };
+        let node = authority
+            .page(&leaves[CHILD], &mut txn.session)
+            .await
+            .unwrap();
+        let (page, bytes) = format::encode_page(authority.scope(), &node, txn.revision).unwrap();
+        txn.session.pending.insert(page.digest.clone(), bytes);
+        leaves[CHILD] = page;
+        if level == 1 {
+            children = leaves;
+        } else {
+            children[0] = stage_branch(&mut txn, leaves);
+        }
+        must_be_refused(&backend, txn, children, "unreplaced base page is missing").await;
+    }
+}
+
 #[tokio::test]
 async fn a_refused_command_can_be_excluded_and_retried() {
     let (backend, _, authority, keys) = catalog(300).await;

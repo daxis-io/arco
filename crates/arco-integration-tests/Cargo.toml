@@ -42,8 +42,6 @@ bytes = { workspace = true }
 ulid = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
-iceberg = { workspace = true }
-iceberg-catalog-rest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }
@@ -56,3 +54,5 @@ parquet = { workspace = true }
 
 [dev-dependencies]
 arco-test-utils = { path = "../arco-test-utils", default-features = false }
+iceberg = { workspace = true }
+iceberg-catalog-rest = { workspace = true }

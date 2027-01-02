@@ -2,13 +2,16 @@
 //! pending pointer by version match, but can never recreate a missing pointer.
 use super::MicroCompactor;
 use super::pointer::PENDING;
-use super::protection::{ORDINARY_RESERVATION, require_ordinary_reservation};
+use super::protection::{
+    ORDINARY_RESERVATION, require_ordinary_reservation, requires_recreation, reserved_origin,
+};
 use crate::error::{Error, MissingPointerReason, Result};
 use crate::orchestration::compactor::parse_manifest_id;
 use crate::paths::orchestration_manifest_pointer_path;
 use arco_core::ScopedStorage;
 use arco_core::{WritePrecondition, WriteResult};
 use bytes::Bytes;
+use ulid::Ulid;
 
 const RESERVATION: &str = "state/orchestration/bootstrap-reservation.v1";
 const MANIFESTS: &str = "state/orchestration/manifests/";
@@ -96,6 +99,21 @@ pub(super) async fn reserve_for_restore(storage: &ScopedStorage) -> Result<()> {
         return Ok(());
     }
     require_ordinary_reservation(storage, &storage.get_raw(RESERVATION).await?)
+}
+
+/// Reads the origin of a protected workspace from its reservation.
+///
+/// # Errors
+///
+/// Refuses a scope without a protected reservation.
+pub(super) async fn read_protected_origin(storage: &ScopedStorage) -> Result<Ulid> {
+    match storage.get_raw(RESERVATION).await {
+        Ok(bytes) => reserved_origin(storage, &bytes),
+        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
+            Err(requires_recreation("it has no reservation"))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn reserve(storage: &ScopedStorage) -> Result<bool> {

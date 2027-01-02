@@ -1,6 +1,7 @@
 //! Flow pointer decoding. Hashes and retained cuts identify the logical bytes.
 //! A storage version identifies the physical object, including any claim.
-//! Every reader decodes here, so a protected pointer is refused here.
+//! Every reader decodes here, so a protected pointer is refused here unless the
+//! reader passes the protected mode.
 
 use std::num::NonZeroU64;
 
@@ -10,6 +11,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use super::manifest::OrchestrationManifestPointer;
+use super::protection::{self, ProtectedIds, WorkspaceMode};
 use crate::error::{CLAIMED_MANIFEST_POINTER, Error, INVALID_POINTER_ENVELOPE_PREFIX, Result};
 use crate::paths::orchestration_manifest_pointer_path;
 
@@ -43,6 +45,8 @@ struct PointerEnvelope {
 pub(in crate::orchestration) struct DecodedPointer {
     pub logical_bytes: Bytes,
     pub logical: LogicalPointer,
+    /// The IDs of a protected pointer. An ordinary one has none.
+    pub(super) protected: Option<ProtectedIds>,
     claim: Option<PointerClaim>,
 }
 
@@ -60,6 +64,17 @@ impl DecodedPointer {
         self.claim
             .as_ref()
             .map(|claim| (claim.lease_sequence, claim.acquisition_id.as_str()))
+    }
+
+    /// Refuses an ordinary pointer to a component in protected mode, before
+    /// anything that the pointer selects is read.
+    fn require_kind(&self, workspace: WorkspaceMode) -> Result<()> {
+        if workspace.is_protected() && self.protected.is_none() {
+            return Err(protection::requires_recreation(
+                "its pointer is an ordinary one",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn require_unclaimed(&self) -> Result<()> {
@@ -103,21 +118,36 @@ fn invalid_envelope(error: impl std::fmt::Display) -> Error {
     Error::serialization(format!("{INVALID_POINTER_ENVELOPE_PREFIX}{error}"))
 }
 
-fn decode_logical(bytes: &[u8]) -> serde_json::Result<LogicalPointer> {
-    if bytes == PENDING {
-        return Ok(LogicalPointer::Pending);
+fn decode_logical(
+    workspace: WorkspaceMode,
+    value: &serde_json::Value,
+    bytes: &[u8],
+    damaged: impl FnOnce(serde_json::Error) -> Error,
+) -> Result<(LogicalPointer, Option<ProtectedIds>)> {
+    if let Some((logical, ids)) = protection::decode_pointer(workspace, value, bytes)? {
+        return Ok((logical, Some(ids)));
     }
-    serde_json::from_slice(bytes).map(LogicalPointer::Selected)
+    if bytes == PENDING {
+        return Ok((LogicalPointer::Pending, None));
+    }
+    serde_json::from_slice(bytes)
+        .map(|pointer| (LogicalPointer::Selected(pointer), None))
+        .map_err(damaged)
 }
 
+/// Decodes a pointer for a reader that does not serve protected workspaces.
 pub(in crate::orchestration) fn decode(bytes: Bytes) -> Result<DecodedPointer> {
+    decode_as(WorkspaceMode::UNPROTECTED, bytes)
+}
+
+pub(super) fn decode_as(workspace: WorkspaceMode, bytes: Bytes) -> Result<DecodedPointer> {
     let value = serde_json::from_slice(&bytes).map_err(invalid)?;
     if !has_envelope_fields(&value) {
-        super::protection::refuse_pointer(&value, &bytes)?;
-        let logical = decode_logical(&bytes).map_err(invalid)?;
+        let (logical, protected) = decode_logical(workspace, &value, &bytes, invalid)?;
         return Ok(DecodedPointer {
             logical_bytes: bytes,
             logical,
+            protected,
             claim: None,
         });
     }
@@ -136,20 +166,29 @@ pub(in crate::orchestration) fn decode(bytes: Bytes) -> Result<DecodedPointer> {
     if has_envelope_fields(&value) {
         return Err(invalid_envelope("nested pointer envelope"));
     }
-    super::protection::refuse_pointer(&value, &inner)?;
-    let logical = decode_logical(&inner).map_err(invalid_envelope)?;
+    let (logical, protected) = decode_logical(workspace, &value, &inner, invalid_envelope)?;
     Ok(DecodedPointer {
         logical_bytes: inner,
         logical,
+        protected,
         claim: Some(envelope.claim),
     })
 }
 
+/// Reads the pointer for a reader that does not serve protected workspaces.
 pub(in crate::orchestration) async fn read(
     storage: &ScopedStorage,
     mode: ReadPointer,
 ) -> Result<PointerObservation> {
-    match read_if_present(storage, mode).await? {
+    read_as(storage, WorkspaceMode::UNPROTECTED, mode).await
+}
+
+pub(super) async fn read_as(
+    storage: &ScopedStorage,
+    workspace: WorkspaceMode,
+    mode: ReadPointer,
+) -> Result<PointerObservation> {
+    match read_if_present_as(storage, workspace, mode).await? {
         Some(pointer) => Ok(pointer),
         None => Err(super::bootstrap::missing_pointer(storage).await),
     }
@@ -157,6 +196,14 @@ pub(in crate::orchestration) async fn read(
 
 pub(super) async fn read_if_present(
     storage: &ScopedStorage,
+    mode: ReadPointer,
+) -> Result<Option<PointerObservation>> {
+    read_if_present_as(storage, WorkspaceMode::UNPROTECTED, mode).await
+}
+
+async fn read_if_present_as(
+    storage: &ScopedStorage,
+    workspace: WorkspaceMode,
     mode: ReadPointer,
 ) -> Result<Option<PointerObservation>> {
     let path = orchestration_manifest_pointer_path();
@@ -185,9 +232,10 @@ pub(super) async fn read_if_present(
     match storage.get_bounded_with_meta(path, byte_limit).await {
         Ok((bytes, meta)) => {
             let body_size = bytes.len() as u64;
-            let decoded = decode(bytes)?;
+            let decoded = decode_as(workspace, bytes)?;
             if legacy_effects {
                 decoded.require_unclaimed()?;
+                decoded.require_kind(workspace)?;
             }
             if meta.version.is_empty()
                 || meta.size != body_size
@@ -231,12 +279,15 @@ pub(super) async fn read_if_present(
             Err(error) => return Err(error.into()),
         };
         let size = bytes.len() as u64;
-        let decoded = decode(bytes)?;
+        let decoded = decode_as(workspace, bytes)?;
         if decoded.claim().is_some() {
             return Err(CoreError::UnsupportedOperation {
                 operation: "get_bounded_with_meta",
             }
             .into());
+        }
+        if legacy_effects {
+            decoded.require_kind(workspace)?;
         }
         let physical_version = if let Some(prior) = &before
             && needs_version

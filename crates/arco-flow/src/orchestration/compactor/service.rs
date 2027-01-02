@@ -542,6 +542,10 @@ impl MicroCompactor {
             fold_capabilities::WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1 => {
                 self.wake_acknowledgement_ready
             }
+            #[cfg(test)]
+            fold_capabilities::COMPLETION_RECORD_V1 => {
+                fold_capabilities::test_admission::is_admitted()
+            }
             _ => false,
         }
     }

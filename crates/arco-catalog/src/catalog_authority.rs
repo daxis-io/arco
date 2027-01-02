@@ -2783,6 +2783,20 @@ pub struct TableRegistration {
     pub key_recorded: bool,
 }
 
+/// The registration that an idempotency key was used for. It may have been another
+/// request than the current one.
+#[derive(Debug, Clone)]
+pub struct KeyedRegistration {
+    /// The ID of the registered or reserved table.
+    pub table_id: String,
+    /// The record names its caller, who is then the current one. Otherwise nobody can
+    /// show that it is theirs.
+    pub attributed: bool,
+    /// The table as it was registered. `None` on the legacy authority, which records
+    /// only a hash of the request.
+    pub registered: Option<Table>,
+}
+
 /// What an earlier attempt of the same create, by the same caller, recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedCreate {
@@ -4828,13 +4842,16 @@ impl CatalogAuthority {
     /// also when that attempt failed, belongs to another caller, or names no caller
     /// and this one may not use such a receipt.
     ///
-    /// The request is not compared with the recorded one. So the result is only a
-    /// hint to ask [`Self::recorded_native_registration`], and decides nothing.
+    /// The request is not compared with the recorded one, so the result alone does not
+    /// answer it. [`Self::recorded_native_registration`] compares them.
     ///
     /// # Errors
     ///
     /// Returns record decoding and storage errors.
-    pub async fn keyed_native_registration(&self, opts: &WriteOptions) -> Result<Option<String>> {
+    pub async fn keyed_native_registration(
+        &self,
+        opts: &WriteOptions,
+    ) -> Result<Option<KeyedRegistration>> {
         match self {
             Self::Legacy { writer, .. } => writer.keyed_registration(opts).await,
             Self::ControlV1(authority) => authority.keyed_registration(opts).await,
@@ -7692,7 +7709,7 @@ impl ControlCatalogAuthority {
         Ok(self.store.get(&key).await?.is_none())
     }
 
-    async fn keyed_registration(&self, opts: &WriteOptions) -> Result<Option<String>> {
+    async fn keyed_registration(&self, opts: &WriteOptions) -> Result<Option<KeyedRegistration>> {
         const FAMILY: &str = "register_table";
         let Some(key) = &opts.idempotency_key else {
             return Ok(None);
@@ -7709,6 +7726,7 @@ impl ControlCatalogAuthority {
         ) {
             return Ok(None);
         }
+        let attributed = matches!(receipt, StoredReceipt::Bound(_));
         let digest = receipt.request_digest().to_string();
         let gate = self.write_format_gate().await?;
         let identity =
@@ -7718,11 +7736,15 @@ impl ControlCatalogAuthority {
             .await?;
         let binding = identity.request_binding(FAMILY, &digest)?;
         // Only a receipt of another caller does not admit its own digest.
-        let response = receipt.replay(FAMILY, &digest, binding.as_ref()).ok();
-        Ok(response
-            .as_ref()
-            .and_then(response_table_id)
-            .map(str::to_string))
+        let Ok(response) = receipt.replay(FAMILY, &digest, binding.as_ref()) else {
+            return Ok(None);
+        };
+        let table = response_table(response)?;
+        Ok(Some(KeyedRegistration {
+            table_id: table.id.clone(),
+            attributed,
+            registered: Some(table),
+        }))
     }
 
     fn execute(&self, frozen: FrozenMutation) -> impl Future<Output = Result<MutationResponseV1>> {

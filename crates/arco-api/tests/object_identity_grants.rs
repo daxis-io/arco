@@ -1376,6 +1376,356 @@ async fn an_iceberg_retry_without_read_access_does_not_tell_that_the_table_is_go
     }
 }
 
+/// Storage that fails one operation on the paths that contain a text, until it is told
+/// to stop, and keeps the paths that were read.
+struct FaultyBackend {
+    inner: Arc<dyn StorageBackend>,
+    fault: Mutex<Option<(&'static str, &'static str)>>,
+    reads: Mutex<Vec<String>>,
+}
+
+impl FaultyBackend {
+    /// Puts the storage under the requests of `fixture`.
+    fn under(fixture: &mut Fixture) -> Arc<Self> {
+        let faulty = Arc::new(Self {
+            inner: Arc::clone(&fixture.backend),
+            fault: Mutex::default(),
+            reads: Mutex::default(),
+        });
+        let backend: Arc<dyn StorageBackend> = faulty.clone();
+        fixture.app = server(&backend, fixture.control_v1).test_router();
+        faulty
+    }
+
+    fn fail(&self, fault: Option<(&'static str, &'static str)>) {
+        *self.fault.lock().expect("fault") = fault;
+    }
+
+    fn check(&self, operation: &str, path: &str) -> arco_core::Result<()> {
+        match *self.fault.lock().expect("fault") {
+            Some((failing, text)) if failing == operation && path.contains(text) => {
+                Err(arco_core::Error::storage("injected failure"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn take_reads_of(&self, text: &str) -> usize {
+        let reads = std::mem::take(&mut *self.reads.lock().expect("reads"));
+        reads.iter().filter(|path| path.contains(text)).count()
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for FaultyBackend {
+    async fn get(&self, path: &str) -> arco_core::Result<bytes::Bytes> {
+        self.reads.lock().expect("reads").push(path.to_string());
+        self.check("get", path)?;
+        self.inner.get(path).await
+    }
+
+    async fn get_range(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+    ) -> arco_core::Result<bytes::Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: bytes::Bytes,
+        precondition: arco_core::storage::WritePrecondition,
+    ) -> arco_core::Result<arco_core::storage::WriteResult> {
+        self.check("put", path)?;
+        self.inner.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<arco_core::storage::ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(
+        &self,
+        path: &str,
+        expiry: std::time::Duration,
+    ) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+/// The registration of `sales.orders` by `creator` that failed after its catalog entry.
+struct Interrupted {
+    fixture: Fixture,
+    storage: Arc<FaultyBackend>,
+    table: String,
+}
+
+const REGISTER_KEY: &str = "0190d6a4-0000-7000-8000-0000000000e1";
+const UNUSED_REGISTER_KEY: &str = "0190d6a4-0000-7000-8000-0000000000e2";
+/// May create tables in the schema, like [`OWNER`].
+const OTHER: &str = "bob";
+
+impl Interrupted {
+    async fn new(control_v1: bool, bound: bool, creator: &str) -> Self {
+        let mut fixture = registration_fixture(control_v1).await;
+        if bound {
+            support::catalog_grants::publish_marker(&fixture.storage)
+                .await
+                .expect("marker");
+        }
+        let catalog = fixture.catalog_id("default").await;
+        let schema = fixture.id("sales").await;
+        seed_principal(&fixture.storage, OTHER)
+            .await
+            .expect("principal");
+        for (privilege, object) in [
+            ("USE_CATALOG", ("CATALOG", catalog.as_str())),
+            ("USE_SCHEMA", ("SCHEMA", schema.as_str())),
+            ("CREATE_TABLE", ("SCHEMA", schema.as_str())),
+        ] {
+            grant(&fixture.storage, OTHER, privilege, object)
+                .await
+                .expect("grant");
+        }
+        let storage = FaultyBackend::under(&mut fixture);
+        storage.fail(Some(("put", "iceberg_pointers")));
+        let (status, body) = register(&fixture, creator, REGISTER_KEY, STAGED, false).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        storage.fail(None);
+        let tables = "/api/v1/catalogs/default/schemas/sales/tables";
+        let tables = fixture.admin("GET", tables, None).await;
+        let table = id_of(&tables["tables"], "orders");
+        fixture.seed("TABLE", &table).await;
+        Self {
+            fixture,
+            storage,
+            table,
+        }
+    }
+
+    async fn grant(&self, user: &str, privilege: &str) {
+        grant(
+            &self.fixture.storage,
+            user,
+            privilege,
+            ("TABLE", &self.table),
+        )
+        .await
+        .expect("grant");
+    }
+
+    async fn is_published(&self) -> bool {
+        let pointer = arco_iceberg::pointer::IcebergTablePointer::storage_path(
+            &self.table.parse().expect("table UUID"),
+        );
+        let head = self.fixture.storage.head_raw(&pointer).await;
+        head.expect("head").is_some()
+    }
+
+    async fn assert_looks_unused(&self, user: &str, metadata: &str, overwrite: bool, what: &str) {
+        let answer = register(&self.fixture, user, REGISTER_KEY, metadata, overwrite).await;
+        let unused = register(
+            &self.fixture,
+            user,
+            UNUSED_REGISTER_KEY,
+            metadata,
+            overwrite,
+        )
+        .await;
+        assert_eq!(answer, unused, "{what}");
+    }
+}
+
+/// A registration that stopped before its pointer, and a retry that cannot read the
+/// metadata file for a while. The caller is told to send it again, and that finishes
+/// the table. Nobody else learns from the failure that the key was used.
+async fn a_failed_read_does_not_strand_a_registration(overwrite: bool) {
+    for (control_v1, bound) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("control_v1={control_v1} bound={bound} overwrite={overwrite}");
+        let creator = if bound { OWNER } else { ADMIN };
+        let interrupted = Interrupted::new(control_v1, bound, creator).await;
+        let Interrupted {
+            fixture, storage, ..
+        } = &interrupted;
+        if creator == OWNER {
+            interrupted.grant(OWNER, "SELECT").await;
+        }
+        let before = fixture.content("sales").await;
+
+        storage.fail(Some(("get", STAGED)));
+        let retry = register(fixture, creator, REGISTER_KEY, STAGED, overwrite).await;
+        assert_eq!(
+            retry.0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{what}: {}",
+            retry.1
+        );
+        interrupted
+            .assert_looks_unused(OTHER, STAGED, overwrite, &what)
+            .await;
+        if !bound {
+            interrupted
+                .assert_looks_unused(OWNER, STAGED, overwrite, &what)
+                .await;
+        }
+        // One who may replace the table gets as far as the file, and replaces nothing.
+        interrupted.grant(OTHER, "MANAGE").await;
+        interrupted
+            .assert_looks_unused(OTHER, STAGED, overwrite, &what)
+            .await;
+        assert_eq!(fixture.content("sales").await, before, "{what}");
+        assert!(!interrupted.is_published().await, "{what}");
+
+        storage.fail(None);
+        let (status, body) = register(fixture, creator, REGISTER_KEY, STAGED, overwrite).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        let id = &body["metadata"]["table-uuid"];
+        assert_eq!(*id, interrupted.table.as_str(), "{what}: {body}");
+        assert!(interrupted.is_published().await, "{what}");
+        assert_eq!(fixture.content("sales").await, before, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_does_not_strand_a_registration_to_create() {
+    a_failed_read_does_not_strand_a_registration(false).await;
+}
+
+#[tokio::test]
+async fn a_failed_read_does_not_strand_a_registration_to_overwrite() {
+    a_failed_read_does_not_strand_a_registration(true).await;
+}
+
+/// The record of the key is a separate object on the legacy authority. While it cannot
+/// be read, nobody knows whose key it is, and the retry is not refused for good.
+#[tokio::test]
+async fn an_unreadable_key_record_does_not_strand_a_registration() {
+    let record = arco_catalog::idempotency::CatalogOperation::RegisterTableInSchema.as_str();
+    for overwrite in [false, true] {
+        let interrupted = Interrupted::new(false, true, OWNER).await;
+        let Interrupted {
+            fixture, storage, ..
+        } = &interrupted;
+        interrupted.grant(OWNER, "SELECT").await;
+        let before = fixture.content("sales").await;
+        storage.fail(Some(("get", record)));
+        let (status, body) = register(fixture, OWNER, REGISTER_KEY, STAGED, overwrite).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        storage.fail(None);
+        let (status, body) = register(fixture, OWNER, REGISTER_KEY, STAGED, overwrite).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(interrupted.is_published().await, "{body}");
+        assert_eq!(fixture.content("sales").await, before);
+    }
+}
+
+/// Without its metadata file a registration cannot be repeated. The retry is decided
+/// like a new request, and replaces nothing.
+#[tokio::test]
+async fn a_registration_retry_without_its_metadata_file_is_a_new_request() {
+    for control_v1 in [false, true] {
+        let interrupted = Interrupted::new(control_v1, true, OWNER).await;
+        let fixture = &interrupted.fixture;
+        let before = fixture.content("sales").await;
+        fixture.storage.delete(STAGED).await.expect("delete");
+        for overwrite in [false, true] {
+            let (status, body) = register(fixture, OWNER, REGISTER_KEY, STAGED, overwrite).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{control_v1}: {body}");
+            let text = body.to_string();
+            assert!(text.contains("completed_read_access_required"), "{body}");
+        }
+        interrupted.grant(OWNER, "MANAGE").await;
+        for (overwrite, wanted, error) in [
+            (false, StatusCode::CONFLICT, "AlreadyExistsException"),
+            (true, StatusCode::BAD_REQUEST, "BadRequestException"),
+        ] {
+            let (status, body) = register(fixture, OWNER, REGISTER_KEY, STAGED, overwrite).await;
+            assert_eq!(status, wanted, "{control_v1}: {body}");
+            assert_eq!(body["error"]["type"], error, "{control_v1}: {body}");
+        }
+        assert_eq!(fixture.content("sales").await, before, "{control_v1}");
+    }
+}
+
+/// The caller's own key does not tell whether another file exists or can be read.
+#[tokio::test]
+async fn an_own_registration_key_tells_nothing_about_another_file() {
+    const SAME: &str = "staged/metadata/same-content.metadata.json";
+    const ABSENT: &str = "staged/metadata/absent.metadata.json";
+    for control_v1 in [false, true] {
+        for overwrite in [false, true] {
+            let interrupted = Interrupted::new(control_v1, true, OWNER).await;
+            let Interrupted {
+                fixture, storage, ..
+            } = &interrupted;
+            let content = fixture.storage.get_raw(STAGED).await.expect("metadata");
+            fixture
+                .storage
+                .put_raw(SAME, content, arco_core::storage::WritePrecondition::None)
+                .await
+                .expect("stage a copy");
+            let mut answers = Vec::new();
+            for (metadata, fault) in [(SAME, None), (ABSENT, None), (SAME, Some(("get", SAME)))] {
+                let what = format!("{control_v1} {overwrite} {metadata} {fault:?}");
+                storage.fail(fault);
+                storage.take_reads_of("staged/");
+                let used = register(fixture, OWNER, REGISTER_KEY, metadata, overwrite).await;
+                // The receipt holds what the request is compared with.
+                if control_v1 {
+                    assert_eq!(storage.take_reads_of("staged/"), 0, "{what}");
+                }
+                let unused =
+                    register(fixture, OWNER, UNUSED_REGISTER_KEY, metadata, overwrite).await;
+                assert_eq!(used, unused, "{what}");
+                answers.push(used);
+            }
+            assert!(
+                answers.iter().all(|answer| *answer == answers[0]),
+                "{answers:?}"
+            );
+        }
+    }
+}
+
+/// Another table that has the files now does not tell a creator without read access
+/// that the registered table is gone.
+#[tokio::test]
+async fn a_table_on_the_same_files_does_not_tell_that_the_registered_one_is_gone() {
+    for control_v1 in [false, true] {
+        for location in ["warehouse/orders", "staged"] {
+            let what = format!("control_v1={control_v1} {location}");
+            let fixture = registration_fixture(control_v1).await;
+            support::catalog_grants::publish_marker(&fixture.storage)
+                .await
+                .expect("marker");
+            let (status, body) = register(&fixture, OWNER, REGISTER_KEY, STAGED, false).await;
+            assert_eq!(status, StatusCode::OK, "{what}: {body}");
+            let live = register(&fixture, OWNER, REGISTER_KEY, STAGED, false).await;
+            assert_eq!(live.0, StatusCode::FORBIDDEN, "{what}: {}", live.1);
+
+            let table = "/api/v1/namespaces/sales/tables/orders";
+            fixture.admin("DELETE", table, None).await;
+            let mut other = native_table("other");
+            other["format"] = json!("parquet");
+            other["location"] = json!(format!("tenant={TENANT}/workspace={WORKSPACE}/{location}"));
+            let tables = "/api/v1/catalogs/default/schemas/sales/tables";
+            fixture.admin("POST", tables, Some(other)).await;
+            let gone = register(&fixture, OWNER, REGISTER_KEY, STAGED, false).await;
+            assert_eq!(gone, live, "{what}");
+        }
+    }
+}
+
 /// The refusal of an Iceberg change without a principal does not tell whether the
 /// workspace is ready.
 #[tokio::test]

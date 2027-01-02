@@ -583,9 +583,12 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   principal, or the object of a delete, answers only a metastore administrator. That
   is every receipt of a scope without the format marker. A retry of an Iceberg create
   or registration needs read access to the table, and without it does not tell
-  whether the table still exists. The key of an Iceberg registration admits only the
-  same request, so it no longer skips the check on the table that a new request would
-  replace. A retry of a namespace create shows the namespace only to a caller who may
+  whether the table still exists. The key of an Iceberg registration now admits only
+  a request with the same table name and `metadata-location`, whose metadata file
+  still has the recorded table location and properties. Any other request is checked
+  like a new one. `overwrite` and the rest of the file are not compared. A retry that
+  cannot read the file for a moment gets `503` instead of a final error. If the file
+  was removed, it can get `AlreadyExistsException`. A retry of a namespace create shows the namespace only to a caller who may
   see it. A binary from before this change cannot read the new receipts of deletes. A legacy catalog snapshot in which
   a name leads to two objects is refused.
 

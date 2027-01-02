@@ -8,7 +8,7 @@
 //! - `GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials` - Get credentials
 //! - `POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/metrics` - Report metrics (ICE-8)
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use axum::extract::{Extension, Path, Query, State};
@@ -24,9 +24,10 @@ use arco_catalog::authz::object_access::{CallerView, CatalogAccess};
 use arco_catalog::table_location::ClaimedFiles;
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{
-    CatalogAuthority, MutationTarget, RecordedCreate, RegisterTableInSchemaRequest,
-    TableExpectation,
+    CatalogAuthority, CatalogError, MutationTarget, RecordedCreate, RegisterTableInSchemaRequest,
+    Table, TableExpectation,
 };
+use arco_core::error::Error as StorageError;
 use arco_core::{ScopedStorage, TableFormat};
 
 use crate::audit::{
@@ -338,7 +339,11 @@ async fn create_table(
         message: format!("Failed to hash create request: {e}"),
     })?;
     let options = options.with_request_digest(body_digest);
-    let request = iceberg_registration(&req.name, &table_location, &req.properties);
+    let request = iceberg_registration(
+        &req.name,
+        &table_location,
+        req.properties.clone().into_iter().collect(),
+    );
     let recorded = catalog
         .recorded_native_registration(&namespace_name, &request, &options)
         .await
@@ -1231,21 +1236,25 @@ async fn register_table(
 
     // The table that an earlier attempt of this request registered is not one
     // to replace: the registration below answers with it.
-    let earlier = earlier_registration(
+    let earlier = EarlierRegistration::find(
+        &state,
+        &ctx,
         &catalog,
         &storage,
-        &ctx,
-        &namespace_name,
-        &req,
-        &registration_options,
+        &KeyedRequest {
+            namespace: &namespace_name,
+            name: &req.name,
+            metadata_location: &req.metadata_location,
+            options: &registration_options,
+        },
+        existing.as_ref(),
     )
-    .await;
-    let recorded = earlier.as_ref().ok().and_then(Option::as_ref);
-    let recorded = recorded.map(|(recorded, _)| recorded);
+    .await?;
+    let recorded = earlier.recorded.as_ref();
     let mut denial = ReplayDenial::of(&state, &ctx, &schema, recorded).await?;
     let drops_existing = existing
         .as_ref()
-        .is_some_and(|existing| recorded.is_none_or(|recorded| recorded.id != existing.id));
+        .is_some_and(|existing| !earlier.answers_with(&existing.id));
     if let Some(existing) = existing.as_ref().filter(|_| drops_existing) {
         // The Iceberg routes do not show a table of another format, so an
         // overwrite does not drop one either.
@@ -1260,61 +1269,28 @@ async fn register_table(
         let allowed = authority::require(&state, &ctx, &access, "drop_table_denied").await;
         denial.instead_of(allowed)?;
     }
-    let earlier = earlier?;
 
-    // The response returns this file, so it must not belong to another table.
-    // Checked before the read, so the answer does not tell whether it exists.
     let replaced = existing.as_ref().map(|table| table.id.as_str());
-    let (_, tables) = catalog
-        .tables_at_current_cut()
-        .await
-        .map_err(IcebergError::from)?;
-    let claimed = ClaimedFiles::new(&storage, &tables, replaced).map_err(IcebergError::from)?;
-    claimed
-        .require_unclaimed(&req.metadata_location)
-        .map_err(IcebergError::from)?;
-
-    let mut metadata = match earlier {
-        Some((_, metadata)) => metadata,
-        None => read_source_metadata(&storage, &ctx, &req.metadata_location).await?,
-    };
-
-    // #358: a registered metadata file is entirely client-controlled and is
-    // persisted wholesale, so both of its location channels must satisfy
-    // storage governance when it is enabled for this scope. Validating only
-    // `metadata.location` left a bypass: a metadata file whose advertised
-    // location is governed but whose properties name a foreign bucket.
-    validate_client_supplied_location(&storage, &ctx.workspace, &metadata.location).await?;
-    validate_location_bearing_table_properties(&storage, &ctx.workspace, &metadata.properties)
-        .await?;
-    let storage_relative_location =
-        resolve_metadata_path(&metadata.location, &ctx.tenant, &ctx.workspace).map_err(|e| {
-            IcebergError::BadRequest {
-                message: format!(
-                    "Invalid table location '{}' in metadata file: {e}",
-                    metadata.location
-                ),
-                error_type: "BadRequestException",
-            }
-        })?;
-
-    // The registration checks this again on the state that it commits on. An
-    // overwrite drops the old table first, so refuse it while that one exists.
-    for path in std::iter::once(&metadata.location).chain(
-        metadata
-            .properties
-            .iter()
-            .filter(|(key, _)| is_location_bearing_property(key))
-            .map(|(_, path)| path),
-    ) {
-        claimed
-            .require_unclaimed(path)
-            .map_err(IcebergError::from)?;
-    }
+    let source = check_source(
+        &catalog,
+        &storage,
+        &ctx,
+        replaced,
+        &req.metadata_location,
+        earlier.source,
+    )
+    .await;
+    // Another table can have the files by now, which would tell that the one of this
+    // request is gone.
+    let (mut metadata, storage_relative_location) = denial.instead_of(source)?;
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let request = iceberg_registration(&req.name, &metadata.location, &metadata.properties);
+    let request = iceberg_registration(
+        &req.name,
+        &metadata.location,
+        metadata.properties.clone().into_iter().collect(),
+    );
 
     // A registration that its key answers or refuses drops nothing. The drop and
     // the registration are two commits: if the second one fails, the old entry is
@@ -1392,7 +1368,7 @@ async fn register_table(
 fn iceberg_registration(
     name: &str,
     location: &str,
-    properties: &HashMap<String, String>,
+    properties: BTreeMap<String, String>,
 ) -> RegisterTableInSchemaRequest {
     RegisterTableInSchemaRequest {
         name: name.to_string(),
@@ -1400,53 +1376,224 @@ fn iceberg_registration(
         location: Some(location.to_string()),
         format: Some("iceberg".to_string()),
         table_type: None,
-        properties: Some(properties.clone().into_iter().collect()),
+        properties: Some(properties),
         columns: vec![],
     }
 }
 
-/// What an earlier attempt of exactly this registration recorded, with the metadata
-/// that the request names.
+/// A registration with an idempotency key.
+struct KeyedRequest<'a> {
+    namespace: &'a str,
+    name: &'a str,
+    metadata_location: &'a str,
+    /// They bind `metadata_location`.
+    options: &'a WriteOptions,
+}
+
+/// What is known from the key of a registration before it is decided.
+struct EarlierRegistration {
+    /// The finished or reserved attempt of this same request.
+    recorded: Option<RecordedCreate>,
+    /// The metadata file still gives the registration that was recorded.
+    repeatable: bool,
+    /// What reading the metadata file gave, if it was read to find that out.
+    source: Option<IcebergResult<TableMetadata>>,
+}
+
+impl EarlierRegistration {
+    /// The key says nothing about this request, as if it was never used.
+    const fn unused(source: Option<IcebergResult<TableMetadata>>) -> Self {
+        Self {
+            recorded: None,
+            repeatable: false,
+            source,
+        }
+    }
+
+    /// Whether the registration answers with this table instead of replacing it. A
+    /// retry whose metadata file is gone or has changed is decided like a new request.
+    fn answers_with(&self, table_id: &str) -> bool {
+        let recorded = self.recorded.as_ref();
+        self.repeatable && recorded.is_some_and(|recorded| recorded.id == table_id)
+    }
+
+    /// Finds the earlier attempt of this request by this caller.
+    ///
+    /// The record binds the metadata location of the request, and the table location
+    /// and properties that the file had. The latter two are also in the `control/v1`
+    /// receipt, and in the catalog entry on the legacy authority, whose record is only
+    /// a hash. So the request is compared before the file is read.
+    ///
+    /// Only a request that this proves to be the recorded one, by the recorded caller
+    /// or an administrator, gets an error of its own: a temporary failure to read the
+    /// file, which it has to send again to finish its table. In every other case a key
+    /// is the same as an unused one, whatever reading the file gives. Such a file is
+    /// read here only on the legacy authority, when the catalog entry is gone or was
+    /// changed, and the outcome is kept for the answer that an unused key gets.
+    async fn find(
+        state: &IcebergState,
+        ctx: &IcebergRequestContext,
+        catalog: &CatalogAuthority,
+        storage: &ScopedStorage,
+        request: &KeyedRequest<'_>,
+        existing: Option<&Table>,
+    ) -> IcebergResult<Self> {
+        let keyed = match catalog.keyed_native_registration(request.options).await {
+            Ok(Some(keyed)) => keyed,
+            Ok(None) => return Ok(Self::unused(None)),
+            // Without the record nobody can tell whose key it is. To call the key
+            // unused would end a retry of the recorded caller, so everyone may send
+            // the request again.
+            Err(error @ CatalogError::Storage { .. }) => return Err(error.into()),
+            // A damaged record is reported after the caller's rights are checked.
+            Err(error) => return Ok(Self::unused(Some(Err(error.into())))),
+        };
+        let same_request = async |location: &str, properties: BTreeMap<String, String>| {
+            let registration = iceberg_registration(request.name, location, properties);
+            catalog
+                .recorded_native_registration(request.namespace, &registration, request.options)
+                .await
+                .map_err(IcebergError::from)
+        };
+
+        let receipt = keyed.registered.is_some();
+        let entry = keyed
+            .registered
+            .as_ref()
+            .or_else(|| existing.filter(|existing| existing.id == keyed.table_id));
+        let proven = match entry {
+            Some(entry) => {
+                let location = entry.location.as_deref().unwrap_or_default();
+                same_request(location, entry.properties.clone().unwrap_or_default()).await?
+            }
+            None => None,
+        };
+        if receipt && proven.is_none() {
+            return Ok(Self::unused(None));
+        }
+
+        let source = read_source_metadata(storage, ctx, request.metadata_location).await;
+        match (&source, proven) {
+            (Ok(metadata), proven) => {
+                let properties = metadata.properties.clone().into_iter().collect();
+                let recorded = same_request(&metadata.location, properties).await?;
+                Ok(Self {
+                    repeatable: recorded.is_some(),
+                    recorded: recorded.or(proven),
+                    source: Some(source),
+                })
+            }
+            (Err(error), Some(recorded)) => {
+                if !error.status_code().is_server_error() {
+                    return Ok(Self {
+                        recorded: Some(recorded),
+                        repeatable: false,
+                        source: Some(source),
+                    });
+                }
+                let admitted = keyed.attributed
+                    || authority::read_view(state, ctx)
+                        .await
+                        .is_ok_and(|view| view.is_administrator());
+                if admitted {
+                    return source.map(|_| Self::unused(None));
+                }
+                Ok(Self::unused(Some(source)))
+            }
+            (Err(_), None) => Ok(Self::unused(Some(source))),
+        }
+    }
+}
+
+/// Reads the metadata file to register and checks the locations that it names. Returns
+/// the file's content and the table location within the workspace.
 ///
-/// The record binds the content of that file, so the file has to be read to compare
-/// the request. Nothing about the file is reported: a key that is for another
-/// request or caller, or a file that cannot be read, is the same as an unused key.
-async fn earlier_registration(
+/// `source` is the outcome of an earlier read in this request, which is not repeated:
+/// the request was already decided on it.
+async fn check_source(
     catalog: &CatalogAuthority,
     storage: &ScopedStorage,
     ctx: &IcebergRequestContext,
-    namespace: &str,
-    req: &RegisterTableRequest,
-    options: &WriteOptions,
-) -> IcebergResult<Option<(RecordedCreate, TableMetadata)>> {
-    let recorded = catalog.keyed_native_registration(options).await;
-    if recorded.map_err(IcebergError::from)?.is_none() {
-        return Ok(None);
-    }
-    let Ok(metadata) = read_source_metadata(storage, ctx, &req.metadata_location).await else {
-        return Ok(None);
-    };
-    let request = iceberg_registration(&req.name, &metadata.location, &metadata.properties);
-    let recorded = catalog
-        .recorded_native_registration(namespace, &request, options)
+    replaced: Option<&str>,
+    metadata_location: &str,
+    source: Option<IcebergResult<TableMetadata>>,
+) -> IcebergResult<(TableMetadata, String)> {
+    // The response returns this file, so it must not belong to another table.
+    // Checked before the read, so the answer does not tell whether it exists.
+    let (_, tables) = catalog
+        .tables_at_current_cut()
         .await
         .map_err(IcebergError::from)?;
-    Ok(recorded.map(|recorded| (recorded, metadata)))
+    let claimed = ClaimedFiles::new(storage, &tables, replaced).map_err(IcebergError::from)?;
+    claimed
+        .require_unclaimed(metadata_location)
+        .map_err(IcebergError::from)?;
+
+    let metadata = match source {
+        Some(source) => source?,
+        None => read_source_metadata(storage, ctx, metadata_location).await?,
+    };
+
+    // #358: a registered metadata file is entirely client-controlled and is
+    // persisted wholesale, so both of its location channels must satisfy
+    // storage governance when it is enabled for this scope. Validating only
+    // `metadata.location` left a bypass: a metadata file whose advertised
+    // location is governed but whose properties name a foreign bucket.
+    validate_client_supplied_location(storage, &ctx.workspace, &metadata.location).await?;
+    validate_location_bearing_table_properties(storage, &ctx.workspace, &metadata.properties)
+        .await?;
+    let storage_relative_location =
+        resolve_metadata_path(&metadata.location, &ctx.tenant, &ctx.workspace).map_err(|e| {
+            IcebergError::BadRequest {
+                message: format!(
+                    "Invalid table location '{}' in metadata file: {e}",
+                    metadata.location
+                ),
+                error_type: "BadRequestException",
+            }
+        })?;
+
+    // The registration checks this again on the state that it commits on. An
+    // overwrite drops the old table first, so refuse it while that one exists.
+    for path in std::iter::once(&metadata.location).chain(
+        metadata
+            .properties
+            .iter()
+            .filter(|(key, _)| is_location_bearing_property(key))
+            .map(|(_, path)| path),
+    ) {
+        claimed
+            .require_unclaimed(path)
+            .map_err(IcebergError::from)?;
+    }
+    Ok((metadata, storage_relative_location))
 }
 
+/// A file that is absent or not valid metadata is the request's error. Any other failed
+/// read is temporary, and the same request can succeed later.
 async fn read_source_metadata(
     storage: &ScopedStorage,
     ctx: &IcebergRequestContext,
     location: &str,
 ) -> IcebergResult<TableMetadata> {
     let path = resolve_metadata_path(location, &ctx.tenant, &ctx.workspace)?;
-    let bytes = storage
-        .get_raw(&path)
-        .await
-        .map_err(|e| IcebergError::BadRequest {
-            message: format!("Cannot read metadata at {location}: {e}"),
+    let bytes = storage.get_raw(&path).await.map_err(|error| match error {
+        StorageError::NotFound(_)
+        | StorageError::ResourceNotFound { .. }
+        | StorageError::InvalidInput(_)
+        | StorageError::InvalidId { .. }
+        | StorageError::TenantIsolation { .. } => IcebergError::BadRequest {
+            message: format!("Cannot read metadata at {location}: {error}"),
             error_type: "BadRequestException",
-        })?;
+        },
+        error => {
+            tracing::warn!(%error, "cannot read the metadata file to register");
+            IcebergError::ServiceUnavailable {
+                message: "The metadata file cannot be read at the moment".to_string(),
+                retry_after_seconds: Some(5),
+            }
+        }
+    })?;
     serde_json::from_slice(&bytes).map_err(|e| IcebergError::BadRequest {
         message: format!("Invalid metadata file: {e}"),
         error_type: "BadRequestException",

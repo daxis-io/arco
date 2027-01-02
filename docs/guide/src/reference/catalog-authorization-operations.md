@@ -341,6 +341,15 @@ The following also changes:
   and is refused with `403` and `completed_read_access_required` without it, whether
   or not the object still exists. A retry of the native create of a namespace is then
   answered with the status only, or with `409` on the legacy authority.
+- The key of an Iceberg registration covers the table name, the
+  `metadata-location`, and the table location and properties in that metadata file.
+  It does not cover the rest of the file, or `overwrite`, which a retry may change.
+  - If the file cannot be read for a moment, the retry of the recorded caller gets
+    `503`. Send it again with the same key to finish the table.
+  - If the file was removed after the registration, the server cannot repeat it. The
+    retry is then treated as a new request: it gets `AlreadyExistsException` while
+    the table exists, or `400` with `overwrite`. Keep the file until the registration
+    has succeeded.
 - On the legacy authority, a native create of a schema or table is refused with `412`
   when its catalog or schema was replaced during the request. The refusal is recorded
   for its `Idempotency-Key`, like every other `4xx`. A retry with that key gets the

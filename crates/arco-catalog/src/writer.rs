@@ -48,7 +48,7 @@ use arco_core::{
 
 use crate::authz::object_access::ObjectPath;
 use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
-use crate::catalog_authority::{RecordedCreate, TableExpectation};
+use crate::catalog_authority::{KeyedRegistration, RecordedCreate, TableExpectation};
 use crate::error::{CatalogError, Result};
 use crate::event_writer::EventWriter;
 use crate::idempotency::{
@@ -5962,17 +5962,25 @@ impl CatalogWriter {
 
     /// The table that an earlier attempt with the key in `opts` registered or
     /// reserved an ID for, if this caller may learn of it. Reads only.
-    pub(crate) async fn keyed_registration(&self, opts: &WriteOptions) -> Result<Option<String>> {
+    pub(crate) async fn keyed_registration(
+        &self,
+        opts: &WriteOptions,
+    ) -> Result<Option<KeyedRegistration>> {
         let Some(marker) = self.registration_marker(opts).await? else {
             return Ok(None);
         };
         let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         let family = CatalogOperation::RegisterTableInSchema.as_str();
         let binding = identity.request_binding(family, &marker.request_hash)?;
-        Ok(marker
-            .admits(&marker.request_hash, binding.as_ref())
-            .then_some(marker.entity_id)
-            .flatten())
+        if !marker.admits(&marker.request_hash, binding.as_ref()) {
+            return Ok(None);
+        }
+        let attributed = marker.binding().is_some();
+        Ok(marker.entity_id.map(|table_id| KeyedRegistration {
+            table_id,
+            attributed,
+            registered: None,
+        }))
     }
 
     /// The table that an earlier attempt of exactly this registration, by this

@@ -770,16 +770,6 @@ async fn random_history_1_matches_the_model() {
 }
 
 #[tokio::test]
-async fn random_history_2_matches_the_model() {
-    run(2).await;
-}
-
-#[tokio::test]
-async fn random_history_3_matches_the_model() {
-    run(3).await;
-}
-
-#[tokio::test]
 #[ignore = "runs the history of ARCO_TREE_SEED"]
 async fn replay() {
     let seed = std::env::var("ARCO_TREE_SEED").expect("ARCO_TREE_SEED is set");

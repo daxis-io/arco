@@ -1,6 +1,9 @@
 //! Durable exclusion between retained-root publication and mutating GC runs.
 
 mod bounded;
+// Codec only. The epoch version that carries this intent removes the gate.
+#[cfg(test)]
+pub(crate) mod hold_intent;
 mod restore_intent;
 pub(crate) use bounded::{BoundedMutation, RetainedPointerSend};
 pub(crate) use restore_intent::ArmedRestorePublicationIntent;

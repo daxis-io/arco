@@ -30,19 +30,19 @@ use crate::workspace_snapshot::{
     retention_pin_revision_path,
 };
 
-const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
 const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const DESCRIPTOR_PREFIX: &str = "retention/managed-delta/";
 const MAX_DESCRIPTOR_RECORDS: usize = 128;
 const MAX_PIN_RECORDS: usize = 384;
 const HOLD_TTL: TimeDelta = TimeDelta::minutes(5);
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Descriptor {
-    catalog_id: uuid::Uuid,
-    input_identity: Value,
-    objects: Vec<ManagedDeltaSnapshotObject>,
+pub(crate) struct Descriptor {
+    pub(crate) catalog_id: uuid::Uuid,
+    pub(crate) input_identity: Value,
+    pub(crate) objects: Vec<ManagedDeltaSnapshotObject>,
 }
 
 fn invalid() -> CatalogError {
@@ -131,7 +131,7 @@ fn delta_target(id: &str, plan_id: &str) -> RetentionTarget {
 }
 
 impl Descriptor {
-    fn reference(
+    pub(crate) fn reference(
         &self,
         storage: &ScopedStorage,
         descriptor_sha256: String,
@@ -190,7 +190,7 @@ impl Descriptor {
         Ok(reference)
     }
 
-    fn source_paths(&self, reference: &ManagedDeltaSnapshotRef) -> Result<Vec<String>> {
+    pub(crate) fn source_paths(&self, reference: &ManagedDeltaSnapshotRef) -> Result<Vec<String>> {
         let paths = DeltaPaths::legacy(reference.table_id);
         let root = paths.table_root();
         let logs = usize::try_from(reference.delta_version + 1).map_err(CatalogError::storage)?;

@@ -18,14 +18,17 @@ use std::sync::Arc;
 
 use arco_catalog::writer::Table;
 use arco_catalog::{
-    CatalogAuthority, CatalogError, KeyedTableReplay, MutationTarget, TableExpectation,
+    CatalogAuthority, CatalogAuthorityKind, CatalogError, CompletedChanges, KeyedTableReplay,
+    MutationTarget, TableExpectation, WriteOptions,
 };
 use arco_core::ControlPlaneScope;
 use arco_iceberg::context::IcebergRequestContext;
 use arco_iceberg::error::{IcebergError, IcebergResult};
 use arco_iceberg::state::ObjectAuthorizer;
 use arco_uc::catalog_access::{CallerView, CatalogAccess, ObjectPath};
+use axum::Json;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
@@ -171,6 +174,64 @@ impl TableReadView {
     }
 }
 
+/// What the caller finished earlier with the key of this request, if the scope
+/// keeps receipts that name their caller.
+///
+/// A retry asks this before anything else. The names in it may lead to nothing
+/// now, or to another object, so they cannot authorize it.
+pub async fn completed_changes(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> Result<Option<CompletedChanges>, ApiError> {
+    let kind = state
+        .catalog_authority_bindings()
+        .resolve(&ctx.tenant, &ctx.workspace);
+    if ctx.idempotency_key.is_none()
+        || ctx.user_id.as_deref().is_none_or(str::is_empty)
+        || kind != CatalogAuthorityKind::ControlV1
+    {
+        return Ok(None);
+    }
+    let authority = catalog_authority::resolve(state, ctx).await?;
+    Ok(authority.into_completed_changes())
+}
+
+/// Lets a metastore administrator retry with a receipt that does not name its
+/// principal or its object. Everyone else is refused it (ADR-045 section 7.5).
+pub async fn with_receipt_access(
+    state: &AppState,
+    ctx: &RequestContext,
+    options: WriteOptions,
+) -> WriteOptions {
+    let kind = state
+        .catalog_authority_bindings()
+        .resolve(&ctx.tenant, &ctx.workspace);
+    if ctx.idempotency_key.is_none() || kind != CatalogAuthorityKind::ControlV1 {
+        return options;
+    }
+    match TableReadView::resolve(state, ctx).await {
+        Ok(view) if view.0.is_administrator() => options.with_unattributed_receipts(),
+        _ => options,
+    }
+}
+
+/// The view that decides what the answer to a finished change may show. `None`
+/// for a caller without any right, or when the view is unavailable or stale: the
+/// request is then refused like a new one.
+pub async fn completed_change_view(state: &AppState, ctx: &RequestContext) -> Option<CallerView> {
+    let view = TableReadView::resolve(state, ctx).await.ok()?;
+    Some(view.0).filter(CallerView::is_admitted)
+}
+
+/// The answer to a finished create. Without current read access to the recorded
+/// object it is the status only (ADR-045 section 7.3).
+pub fn completed_create<T: serde::Serialize>(content: Option<T>) -> Response {
+    content.map_or_else(
+        || Json(serde_json::json!({"status": "committed", "replayed": true})).into_response(),
+        |content| (StatusCode::CREATED, Json(content)).into_response(),
+    )
+}
+
 /// Decides the Iceberg REST routes with the same rules and permission view as
 /// the native ones.
 pub struct IcebergAuthorizer(pub Arc<AppState>);
@@ -211,6 +272,16 @@ impl ObjectAuthorizer for IcebergAuthorizer {
             .map_err(|error| iceberg_error(&error))
     }
 
+    fn require_principal(
+        &self,
+        ctx: &IcebergRequestContext,
+        operation: &'static str,
+    ) -> IcebergResult<()> {
+        require_principal(&native_context(ctx), operation)
+            .map(|_| ())
+            .map_err(|error| iceberg_error(&error))
+    }
+
     async fn read_view(&self, ctx: &IcebergRequestContext) -> IcebergResult<CallerView> {
         TableReadView::resolve(&self.0, &native_context(ctx))
             .await
@@ -224,9 +295,9 @@ impl ObjectAuthorizer for IcebergAuthorizer {
 ///
 /// `replay` is the read-only receipt probe for this request's key. When it
 /// finds a receipt that admits the caller, the target is the table that
-/// receipt recorded, not whatever the name resolves to now. A receipt that
-/// records no table is authorized at the schema, which covers any table the
-/// name resolved to. Without a receipt the target is the table the name
+/// receipt recorded, in the schema that held it, not whatever the names resolve
+/// to now. A receipt that does not record them admits only a metastore
+/// administrator. Without a receipt the target is the table the name
 /// resolves to, and an absent name is authorized at its schema, so the
 /// authority's not-found outcome is only reachable by a principal that could
 /// manage the schema. The returned expectation and schema path carry that
@@ -254,7 +325,8 @@ pub async fn authorize_table_mutation(
         .await
         .map_err(ApiError::from)?;
     let current = current_table_id(reader, schema, table).await?;
-    let target = MutationTarget::resolve(current, replay.await);
+    let target = MutationTarget::resolve(path, current, replay.await);
+    let path = target.path().clone();
     let access = target.table_id().map_or_else(
         || CatalogAccess::manage_schema(&path),
         |id| CatalogAccess::manage_table(&path, id),

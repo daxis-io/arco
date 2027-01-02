@@ -1,6 +1,6 @@
 //! Immutable catalog read models pinned to published snapshot identity.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use arco_core::ScopedStorage;
 
@@ -50,6 +50,33 @@ pub struct CatalogReadModel {
     columns_by_table_id: HashMap<String, Vec<Column>>,
 }
 
+/// Refuses a snapshot in which a name leads to two catalogs, or to two schemas of
+/// one catalog. The lookups here could then disagree about the object, so a change
+/// could be authorized on one and made to the other.
+///
+/// The writer refuses such a name, so only a damaged snapshot has one.
+fn require_unique_names(catalogs: &[Catalog], schemas: &[Schema]) -> Result<()> {
+    let duplicate = |entity: &str, name: &str| CatalogError::InvariantViolation {
+        message: format!("catalog snapshot has two {entity} named '{name}'"),
+    };
+    let mut ids = HashMap::new();
+    for catalog in catalogs {
+        if ids.insert(catalog.name.as_str(), &catalog.id).is_some() {
+            return Err(duplicate("catalogs", &catalog.name));
+        }
+    }
+    let default = ids.get("default").copied();
+    let mut names = HashSet::new();
+    for schema in schemas {
+        // A schema from before catalogs had records belongs to `default`.
+        let parent = schema.catalog_id.as_ref().or(default);
+        if !names.insert((parent, schema.name.as_str())) {
+            return Err(duplicate("schemas", &schema.name));
+        }
+    }
+    Ok(())
+}
+
 impl CatalogReadModel {
     /// Loads and decodes all catalog snapshot files for one manifest.
     pub async fn load(storage: &ScopedStorage, manifest: &CatalogDomainManifest) -> Result<Self> {
@@ -90,6 +117,7 @@ impl CatalogReadModel {
             .map(Column::from)
             .collect::<Vec<_>>();
 
+        require_unique_names(&catalogs, &namespaces)?;
         Ok(Self::from_parts(
             version, catalogs, namespaces, &tables, columns,
         ))
@@ -368,4 +396,57 @@ impl CatalogReadModel {
 
 fn join_snapshot_path(dir: &str, file: &str) -> String {
     format!("{}/{file}", dir.trim_end_matches('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog(id: &str, name: &str) -> Catalog {
+        Catalog {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            properties: None,
+            storage_root: None,
+            created_at: 0,
+            updated_at: 0,
+            owner_principal_id: None,
+        }
+    }
+
+    fn schema(id: &str, catalog_id: Option<&str>, name: &str) -> Schema {
+        Schema {
+            id: id.into(),
+            catalog_id: catalog_id.map(str::to_string),
+            name: name.into(),
+            description: None,
+            properties: None,
+            storage_root: None,
+            created_at: 0,
+            updated_at: 0,
+            owner_principal_id: None,
+        }
+    }
+
+    #[test]
+    fn a_snapshot_in_which_a_name_leads_to_two_objects_is_refused() {
+        let catalogs = [catalog("c1", "default"), catalog("c2", "lake")];
+        let same_name_elsewhere = [
+            schema("s1", Some("c1"), "sales"),
+            schema("s2", Some("c2"), "sales"),
+        ];
+        assert!(require_unique_names(&catalogs, &same_name_elsewhere).is_ok());
+
+        let twice = [catalog("c1", "lake"), catalog("c2", "lake")];
+        assert!(require_unique_names(&twice, &[]).is_err());
+        // A schema without a catalog ID belongs to `default`.
+        for parent in [Some("c1"), None] {
+            let twice = [
+                schema("s1", Some("c1"), "sales"),
+                schema("s2", parent, "sales"),
+            ];
+            assert!(require_unique_names(&catalogs, &twice).is_err());
+        }
+    }
 }

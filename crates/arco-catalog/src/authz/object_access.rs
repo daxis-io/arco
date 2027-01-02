@@ -658,6 +658,38 @@ impl<'a> TableVisibility<'a> {
             .any(|privilege| self.allows(&table, privilege))
     }
 
+    /// Whether the caller may see a catalog: it can browse it, or holds
+    /// `USE_CATALOG`, `CREATE_SCHEMA` or `MANAGE` on it.
+    #[must_use]
+    pub fn catalog_visible(&self, path: &ObjectPath) -> bool {
+        let object = CatalogAccess::catalog(path);
+        self.browse(path)
+            || [
+                Privilege::UseCatalog,
+                Privilege::CreateSchema,
+                Privilege::Manage,
+            ]
+            .into_iter()
+            .any(|privilege| self.allows(&object, privilege))
+    }
+
+    /// Whether the caller may see a schema: it can browse the catalog, or holds
+    /// `USE_CATALOG` on the catalog and `USE_SCHEMA`, `CREATE_TABLE` or `MANAGE`
+    /// on the schema.
+    #[must_use]
+    pub fn schema_visible(&self, path: &ObjectPath) -> bool {
+        let object = CatalogAccess::schema(path);
+        self.browse(path)
+            || (self.allows(&CatalogAccess::catalog(path), Privilege::UseCatalog)
+                && [
+                    Privilege::UseSchema,
+                    Privilege::CreateTable,
+                    Privilege::Manage,
+                ]
+                .into_iter()
+                .any(|privilege| self.allows(&object, privilege)))
+    }
+
     /// Whether a schema's table listing may be served: the caller can browse
     /// the catalog, or holds both usage gates. Each listed table is still
     /// filtered by [`Self::table_visible`].
@@ -721,6 +753,21 @@ impl CallerView {
                 &self.request_id,
             )
             .is_ok()
+    }
+
+    /// Whether the caller administers the metastore, which covers every object.
+    #[must_use]
+    pub fn is_administrator(&self) -> bool {
+        self.tables()
+            .allows(&Securable::Metastore, Privilege::Manage)
+    }
+
+    /// Whether the caller still has any right. A disabled principal has none, and
+    /// so cannot have a request answered from its receipt (ADR-045 section 7.1).
+    #[must_use]
+    pub fn is_admitted(&self) -> bool {
+        let mut rows = self.permissions.rows().iter();
+        rows.any(|row| row.principal_id == self.principal_id)
     }
 
     /// The caller's table visibility.

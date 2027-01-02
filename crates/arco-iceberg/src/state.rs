@@ -120,6 +120,20 @@ pub trait ObjectAuthorizer: Send + Sync + 'static {
         operation: &'static str,
     ) -> IcebergResult<()>;
 
+    /// Refuses a request without a principal as [`Self::require`] would, before
+    /// anything is read. An authorizer that needs no principal admits it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of a request without a principal.
+    fn require_principal(
+        &self,
+        _ctx: &IcebergRequestContext,
+        _operation: &'static str,
+    ) -> IcebergResult<()> {
+        Ok(())
+    }
+
     /// The view that table reads and listings are filtered by. It is resolved
     /// before any table is looked up.
     async fn read_view(&self, ctx: &IcebergRequestContext) -> IcebergResult<CallerView>;
@@ -140,6 +154,14 @@ impl ObjectAuthorizer for RefuseAll {
         &self,
         _ctx: &IcebergRequestContext,
         _access: &CatalogAccess,
+        _operation: &'static str,
+    ) -> IcebergResult<()> {
+        Err(authorization_not_configured())
+    }
+
+    fn require_principal(
+        &self,
+        _ctx: &IcebergRequestContext,
         _operation: &'static str,
     ) -> IcebergResult<()> {
         Err(authorization_not_configured())

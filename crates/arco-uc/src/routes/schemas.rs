@@ -11,6 +11,7 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -151,6 +152,23 @@ fn visible_schema_info(
         info.storage_root = None;
     }
     info
+}
+
+/// The answer to a retry of a finished create, update or rename of the schema,
+/// whose catalog had the name `catalog` at the time.
+fn completed_schema(
+    view: &common::DetailView,
+    catalog: &str,
+    schema: arco_catalog::writer::Schema,
+) -> Response {
+    let parent = ObjectPath::catalog(catalog, schema.catalog_id.clone());
+    let path = parent
+        .clone()
+        .with_schema(&schema.name, Some(schema.id.clone()));
+    let visible = view
+        .visibility()
+        .is_some_and(|view| view.schema_visible(&path));
+    common::completed_response(visible.then(|| visible_schema_info(view, &parent, catalog, schema)))
 }
 
 fn validate_storage_root(value: Option<String>) -> UnityCatalogResult<Option<String>> {
@@ -307,7 +325,7 @@ pub(crate) async fn post_schemas(
     State(state): State<UnityCatalogState>,
     Extension(ctx): Extension<UnityCatalogRequestContext>,
     payload: Json<CreateSchemaPayload>,
-) -> UnityCatalogResult<Json<SchemaInfo>> {
+) -> UnityCatalogResult<Response> {
     let Json(payload) = payload;
     let _ = payload.extra;
 
@@ -323,6 +341,22 @@ pub(crate) async fn post_schemas(
         "unity catalog create schema on authoritative catalog state"
     );
 
+    if let Some(changes) = common::completed_changes(&state, &ctx).await?
+        && let Some(schema) = changes
+            .create_schema_with_metadata(
+                &catalog_name,
+                &name,
+                payload.comment.as_deref(),
+                payload.properties.clone(),
+                storage_root.as_deref(),
+                common::writer_options(&state, &ctx),
+            )
+            .await
+            .map_err(common::map_catalog_error)?
+        && let Some(view) = common::completed_change_view(&state, &ctx).await?
+    {
+        return Ok(completed_schema(&view, &catalog_name, schema));
+    }
     let path =
         common::resolve_path(&state, &ctx, &catalog_name, None, "create_schema_denied").await?;
     common::require_catalog_access(
@@ -340,7 +374,12 @@ pub(crate) async fn post_schemas(
             payload.comment.as_deref(),
             payload.properties,
             storage_root.as_deref(),
-            common::writer_options(&state, &ctx).with_expected_path(path),
+            common::with_receipt_access(
+                &state,
+                &ctx,
+                common::writer_options(&state, &ctx).with_expected_path(path),
+            )
+            .await,
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -353,7 +392,7 @@ pub(crate) async fn post_schemas(
         schema_name = %name,
         "unity catalog created schema on authoritative catalog state"
     );
-    Ok(Json(schema_info(&catalog_name, schema)))
+    Ok(Json(schema_info(&catalog_name, schema)).into_response())
 }
 
 /// Gets a schema by full name (`catalog.schema`).
@@ -439,7 +478,7 @@ pub(crate) async fn update_schema(
     Extension(ctx): Extension<UnityCatalogRequestContext>,
     Path(full_name): Path<String>,
     payload: Json<UpdateSchemaPayload>,
-) -> UnityCatalogResult<Json<SchemaInfo>> {
+) -> UnityCatalogResult<Response> {
     let (catalog_name, schema_name) = parse_schema_full_name(&full_name)?;
     let Json(payload) = payload;
     reject_unknown_schema_patch_fields(&payload.extra)?;
@@ -458,6 +497,29 @@ pub(crate) async fn update_schema(
         "unity catalog update schema on authoritative catalog state"
     );
 
+    let renames = new_name.as_ref().is_some_and(|new| *new != schema_name);
+    let sets_storage_root = storage_root.is_some();
+    let patch = SchemaPatch {
+        description: payload.comment,
+        new_name,
+        properties: payload.properties,
+        storage_root,
+    };
+    if let Some(changes) = common::completed_changes(&state, &ctx).await?
+        && let Some(schema) = changes
+            .patch_schema(
+                &catalog_name,
+                &schema_name,
+                patch.clone(),
+                common::writer_options(&state, &ctx),
+            )
+            .await
+            .map_err(common::map_catalog_error)?
+        && let Some(view) = common::completed_change_view(&state, &ctx).await?
+    {
+        return Ok(completed_schema(&view, &catalog_name, schema));
+    }
+
     let path = common::resolve_path(
         &state,
         &ctx,
@@ -466,7 +528,7 @@ pub(crate) async fn update_schema(
         "update_schema_denied",
     )
     .await?;
-    let access = if new_name.as_ref().is_some_and(|new| *new != schema_name) {
+    let access = if renames {
         CatalogAccess::rename_schema(&path)
     } else {
         CatalogAccess::manage_schema(&path)
@@ -474,7 +536,7 @@ pub(crate) async fn update_schema(
     common::require_catalog_access(
         &state,
         &ctx,
-        &access.with_storage_root(storage_root.is_some()),
+        &access.with_storage_root(sets_storage_root),
         "update_schema_denied",
     )
     .await?;
@@ -483,17 +545,17 @@ pub(crate) async fn update_schema(
         .patch_schema(
             &catalog_name,
             &schema_name,
-            SchemaPatch {
-                description: payload.comment,
-                new_name,
-                properties: payload.properties,
-                storage_root,
-            },
-            common::writer_options(&state, &ctx).with_expected_path(path),
+            patch,
+            common::with_receipt_access(
+                &state,
+                &ctx,
+                common::writer_options(&state, &ctx).with_expected_path(path),
+            )
+            .await,
         )
         .await
         .map_err(common::map_catalog_error)?;
-    Ok(Json(schema_info(&catalog_name, schema)))
+    Ok(Json(schema_info(&catalog_name, schema)).into_response())
 }
 
 /// Deletes a schema.
@@ -535,6 +597,21 @@ pub(crate) async fn delete_schema(
         "unity catalog delete schema from authoritative catalog state"
     );
 
+    if let Some(changes) = common::completed_changes(&state, &ctx).await?
+        && let Some(dropped) = changes
+            .delete_schema(
+                &catalog_name,
+                &schema_name,
+                force,
+                common::writer_options(&state, &ctx),
+            )
+            .await
+            .map_err(common::map_catalog_error)?
+        && let Some(view) = common::completed_change_view(&state, &ctx).await?
+        && view.shows(&CatalogAccess::manage_schema(&dropped))
+    {
+        return Ok((StatusCode::OK, Json(json!({}))));
+    }
     let path = common::resolve_path(
         &state,
         &ctx,
@@ -558,7 +635,12 @@ pub(crate) async fn delete_schema(
             &catalog_name,
             &schema_name,
             force,
-            common::writer_options(&state, &ctx).with_expected_path(path),
+            common::with_receipt_access(
+                &state,
+                &ctx,
+                common::writer_options(&state, &ctx).with_expected_path(path),
+            )
+            .await,
         )
         .await
         .map_err(map_delete_schema_error)?;

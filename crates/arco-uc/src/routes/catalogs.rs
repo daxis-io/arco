@@ -11,6 +11,7 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -137,6 +138,18 @@ fn visible_catalog_info(
         info.storage_root = None;
     }
     info
+}
+
+/// The answer to a retry of a finished create, update or rename of the catalog.
+fn completed_catalog(
+    view: &common::DetailView,
+    catalog: arco_catalog::writer::Catalog,
+) -> Response {
+    let path = ObjectPath::catalog(&catalog.name, Some(catalog.id.clone()));
+    let visible = view
+        .visibility()
+        .is_some_and(|view| view.catalog_visible(&path));
+    common::completed_response(visible.then(|| visible_catalog_info(view, catalog)))
 }
 
 fn validate_storage_root(value: Option<String>) -> UnityCatalogResult<Option<String>> {
@@ -287,7 +300,7 @@ pub(crate) async fn post_catalogs(
     State(state): State<UnityCatalogState>,
     Extension(ctx): Extension<UnityCatalogRequestContext>,
     payload: Json<CreateCatalogPayload>,
-) -> UnityCatalogResult<Json<CatalogInfo>> {
+) -> UnityCatalogResult<Response> {
     let Json(payload) = payload;
     let _ = payload.extra;
 
@@ -301,6 +314,21 @@ pub(crate) async fn post_catalogs(
         "unity catalog create catalog on authoritative catalog state"
     );
 
+    if let Some(changes) = common::completed_changes(&state, &ctx).await?
+        && let Some(catalog) = changes
+            .create_catalog_with_metadata(
+                &name,
+                payload.comment.as_deref(),
+                payload.properties.clone(),
+                storage_root.as_deref(),
+                common::writer_options(&state, &ctx),
+            )
+            .await
+            .map_err(common::map_catalog_error)?
+        && let Some(view) = common::completed_change_view(&state, &ctx).await?
+    {
+        return Ok(completed_catalog(&view, catalog));
+    }
     common::require_catalog_access(
         &state,
         &ctx,
@@ -315,7 +343,7 @@ pub(crate) async fn post_catalogs(
             payload.comment.as_deref(),
             payload.properties,
             storage_root.as_deref(),
-            common::writer_options(&state, &ctx),
+            common::with_receipt_access(&state, &ctx, common::writer_options(&state, &ctx)).await,
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -327,7 +355,7 @@ pub(crate) async fn post_catalogs(
         catalog_name = %name,
         "unity catalog created catalog on authoritative catalog state"
     );
-    Ok(Json(catalog_info(catalog)))
+    Ok(Json(catalog_info(catalog)).into_response())
 }
 
 /// Gets a catalog by name.
@@ -401,7 +429,7 @@ pub(crate) async fn update_catalog(
     Extension(ctx): Extension<UnityCatalogRequestContext>,
     Path(name): Path<String>,
     payload: Json<UpdateCatalogPayload>,
-) -> UnityCatalogResult<Json<CatalogInfo>> {
+) -> UnityCatalogResult<Response> {
     let name = preview::require_identifier(Some(name), "name")?;
     let Json(payload) = payload;
     reject_unknown_catalog_patch_fields(&payload.extra)?;
@@ -419,8 +447,26 @@ pub(crate) async fn update_catalog(
         "unity catalog update catalog on authoritative catalog state"
     );
 
+    let renames = new_name.as_ref().is_some_and(|new| *new != name);
+    let sets_storage_root = storage_root.is_some();
+    let patch = CatalogPatch {
+        description: payload.comment,
+        new_name,
+        properties: payload.properties,
+        storage_root,
+    };
+    if let Some(changes) = common::completed_changes(&state, &ctx).await?
+        && let Some(catalog) = changes
+            .patch_catalog(&name, patch.clone(), common::writer_options(&state, &ctx))
+            .await
+            .map_err(common::map_catalog_error)?
+        && let Some(view) = common::completed_change_view(&state, &ctx).await?
+    {
+        return Ok(completed_catalog(&view, catalog));
+    }
+
     let path = common::resolve_path(&state, &ctx, &name, None, "update_catalog_denied").await?;
-    let access = if new_name.as_ref().is_some_and(|new| *new != name) {
+    let access = if renames {
         CatalogAccess::rename_catalog(&path)
     } else {
         CatalogAccess::manage_catalog(&path)
@@ -428,7 +474,7 @@ pub(crate) async fn update_catalog(
     common::require_catalog_access(
         &state,
         &ctx,
-        &access.with_storage_root(storage_root.is_some()),
+        &access.with_storage_root(sets_storage_root),
         "update_catalog_denied",
     )
     .await?;
@@ -436,17 +482,17 @@ pub(crate) async fn update_catalog(
     let catalog = authority
         .patch_catalog(
             &name,
-            CatalogPatch {
-                description: payload.comment,
-                new_name,
-                properties: payload.properties,
-                storage_root,
-            },
-            common::writer_options(&state, &ctx).with_expected_path(path),
+            patch,
+            common::with_receipt_access(
+                &state,
+                &ctx,
+                common::writer_options(&state, &ctx).with_expected_path(path),
+            )
+            .await,
         )
         .await
         .map_err(common::map_catalog_error)?;
-    Ok(Json(catalog_info(catalog)))
+    Ok(Json(catalog_info(catalog)).into_response())
 }
 
 /// Deletes a catalog.
@@ -487,6 +533,16 @@ pub(crate) async fn delete_catalog(
         "unity catalog delete catalog from authoritative catalog state"
     );
 
+    if let Some(changes) = common::completed_changes(&state, &ctx).await?
+        && let Some(dropped) = changes
+            .delete_catalog(&name, force, common::writer_options(&state, &ctx))
+            .await
+            .map_err(common::map_catalog_error)?
+        && let Some(view) = common::completed_change_view(&state, &ctx).await?
+        && view.shows(&CatalogAccess::manage_catalog(&dropped))
+    {
+        return Ok((StatusCode::OK, Json(json!({}))));
+    }
     let path = common::resolve_path(&state, &ctx, &name, None, "delete_catalog_denied").await?;
     common::require_catalog_access(
         &state,
@@ -502,7 +558,12 @@ pub(crate) async fn delete_catalog(
         .delete_catalog(
             &name,
             force,
-            common::writer_options(&state, &ctx).with_expected_path(path),
+            common::with_receipt_access(
+                &state,
+                &ctx,
+                common::writer_options(&state, &ctx).with_expected_path(path),
+            )
+            .await,
         )
         .await
         .map_err(map_delete_catalog_error)?;

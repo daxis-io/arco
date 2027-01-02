@@ -369,7 +369,7 @@ impl ControlPlaneTransactionService<'_> {
             return Err(refusal);
         }
         let mut claimed = None;
-        for (domain, kind, meta, request_hash) in keys {
+        for &(domain, kind, meta, request_hash) in &keys {
             let path = ControlPlaneTxPaths::idempotency(domain, &meta.idempotency_key);
             // A caller whom neither the current target nor the claim admits gets
             // the refusal of an unused key, so it does not learn that this one
@@ -381,6 +381,16 @@ impl ControlPlaneTransactionService<'_> {
                 Err(error) => return Err(current.err().unwrap_or(error)),
             };
             let same = claim.kind == kind && claim.request_hash == request_hash;
+            // Without a decision on the current target, only the claim can admit the
+            // caller. One of another principal does not, whatever the caller may do.
+            // The key then gets the answer of an unused one.
+            if same && current.is_err() {
+                match self.claim_admits_caller(kind, request_hash, &claim).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => return Err(current.err().unwrap_or(error)),
+                }
+            }
             let covered = self
                 .cover_claim(
                     Some(&subject),
@@ -408,8 +418,11 @@ impl ControlPlaneTransactionService<'_> {
             Some(scope) => scope,
             None => current?,
         };
-        if !location_checked {
-            self.require_locations(&command).await?;
+        if !location_checked
+            && let Err(refusal) = self.require_locations(&command).await
+            && !self.is_committed_registration(&command, &keys).await?
+        {
+            return Err(refusal);
         }
         Ok(AuthorizedCatalogMutation { command, scope })
     }
@@ -443,15 +456,10 @@ impl ControlPlaneTransactionService<'_> {
             if claim.kind != *kind || claim.request_hash != *request_hash {
                 continue;
             }
-            let bindings = Box::pin(arco_catalog::authz::ownership::request_replay_bindings(
-                &self.storage,
-                self.ctx.catalog_caller().as_ref(),
-                tx_kind_family(*kind),
-                request_hash,
-            ))
-            .await
-            .map_err(ApiError::from)?;
-            if admit_bound_claim(&claim, bindings.request.as_ref()).is_err() {
+            if !self
+                .claim_admits_caller(*kind, request_hash, &claim)
+                .await?
+            {
                 continue;
             }
             // As when the key is claimed: a stored result, or a visible record.
@@ -466,6 +474,25 @@ impl ControlPlaneTransactionService<'_> {
             }
         }
         Ok(false)
+    }
+
+    /// Whether `claim` may answer this caller's request with `request_hash`: it names
+    /// the caller, or it is from before claims named one.
+    async fn claim_admits_caller(
+        &self,
+        kind: ControlPlaneTxKind,
+        request_hash: &str,
+        claim: &ControlPlaneIdempotencyRecord,
+    ) -> Result<bool, ApiError> {
+        let bindings = Box::pin(arco_catalog::authz::ownership::request_replay_bindings(
+            &self.storage,
+            self.ctx.catalog_caller().as_ref(),
+            tx_kind_family(kind),
+            request_hash,
+        ))
+        .await
+        .map_err(ApiError::from)?;
+        Ok(admit_bound_claim(claim, bindings.request.as_ref()).is_ok())
     }
 
     /// Refuses a table location that this service may not record. It runs after

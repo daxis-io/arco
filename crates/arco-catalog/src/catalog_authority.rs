@@ -46,6 +46,9 @@ use crate::writer::{
 };
 use crate::{CatalogReader, SyncCompactor};
 
+mod completed_change;
+pub use completed_change::CompletedChanges;
+
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod projection_measurement;
 #[cfg(feature = "test-utils")]
@@ -900,6 +903,25 @@ enum MutationResponseV1 {
     /// keyed replay is authorized against that table and nothing else. It is a
     /// new format: only a bound receipt persists it (see [`old_format_response`]).
     TableDropped(String),
+    /// A table drop with the stable IDs of its catalog and schema too, so that a
+    /// keyed replay is authorized where the table was. It replaces `TableDropped` in
+    /// new receipts.
+    #[serde(rename_all = "camelCase")]
+    TableDroppedFrom {
+        catalog_id: String,
+        schema_id: String,
+        id: String,
+    },
+    /// A catalog drop with the stable ID of the catalog, for the same reason and
+    /// in the same receipts.
+    CatalogDropped(String),
+    /// A schema drop with the stable IDs of the schema and of its catalog, for the
+    /// same reason and in the same receipts.
+    #[serde(rename_all = "camelCase")]
+    SchemaDropped {
+        catalog_id: String,
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1120,6 +1142,8 @@ struct FrozenMutation {
     /// The catalog and schema that the mutation was authorized on. It is not in
     /// the digest: a receipt answers whatever the names lead to now.
     expected_path: Option<ObjectPath>,
+    /// See [`WriteOptions::with_unattributed_receipts`].
+    unattributed_receipts: bool,
     command: FrozenCommand,
 }
 
@@ -2645,10 +2669,12 @@ fn table_identity_changed() -> CatalogError {
 ///
 /// Returned only when a receipt for the operation's idempotency key exists and
 /// admits the probing caller. It names the table the original mutation
-/// committed, so the caller authorizes the replay on that table.
+/// committed and the schema it was in, so the caller authorizes the replay there,
+/// whatever the names lead to now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyedTableReplay {
     table_id: Option<String>,
+    path: ObjectPath,
 }
 
 impl KeyedTableReplay {
@@ -2672,30 +2698,46 @@ pub(crate) fn table_without_parents() -> CatalogError {
 /// a receipt that cannot be read is not reported to a caller without authority.
 #[derive(Debug)]
 pub struct MutationTarget {
+    path: ObjectPath,
     table_id: Option<String>,
     replayed: bool,
     unreadable: Option<CatalogError>,
 }
 
 impl MutationTarget {
-    /// Chooses the table. `current` is what the name resolves to, read before
-    /// `probe`, the result of looking up the request's receipt.
+    /// Chooses the table and its path. `path` and `current` are what the names
+    /// resolve to, read before `probe`, the result of looking up the request's
+    /// receipt.
     ///
     /// A receipt that admits the caller decides, also when it names no table. A
     /// receipt that does not admit them is not disclosed here: the mutation
     /// meets it after authorization and reports the conflict.
     #[must_use]
-    pub fn resolve(current: Option<String>, probe: Result<Option<KeyedTableReplay>>) -> Self {
-        let (table_id, replayed, unreadable) = match probe {
-            Ok(Some(replay)) => (replay.table_id, true, None),
-            Ok(None) | Err(CatalogError::PreconditionFailed { .. }) => (current, false, None),
-            Err(error) => (current, false, Some(error)),
+    pub fn resolve(
+        path: ObjectPath,
+        current: Option<String>,
+        probe: Result<Option<KeyedTableReplay>>,
+    ) -> Self {
+        let (path, table_id, replayed, unreadable) = match probe {
+            Ok(Some(replay)) => (replay.path, replay.table_id, true, None),
+            Ok(None) | Err(CatalogError::PreconditionFailed { .. }) => (path, current, false, None),
+            Err(error) => (path, current, false, Some(error)),
         };
         Self {
+            path,
             table_id,
             replayed,
             unreadable,
         }
+    }
+
+    /// The catalog and schema to authorize, and to bind with
+    /// [`WriteOptions::with_expected_path`]. A replay has those that its receipt
+    /// recorded. A receipt that did not record them, or whose schema is gone,
+    /// leaves them unresolved, which admits only a metastore administrator.
+    #[must_use]
+    pub const fn path(&self) -> &ObjectPath {
+        &self.path
     }
 
     /// The table to authorize. Without one, the schema is authorized, which
@@ -2745,18 +2787,25 @@ pub struct TableRegistration {
 fn response_table_id(response: &MutationResponseV1) -> Option<&str> {
     match response {
         MutationResponseV1::Table(record) => Some(record.id.as_str()),
-        MutationResponseV1::TableDropped(id) => Some(id.as_str()),
+        MutationResponseV1::TableDropped(id) | MutationResponseV1::TableDroppedFrom { id, .. } => {
+            Some(id.as_str())
+        }
         MutationResponseV1::Catalog(_)
         | MutationResponseV1::Schema(_)
+        | MutationResponseV1::CatalogDropped(_)
+        | MutationResponseV1::SchemaDropped { .. }
         | MutationResponseV1::Deleted => None,
     }
 }
 
 /// The response as the formats before the scope's marker record it (ADR-045
-/// section 14.3): a drop names no table there.
+/// section 14.3): a drop does not name its object there.
 fn old_format_response(response: &MutationResponseV1) -> MutationResponseV1 {
     match response {
-        MutationResponseV1::TableDropped(_) => MutationResponseV1::Deleted,
+        MutationResponseV1::TableDropped(_)
+        | MutationResponseV1::TableDroppedFrom { .. }
+        | MutationResponseV1::CatalogDropped(_)
+        | MutationResponseV1::SchemaDropped { .. } => MutationResponseV1::Deleted,
         other => other.clone(),
     }
 }
@@ -4473,6 +4522,12 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { writer, reader } => {
                 if reader.get_catalog("default").await?.is_none() {
+                    // A caller who was authorized on an existing `default` may not
+                    // create one. Only a path without it, which admits only a
+                    // metastore administrator, lets the catalog be created.
+                    if let Some(expected) = &opts.expected_path {
+                        expected.require_current(&ObjectPath::unresolved("default", None))?;
+                    }
                     // The implicit `default` catalog is created for the
                     // request's caller: it is owned by the caller after the
                     // marker, and an anonymous bootstrap records `would_deny`
@@ -5225,7 +5280,11 @@ fn response_table(response: MutationResponseV1) -> Result<Table> {
 
 fn response_deleted(response: &MutationResponseV1) -> Result<()> {
     match response {
-        MutationResponseV1::Deleted | MutationResponseV1::TableDropped(_) => Ok(()),
+        MutationResponseV1::Deleted
+        | MutationResponseV1::TableDropped(_)
+        | MutationResponseV1::TableDroppedFrom { .. }
+        | MutationResponseV1::CatalogDropped(_)
+        | MutationResponseV1::SchemaDropped { .. } => Ok(()),
         _ => Err(response_kind_mismatch("deleted")),
     }
 }
@@ -5309,6 +5368,7 @@ fn freeze_mutation(
         caller: opts.caller,
         decision_sink: opts.decision_sink,
         expected_path: opts.expected_path,
+        unattributed_receipts: opts.unattributed_receipts,
         command: command.clone(),
     })
 }
@@ -5885,7 +5945,7 @@ async fn delete_catalog(
     }
     txn.delete(&index_key).await?;
     txn.delete(&object_key(CATALOG_KIND, &record.id)).await?;
-    Ok(MutationResponseV1::Deleted)
+    Ok(MutationResponseV1::CatalogDropped(record.id))
 }
 
 #[allow(
@@ -6006,8 +6066,12 @@ async fn delete_schema(
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let (_index, record) = resolve_schema(txn, &catalog_record.id, name).await?;
     let key = object_key(SCHEMA_KIND, &record.id);
+    let dropped = MutationResponseV1::SchemaDropped {
+        catalog_id: record.catalog_id.clone(),
+        id: record.id.clone(),
+    };
     delete_schema_record(txn, key, record, force).await?;
-    Ok(MutationResponseV1::Deleted)
+    Ok(dropped)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6166,9 +6230,13 @@ async fn drop_table(
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let (_, schema_record) = resolve_schema(txn, &catalog_record.id, schema).await?;
     let (index_key, record) = resolve_table_expecting(txn, &schema_record.id, name, expect).await?;
-    let dropped_id = record.id.clone();
+    let dropped = MutationResponseV1::TableDroppedFrom {
+        catalog_id: catalog_record.id,
+        schema_id: schema_record.id,
+        id: record.id.clone(),
+    };
     delete_table_record(txn, index_key, record).await?;
-    Ok(MutationResponseV1::TableDropped(dropped_id))
+    Ok(dropped)
 }
 
 async fn delete_schema_record(
@@ -6901,7 +6969,11 @@ fn created_securable(response: &MutationResponseV1) -> Option<String> {
         MutationResponseV1::Catalog(record) => Some(format!("CATALOG:{}", record.id)),
         MutationResponseV1::Schema(record) => Some(format!("SCHEMA:{}", record.id)),
         MutationResponseV1::Table(record) => Some(format!("TABLE:{}", record.id)),
-        MutationResponseV1::Deleted | MutationResponseV1::TableDropped(_) => None,
+        MutationResponseV1::Deleted
+        | MutationResponseV1::TableDropped(_)
+        | MutationResponseV1::TableDroppedFrom { .. }
+        | MutationResponseV1::CatalogDropped(_)
+        | MutationResponseV1::SchemaDropped { .. } => None,
     }
 }
 
@@ -7471,14 +7543,54 @@ impl ControlCatalogAuthority {
         let Some(bytes) = self.store.get(&frozen.receipt_key).await? else {
             return Ok(None);
         };
-        let response = StoredReceipt::decode(&bytes)?.replay(
-            frozen.family,
-            &frozen.digest,
-            request_binding.as_ref(),
-        )?;
+        let receipt = StoredReceipt::decode(&bytes)?;
+        completed_change::require_receipt_access(&frozen, &receipt)?;
+        let response = receipt.replay(frozen.family, &frozen.digest, request_binding.as_ref())?;
         Ok(Some(KeyedTableReplay {
             table_id: response_table_id(&response).map(str::to_string),
+            path: self.recorded_table_path(command, &response).await?,
         }))
+    }
+
+    /// Where the table of a receipt was, under the names of the request. The path is
+    /// unresolved when the receipt does not tell, or when the schema is gone.
+    async fn recorded_table_path(
+        &self,
+        command: &FrozenCommand,
+        response: &MutationResponseV1,
+    ) -> Result<ObjectPath> {
+        let (FrozenCommand::UpdateTable {
+            catalog, schema, ..
+        }
+        | FrozenCommand::RenameTable {
+            catalog, schema, ..
+        }
+        | FrozenCommand::DropTable {
+            catalog, schema, ..
+        }) = command
+        else {
+            return Err(response_kind_mismatch("table"));
+        };
+        let (catalog_id, schema_id) = match response {
+            MutationResponseV1::TableDroppedFrom {
+                catalog_id,
+                schema_id,
+                ..
+            } => (catalog_id.clone(), schema_id.clone()),
+            MutationResponseV1::Table(table) => {
+                let record = self
+                    .store
+                    .get(&object_key(SCHEMA_KIND, &table.schema_id))
+                    .await?;
+                let Some(record) = record else {
+                    return Ok(ObjectPath::unresolved(catalog, Some(schema)));
+                };
+                let record = decode_schema(&record)?;
+                (record.catalog_id, record.id)
+            }
+            _ => return Ok(ObjectPath::unresolved(catalog, Some(schema))),
+        };
+        Ok(ObjectPath::catalog(catalog, Some(catalog_id)).with_schema(schema, Some(schema_id)))
     }
 
     /// A receipt is written in the transaction that registers the table, so a key
@@ -7644,11 +7756,13 @@ impl ControlCatalogAuthority {
                 Err(error) => return Err(error),
             };
             if let Some(receipt) = load_receipt(&mut txn, &frozen.receipt_key).await? {
+                completed_change::require_receipt_access(&frozen, &receipt)?;
                 let response =
                     receipt.replay(frozen.family, &frozen.digest, request_binding.as_ref())?;
                 if let Some(expect) = table_expectation(&frozen.command) {
                     expect.admit_replay(response_table_id(&response))?;
                 }
+                completed_change::require_recorded_path(&frozen, &response)?;
                 return Ok(response);
             }
 
@@ -7784,6 +7898,7 @@ impl ControlCatalogAuthority {
                 if let Some(expect) = table_expectation(&frozen.command) {
                     expect.admit_replay(response_table_id(&receipt.response))?;
                 }
+                completed_change::require_recorded_path(&frozen, &receipt.response)?;
                 return Ok(receipt.response);
             }
 
@@ -7899,6 +8014,7 @@ pub fn bounded_capacity_v2_record_pair(ordinal: u64) -> Result<BoundedCapacityV2
         caller: None,
         decision_sink: None,
         expected_path: None,
+        unattributed_receipts: false,
         command: FrozenCommand::DeleteCatalog {
             name: "capacity".into(),
             force: false,
@@ -7958,6 +8074,7 @@ mod bounded_record_tests {
             caller: None,
             decision_sink: None,
             expected_path: None,
+            unattributed_receipts: false,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -8045,6 +8162,7 @@ mod receipt_expiry_tests {
             caller: None,
             decision_sink: None,
             expected_path: None,
+            unattributed_receipts: false,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -8357,6 +8475,7 @@ mod audit_projection_tests {
             caller: None,
             decision_sink: None,
             expected_path: None,
+            unattributed_receipts: false,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -9539,9 +9658,14 @@ mod adr045_writer_tests {
                 message: "another caller".into(),
             })
         };
+        let path = |schema: &str| {
+            ObjectPath::catalog("sales", Some("catalog".into()))
+                .with_schema("raw", Some(schema.to_string()))
+        };
         let replay = |table: Option<&str>| {
             Ok(Some(KeyedTableReplay {
                 table_id: table.map(str::to_string),
+                path: path("recorded"),
             }))
         };
         let existing = |id: &str| TableExpectation::Existing(id.to_string());
@@ -9557,7 +9681,9 @@ mod adr045_writer_tests {
             ),
             (replay(None), None, true, Some(TableExpectation::Absent)),
         ] {
-            let target = MutationTarget::resolve(current(), probe);
+            let target = MutationTarget::resolve(path("now"), current(), probe);
+            let schema = if replayed { "recorded" } else { "now" };
+            assert_eq!(target.path(), &path(schema));
             assert_eq!(target.table_id(), authorize);
             assert_eq!(target.replayed(), replayed);
             assert_eq!(target.admit().ok(), admitted);

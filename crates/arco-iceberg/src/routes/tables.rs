@@ -258,6 +258,7 @@ async fn create_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
+    authority::require_principal(&state, &ctx, "create_table_denied")?;
     let reader = authority::read_for_write(&state, &ctx).await?;
     let schema = authority::resolve_path(&reader, Some(&namespace_name)).await?;
     authority::require(
@@ -274,6 +275,7 @@ async fn create_table(
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
     }
+    options = authority::with_receipt_access(&state, &ctx, options).await;
 
     let default_relative_location = format!("warehouse/{}/{}", namespace_name, req.name);
     let default_scoped_location = format!(
@@ -410,6 +412,10 @@ async fn create_table(
     }
     .publish()
     .await?;
+    // After the publication, which an earlier attempt may have left unfinished.
+    if registration.replayed {
+        authority::require_replay_read(&state, &ctx, &schema, &registration.table).await?;
+    }
 
     let storage_credentials = maybe_vended_credentials(
         &state,
@@ -931,6 +937,7 @@ async fn drop_table(
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
     }
+    options = authority::with_receipt_access(&state, &ctx, options).await;
 
     // The name is resolved before the receipt is looked up, so a name that a
     // concurrent attempt with this key already dropped has a receipt to find.
@@ -951,7 +958,8 @@ async fn drop_table(
             options.clone(),
         )
         .await;
-    let target = MutationTarget::resolve(current, replay);
+    let target = MutationTarget::resolve(schema, current, replay);
+    let schema = target.path().clone();
     let access = target.table_id().map_or_else(
         || CatalogAccess::manage_schema(&schema),
         |id| CatalogAccess::manage_table(&schema, id),
@@ -1190,6 +1198,7 @@ async fn register_table(
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
 
+    authority::require_principal(&state, &ctx, "create_table_denied")?;
     let catalog = authority::read_for_write(&state, &ctx).await?;
     let schema = authority::resolve_path(&catalog, Some(&namespace_name)).await?;
     authority::require(
@@ -1209,6 +1218,7 @@ async fn register_table(
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
     }
+    options = authority::with_receipt_access(&state, &ctx, options).await;
 
     // The table that an earlier attempt of this request registered is not one
     // to replace: the registration below answers with it.
@@ -1370,6 +1380,10 @@ async fn register_table(
     }
     .publish()
     .await?;
+    // After the publication, which an earlier attempt may have left unfinished.
+    if registration.replayed {
+        authority::require_replay_read(&state, &ctx, &schema, &registration.table).await?;
+    }
 
     let response = LoadTableResponse {
         metadata_location: published.metadata_location,

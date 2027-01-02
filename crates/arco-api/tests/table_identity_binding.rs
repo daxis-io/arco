@@ -744,10 +744,10 @@ async fn keyed_drop_replay_is_bound_to_its_caller_and_key() {
     assert_unchanged(&storage, &before, "refused replays").await;
 }
 
-/// Documented limit: a receipt written before the scope's marker names no
-/// table, so its replay needs `MANAGE` on the schema.
+/// A receipt written before the scope's marker names neither its caller nor the
+/// table, so only a metastore administrator can replay it.
 #[tokio::test]
-async fn unbound_drop_receipt_replays_only_with_schema_manage() {
+async fn an_unbound_drop_receipt_replays_only_for_an_administrator() {
     let (storage, app, _orders) = dropped_orders(false).await;
     let authority = authority(&storage, Backend::ControlV1).await;
     let replacement = authority
@@ -755,23 +755,26 @@ async fn unbound_drop_receipt_replays_only_with_schema_manage() {
         .await
         .expect("replacement")
         .id;
+    // READER made the first attempt, and manages the replacement and its schema.
     seed_securable(&storage, &replacement, "TABLE").await;
     grant(&storage, &replacement, "TABLE", READER, "MANAGE").await;
+    let schema = object_id(&app, &storage, "default.sales").await;
+    grant(&storage, &schema, "SCHEMA", READER, "MANAGE").await;
 
     let before = setup_cut(&storage, Backend::ControlV1).await;
     let (status, body) = drop_orders(&app, &storage, READER, KEY).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "table-scoped: {body}");
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "manager: {body}");
     let (status, body) = drop_orders(&app, &storage, ADMIN, KEY).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "schema manager: {body}");
+    assert_eq!(status, StatusCode::NO_CONTENT, "administrator: {body}");
     assert_unchanged(&storage, &before, "an unbound replay").await;
 
     // The marker changes new receipts, not what this one needs.
     publish_marker(&storage).await;
     let before = setup_cut(&storage, Backend::ControlV1).await;
     let (status, body) = drop_orders(&app, &storage, READER, KEY).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "table-scoped: {body}");
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "manager: {body}");
     let (status, body) = drop_orders(&app, &storage, ADMIN, KEY).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "schema manager: {body}");
+    assert_eq!(status, StatusCode::NO_CONTENT, "administrator: {body}");
     assert_unchanged(&storage, &before, "an unbound replay after the marker").await;
 }
 
@@ -796,6 +799,7 @@ async fn legacy_keyed_drop_has_no_receipt_to_replay() {
 #[tokio::test]
 async fn keyed_update_replay_is_authorized_on_the_table_it_updated() {
     let storage = seed_scope().await;
+    publish_marker(&storage).await;
     let app = router(&storage, Backend::ControlV1);
     let (orders, _returns) = create_sales(&app, &storage).await;
     grant_usage(&app, &storage, READER).await;
@@ -954,14 +958,8 @@ async fn uc_and_iceberg_drop_retries_are_authorized_on_the_table_they_dropped() 
     }
 }
 
-/// A UC delete without `force` checks for children in its commit, so a keyed
-/// retry of the administrator finds its receipt instead of a missing object.
-#[tokio::test]
-async fn uc_catalog_and_schema_delete_retries_return_the_first_outcome() {
-    let storage = seed_scope().await;
-    publish_marker(&storage).await;
-    let app = router(&storage, Backend::ControlV1);
-    create_sales(&app, &storage).await;
+/// Creates the catalog `lake` with the schema `bronze` as the admin.
+async fn create_lake(app: &Router, storage: &ScopedStorage) {
     for (uri, body) in [
         ("/catalogs", json!({ "name": "lake" })),
         (
@@ -970,10 +968,20 @@ async fn uc_catalog_and_schema_delete_retries_return_the_first_outcome() {
         ),
     ] {
         let uri = format!("{UC}{uri}");
-        let (status, reply) =
-            send(&app, &storage, "POST", &uri, Some(ADMIN), Some(body), None).await;
+        let (status, reply) = send(app, storage, "POST", &uri, Some(ADMIN), Some(body), None).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
     }
+}
+
+/// A UC delete without `force` checks for children in its commit, so a keyed
+/// retry finds its receipt instead of a missing object.
+#[tokio::test]
+async fn uc_catalog_and_schema_delete_retries_return_the_first_outcome() {
+    let storage = seed_scope().await;
+    publish_marker(&storage).await;
+    let app = router(&storage, Backend::ControlV1);
+    create_sales(&app, &storage).await;
+    create_lake(&app, &storage).await;
     for (object, object_type) in [
         ("lake", "CATALOG"),
         ("lake.bronze", "SCHEMA"),
@@ -985,6 +993,8 @@ async fn uc_catalog_and_schema_delete_retries_return_the_first_outcome() {
         }
         grant(&storage, &id, object_type, READER, "MANAGE").await;
     }
+    let lake = object_id(&app, &storage, "lake").await;
+    let bronze = object_id(&app, &storage, "lake.bronze").await;
     let default = object_id(&app, &storage, "default").await;
     grant(&storage, &default, "CATALOG", READER, "USE_CATALOG").await;
 
@@ -1002,22 +1012,53 @@ async fn uc_catalog_and_schema_delete_retries_return_the_first_outcome() {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{path} has children: {body}");
     }
-    for (path, key) in [("schemas/lake.bronze", KEY), ("catalogs/lake", OTHER_KEY)] {
+    for (path, object, object_type, key) in [
+        ("schemas/lake.bronze", &bronze, "SCHEMA", KEY),
+        ("catalogs/lake", &lake, "CATALOG", OTHER_KEY),
+    ] {
         let uri = format!("{UC}/{path}");
         let delete =
             |user: &'static str| send(&app, &storage, "DELETE", &uri, Some(user), None, Some(key));
-        let (status, body) = delete(ADMIN).await;
+        let (status, body) = delete(READER).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
         let before = setup_cut(&storage, Backend::ControlV1).await;
-        let (status, body) = delete(ADMIN).await;
+        let (status, body) = delete(READER).await;
         assert_eq!(status, StatusCode::OK, "{path} retry: {body}");
-        // The receipt does not name the object that was deleted, so a grant on it
-        // cannot be matched any more. Only the metastore administrator is left.
-        for user in [READER, OTHER] {
-            let (status, body) = delete(user).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{path} {user}: {body}");
-        }
+        let (status, body) = delete(OTHER).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} other caller: {body}");
         assert_unchanged(&storage, &before, path).await;
+        if object_type == "CATALOG" {
+            revoke(&storage, object, object_type, READER, "MANAGE").await;
+            let (status, body) = delete(READER).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path} revoked: {body}");
+        }
+    }
+}
+
+/// The same for the metastore administrator, who needs no grant on the object.
+#[tokio::test]
+async fn an_administrator_can_retry_a_uc_catalog_or_schema_delete() {
+    for marker in [false, true] {
+        let storage = seed_scope().await;
+        if marker {
+            publish_marker(&storage).await;
+        }
+        let app = router(&storage, Backend::ControlV1);
+        create_lake(&app, &storage).await;
+        for (path, key) in [("schemas/lake.bronze", KEY), ("catalogs/lake", OTHER_KEY)] {
+            let uri = format!("{UC}/{path}");
+            let delete = |user: &'static str| {
+                send(&app, &storage, "DELETE", &uri, Some(user), None, Some(key))
+            };
+            let (status, body) = delete(ADMIN).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            let before = setup_cut(&storage, Backend::ControlV1).await;
+            let (status, body) = delete(ADMIN).await;
+            assert_eq!(status, StatusCode::OK, "{path} retry: {body}");
+            let (status, body) = delete(OTHER).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path} other caller: {body}");
+            assert_unchanged(&storage, &before, path).await;
+        }
     }
 }
 

@@ -130,6 +130,7 @@ pub(crate) async fn create_namespace(
     } else {
         options
     };
+    let options = catalog_authz::with_receipt_access(&state, &ctx, options).await;
 
     let ns = catalog_authority::resolve(&state, &ctx)
         .await?
@@ -300,6 +301,25 @@ pub(crate) async fn delete_namespace(
     );
 
     catalog_authority::require_format_writes(&state, &ctx).await?;
+    let options = crate::context::catalog_write_options(&state, &ctx)
+        .with_actor(format!("api:{}", ctx.tenant))
+        .with_request_id(&ctx.request_id);
+    let options = if let Some(key) = ctx.idempotency_key.as_ref() {
+        options.with_idempotency_key(key)
+    } else {
+        options
+    };
+    let options = catalog_authz::with_receipt_access(&state, &ctx, options).await;
+    if let Some(changes) = catalog_authz::completed_changes(&state, &ctx).await?
+        && let Some(dropped) = changes
+            .delete_schema(NATIVE_CATALOG, &name, false, options.clone())
+            .await
+            .map_err(ApiError::from)?
+        && let Some(view) = catalog_authz::completed_change_view(&state, &ctx).await
+        && view.allows(&CatalogAccess::manage_schema(&dropped))
+    {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let path = catalog_authz::resolve_path(
         &state,
         &ctx,
@@ -316,20 +336,9 @@ pub(crate) async fn delete_namespace(
     )
     .await?;
 
-    let options = crate::context::catalog_write_options(&state, &ctx)
-        .with_actor(format!("api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id)
-        .with_expected_path(path);
-
-    let options = if let Some(key) = ctx.idempotency_key.as_ref() {
-        options.with_idempotency_key(key)
-    } else {
-        options
-    };
-
     catalog_authority::resolve(&state, &ctx)
         .await?
-        .delete_native_namespace(&name, options)
+        .delete_native_namespace(&name, options.with_expected_path(path))
         .await
         .map_err(ApiError::from)?;
 

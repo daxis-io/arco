@@ -11,6 +11,7 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -328,7 +329,7 @@ pub(crate) async fn post_tables(
     State(state): State<UnityCatalogState>,
     Extension(ctx): Extension<UnityCatalogRequestContext>,
     payload: Json<CreateTablePayload>,
-) -> UnityCatalogResult<Json<TableInfo>> {
+) -> UnityCatalogResult<Response> {
     let Json(payload) = payload;
     let _ = payload.extra;
 
@@ -359,6 +360,42 @@ pub(crate) async fn post_tables(
         data_source_format = %data_source_format,
         "unity catalog create table on authoritative catalog state"
     );
+
+    let request = RegisterTableInSchemaRequest {
+        name: name.clone(),
+        description: payload.comment.clone(),
+        location: Some(storage_location.clone()),
+        format: Some(data_source_format.to_ascii_lowercase()),
+        table_type: Some(table_type.clone()),
+        properties: payload.properties.clone(),
+        columns: column_definitions(&columns)?,
+    };
+    if let Some(changes) = common::completed_changes(&state, &ctx).await?
+        && let Some((table, path)) = changes
+            .register_table(
+                &catalog_name,
+                &schema_name,
+                request.clone(),
+                common::writer_options(&state, &ctx),
+            )
+            .await
+            .map_err(common::map_catalog_error)?
+        && let Some(view) = common::completed_change_view(&state, &ctx).await?
+    {
+        let shown = view.visibility().zip(path).and_then(|(view, path)| {
+            view.table_visible(&path, &table)
+                .then(|| view.table_loadable(&path, &table))
+        });
+        return Ok(common::completed_response(shown.map(|loadable| {
+            let mut info = table_info_base(&catalog_name, &schema_name, table);
+            info.columns = Some(columns);
+            if !loadable {
+                info.storage_location = None;
+                info.properties = None;
+            }
+            info
+        })));
+    }
 
     // #358 sibling-route closure: the client-supplied storage_location is a
     // governed-location channel. When a storage-governance projection exists
@@ -418,22 +455,18 @@ pub(crate) async fn post_tables(
     .await
     .map_err(common::map_catalog_error)?;
 
-    let authoritative_columns = column_definitions(&columns)?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     let table = authority
         .register_table(
             &catalog_name,
             &schema_name,
-            RegisterTableInSchemaRequest {
-                name: name.clone(),
-                description: payload.comment.clone(),
-                location: Some(storage_location.clone()),
-                format: Some(data_source_format.to_ascii_lowercase()),
-                table_type: Some(table_type.clone()),
-                properties: payload.properties.clone(),
-                columns: authoritative_columns,
-            },
-            common::writer_options(&state, &ctx).with_expected_path(path),
+            request,
+            common::with_receipt_access(
+                &state,
+                &ctx,
+                common::writer_options(&state, &ctx).with_expected_path(path),
+            )
+            .await,
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -450,7 +483,7 @@ pub(crate) async fn post_tables(
 
     let mut response = table_info_base(&catalog_name, &schema_name, table);
     response.columns = Some(columns);
-    Ok(Json(response))
+    Ok(Json(response).into_response())
 }
 
 /// Gets a table by full name (`catalog.schema.table`).
@@ -555,7 +588,8 @@ pub(crate) async fn delete_table(
     // the table is authorized on that table, through its receipt. A name without
     // either is authorized at its schema, so the not-found below is reachable
     // only by a principal that could manage the schema.
-    let options = common::writer_options(&state, &ctx);
+    let options =
+        common::with_receipt_access(&state, &ctx, common::writer_options(&state, &ctx)).await;
     let (path, current, replay) = match common::authoritative_catalog_reader(&state, &ctx).await? {
         Some(reader) => {
             let path = reader
@@ -590,7 +624,8 @@ pub(crate) async fn delete_table(
     let other_format = current
         .as_ref()
         .is_some_and(|table| !is_iceberg_table(table.format.as_deref()));
-    let target = MutationTarget::resolve(current.map(|table| table.id), replay);
+    let target = MutationTarget::resolve(path, current.map(|table| table.id), replay);
+    let path = target.path().clone();
     let access = target.table_id().map_or_else(
         || CatalogAccess::manage_schema(&path),
         |id| CatalogAccess::manage_table(&path, id),

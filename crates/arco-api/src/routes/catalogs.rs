@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query as AxumQuery, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ use arco_catalog::idempotency::{
 use arco_catalog::manifest::SnapshotInfo;
 use arco_catalog::{CatalogAuthorityKind, CatalogReader};
 use arco_core::TableFormat;
-use arco_uc::catalog_access::CatalogAccess;
+use arco_uc::catalog_access::{CatalogAccess, ObjectPath};
 
 use super::tables::ColumnDefinition;
 use crate::context::RequestContext;
@@ -85,6 +85,18 @@ pub struct CatalogResponse {
     pub updated_at: String,
 }
 
+impl From<arco_catalog::writer::Catalog> for CatalogResponse {
+    fn from(catalog: arco_catalog::writer::Catalog) -> Self {
+        Self {
+            id: catalog.id,
+            name: catalog.name,
+            description: catalog.description,
+            created_at: format_timestamp(catalog.created_at),
+            updated_at: format_timestamp(catalog.updated_at),
+        }
+    }
+}
+
 /// List catalogs response.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ListCatalogsResponse {
@@ -122,6 +134,19 @@ pub struct SchemaResponse {
     pub updated_at: String,
 }
 
+impl SchemaResponse {
+    fn new(catalog: String, schema: arco_catalog::writer::Schema) -> Self {
+        Self {
+            id: schema.id,
+            catalog,
+            name: schema.name,
+            description: schema.description,
+            created_at: format_timestamp(schema.created_at),
+            updated_at: format_timestamp(schema.updated_at),
+        }
+    }
+}
+
 /// List schemas response.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ListSchemasResponse {
@@ -147,6 +172,33 @@ pub struct RegisterSchemaTableRequest {
     pub columns: Vec<ColumnDefinition>,
 }
 
+impl RegisterSchemaTableRequest {
+    fn authority_request(
+        &self,
+        format: String,
+    ) -> Result<arco_catalog::RegisterTableInSchemaRequest, ApiError> {
+        let columns = self.columns.iter().enumerate().map(|(ordinal, column)| {
+            Ok(arco_catalog::ColumnDefinition {
+                name: column.name.clone(),
+                data_type: column.data_type.clone(),
+                is_nullable: column.nullable,
+                ordinal: i32::try_from(ordinal)
+                    .map_err(|_| ApiError::bad_request("table has too many columns"))?,
+                description: column.description.clone(),
+            })
+        });
+        Ok(arco_catalog::RegisterTableInSchemaRequest {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            location: self.location.clone(),
+            format: Some(format),
+            table_type: None,
+            properties: None,
+            columns: columns.collect::<Result<_, ApiError>>()?,
+        })
+    }
+}
+
 /// Table response (catalog + schema qualified).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SchemaTableResponse {
@@ -170,6 +222,26 @@ pub struct SchemaTableResponse {
     pub created_at: String,
     /// Last update timestamp (ISO 8601).
     pub updated_at: String,
+}
+
+impl SchemaTableResponse {
+    fn new(
+        catalog: String,
+        schema: String,
+        table: arco_catalog::writer::Table,
+    ) -> Result<Self, ApiError> {
+        Ok(Self {
+            id: table.id,
+            catalog,
+            schema,
+            name: table.name,
+            description: table.description,
+            location: table.location,
+            format: effective_table_format(table.format.as_deref())?,
+            created_at: format_timestamp(table.created_at),
+            updated_at: format_timestamp(table.updated_at),
+        })
+    }
 }
 
 /// List tables response.
@@ -353,7 +425,7 @@ pub(crate) async fn create_catalog(
     ctx: RequestContext,
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateCatalogRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     tracing::info!(
         tenant = %ctx.tenant,
         workspace = %ctx.workspace,
@@ -367,6 +439,25 @@ pub(crate) async fn create_catalog(
     // durable effect, including the idempotency claim below: a scope this
     // binary cannot write is refused without leaving a claim behind.
     catalog_authority::require_format_writes(&state, &ctx).await?;
+    if let Some(changes) = catalog_authz::completed_changes(&state, &ctx).await?
+        && let Some(catalog) = changes
+            .create_catalog_with_metadata(
+                &req.name,
+                req.description.as_deref(),
+                None,
+                None,
+                authority_write_options(&state, &ctx),
+            )
+            .await
+            .map_err(ApiError::from)?
+        && let Some(view) = catalog_authz::completed_change_view(&state, &ctx).await
+    {
+        let path = ObjectPath::catalog(&catalog.name, Some(catalog.id.clone()));
+        let visible = view.tables().catalog_visible(&path);
+        return Ok(catalog_authz::completed_create(
+            visible.then(|| CatalogResponse::from(catalog)),
+        ));
+    }
     catalog_authz::require(
         &state,
         &ctx,
@@ -392,18 +483,17 @@ pub(crate) async fn create_catalog(
                 req.description.as_deref(),
                 None,
                 None,
-                authority_write_options(&state, &ctx),
+                catalog_authz::with_receipt_access(
+                    &state,
+                    &ctx,
+                    authority_write_options(&state, &ctx),
+                )
+                .await,
             )
             .await
             .map_err(ApiError::from)?;
-        let response = CatalogResponse {
-            id: catalog.id,
-            name: catalog.name,
-            description: catalog.description,
-            created_at: format_timestamp(catalog.created_at),
-            updated_at: format_timestamp(catalog.updated_at),
-        };
-        return Ok((StatusCode::CREATED, Json(response)));
+        let response = CatalogResponse::from(catalog);
+        return Ok((StatusCode::CREATED, Json(response)).into_response());
     }
 
     let request_json = serde_json::json!({
@@ -458,7 +548,7 @@ pub(crate) async fn create_catalog(
                 created_at: format_timestamp(catalog.created_at),
                 updated_at: format_timestamp(catalog.updated_at),
             };
-            return Ok((StatusCode::CREATED, Json(response)));
+            return Ok((StatusCode::CREATED, Json(response)).into_response());
         }
         IdempotencyCheck::Conflict => {
             return Err(ApiError::conflict(
@@ -532,7 +622,8 @@ pub(crate) async fn create_catalog(
             created_at: format_timestamp(created.created_at),
             updated_at: format_timestamp(created.updated_at),
         }),
-    ))
+    )
+        .into_response())
 }
 
 /// List catalogs.
@@ -678,7 +769,7 @@ pub(crate) async fn create_schema(
     State(state): State<Arc<AppState>>,
     Path(catalog): Path<String>,
     Json(req): Json<CreateSchemaRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     tracing::info!(
         tenant = %ctx.tenant,
         workspace = %ctx.workspace,
@@ -693,6 +784,27 @@ pub(crate) async fn create_schema(
     // durable effect, including the idempotency claim below: a scope this
     // binary cannot write is refused without leaving a claim behind.
     catalog_authority::require_format_writes(&state, &ctx).await?;
+    if let Some(changes) = catalog_authz::completed_changes(&state, &ctx).await?
+        && let Some(schema) = changes
+            .create_schema_with_metadata(
+                &catalog,
+                &req.name,
+                req.description.as_deref(),
+                None,
+                None,
+                authority_write_options(&state, &ctx),
+            )
+            .await
+            .map_err(ApiError::from)?
+        && let Some(view) = catalog_authz::completed_change_view(&state, &ctx).await
+    {
+        let path = ObjectPath::catalog(&catalog, schema.catalog_id.clone())
+            .with_schema(&schema.name, Some(schema.id.clone()));
+        let visible = view.tables().schema_visible(&path);
+        return Ok(catalog_authz::completed_create(
+            visible.then(|| SchemaResponse::new(catalog, schema)),
+        ));
+    }
     let path =
         catalog_authz::resolve_path(&state, &ctx, &catalog, None, "create_schema_denied").await?;
     catalog_authz::require(
@@ -712,19 +824,17 @@ pub(crate) async fn create_schema(
                 req.description.as_deref(),
                 None,
                 None,
-                authority_write_options(&state, &ctx).with_expected_path(path),
+                catalog_authz::with_receipt_access(
+                    &state,
+                    &ctx,
+                    authority_write_options(&state, &ctx).with_expected_path(path),
+                )
+                .await,
             )
             .await
             .map_err(ApiError::from)?;
-        let response = SchemaResponse {
-            id: schema_record.id,
-            catalog,
-            name: schema_record.name,
-            description: schema_record.description,
-            created_at: format_timestamp(schema_record.created_at),
-            updated_at: format_timestamp(schema_record.updated_at),
-        };
-        return Ok((StatusCode::CREATED, Json(response)));
+        let response = SchemaResponse::new(catalog, schema_record);
+        return Ok((StatusCode::CREATED, Json(response)).into_response());
     }
 
     let request_json = serde_json::json!({
@@ -783,7 +893,7 @@ pub(crate) async fn create_schema(
                 created_at: format_timestamp(schema.created_at),
                 updated_at: format_timestamp(schema.updated_at),
             };
-            return Ok((StatusCode::CREATED, Json(response)));
+            return Ok((StatusCode::CREATED, Json(response)).into_response());
         }
         IdempotencyCheck::Conflict => {
             return Err(ApiError::conflict(
@@ -866,7 +976,8 @@ pub(crate) async fn create_schema(
             created_at: format_timestamp(created.created_at),
             updated_at: format_timestamp(created.updated_at),
         }),
-    ))
+    )
+        .into_response())
 }
 
 /// List schemas in a catalog.
@@ -971,7 +1082,7 @@ pub(crate) async fn register_table_in_schema(
     State(state): State<Arc<AppState>>,
     Path((catalog, schema)): Path<(String, String)>,
     Json(req): Json<RegisterSchemaTableRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     tracing::info!(
         tenant = %ctx.tenant,
         workspace = %ctx.workspace,
@@ -980,6 +1091,32 @@ pub(crate) async fn register_table_in_schema(
         table = %req.name,
         "Registering table in schema"
     );
+
+    if let Ok(format) = normalize_requested_format(req.format.as_deref())
+        && let Some(changes) = catalog_authz::completed_changes(&state, &ctx).await?
+        && let Some((mut table, path)) = changes
+            .register_table(
+                &catalog,
+                &schema,
+                req.authority_request(format)?,
+                authority_write_options(&state, &ctx),
+            )
+            .await
+            .map_err(ApiError::from)?
+        && let Some(view) = catalog_authz::completed_change_view(&state, &ctx).await
+    {
+        let path = path.filter(|path| view.tables().table_visible(path, &table));
+        let content = match path {
+            Some(path) => {
+                if !view.tables().table_loadable(&path, &table) {
+                    table.location = None;
+                }
+                Some(SchemaTableResponse::new(catalog, schema, table)?)
+            }
+            None => None,
+        };
+        return Ok(catalog_authz::completed_create(content));
+    }
 
     let path =
         catalog_authz::resolve_path(&state, &ctx, &catalog, Some(&schema), "create_table_denied")
@@ -1015,51 +1152,23 @@ pub(crate) async fn register_table_in_schema(
     }
 
     if uses_control_v1(&state, &ctx) {
-        let columns = req
-            .columns
-            .into_iter()
-            .enumerate()
-            .map(|(ordinal, column)| {
-                Ok(arco_catalog::ColumnDefinition {
-                    name: column.name,
-                    data_type: column.data_type,
-                    is_nullable: column.nullable,
-                    ordinal: i32::try_from(ordinal)
-                        .map_err(|_| ApiError::bad_request("table has too many columns"))?,
-                    description: column.description,
-                })
-            })
-            .collect::<Result<Vec<_>, ApiError>>()?;
         let table = catalog_authority::resolve(&state, &ctx)
             .await?
             .register_table(
                 &catalog,
                 &schema,
-                arco_catalog::RegisterTableInSchemaRequest {
-                    name: req.name,
-                    description: req.description,
-                    location: req.location,
-                    format: Some(requested_format),
-                    table_type: None,
-                    properties: None,
-                    columns,
-                },
-                authority_write_options(&state, &ctx).with_expected_path(path),
+                req.authority_request(requested_format)?,
+                catalog_authz::with_receipt_access(
+                    &state,
+                    &ctx,
+                    authority_write_options(&state, &ctx).with_expected_path(path),
+                )
+                .await,
             )
             .await
             .map_err(ApiError::from)?;
-        let response = SchemaTableResponse {
-            id: table.id,
-            catalog,
-            schema,
-            name: table.name,
-            description: table.description,
-            location: table.location,
-            format: effective_table_format(table.format.as_deref())?,
-            created_at: format_timestamp(table.created_at),
-            updated_at: format_timestamp(table.updated_at),
-        };
-        return Ok((StatusCode::CREATED, Json(response)));
+        let response = SchemaTableResponse::new(catalog, schema, table)?;
+        return Ok((StatusCode::CREATED, Json(response)).into_response());
     }
 
     let request_json = serde_json::json!({
@@ -1123,7 +1232,7 @@ pub(crate) async fn register_table_in_schema(
                 created_at: format_timestamp(table.created_at),
                 updated_at: format_timestamp(table.updated_at),
             };
-            return Ok((StatusCode::CREATED, Json(response)));
+            return Ok((StatusCode::CREATED, Json(response)).into_response());
         }
         IdempotencyCheck::Conflict => {
             return Err(ApiError::conflict(
@@ -1228,7 +1337,8 @@ pub(crate) async fn register_table_in_schema(
             created_at: format_timestamp(created.created_at),
             updated_at: format_timestamp(created.updated_at),
         }),
-    ))
+    )
+        .into_response())
 }
 
 /// List tables in a schema.

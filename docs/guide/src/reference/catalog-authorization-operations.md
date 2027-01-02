@@ -295,9 +295,21 @@ until the access is granted again:
 
 1. Before the upgrade, list the active grants in the metastore ledger whose type
    is `CATALOG` or `SCHEMA` and whose object ID is a name.
-2. For each one, decide which object it is for, and read that object's ID. The
-   native `GET /api/v1/catalogs` and `GET /api/v1/catalogs/{catalog}/schemas`
-   return it as `id`.
+2. For each one, choose between two different decisions, and record which one you
+   made and why:
+   - **Recover the old grant.** You have evidence of the object that had the name
+     when the grant was made, such as its ID and creation time in a catalog
+     snapshot or audit record from that time. Use that ID. If that object was
+     dropped since, there is nothing to recover.
+   - **Make a new grant.** Without such evidence, someone with the authority to
+     grant access decides that the principal should have it on an object that
+     exists today. Use the ID of that object.
+
+   Looking up today's name does not show which object an old grant was about:
+   another object may have taken the name since. So it can support a new grant, but
+   it is no evidence for recovering an old one. For a new grant, the native
+   `GET /api/v1/catalogs` and `GET /api/v1/catalogs/{catalog}/schemas` return the
+   ID as `id`.
 3. Record the object and the grant in the ledger again under that ID, in the way
    that the old rows were recorded. Arco has no route for it.
 4. Revoke the old rows. They have no effect, so this is for tidiness.
@@ -309,9 +321,24 @@ Three more things change:
 - Only a metastore administrator can use a catalog or schema name that leads to no
   object. That includes `default` in a workspace whose legacy catalog has schemas
   but no catalog record yet.
-- A rename or delete of a catalog or schema that succeeded and is sent again with
-  the same `Idempotency-Key` is refused with `403` when the old name no longer
-  leads to an object, unless the caller administers the metastore.
+- On the `control/v1` authority, a create, update, rename or delete that succeeded
+  and is sent again by the same principal with the same `Idempotency-Key` is
+  answered from its receipt, whatever its names lead to now. The answer shows the
+  object only to a caller who may read it now, and is otherwise
+  `{"status": "committed", "replayed": true}`. A delete needs the right to manage
+  the recorded object.
+  Only receipts written after the scope's format marker, and for deletes by this
+  release or later, can do this. An older receipt does not say who made the change,
+  or which object was deleted, so it answers only a metastore administrator. Anyone
+  else who sends such a request again is refused, also right after it succeeded in a
+  scope without the marker. Publish the marker before clients depend on keyed
+  retries.
+- A retry of an update, rename or delete of a table is authorized on the schema that
+  held the table, not on a schema that has its name now.
+- The Iceberg creates, registrations and property updates, and the native and
+  Iceberg creates of a namespace, are authorized like a new request. A retry of an
+  Iceberg create or registration also needs read access to the table, and is refused
+  with `403` and `completed_read_access_required` without it.
 - A transaction claim from the last releases before the upgrade recorded the
   catalog and schema names without their IDs. Only a metastore administrator can
   read the outcome of such a transaction or retry it.

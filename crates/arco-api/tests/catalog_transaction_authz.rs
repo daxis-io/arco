@@ -45,9 +45,9 @@ mod support;
 mod transaction_runs;
 
 use support::catalog_grants::{
-    grant_named as grant, grant_named_again as grant_again, register_table, revoke_named as revoke,
-    seed_metastore_admin, seed_named_securable as seed_securable, seed_principal, seed_schema,
-    seed_table_fixture, store_cut,
+    grant_named as grant, grant_named_again as grant_again, publish_marker, register_table,
+    revoke_named as revoke, seed_metastore_admin, seed_named_securable as seed_securable,
+    seed_principal, seed_schema, seed_table_fixture, store_cut,
 };
 use support::{
     SCHEMA, USER, catalog_create_catalog_request, catalog_create_schema_request,
@@ -1073,6 +1073,76 @@ async fn an_unreadable_ledger_does_not_tell_what_a_root_key_was_used_for() -> Re
         }
     }
     assert_eq!(store_cut(&fixture.backend).await?, before);
+    Ok(())
+}
+
+/// While the catalog cannot be read, a retry of a create is still answered, on the
+/// IDs that its claim recorded. Everyone else gets the read error of an unused key.
+#[tokio::test]
+async fn a_create_can_be_retried_while_the_catalog_is_unreadable() -> Result<()> {
+    const TWIN: &str = "twin";
+    for surface in SURFACES {
+        let fixture = Fixture::new().await?;
+        publish_marker(&fixture.storage).await?;
+        seed_principal(&fixture.storage, TWIN).await?;
+        let schema = format!("default.{SCHEMA}");
+        for (user, privilege, object) in [
+            (USER, "CREATE_TABLE", ("SCHEMA", schema.as_str())),
+            (TWIN, "CREATE_TABLE", ("SCHEMA", schema.as_str())),
+            (TWIN, "USE_SCHEMA", ("SCHEMA", schema.as_str())),
+            (TWIN, "USE_CATALOG", ("CATALOG", "default")),
+        ] {
+            grant(&fixture.storage, user, privilege, object).await?;
+        }
+        let register_at = |name: &str| {
+            let mut request = catalog_request("", "", name);
+            if let Some(catalog_ddl_operation::Op::RegisterTable(register)) =
+                request.ddl.as_mut().and_then(|ddl| ddl.op.as_mut())
+            {
+                register.location = Some(format!("data/{name}"));
+            }
+            request
+        };
+        let create = register_at("created");
+        let first = send(&fixture.router, surface, &create, "created", Some(USER)).await?;
+        first.assert_ok("create");
+        // An empty projection governs no location. A committed registration records
+        // none any more, so its retry does not depend on that.
+        publish_current_metastore_projection(&fixture.storage, &ProjectionRegistry::default())
+            .await?;
+
+        let pointer = CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog);
+        *fixture.faults.unreadable.lock().expect("unreadable") = Some(pointer);
+        let retry = send(&fixture.router, surface, &create, "created", Some(USER)).await?;
+        retry.assert_ok("retry");
+        assert_eq!(retry.body, first.body, "{surface:?}");
+
+        let before = store_cut(&fixture.backend).await?;
+        let other = register_at("other");
+        for (request, user) in [(&create, TWIN), (&create, "stranger"), (&other, USER)] {
+            let what = format!("{surface:?} {user}");
+            let used = send(&fixture.router, surface, request, "created", Some(user)).await?;
+            let unused = send(&fixture.router, surface, request, "unused", Some(user)).await?;
+            assert_eq!(used.status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            assert_eq!(used.status, unused.status, "{what}");
+            assert_eq!(used.message(), unused.message(), "{what}");
+        }
+        assert_eq!(
+            store_cut(&fixture.backend).await?,
+            before,
+            "{surface:?} wrote"
+        );
+        // The claim does not replace the privilege.
+        revoke(
+            &fixture.storage,
+            USER,
+            "CREATE_TABLE",
+            ("SCHEMA", schema.as_str()),
+        )
+        .await?;
+        let revoked = send(&fixture.router, surface, &create, "created", Some(USER)).await?;
+        assert!(!revoked.status.is_success(), "{surface:?} revoked");
+    }
     Ok(())
 }
 

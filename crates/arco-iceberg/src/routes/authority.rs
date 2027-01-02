@@ -5,6 +5,8 @@ use std::sync::Arc;
 use arco_catalog::authz::formats::{FormatAccess, load_legacy_format_gate};
 use arco_catalog::authz::object_access::{CallerView, CatalogAccess, ObjectPath};
 use arco_catalog::metastore::ledger::MetastoreLedger;
+use arco_catalog::write_options::WriteOptions;
+use arco_catalog::writer::Table;
 use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
 
 use crate::context::IcebergRequestContext;
@@ -17,11 +19,8 @@ use crate::state::IcebergState;
 /// (ADR-045 phase P2): the write records it as actor and, after the scope's
 /// format-capability marker, as the owner of a create, and binds the receipt.
 /// They change no allow or deny decision: [`require`] makes it first.
-pub(super) fn write_options(
-    state: &IcebergState,
-    ctx: &IcebergRequestContext,
-) -> arco_catalog::write_options::WriteOptions {
-    let mut options = arco_catalog::write_options::WriteOptions::default()
+pub(super) fn write_options(state: &IcebergState, ctx: &IcebergRequestContext) -> WriteOptions {
+    let mut options = WriteOptions::default()
         .with_actor(format!("iceberg-api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
     if let Some(caller) = caller(ctx) {
@@ -77,6 +76,49 @@ pub(super) async fn require(
         .await
 }
 
+/// Refuses a change without a principal before the catalog is read, so that the
+/// answer does not depend on the state of the workspace.
+pub(super) fn require_principal(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    operation: &'static str,
+) -> IcebergResult<()> {
+    state.object_authorizer.require_principal(ctx, operation)
+}
+
+/// Lets a metastore administrator retry with a receipt that does not name its
+/// principal or its object. Everyone else is refused it (ADR-045 section 7.5).
+pub(super) async fn with_receipt_access(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    options: WriteOptions,
+) -> WriteOptions {
+    if ctx.idempotency_key.is_none() || !is_control_v1(state, ctx) {
+        return options;
+    }
+    match read_view(state, ctx).await {
+        Ok(view) if view.is_administrator() => options.with_unattributed_receipts(),
+        _ => options,
+    }
+}
+
+/// Requires that the caller may read the table that an earlier attempt of its
+/// create or registration made, before the answer shows it (ADR-045 section 7.3).
+pub(super) async fn require_replay_read(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    schema: &ObjectPath,
+    table: &Table,
+) -> IcebergResult<()> {
+    let view = read_view(state, ctx).await?;
+    if view.tables().table_loadable(schema, table) {
+        return Ok(());
+    }
+    Err(IcebergError::Forbidden {
+        message: "completed_read_access_required".to_string(),
+    })
+}
+
 /// Requires `MODIFY` on the table a commit is for. An absent table is decided
 /// at its schema, so only a principal that manages the schema learns that it
 /// is absent.
@@ -91,6 +133,32 @@ pub(super) async fn require_commit(
         |id| CatalogAccess::commit_table(schema, id),
     );
     require(state, ctx, &access, "commit_table_denied").await
+}
+
+/// Whether the caller already dropped the namespace with the key in `options`, and
+/// still manages the schema that the receipt recorded. Its name may lead to nothing
+/// now, or to another schema.
+pub(super) async fn finished_namespace_drop(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    catalog: &CatalogAuthority,
+    namespace: &str,
+    options: &WriteOptions,
+) -> IcebergResult<bool> {
+    let Some(changes) = catalog.clone().into_completed_changes() else {
+        return Ok(false);
+    };
+    let dropped = changes
+        .delete_schema(NATIVE_CATALOG, namespace, false, options.clone())
+        .await
+        .map_err(IcebergError::from)?;
+    let Some(dropped) = dropped else {
+        return Ok(false);
+    };
+    let Ok(view) = read_view(state, ctx).await else {
+        return Ok(false);
+    };
+    Ok(view.is_admitted() && view.allows(&CatalogAccess::manage_schema(&dropped)))
 }
 
 /// The view that this request's table reads are filtered by.

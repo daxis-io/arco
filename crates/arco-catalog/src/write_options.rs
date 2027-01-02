@@ -175,6 +175,8 @@ pub struct WriteOptions {
     pub(crate) append_recorder: Option<AppendRecorder>,
     /// The catalog and schema that the change was authorized on.
     pub(crate) expected_path: Option<ObjectPath>,
+    /// See [`Self::with_unattributed_receipts`].
+    pub(crate) unattributed_receipts: bool,
 }
 
 impl WriteOptions {
@@ -278,6 +280,18 @@ impl WriteOptions {
     #[must_use]
     pub fn with_expected_path(mut self, path: ObjectPath) -> Self {
         self.expected_path = Some(path);
+        self
+    }
+
+    /// Lets receipts answer this request that do not name their principal, or the
+    /// object they are for. They are from before the scope's format-capability
+    /// marker, or from an older binary. Without this a named caller gets the
+    /// conflict of a key that another request used.
+    ///
+    /// Only for a metastore administrator (ADR-045 section 7.5).
+    #[must_use]
+    pub const fn with_unattributed_receipts(mut self) -> Self {
+        self.unattributed_receipts = true;
         self
     }
 

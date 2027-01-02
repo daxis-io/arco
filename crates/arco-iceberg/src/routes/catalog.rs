@@ -127,6 +127,7 @@ async fn rename_table(
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
     }
+    options = authority::with_receipt_access(&state, &ctx, options).await;
 
     // The name is resolved before the receipt is looked up, so a name that a
     // concurrent attempt with this key already moved has a receipt to find.
@@ -148,7 +149,8 @@ async fn rename_table(
             options.clone(),
         )
         .await;
-    let target = MutationTarget::resolve(current, replay);
+    let target = MutationTarget::resolve(path, current, replay);
+    let path = target.path().clone();
     let access = target.table_id().map_or_else(
         || CatalogAccess::manage_schema(&path),
         |id| CatalogAccess::rename_table(&path, id),

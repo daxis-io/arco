@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
 use arco_catalog::authz::compiler::CompiledPermissionSet;
+use arco_catalog::authz::formats::{
+    FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+};
 use arco_catalog::metastore::events::{
     CatalogObjectRecord, GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
     PrincipalKind, PrincipalRecord,
@@ -242,6 +245,18 @@ pub async fn revoke_again(
         event,
     )
     .await
+}
+
+/// Publishes the scope's format-capability marker. Later receipts name their caller.
+pub async fn publish_marker(storage: &ScopedStorage) -> Result<()> {
+    let attestation = MarkerAttestation {
+        attested_by: "operator".into(),
+        drain_attestation: "drained".into(),
+        attested_at_ms: 1,
+    };
+    let marker = FormatCapabilityMarkerV1::new(storage.scope(), attestation)?;
+    publish_format_marker(storage, &marker).await?;
+    Ok(())
 }
 
 /// Registers `principal` and grants it `MANAGE` on the metastore, which

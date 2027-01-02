@@ -560,6 +560,14 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   request was authorized on. **Operators:** grants recorded on a catalog or schema
   name stop matching and are not converted. Grant them again by ID. See
   [granting again](docs/guide/src/reference/catalog-authorization-operations.md#grants-recorded-on-a-catalog-or-schema-name).
+  On the `control/v1` authority, a caller's own retry of a finished create, update,
+  rename or delete is answered from its receipt, also after a rename or drop. It
+  shows the object only with current read access, and otherwise only
+  `{"status": "committed", "replayed": true}`. A receipt that does not name its
+  principal, or the object of a delete, answers only a metastore administrator. That
+  is every receipt of a scope without the format marker. A retry of an Iceberg create
+  or registration needs read access to the table. A legacy catalog snapshot in which
+  a name leads to two objects is refused.
 
 - The task-completed callback answer shows the state of the task. It had only
   `finalState`, which repeats the outcome that the worker reported, so it said

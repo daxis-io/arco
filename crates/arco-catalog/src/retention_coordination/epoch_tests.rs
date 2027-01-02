@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use super::*;
 use crate::managed_delta_holds::ENROLLMENT_PATH;
+use crate::state_store::control_mvp::VerifiedRetainedPointer;
 
 const WITNESS_VECTORS: [&str; 3] = [
     "epoch-v4-idle.json",
@@ -813,5 +814,393 @@ async fn the_bounded_path_refuses_version_4_outside_a_workspace() {
     assert_wrong_scope(
         settled_epoch_version(&storage, &mut WorkspaceIoBudget::new()).await,
         "settled_epoch_version",
+    );
+}
+
+/// A workspace with a witness, and the lease and budget of its next operation.
+struct Enrolled {
+    backend: Arc<Recorder>,
+    storage: ScopedStorage,
+    root: RootStorage,
+    budget: WorkspaceIoBudget,
+    guard: LockGuard<ScopedStorage>,
+}
+
+impl Enrolled {
+    async fn new() -> Self {
+        Self::with_epoch(vector("epoch-v4-idle.json")).await
+    }
+
+    async fn with_epoch(epoch: Vec<u8>) -> Self {
+        let (backend, storage) = workspace();
+        let root = RootStorage::from(storage.clone());
+        store(&root, ENROLLMENT_PATH, vector("enrollment-memory.json")).await;
+        store(&root, RETENTION_MUTATION_EPOCH_PATH, epoch).await;
+        let mut budget = WorkspaceIoBudget::new();
+        let guard = budget
+            .acquire_retention_lock(storage.clone(), "path-test")
+            .await
+            .unwrap();
+        Self {
+            backend,
+            storage,
+            root,
+            budget,
+            guard,
+        }
+    }
+
+    async fn claim(&mut self, kind: RetentionMutationKind, id: &str) -> RetentionMutationEpoch {
+        RetentionMutationEpoch::claim_bounded(
+            self.storage.clone(),
+            &mut self.guard,
+            kind,
+            id,
+            &mut self.budget,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The stored epoch has the unchanged witness, and nothing else of an enrolled epoch
+    /// was lost.
+    async fn assert_kept(&self, state: RetentionMutationState, armed: bool) {
+        let record = stored(&self.root).await;
+        assert_eq!(record.hold_set_witness, Some(witness()));
+        assert_eq!((record.version, record.state), (4, state));
+        assert_eq!(record.has_armed_intent(), armed);
+    }
+}
+
+const IDLE: RetentionMutationState = RetentionMutationState::Idle;
+const IN_FLIGHT: RetentionMutationState = RetentionMutationState::InFlight;
+
+#[tokio::test]
+async fn settle_copies_the_witness() {
+    let (_, storage) = workspace();
+    let root = RootStorage::from(storage.clone());
+    store(
+        &root,
+        RETENTION_MUTATION_EPOCH_PATH,
+        vector("epoch-v4-idle.json"),
+    )
+    .await;
+    let epoch = Claim::Root.run(&storage).await.unwrap();
+    epoch.settle().await.unwrap();
+    let record = stored(&root).await;
+    assert_eq!((record.epoch, record.state), (11, IDLE));
+    assert_eq!(record.hold_set_witness, Some(witness()));
+}
+
+#[tokio::test]
+async fn settle_bounded_copies_the_witness() {
+    let mut fixture = Enrolled::new().await;
+    let epoch = fixture
+        .claim(RetentionMutationKind::CatalogCheckpointPublish, "publish")
+        .await;
+    epoch
+        .settle_bounded(&mut fixture.guard, &mut fixture.budget)
+        .await
+        .unwrap();
+    fixture.assert_kept(IDLE, false).await;
+}
+
+#[tokio::test]
+async fn adoption_of_a_stale_epoch_copies_the_witness() {
+    let (_, storage) = workspace();
+    let root = RootStorage::from(storage.clone());
+    let dead = with_witness(claimed(11, RetentionMutationKind::ControlGc, "gc-11"));
+    store(
+        &root,
+        RETENTION_MUTATION_EPOCH_PATH,
+        encode_record(&dead).unwrap(),
+    )
+    .await;
+    make_stale(&root).await;
+    let previous = stored(&root).await;
+    let version = storage
+        .head_raw(RETENTION_MUTATION_EPOCH_PATH)
+        .await
+        .unwrap()
+        .unwrap()
+        .version;
+    let guard = lease(&root).await;
+    adopt_stale_reclamation_epoch(&root, &guard, &previous, &version, wall_clock())
+        .await
+        .unwrap()
+        .expect("an aged control GC epoch is adopted");
+    let settled = stored(&root).await;
+    assert_eq!((settled.epoch, settled.state), (11, IDLE));
+    assert_eq!(settled.hold_set_witness, Some(witness()));
+    guard.release().await.unwrap();
+
+    // The claim that follows copies it once more.
+    let next = Claim::Root.run(&storage).await.unwrap();
+    assert_eq!(next.record.epoch, 12);
+    assert_eq!(next.record.hold_set_witness, Some(witness()));
+}
+
+#[tokio::test]
+async fn terminal_settlement_copies_the_witness() {
+    let kind = RetentionMutationKind::WorkspaceRestoreApply;
+    let ids = BTreeSet::from(["terminal".to_owned()]);
+
+    let mut fixture = Enrolled::new().await;
+    fixture.claim(kind, "terminal").await;
+    assert!(
+        RetentionMutationEpoch::settle_terminal_matching_workspace(
+            fixture.storage.clone(),
+            &mut fixture.guard,
+            kind,
+            &ids,
+        )
+        .await
+        .unwrap()
+    );
+    fixture.assert_kept(IDLE, false).await;
+
+    fixture.claim(kind, "terminal").await;
+    assert!(
+        RetentionMutationEpoch::settle_terminal_matching_bounded(
+            &fixture.storage,
+            &mut fixture.guard,
+            kind,
+            &ids,
+            &mut fixture.budget,
+        )
+        .await
+        .unwrap()
+    );
+    fixture.assert_kept(IDLE, false).await;
+}
+
+/// A readback that shows the same settled operation with another witness proves nothing.
+#[tokio::test]
+async fn terminal_readback_requires_the_same_witness() {
+    let kind = RetentionMutationKind::WorkspaceRestoreApply;
+    let ids = BTreeSet::from(["terminal".to_owned()]);
+    for same in [true, false] {
+        let mut fixture = Enrolled::new().await;
+        let epoch = fixture.claim(kind, "terminal").await;
+        let mut settled = epoch.record.completed().unwrap();
+        if !same {
+            settled.hold_set_witness.as_mut().unwrap().generation += 1;
+        }
+        *fixture.backend.competing_epoch.lock().unwrap() =
+            Some(encode_record(&settled).unwrap().into());
+        let result = RetentionMutationEpoch::settle_terminal_matching_workspace(
+            fixture.storage.clone(),
+            &mut fixture.guard,
+            kind,
+            &ids,
+        )
+        .await;
+        assert_eq!(result.is_ok(), same);
+    }
+}
+
+#[tokio::test]
+async fn publish_epoch_readback_requires_the_same_witness() {
+    for same in [true, false] {
+        let mut fixture = Enrolled::new().await;
+        let epoch = fixture
+            .claim(RetentionMutationKind::CatalogCheckpointPublish, "publish")
+            .await;
+        // Settlement uses the current time, so a fixed future time predicts its bytes.
+        let started_at = wall_clock() + Duration::hours(1);
+        let mut record = epoch.record;
+        record.started_at = started_at;
+        store(
+            &fixture.root,
+            RETENTION_MUTATION_EPOCH_PATH,
+            encode_record(&record).unwrap(),
+        )
+        .await;
+        let mut settled = record.completed().unwrap();
+        if !same {
+            settled.hold_set_witness.as_mut().unwrap().generation += 1;
+        }
+        let claimed_version = fixture
+            .storage
+            .head_raw(RETENTION_MUTATION_EPOCH_PATH)
+            .await
+            .unwrap()
+            .unwrap()
+            .version;
+        *fixture.backend.competing_epoch.lock().unwrap() =
+            Some(encode_record(&settled).unwrap().into());
+        let result = RetentionMutationEpoch {
+            storage: fixture.root.clone(),
+            record,
+            claimed_version,
+            uncertain_mutation: false,
+        }
+        .settle_bounded(&mut fixture.guard, &mut fixture.budget)
+        .await;
+        assert_eq!(result.is_ok(), same, "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_operator_override_copies_the_witness() {
+    for name in ["epoch-v4-armed-restore.json", "epoch-v4-armed-pointer.json"] {
+        let fixture = Enrolled::with_epoch(vector(name)).await;
+        let Enrolled { guard, root, .. } = fixture;
+        guard.release().await.unwrap();
+        recover_stale_retention_epoch(&root, "path test")
+            .await
+            .unwrap()
+            .expect("recovered");
+        let record = stored(&root).await;
+        assert_eq!((record.version, record.state), (4, IDLE), "{name}");
+        assert!(!record.has_armed_intent(), "{name}");
+        assert_eq!(record.hold_set_witness, Some(witness()), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_armed_restore_keeps_the_witness_until_it_is_settled() {
+    let mut fixture = Enrolled::new().await;
+    let mut epoch = fixture
+        .claim(RetentionMutationKind::WorkspaceRestoreApply, "restore")
+        .await;
+    let mut mutation = epoch.begin_bounded_mutation();
+    mutation
+        .arm_restore_publication(restore_intent(), &mut fixture.guard, &mut fixture.budget)
+        .await
+        .unwrap();
+    mutation.finish(Ok(())).unwrap();
+    fixture.assert_kept(IN_FLIGHT, true).await;
+
+    let recovered = RetentionMutationEpoch::load_armed_restore_bounded(
+        fixture.storage.clone(),
+        &BTreeSet::from(["restore".to_owned()]),
+        &mut fixture.budget,
+    )
+    .await
+    .unwrap()
+    .expect("armed restore");
+    assert_eq!(recovered.record, epoch.record);
+    recovered
+        .settle_recovered_restore_bounded(
+            None,
+            &format!("sha256:{}", "11".repeat(32)),
+            "restore",
+            &mut fixture.guard,
+            &mut fixture.budget,
+        )
+        .await
+        .unwrap();
+    fixture.assert_kept(IDLE, false).await;
+}
+
+#[tokio::test]
+async fn an_armed_pointer_keeps_the_witness_until_it_is_cleared() {
+    let mut fixture = Enrolled::new().await;
+    let mut epoch = fixture
+        .claim(RetentionMutationKind::WorkspaceSnapshotFinalize, SNAPSHOT)
+        .await;
+    epoch
+        .arm_retained_pointer(pointer_intent(), &mut fixture.guard, &mut fixture.budget)
+        .await
+        .unwrap();
+    fixture.assert_kept(IN_FLIGHT, true).await;
+    epoch
+        .refence_bounded(&mut fixture.guard, &mut fixture.budget)
+        .await
+        .unwrap();
+    epoch
+        .clear_retained_pointer(
+            VerifiedRetainedPointer::for_epoch_test(&pointer_intent()),
+            &mut fixture.guard,
+            &mut fixture.budget,
+        )
+        .await
+        .unwrap();
+    fixture.assert_kept(IN_FLIGHT, false).await;
+    epoch
+        .settle_bounded(&mut fixture.guard, &mut fixture.budget)
+        .await
+        .unwrap();
+    fixture.assert_kept(IDLE, false).await;
+}
+
+#[tokio::test]
+async fn a_recovered_snapshot_copies_the_witness() {
+    for armed in [false, true] {
+        let mut fixture = Enrolled::new().await;
+        let mut epoch = fixture
+            .claim(RetentionMutationKind::WorkspaceSnapshotFinalize, SNAPSHOT)
+            .await;
+        if armed {
+            epoch
+                .arm_retained_pointer(pointer_intent(), &mut fixture.guard, &mut fixture.budget)
+                .await
+                .unwrap();
+        }
+        let recovered = RetentionMutationEpoch::load_snapshot_bounded(
+            fixture.storage.clone(),
+            SNAPSHOT,
+            &mut fixture.budget,
+        )
+        .await
+        .unwrap()
+        .expect("snapshot epoch");
+        assert_eq!(recovered.record, epoch.record);
+        let proof = armed.then(|| crate::state_store::VerifiedRetainedSource {
+            pointer: VerifiedRetainedPointer::for_epoch_test(&pointer_intent()),
+        });
+        recovered
+            .settle_recovered_snapshot_bounded(proof, &mut fixture.guard, &mut fixture.budget)
+            .await
+            .unwrap();
+        fixture.assert_kept(IDLE, false).await;
+    }
+}
+
+/// The read-only checks see a version 4 epoch through the same decoder.
+#[tokio::test]
+async fn read_only_checks_accept_an_enrolled_epoch() {
+    let mut fixture = Enrolled::new().await;
+    settled_epoch_version(&fixture.storage, &mut fixture.budget)
+        .await
+        .unwrap();
+    RetentionMutationEpoch::gc_dry_run_epoch_version_bounded(&fixture.storage, &mut fixture.budget)
+        .await
+        .unwrap()
+        .expect("version");
+    let kind = RetentionMutationKind::MaintenanceRootPublish;
+    let epoch = fixture.claim(kind, "job").await;
+    let ids = BTreeSet::from(["job".to_owned()]);
+    assert!(
+        RetentionMutationEpoch::terminal_match_is_in_flight(&fixture.root, kind, &ids)
+            .await
+            .unwrap()
+    );
+    assert!(
+        RetentionMutationEpoch::terminal_match_is_in_flight_bounded(
+            &fixture.storage,
+            kind,
+            &ids,
+            &mut fixture.budget,
+        )
+        .await
+        .unwrap()
+    );
+    let started = epoch.record.started_at;
+    assert!(
+        RetentionMutationEpoch::maintenance_root_submitted_before(
+            &fixture.root,
+            "job",
+            started,
+            started + Duration::seconds(1),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        settled_epoch_version(&fixture.storage, &mut fixture.budget)
+            .await
+            .is_err()
     );
 }

@@ -787,6 +787,7 @@ impl RetentionMutationEpoch {
                     && selected.operation_id == record.operation_id
                     && selected.holder_id == record.holder_id
                     && selected.started_at == record.started_at
+                    && selected.hold_set_witness == record.hold_set_witness
                 {
                     Ok(true)
                 } else {

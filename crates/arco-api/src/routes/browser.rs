@@ -48,11 +48,13 @@ use utoipa::ToSchema;
 use arco_catalog::CatalogAuthorityKind;
 use arco_catalog::reader::MAX_SNAPSHOT_URL_TTL_SECONDS;
 use arco_core::CatalogDomain;
+use arco_uc::catalog_access::CatalogAccess;
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::error::ApiErrorBody;
 use crate::rate_limit::RateLimitResult;
+use crate::routes::catalog_authz::TableReadView;
 use crate::server::AppState;
 
 /// Default TTL for signed URLs (15 minutes).
@@ -105,6 +107,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 ///
 /// ## Security
 ///
+/// - Catalog, lineage and search require metastore SELECT. Executions uses workspace access.
 /// - Only paths in the current manifest's `SnapshotInfo.files` are mintable
 /// - Ledger and manifest paths are rejected
 /// - Cross-tenant paths are rejected (tenant scoping)
@@ -120,8 +123,9 @@ pub fn routes() -> Router<Arc<AppState>> {
         (status = 400, description = "Bad request", body = ApiErrorBody),
         (status = 401, description = "Unauthorized", body = ApiErrorBody),
         (status = 403, description = "Forbidden", body = ApiErrorBody),
-        (status = 404, description = "Not found", body = ApiErrorBody),
+        (status = 404, description = "Snapshot hidden or missing", body = ApiErrorBody),
         (status = 500, description = "Internal error", body = ApiErrorBody),
+        (status = 503, description = "Authorization view or catalog projection unavailable", body = ApiErrorBody),
     ),
     security(
         ("bearerAuth" = [])
@@ -145,6 +149,11 @@ pub(crate) async fn mint_urls(
             return Err(e);
         }
     };
+
+    // Authorize the whole domain before projection status, path checks or additional quota.
+    if domain != CatalogDomain::Executions {
+        require_snapshot_access(&state, &ctx, &req.domain).await?;
+    }
 
     if domain == CatalogDomain::Catalog
         && state
@@ -235,6 +244,24 @@ pub(crate) async fn mint_urls(
         .collect();
 
     Ok((StatusCode::OK, Json(MintUrlsResponse { urls, ttl_seconds })))
+}
+
+async fn require_snapshot_access(
+    state: &AppState,
+    ctx: &RequestContext,
+    domain: &str,
+) -> Result<(), ApiError> {
+    let deny = |reason: &str| {
+        crate::audit::emit_url_mint_deny(state.audit(), ctx, domain, reason, &state.config.audit);
+    };
+    let view = TableReadView::resolve(state, ctx)
+        .await
+        .inspect_err(|err| deny(&err.code().to_ascii_lowercase()))?;
+    if !view.allows(&CatalogAccess::select_metastore()) {
+        deny(crate::audit::REASON_METASTORE_SELECT_REQUIRED);
+        return Err(ApiError::not_found("Snapshot not found"));
+    }
+    Ok(())
 }
 
 fn prepare_mint_paths(
@@ -365,6 +392,13 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        let storage = arco_core::ScopedStorage::new(
+            state.storage_backend().expect("backend"),
+            "acme",
+            "analytics",
+        )
+        .expect("storage");
+        arco_test_utils::seed_metastore_admin(&storage, "user_admin").await;
         let app = routes().with_state(state);
 
         let body = serde_json::json!({
@@ -382,6 +416,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header("x-tenant-id", "acme")
                     .header("x-workspace-id", "analytics")
+                    .header("x-user-id", "user_admin")
                     .body(Body::from(body))
                     .expect("request"),
             )

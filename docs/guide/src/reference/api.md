@@ -26,6 +26,20 @@ The API is required to operate the catalog; the operator chooses its deployment
 topology and infrastructure. [Deploying Arco](../operations/deploying.md) lists
 the deployable binaries and their requirements.
 
+## Browser snapshot URLs
+
+`POST /api/v1/browser/urls` requires metastore `SELECT` for `catalog`, `lineage`
+and `search`. Table grants alone do not cover a workspace-wide snapshot.
+The current compiler treats metastore `MANAGE` as satisfying `SELECT`. Under
+ADR-045 section 10.4, administrators will need an explicit grant too.
+The `executions` domain retains workspace-level access.
+
+For the three protected domains, a caller without the grant gets `404` before
+path validation. In debug mode, a request without a principal (`X-User-Id`)
+returns `403`. An unavailable or stale permission view returns `503`.
+After authorization, a path outside the current workspace manifest allowlist
+returns `403`.
+
 The current signed-URL route serves allowlisted published files on legacy
 catalog roots. It rejects catalog roots bound to `control/v1` until the
 projection read and authorization path is qualified. A control-root pilot must

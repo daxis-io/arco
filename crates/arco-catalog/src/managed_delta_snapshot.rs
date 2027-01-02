@@ -21,7 +21,7 @@ use ulid::Ulid;
 
 use crate::error::{CatalogError, Result};
 use crate::retention_coordination::{
-    RetentionMutationEpoch, RetentionMutationKind, settled_epoch_version,
+    RetentionMutationEpoch, RetentionMutationKind, settled_epoch_version, wall_clock,
 };
 use crate::workspace_io_budget::{SELECTOR_BYTES, WorkspaceIoBudget};
 use crate::workspace_snapshot::{
@@ -427,7 +427,7 @@ pub async fn retain_verified_snapshot(
         descriptor
             .verify_source(storage, &reference, &mut budget)
             .await?;
-        let now = Utc::now();
+        let now = wall_clock();
         let revision = RetentionPinRevision::new(&pin, 1, target, now, now + HOLD_TTL, None)?;
         epoch.refence_bounded(&mut guard, &mut budget).await?;
         epoch
@@ -600,7 +600,7 @@ pub async fn release_reader_hold(
             &latest,
             &delta_target(&reference.descriptor_sha256, plan_id),
         )?;
-        let now = Utc::now();
+        let now = wall_clock();
         if latest.status_at(now)? != RetentionStatus::Active {
             return Ok(());
         }
@@ -635,6 +635,8 @@ mod tests {
 
     use super::*;
     use crate::gc::reachability::RetainedAuthorityRoots;
+
+    mod capacity;
 
     pub(super) const PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     pub(super) const OTHER_PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";

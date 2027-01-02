@@ -898,7 +898,7 @@ fn validate_catalog_event_version(
     Ok(())
 }
 
-fn runtime_uuid_v7_is_valid(value: &str) -> bool {
+pub(crate) fn runtime_uuid_v7_is_valid(value: &str) -> bool {
     Uuid::parse_str(value)
         .is_ok_and(|uuid| uuid.get_version_num() == 7 && uuid.to_string() == value)
 }

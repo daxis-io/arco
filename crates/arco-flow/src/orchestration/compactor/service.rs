@@ -1266,6 +1266,11 @@ impl MicroCompactor {
                 }
             }
             state.partition_materialization_order = false;
+            if replay.is_some()
+                && let Some(timer_id) = state.clock_timer()
+            {
+                return Err(replay::clock_timer(timer_id));
+            }
 
             #[cfg(test)]
             if let (Some(update), Some(before)) = (pull, manifest.worker_pull.as_ref())
@@ -3936,6 +3941,7 @@ mod tests {
     mod push_lease_renewal;
     mod push_pointer_takeover;
     mod push_publish_recovery;
+    mod recorded_settings;
     mod selected_history;
     use super::super::manifest::{MANIFEST_SCHEMA_VERSION_LEGACY, parse_manifest_id};
     use super::super::reconciler::OrchestrationReconciler;

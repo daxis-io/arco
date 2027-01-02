@@ -1346,6 +1346,9 @@ pub struct FoldState {
     // Derived from persisted idempotency rows when a projection is loaded.
     expired_attempt_versions: HashSet<String>,
 
+    /// Timers whose `fire_at` this process took from the wall clock. Not persisted.
+    clock_timers: HashSet<String>,
+
     // ========================================================================
     // Configuration
     // ========================================================================
@@ -3652,6 +3655,7 @@ impl FoldState {
         fire_at: DateTime<Utc>,
         event_id: &str,
     ) -> bool {
+        self.clock_timers.remove(timer_id);
         if let Some(existing) = self.timers.get_mut(timer_id) {
             // Row already exists (e.g., TimerEnqueued arrived first out-of-order)
             // Fill in the authoritative fire_at from TimerRequested
@@ -3760,7 +3764,7 @@ impl FoldState {
                 attempt: parsed_attempt,
             } = parsed;
 
-            let fire_at = DateTime::from_timestamp(fire_epoch, 0).unwrap_or_else(Utc::now);
+            let fire_at = self.parsed_fire_at(timer_id, fire_epoch);
             let resolved_run_id = run_id.map(ToString::to_string).or(parsed_run_id);
             let resolved_task_key = task_key.map(ToString::to_string).or(parsed_task_key);
             let resolved_attempt = attempt.or(parsed_attempt);
@@ -3783,6 +3787,27 @@ impl FoldState {
             return true;
         }
         false
+    }
+
+    /// The fire time that a timer ID names, or the current time if the ID names
+    /// one that `DateTime` cannot represent.
+    ///
+    /// No event carries that current time, so a replay cannot compute it again.
+    /// The timer is remembered until a `TimerRequested` supplies its fire time.
+    fn parsed_fire_at(&mut self, timer_id: &str, fire_epoch: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(fire_epoch, 0).unwrap_or_else(|| {
+            self.clock_timers.insert(timer_id.to_owned());
+            Utc::now()
+        })
+    }
+
+    /// A timer row that still holds a time read from this process's clock.
+    pub(super) fn clock_timer(&self) -> Option<&str> {
+        self.clock_timers
+            .iter()
+            .filter(|timer_id| self.timers.contains_key(*timer_id))
+            .map(String::as_str)
+            .min()
     }
 
     fn fold_timer_fired(
@@ -3811,7 +3836,7 @@ impl FoldState {
                 task_key: parsed_task_key,
                 attempt: parsed_attempt,
             } = parsed;
-            let fire_at = DateTime::from_timestamp(fire_epoch, 0).unwrap_or_else(Utc::now);
+            let fire_at = self.parsed_fire_at(timer_id, fire_epoch);
             let resolved_run_id = run_id.map(ToString::to_string).or(parsed_run_id);
             let resolved_task_key = task_key.map(ToString::to_string).or(parsed_task_key);
             let resolved_attempt = attempt.or(parsed_attempt);

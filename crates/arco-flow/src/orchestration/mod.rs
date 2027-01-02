@@ -36,6 +36,7 @@
 pub mod accepted_plan;
 pub mod callbacks;
 pub mod compactor;
+pub mod completion_record;
 pub mod controllers;
 pub mod dependency_release;
 /// Operator-hosted Flow dispatcher routes.

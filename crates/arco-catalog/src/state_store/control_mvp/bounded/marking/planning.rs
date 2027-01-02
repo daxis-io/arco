@@ -90,15 +90,13 @@ impl ControlMvpMaintenanceWorker {
         .await?;
         let mut roots = RetainedAuthorityRoots::new(&self.lifecycle, seed.collection_time);
         while let Some(root) = roots.next_bounded(&mut io).await? {
-            io.charge_operations(
-                root.required_paths
-                    .len()
-                    .saturating_add(root.protected_prefixes.len()),
-            )?;
+            // As in the capture, a path costs memory and no request.
             for path in root.required_paths {
+                io.reserve_bytes(path.len() + 128)?;
                 paths.remove(&path);
             }
             for prefix in root.protected_prefixes {
+                io.reserve_bytes(prefix.len() + 128)?;
                 paths.retain(|path| !path.starts_with(&prefix));
             }
         }

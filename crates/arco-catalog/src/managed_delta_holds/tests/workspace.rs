@@ -453,6 +453,8 @@ pub struct Probe {
     arrival: Mutex<Option<Arrival>>,
     /// Paths whose stable reads fail three times, with the state of the current read.
     unstable: Mutex<Vec<(String, bool, usize)>>,
+    /// The hold record that this identity may not read.
+    denied: Mutex<Option<&'static str>>,
 }
 
 impl std::fmt::Debug for Probe {
@@ -520,6 +522,21 @@ impl Probe {
             .into();
     }
 
+    /// Denies every read of `epoch`, `enrollment` or `root`. `None` allows all again.
+    pub(crate) fn deny(&self, name: Option<&'static str>) {
+        *self.denied.lock().unwrap() = name;
+    }
+
+    fn readable(&self, path: &str) -> arco_core::Result<()> {
+        if *self.denied.lock().unwrap() == Some(Self::short(path).as_str()) {
+            return Err(arco_core::Error::storage_with_source(
+                "access to the hold record is denied",
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            ));
+        }
+        Ok(())
+    }
+
     fn read_started(&self, path: &str) {
         let name = Self::short(path);
         for (target, started, _) in &mut *self.unstable.lock().unwrap() {
@@ -549,10 +566,12 @@ impl StorageBackend for Probe {
     }
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         self.note("GET", path).await;
+        self.readable(path)?;
         self.inner.get(path).await
     }
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
         self.note("GET", path).await;
+        self.readable(path)?;
         self.read_started(path);
         self.inner.get_range(path, range).await
     }
@@ -584,6 +603,7 @@ impl StorageBackend for Probe {
     }
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
         self.note("HEAD", path).await;
+        self.readable(path)?;
         let mut meta = self.inner.head(path).await?;
         if self.must_disturb(path)
             && let Some(meta) = &mut meta
@@ -604,9 +624,26 @@ pub fn root_vector(name: &str) -> Vec<u8> {
 
 /// Writes a version of `table` with real bytes, which a legacy pin checks.
 pub async fn store_version(storage: &ScopedStorage, table: u128, files: usize) -> DescriptorEntry {
-    let table = Uuid::from_u128(table);
     let logs = std::iter::once("_delta_log/00000000000000000000.json".to_owned());
     let paths = logs.chain((0..files).map(|file| format!("part-{file:03}.parquet")));
+    store_files(storage, table, 0, paths.collect()).await
+}
+
+/// Like [`store_version`], at the largest real shape of section 6: 16 logs and 32 files with
+/// names of 128 characters.
+pub async fn store_widest_version(storage: &ScopedStorage, table: u128) -> DescriptorEntry {
+    let logs = (0..16).map(|log| format!("_delta_log/{log:020}.json"));
+    let files = (0..32).map(|file| format!("{file:03}{}.parquet", "p".repeat(117)));
+    store_files(storage, table, 15, logs.chain(files).collect()).await
+}
+
+async fn store_files(
+    storage: &ScopedStorage,
+    table: u128,
+    version: i64,
+    paths: Vec<String>,
+) -> DescriptorEntry {
+    let table = Uuid::from_u128(table);
     let mut objects = Vec::new();
     for path in paths {
         let object = object(&path, path.len() as u64);
@@ -614,7 +651,7 @@ pub async fn store_version(storage: &ScopedStorage, table: u128, files: usize) -
         put(storage, &format!("{root}/{path}"), path.into_bytes()).await;
         objects.push(object);
     }
-    describe(storage, table, 0, objects)
+    describe(storage, table, version, objects)
 }
 
 /// A root with one named hold for each version.

@@ -4,8 +4,8 @@
 use super::super::super::{ArcoStateTxn as _, TxnOptions};
 use super::*;
 use crate::managed_delta_holds::tests::workspace::{
-    Probe, block_states, enrolled, legacy_pin, never_enrolled, root_vector, store_version,
-    widest_root, widest_scope, widest_state,
+    Probe, block_states, enrolled, legacy_pin, never_enrolled, root_vector,
+    store_widest_version, widest_root, widest_scope, widest_state,
 };
 use crate::managed_delta_holds::{ENROLLMENT_PATH, HOLD_SET_PATH};
 use crate::state_store::{ControlMvpStateStore, StateScope};
@@ -166,7 +166,7 @@ async fn the_largest_hold_set_passes_every_mark_step() {
     }
     widest_state(widest_root()).install(&storage).await;
     for table in 1..=16 {
-        let version = store_version(&storage, 9000 + table, 3).await;
+        let version = store_widest_version(&storage, 9000 + table).await;
         legacy_pin(&storage, &version).await;
     }
     backend.disturb_hold_reads();
@@ -179,7 +179,7 @@ async fn the_largest_hold_set_passes_every_mark_step() {
     let snapshot = &value["snapshot"];
     assert_eq!(snapshot["manifests"].as_array().unwrap().len(), 16);
     let held = 512 + 2;
-    let pinned = 16 * 4;
+    let pinned = 16 * 49;
     let paths = snapshot["required_paths"].as_array().unwrap().len();
     assert!(paths >= held + pinned, "{paths}");
 
@@ -192,8 +192,8 @@ async fn the_largest_hold_set_passes_every_mark_step() {
         ("advance_gc_mark", advance),
         ("begin_marked_gc_plan", planning.last_admission()),
     ];
+    println!("{invoices:?}");
     for (step, (bytes, operations)) in invoices {
-        println!("{step}: {bytes} bytes, {operations} operations");
         assert!(bytes <= BYTES && operations <= OPERATIONS, "{step}");
     }
 }

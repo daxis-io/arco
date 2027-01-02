@@ -473,7 +473,8 @@ async fn capture_snapshot(
         if roots_seen > INVENTORY_LIMIT {
             return Err(backpressure("mark exceeds 4096 workspace roots"));
         }
-        io.charge_operations(root.required_paths.len() + root.protected_prefixes.len())?;
+        // A path costs memory, not a request: its bytes are the whole charge. The seed that
+        // carries every path is limited to one record.
         for path in root.required_paths {
             io.reserve_bytes(path.len() + 128)?;
             required_paths.insert(path);

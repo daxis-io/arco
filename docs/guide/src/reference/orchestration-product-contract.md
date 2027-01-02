@@ -364,10 +364,42 @@ acceptance, even if their request was created under an earlier deployment.
 
 ## Callback Responses
 
+A 200 from the completion callback means that the report was accepted. It does
+not mean that the task succeeded.
+
 `TaskCompletedResponse.finalState` acknowledges the worker-reported outcome for
 the completed attempt. For retryable failures it remains `FAILED`; the durable
 projection in `system.orchestration.tasks` may subsequently move the task to
-retry-wait or redispatched state for the next attempt.
+retry-wait or redispatched state for the next attempt. It also remains
+`SUCCEEDED` when the output then fails verification.
+
+`TaskCompletedResponse.taskState` is the state of the task, read after everything
+the callback published: `SUCCEEDED`, `FAILED`, `CANCELLED`, `SKIPPED` or
+`RETRY_WAIT`. `TaskCompletedResponse.outputVisibilityState` is the visibility of
+the attempt's output in the same read (`PENDING`, `VISIBLE` or `FAILED`), if the
+task records one. Both are an observation of the task at that time, not a record
+of what this report caused: another request can have changed the task since.
+Workers that act on the result of the task must read these fields, not
+`finalState`.
+
+An output that fails verification has visibility `FAILED`. If the output is
+required and the run is bound to verified-output release, the task is `FAILED`
+too. An optional output, or a required output of a run without that binding,
+leaves the task `SUCCEEDED`.
+
+Both fields are absent if the state could not be read in time, does not show how
+the attempt ended or a verdict that the callback already knows, or if the task is
+at another attempt. Worker-pull hosts do not send them. Read the run in those
+cases.
+
+A repeat of an accepted report is acknowledged again, but its `taskState` and
+`outputVisibilityState` are a new observation and can differ. If a rejected output
+failed the task, a repeat of that report is refused with 409
+`task_already_terminal`, and its `state` is `FAILED`.
+
+Responses can gain optional fields within a version. Readers must ignore response
+fields they do not know; a reader that rejects them can fail. See the
+[schema evolution policy](schema-evolution-policy.md).
 
 ## Local Development Parity
 

@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 
 use super::{
     CompactionResult, CompactionVisibility, DeltaTombstoneMode, DurabilityMode, FoldState,
-    MicroCompactor, OrchestrationManifest, PublicationMode, PublicationOrigin, RetentionLimits,
-    TableArtifact, TablePaths, catalog_run_index_org_file, hash_suffixed_artifact_path,
-    sha256_prefixed,
+    MicroCompactor, OrchestrationManifest, PublicationMode, PublicationOrigin, PublicationReplay,
+    Redacted, RetentionLimits, TableArtifact, TablePaths, catalog_run_index_org_file,
+    hash_suffixed_artifact_path, sha256_prefixed,
 };
 use crate::error::{Error, Result};
 use crate::orchestration::compactor::bootstrap;
@@ -24,7 +24,9 @@ use crate::orchestration::compactor::{
     LEASE_EXPIRY_V1, OrchestrationManifestPointer, manifest_supports,
 };
 use crate::orchestration::events::OrchestrationEvent;
-use crate::orchestration::fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1;
+use crate::orchestration::fold_capabilities::{
+    PARTITION_MATERIALIZATION_ORDER_V1, WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1,
+};
 use crate::orchestration::ledger::LedgerWriter;
 use crate::orchestration::state::{OrchestrationPublicationWitness, SelectedAncestry};
 use crate::paths::{
@@ -48,6 +50,18 @@ fn invalid(error: impl std::fmt::Display) -> Error {
     Error::from(arco_core::Error::InvalidInput(format!(
         "invalid selected cut: {error}"
     )))
+}
+
+/// Refuses a history whose projection holds a time that only the original fold knew.
+///
+/// The recorded processing time is a later clock read and the event's own
+/// timestamp an earlier one. The value survives only in the projection that
+/// replay has to verify, so copying it from there would verify nothing.
+pub(super) fn clock_timer(timer_id: &str) -> Error {
+    invalid(format!(
+        "unsupported history: the fire time of timer {timer_id:?} came from the clock of the \
+         original fold, and no recorded input has it"
+    ))
 }
 
 impl MicroCompactor {
@@ -189,6 +203,46 @@ impl MicroCompactor {
         })
     }
 
+    /// Builds the compactor that folds one recorded publication again.
+    ///
+    /// Every setting comes from that publication. The literal names each field
+    /// instead of copying the live compactor, so a new live setting does not
+    /// compile until its recorded value is chosen here.
+    fn for_recorded_publication(
+        stage: &ScopedStorage,
+        tenant_secret: &Redacted<Vec<u8>>,
+        selected: &OrchestrationManifest,
+        inputs: &PublicationReplay,
+    ) -> Self {
+        Self {
+            storage: stage.clone(),
+            tenant_secret: tenant_secret.clone(),
+            historical_replay_keys: BTreeMap::new(),
+            durability_mode: if inputs.visible_durability {
+                DurabilityMode::Visible
+            } else {
+                DurabilityMode::Persisted
+            },
+            retention_limits: RetentionLimits {
+                terminal_run_days: inputs.terminal_run_days,
+            },
+            tombstone_mode: if inputs.emit_tombstones {
+                DeltaTombstoneMode::Emit
+            } else {
+                DeltaTombstoneMode::Understand
+            },
+            lease_expiry_fold_supported: manifest_supports(selected, LEASE_EXPIRY_V1),
+            partition_materialization_order_ready: manifest_supports(
+                selected,
+                PARTITION_MATERIALIZATION_ORDER_V1,
+            ),
+            wake_acknowledgement_ready: manifest_supports(
+                selected,
+                WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1,
+            ),
+        }
+    }
+
     /// Verifies a trusted, externally pinned backup offline and installs the
     /// selected immutable history using a single fenced destination pointer CAS.
     /// Supply the destination pointer version, or `None` for an empty destination.
@@ -255,7 +309,7 @@ impl MicroCompactor {
                 LogicalPointer::Selected(pointer) => Some((pointer, &head.decoded.logical_bytes)),
             });
         let observed = selected.and(physical_version);
-        let mut replay = self.offline_stage()?;
+        let stage = self.offline_stage()?.storage;
 
         let mut start = 0;
         let mut installed = false;
@@ -284,14 +338,14 @@ impl MicroCompactor {
                     let data = objects
                         .get(artifact.path())
                         .ok_or_else(|| invalid("missing prefix artifact"))?;
-                    put_immutable(&replay.storage, artifact.path(), data.clone()).await?;
+                    put_immutable(&stage, artifact.path(), data.clone()).await?;
                 }
                 let path = orchestration_manifest_snapshot_path(&selected.manifest_id);
                 let manifest_bytes = prefix
                     .get(&path)
                     .ok_or_else(|| invalid("missing prefix manifest"))?;
-                put_immutable(&replay.storage, &path, manifest_bytes.clone()).await?;
-                put_immutable(&replay.storage, pointer_path, current.clone()).await?;
+                put_immutable(&stage, &path, manifest_bytes.clone()).await?;
+                put_immutable(&stage, pointer_path, current.clone()).await?;
             }
             // Preserve selected prefix objects in place, including the historical receipts.
             objects.retain(|path, _| !prefix.contains_key(path));
@@ -309,7 +363,7 @@ impl MicroCompactor {
             }));
         }
         if start == 0 {
-            Self::provision_workspace(&replay.storage).await?;
+            Self::provision_workspace(&stage).await?;
         }
         let current_key = sha256_prefixed(self.tenant_secret.expose());
         let mut events_processed = 0u32;
@@ -325,23 +379,7 @@ impl MicroCompactor {
                     .get(&inputs.tenant_key_version)
                     .ok_or_else(|| invalid("unavailable tenant key version"))?
             };
-            replay.tenant_secret.clone_from(key);
-            replay.tombstone_mode = if inputs.emit_tombstones {
-                DeltaTombstoneMode::Emit
-            } else {
-                DeltaTombstoneMode::Understand
-            };
-            replay.retention_limits = RetentionLimits {
-                terminal_run_days: inputs.terminal_run_days,
-            };
-            replay.lease_expiry_fold_supported = manifest_supports(selected, LEASE_EXPIRY_V1);
-            replay.partition_materialization_order_ready =
-                manifest_supports(selected, PARTITION_MATERIALIZATION_ORDER_V1);
-            replay.durability_mode = if inputs.visible_durability {
-                DurabilityMode::Visible
-            } else {
-                DurabilityMode::Persisted
-            };
+            let replay = Self::for_recorded_publication(&stage, key, selected, inputs);
             let witness = selected
                 .publication_witness
                 .as_ref()
@@ -349,7 +387,7 @@ impl MicroCompactor {
             let mut paths = Vec::new();
             for event in &witness.events {
                 let data = originals.storage.get_raw(&event.path).await?;
-                put_immutable(&replay.storage, &event.path, data).await?;
+                put_immutable(&stage, &event.path, data).await?;
                 paths.push(event.path.clone());
             }
             let result = Box::pin(replay.compact_events_internal(
@@ -500,7 +538,7 @@ fn projection_artifacts(
     Ok(out)
 }
 
-fn projection_digest(state: &FoldState, m: &OrchestrationManifest) -> Result<String> {
+pub(super) fn projection_digest(state: &FoldState, m: &OrchestrationManifest) -> Result<String> {
     use arco_core::canonical_json::to_canonical_bytes;
     let mut digest = Sha256::new();
     macro_rules! rows {

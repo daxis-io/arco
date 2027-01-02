@@ -427,6 +427,8 @@ impl WorkerPull {
         Ok(TaskCompletedResponse {
             acknowledged: true,
             final_state: completion.state,
+            task_state: None,
+            output_visibility_state: None,
             server_time: completion.accepted_at,
         })
     }

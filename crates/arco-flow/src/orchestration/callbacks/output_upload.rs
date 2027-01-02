@@ -78,7 +78,7 @@ pub fn task_output_path(run_id: &str, task_key: &str, attempt: u32, attempt_id: 
     format!("outputs/{run}/{task}/attempt-{attempt}-{attempt_id}/part-00000.parquet")
 }
 
-fn key_segment(value: &str) -> String {
+pub(in crate::orchestration) fn key_segment(value: &str) -> String {
     if is_canonical_segment(value) && !value.starts_with(KEY_ESCAPE) {
         value.to_string()
     } else {
@@ -254,7 +254,7 @@ pub fn publication_path_refusal<T>(
 
 /// Whether the object-store adapter resolves `path` into the reserved task
 /// output shape.
-fn resolves_into_task_output_family(path: &str) -> bool {
+pub(in crate::orchestration) fn resolves_into_task_output_family(path: &str) -> bool {
     is_task_output_key(&object_store_resolved_path(path))
 }
 

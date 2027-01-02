@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Parquet and Delta table descriptors can return top-level catalog column IDs
+  when requested with `include_catalog_columns: true`. Physical bindings remain
+  `unresolved`.
+
 - The orchestration compaction lock record keeps a bounded map from hashed
   workspace identity to the last acquisition that may have appended there or
   fenced it, and whether its publish was confirmed. This is recorded and unused: freshness,
@@ -155,8 +159,14 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   Governed discovery (`/extensions/tables`) keeps its existing predicate in this
   slice.
   Clients that relied on authentication alone must receive grants, or metastore
-  `MANAGE`, before they can read or change tables. Lineage and browser routes are
-  not changed by this entry.
+  `MANAGE`, before they can read or change tables.
+- **Browser snapshot URLs:** Workspace members who rely on membership or
+  table grants alone can no longer mint URLs for `catalog`, `lineage` or
+  `search`. Administrators must grant metastore `SELECT` to principals who
+  need these workspace-wide snapshots. Metastore `MANAGE` satisfies this
+  check under the current compiler, but ADR-045 section 10.4 will require
+  explicit `SELECT` even for administrators. Access to `executions` is unchanged.
+  This change does not affect `/api/v1/lineage/*` or `/api/v1/catalog/inventory`.
 - **Table authorization on the transaction routes:** `ApplyCatalogDdl` and the
   catalog participants of `CommitRootTransaction`, over HTTP and gRPC, now apply
   the same rule as the native table routes. Registering a table needs
@@ -538,6 +548,18 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Fixed
 
+- The task-completed callback answer shows the state of the task. It had only
+  `finalState`, which repeats the outcome that the worker reported, so it said
+  `SUCCEEDED` even when a required output failed verification and the task failed.
+  The new optional `taskState` and `outputVisibilityState` are read after the
+  callback published everything, and are absent if the state cannot be read within
+  five seconds or does not show how the attempt ended. `finalState` and the status
+  codes do not change. Readers must ignore response fields they do not know; a
+  reader that rejects them fails on this answer. In `arco-flow`,
+  `TaskStateLookup::selected_task` supplies the state; its default omits both
+  fields. Rust code that constructs `TaskCompletedResponse` must set two new public
+  fields, and an exhaustive match on `CallbackReceipt` needs the new
+  `AppliedWithVerdict`.
 - The lease expiry rollout steps no longer prescribe a manual
   `POST /internal/refresh-fold-capability`. The remote Flow compactor takes the
   compaction lock there, which the storage access contract lets it only read, so

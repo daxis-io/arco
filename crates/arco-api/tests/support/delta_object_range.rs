@@ -61,7 +61,14 @@ impl StorageBackend for RangeProbe {
 
     async fn get_range(&self, path: &str, range: std::ops::Range<u64>) -> arco_core::Result<Bytes> {
         self.count_read(path);
-        self.inner.get_range(path, range).await
+        let bytes = self.inner.get_range(path, range).await?;
+        if path.ends_with("/orders-0.parquet")
+            && self.pause_after_get.swap(false, Ordering::Relaxed)
+        {
+            self.bytes_read.notify_one();
+            self.release.notified().await;
+        }
+        Ok(bytes)
     }
 
     async fn get_range_if_match(
@@ -122,6 +129,50 @@ impl StorageBackend for RangeProbe {
     async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
         self.inner.signed_url(path, expiry).await
     }
+}
+
+#[tokio::test]
+async fn catalog_columns_reject_rename_between_delta_catalog_reads() {
+    let probe = range_probe();
+    let (fixture, router, paths) =
+        managed_delta_fixture(probe.clone(), STORAGE_ROOT, WORKSPACE).await;
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let log = delta_orders_commit(&fixture, &paths, 0, &[100], None).await;
+    commit_delta(&router, &fixture.table_id, &token, 0, &log).await;
+    let path = extension_path("table-descriptors", &fixture.table_id);
+    let writer = CatalogWriter::new(fixture.storage.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(fixture.storage.clone())));
+    probe.pause_after_get.store(true, Ordering::Relaxed);
+    let ((status, body), ()) = tokio::join!(
+        post_json(
+            &router,
+            &path,
+            &token,
+            json!({"delta_version":0,"include_catalog_columns":true})
+        ),
+        async {
+            tokio::time::timeout(Duration::from_secs(10), probe.bytes_read.notified())
+                .await
+                .unwrap();
+            writer
+                .rename_table(
+                    "analytics",
+                    "orders",
+                    "analytics",
+                    "renamed",
+                    WriteOptions::default(),
+                )
+                .await
+                .unwrap();
+            probe.release.notify_one();
+        }
+    );
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        "table_read_object_or_catalog_changed"
+    );
+    assert!(body.get("catalog_columns").is_none());
 }
 
 #[tokio::test]

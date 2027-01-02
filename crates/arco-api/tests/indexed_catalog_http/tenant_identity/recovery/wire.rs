@@ -55,7 +55,7 @@ impl Endpoint {
 
     /// Delivers the first PUT again with its own condition, as a slow network would.
     async fn deliver_first(&self) -> StatusCode {
-        let first = self.puts.lock().unwrap()[0].clone();
+        let first = self.puts.lock().unwrap().first().unwrap().clone();
         self.write(first).await.status()
     }
 }
@@ -84,7 +84,13 @@ async fn answer(State(endpoint): State<Arc<Endpoint>>, request: Request<Body>) -
         }
         return response.body(Body::from(bytes)).unwrap();
     }
-    let condition = parts.headers["if-match"].to_str().unwrap().to_owned();
+    let condition = parts
+        .headers
+        .get("if-match")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
     let put = (condition, to_bytes(body, 1 << 20).await.unwrap());
     endpoint.puts.lock().unwrap().push(put.clone());
     let reply = endpoint.replies.lock().unwrap().pop_front();

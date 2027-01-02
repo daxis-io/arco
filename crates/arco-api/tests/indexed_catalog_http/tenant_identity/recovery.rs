@@ -204,7 +204,10 @@ fn assert_created(answer: &Answer) {
 
 fn assert_unknown(answer: &Answer) {
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(answer.body["code"], "CATALOG_AUTHORITY_UNKNOWN_OUTCOME");
+    assert_eq!(
+        answer.body.get("code").unwrap(),
+        "CATALOG_AUTHORITY_UNKNOWN_OUTCOME"
+    );
     assert!(answer.retry_after);
 }
 

@@ -362,6 +362,12 @@ impl RetentionMutationEpochRecord {
         }
         validate_identity(&self.holder_id, "holder_id")?;
         validate_identity(&self.operation_id, "operation_id")?;
+        // The operation ID becomes the batch ID of the hold set and of its barrier.
+        require(
+            self.operation_kind != RetentionMutationKind::ManagedDeltaHoldPublish
+                || is_ulid(&self.operation_id),
+            "hold publication needs a canonical ULID as its operation ID",
+        )?;
         match (self.state, self.completed_at) {
             (RetentionMutationState::InFlight, None) => {}
             (RetentionMutationState::Idle, Some(completed_at))

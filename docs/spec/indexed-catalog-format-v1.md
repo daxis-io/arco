@@ -716,11 +716,27 @@ attempt's commit ID decides:
   still lower: not published, and it never will be.
 - The attempt's revision is older than `history.oldest`: still unclear.
 
-An ordered publisher keeps the pending attempt across a failed proof. It may
-repeat the proof but may not submit a follower until the attempt settles. An
-unpublished attempt can be prepared again after authorization and receipt
-lookup on a fresh base. A published attempt clears the gate before disclosure.
-Its proof pin cannot serve as the disclosure pin. Read HEAD again after proof,
+An ordered publisher reads this proof once. If the attempt stays unclear, its
+callers get an unknown outcome and the publisher keeps nothing. It may submit a
+follower at once, on these terms:
+
+- The follower pins HEAD again, authorizes its callers, looks up their receipts
+  and writes on the condition of the version that it pinned.
+- If HEAD has not moved, both writes name the same version. The provider accepts
+  at most one of them. `write.sequence` rises and `write.attempt` is random, so
+  HEAD bytes never repeat and the version of the loser never returns, also when
+  the version is a hash of the bytes. The loser can never land, whatever its delay.
+- If the unclear attempt landed first, the follower gets a conflict. It starts
+  again on a base that shows the state and the receipts of that attempt.
+- A retry with the same key obeys the same rule. Either the receipt is there and
+  is replayed, or the retry competes on the version that the first attempt still
+  needs. One key never selects two creates.
+
+The follower does not need the attempt to be resolved. If the history of the
+attempt cannot be read, only its own callers stay without an answer.
+
+An unpublished attempt can be prepared again after authorization and receipt
+lookup on a fresh base. A proof pin cannot serve as the disclosure pin. Read HEAD again after proof,
 then evaluate each caller separately on that selection. If final evidence
 cannot be read, withhold even a refusal and return an unknown outcome. This
 does not reopen a settled publication or prevent the next group from running.

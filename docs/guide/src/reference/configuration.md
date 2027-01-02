@@ -351,11 +351,13 @@ After that it completes the work independently of the HTTP connection.
 The queue is in memory and disappears on process loss. Reuse the original
 key and body after a disconnection. Only selected receipts survive restart.
 
-After an uncertain HEAD PUT, the binding must prove its outcome before
-publishing again. If the original HEAD has not moved, later requests may
-keep getting busy until an independent conditional publication advances
-that HEAD. Keep the original key and reconcile the result against the
-same allocation. Never reset the HEAD to clear the queue. No idle
+After an uncertain HEAD PUT, the binding reads HEAD once for proof. Without
+proof the affected callers get 503 `CATALOG_AUTHORITY_UNKNOWN_OUTCOME` and
+must retry with the original key and body. Later creates do not wait: the
+next group writes on the condition of the HEAD that it reads, so it and the
+uncertain write can never both take effect. Each such outcome is logged and
+counted in `arco_state_store_ambiguous_outcomes_total` with the domain
+`indexed_catalog`. Never reset the HEAD to clear the queue. No idle
 poller or distributed lease is installed. See the
 [queue benchmark](../operations/indexed-tenant-benchmark.md#measure-the-optional-create-queue).
 

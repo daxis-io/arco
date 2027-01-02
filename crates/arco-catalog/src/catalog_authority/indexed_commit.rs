@@ -381,11 +381,7 @@ impl<'a> Publisher<'a> {
         deferred_roots: bool,
     ) -> Self {
         Self {
-            root: Publication {
-                authority,
-                reads,
-                pending: None,
-            },
+            root: Publication { authority, reads },
             storage,
             marker,
             deferred_roots,
@@ -476,11 +472,6 @@ impl<'a> Publisher<'a> {
         })
     }
 
-    #[cfg(test)]
-    pub(super) async fn settle(&mut self, work: &mut Work) -> Result<Resolution> {
-        self.root.settle(work).await
-    }
-
     /// Select at most one revision. Preserve the suffix, including the generated
     /// IDs, so the next group can place it before new arrivals. Bound the number
     /// of held results even when every request is a refusal or replay.
@@ -506,9 +497,6 @@ impl<'a> Publisher<'a> {
         F: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
         const MAX_RESULTS: usize = 64;
-        if self.root.pending.is_some() {
-            return Err(unknown());
-        }
         let started = Instant::now();
         let mut attempts = 0_u32;
         let mut work = Work::default();
@@ -787,61 +775,65 @@ impl Publisher<'_> {
     }
 }
 
-/// A single conditional publication gate, independent of the command domain.
-/// Every attempt uses a fresh base. Only a definite conflict may be retried.
+/// Conditional publication, independent of the command domain. Every attempt
+/// uses a fresh base. Only a definite conflict may be retried.
 struct Publication<'a> {
     authority: &'a Authority,
     reads: Option<&'a IndexedReads>,
-    pending: Option<Attempt>,
 }
 
 impl Publication<'_> {
-    /// A failed proof keeps the gate closed. A definite answer clears it
-    /// before any caller-specific disclosure, even if that later check fails.
-    pub(super) async fn settle(&mut self, work: &mut Work) -> Result<Resolution> {
-        let attempt = self
-            .pending
-            .as_ref()
-            .ok_or_else(|| invalid("no pending publication"))?;
-        let mut proof = begin_points(self.authority, self.reads).await?;
-        let resolution = proof.resolve(attempt).await;
-        work.add(proof.work());
-        let resolution = resolution.map_err(engine_error)?;
-        if !matches!(resolution, Resolution::Unclear) {
-            self.pending = None;
+    const fn domain(&self) -> &'static str {
+        if self.reads.is_some() {
+            "indexed_catalog"
+        } else {
+            "indexed_identity"
         }
-        Ok(resolution)
     }
 
+    /// Nothing is kept after an unknown outcome. A later attempt that pins the
+    /// same base and wins ends this one, and history shows it if it won.
     async fn publish(
-        &mut self,
+        &self,
         txn: PointTxn,
         source: &Source,
         work: &mut Work,
     ) -> Result<Option<Token>> {
-        // Install the gate before awaiting submission, including cancellation.
-        self.pending = Some(txn.attempt());
+        let attempt = txn.attempt();
         let (outcome, spent) = txn.publish_tracked_at(Utc::now().timestamp_millis()).await;
         work.add(&spent);
         let token = match outcome {
-            Err(Error::Ambiguous) => match self.settle(work).await {
+            Ok(token) => token,
+            Err(Error::Conflict) => return Ok(None),
+            Err(Error::Ambiguous) => match self.settle(&attempt, work).await {
                 Ok(Resolution::Published(token)) => *token,
                 Ok(Resolution::NotPublished) => return Ok(None),
-                Ok(Resolution::Unclear) | Err(_) => return Err(unknown()),
-            },
-            definite => {
-                self.pending = None;
-                match definite {
-                    Ok(token) => token,
-                    Err(Error::Conflict) => return Ok(None),
-                    Err(error) => return Err(engine_error(error)),
+                unproved @ (Ok(Resolution::Unclear) | Err(_)) => {
+                    let domain = self.domain();
+                    crate::metrics::record_state_store_ambiguous(domain);
+                    tracing::warn!(
+                        domain,
+                        revision = source.revision,
+                        proof_failed = unproved.is_err(),
+                        "the outcome of an indexed HEAD write stays unknown"
+                    );
+                    return Err(unknown());
                 }
-            }
+            },
+            Err(error) => return Err(engine_error(error)),
         };
         if token.logical_id() != source.commit_id || token.revision() != source.revision {
             return Err(unknown());
         }
         Ok(Some(token))
+    }
+
+    /// Reads once what current history proves about an attempt.
+    async fn settle(&self, attempt: &Attempt, work: &mut Work) -> Result<Resolution> {
+        let mut proof = begin_points(self.authority, self.reads).await?;
+        let resolution = proof.resolve(attempt).await;
+        work.add(proof.work());
+        resolution.map_err(engine_error)
     }
 }
 
@@ -859,7 +851,7 @@ async fn wait_for_retry(path: &'static str, started: Instant, attempts: u32) -> 
     Ok(())
 }
 
-/// The offline operator owns a single-command gate. Preparation on every new
+/// The offline operator submits one command at a time. Preparation on every new
 /// base must check both the receipt and all command predicates. A replay skips
 /// submission. After publication or proof return only a new disclosure pin.
 pub async fn identity_commit<T>(
@@ -869,18 +861,14 @@ pub async fn identity_commit<T>(
     offline_commit(authority, None, prepare).await
 }
 
-/// Catalog barriers use the same ambiguity gate, with the metastore binding
+/// Catalog barriers settle a lost reply in the same way, with the metastore binding
 /// and layout checked on every attempt, settlement and fresh proof.
 pub(super) async fn offline_commit<T>(
     authority: &Authority,
     reads: Option<&IndexedReads>,
     mut prepare: impl AsyncFnMut(&mut PointTxn) -> Result<(T, bool)>,
 ) -> Result<(T, PointTxn)> {
-    let mut root = Publication {
-        authority,
-        reads,
-        pending: None,
-    };
+    let root = Publication { authority, reads };
     let started = Instant::now();
     let mut attempts = 0_u32;
     let mut packed = false;
@@ -893,12 +881,7 @@ pub(super) async fn offline_commit<T>(
             match root.publish(txn, &source, &mut Work::default()).await {
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    let path = if reads.is_some() {
-                        "indexed_catalog"
-                    } else {
-                        "indexed_identity"
-                    };
-                    wait_for_retry(path, started, attempts).await?;
+                    wait_for_retry(root.domain(), started, attempts).await?;
                     continue;
                 }
                 Err(CatalogError::MaintenanceBackpressure { .. }) if !packed => {

@@ -1,5 +1,12 @@
 //! Optional, process-local admission to one tenant-bound indexed publisher.
 //! No authority lives here. Another process can always win the HEAD CAS.
+//!
+//! No attempt is held after a HEAD write with an unknown outcome. The next group
+//! pins HEAD again. If HEAD has not moved, both writes name the same version and
+//! the store accepts at most one. HEAD bytes never repeat, so the loser can never
+//! land later. If the original won, the group conflicts and then sees its
+//! receipts. The original callers keep the unknown outcome and retry with their
+//! keys. Direct creates and a restarted server rely on the same argument.
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -10,8 +17,8 @@ use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep_until};
 
 use super::{
-    Attempt, CatalogAuthorizer, CatalogCaller, CatalogError, ControlPlaneScope, IndexedCatalog,
-    PermissionPin, Publisher, RawValue, Resolution, Result, Work, unknown,
+    CatalogAuthorizer, CatalogCaller, CatalogError, ControlPlaneScope, IndexedCatalog,
+    PermissionPin, Publisher, RawValue, Result, unknown,
 };
 use crate::catalog_authority::validate_name;
 use crate::idempotency::validate_uuidv7;
@@ -47,9 +54,6 @@ struct State {
     stopped: bool,
     // Charge the entire sealed batch until all ordered suffixes have drained.
     active: usize,
-    // An unresolved conditional write must survive an empty queue. The
-    // next drain attempts proof before allowing any new publication.
-    pending: Option<Attempt>,
 }
 
 struct Entry {
@@ -169,8 +173,9 @@ impl IndexedCatalogQueue {
     }
 }
 
-// Closing admission on abnormal exit prevents a replacement worker from
-// bypassing an unrecorded attempt. In-flight receivers see Unknown.
+// A worker that ends abnormally closes this queue until the metastore is opened
+// again. Its write may still land, so in-flight receivers see Unknown. Closing
+// is not what makes a later create safe. The condition on HEAD does that.
 struct Worker {
     queue: Arc<IndexedCatalogQueue>,
     finished: bool,
@@ -197,11 +202,10 @@ enum Next {
 }
 
 impl State {
-    fn next(&mut self, pending: &mut Option<Attempt>) -> Next {
+    fn next(&mut self) -> Next {
         self.active = 0;
         self.fifo.retain(|entry| !entry.reply.is_closed());
         let Some(first) = self.fifo.front() else {
-            self.pending = pending.take();
             self.running = false;
             return Next::Done;
         };
@@ -229,18 +233,12 @@ impl State {
 impl Worker {
     async fn run(mut self) {
         let mut publisher = self.queue.catalog.publisher();
-        publisher.root.pending = {
-            let Ok(mut state) = self.queue.state.lock() else {
-                return;
-            };
-            state.pending.take()
-        };
         loop {
             let next = {
                 let Ok(mut state) = self.queue.state.lock() else {
                     return;
                 };
-                state.next(&mut publisher.root.pending)
+                state.next()
             };
             match next {
                 Next::Done => {
@@ -252,17 +250,6 @@ impl Worker {
                     () = self.queue.wake.notified() => {},
                 },
                 Next::Sealed(batch) => {
-                    if publisher.root.pending.is_some()
-                        && !matches!(
-                            publisher.root.settle(&mut Work::default()).await,
-                            Ok(Resolution::Published(_) | Resolution::NotPublished)
-                        )
-                    {
-                        for item in batch {
-                            let _ = item.reply.send(Err(busy()));
-                        }
-                        continue;
-                    }
                     if Box::pin(self.queue.publish(&mut publisher, batch))
                         .await
                         .is_err()
@@ -381,22 +368,21 @@ mod tests {
         for _ in 0..=MEMBERS {
             push(2);
         }
-        let mut pending = None;
-        let Next::Sealed(first) = state.next(&mut pending) else {
+        let Next::Sealed(first) = state.next() else {
             panic!("expected byte cutoff")
         };
         assert_eq!(first.len(), 1);
-        let Next::Sealed(second) = state.next(&mut pending) else {
+        let Next::Sealed(second) = state.next() else {
             panic!("expected member cutoff")
         };
         assert_eq!(second.len(), MEMBERS);
         assert_eq!(state.active, MEMBERS);
         assert_eq!(second.first().unwrap().name, "2");
         assert_eq!(state.fifo.len(), 1);
-        assert!(matches!(state.next(&mut pending), Next::Wait(at) if at==deadline));
+        assert!(matches!(state.next(), Next::Wait(at) if at==deadline));
         state.fifo.front_mut().unwrap().deadline = Instant::now();
-        assert!(matches!(state.next(&mut pending),Next::Sealed(batch) if batch.len()==1));
-        assert!(matches!(state.next(&mut pending), Next::Done));
+        assert!(matches!(state.next(),Next::Sealed(batch) if batch.len()==1));
+        assert!(matches!(state.next(), Next::Done));
         assert!(!state.running);
         assert_eq!(state.active, 0);
     }

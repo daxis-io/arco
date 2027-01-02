@@ -564,7 +564,10 @@ async fn retirement_evidence_observes_only_matching_active_holds_at_a_separate_r
     let root = managed_root(recording.clone());
     let collect = |at| collect_retirement_evidence(&fixture.bindings, &storage, &root, drop, at);
     let evidence = collect(Utc::now()).await.unwrap();
-    let HoldObservations::AtRetentionRevision { revision, active } = evidence.holds else {
+    let HoldObservations::AtRetentionRevision {
+        revision, active, ..
+    } = evidence.holds
+    else {
         panic!("expected fenced observations: {:?}", evidence.holds);
     };
     let [observed] = active.as_slice() else {
@@ -576,7 +579,8 @@ async fn retirement_evidence_observes_only_matching_active_holds_at_a_separate_r
         expired.holds,
         HoldObservations::AtRetentionRevision {
             revision,
-            active: vec![]
+            active: vec![],
+            hold_set_generation: None
         }
     );
     assert!(
@@ -692,5 +696,72 @@ impl StorageBackend for RecordingReads {
 
     async fn signed_url(&self, path: &str, _: std::time::Duration) -> arco_core::Result<String> {
         panic!("evidence attempted access vending for {path}");
+    }
+}
+
+/// Holds of the new set, beside the pins. Without a clock every stored hold is live.
+#[tokio::test]
+async fn retirement_evidence_includes_the_holds_of_the_table() {
+    use crate::managed_delta_holds::tests::workspace::{
+        enrolled, root_vector, set_with, store_version,
+    };
+    let fixture = Fixture::new().await;
+    let placement = fixture.allocate().await;
+    let drop = fixture.drop_table().await;
+    let storage = &fixture.storage;
+    let holds = |evidence: RetirementEvidence| match evidence.holds {
+        HoldObservations::AtRetentionRevision {
+            active,
+            hold_set_generation,
+            ..
+        } => (active, hold_set_generation),
+        other => panic!("expected fenced observations: {other:?}"),
+    };
+
+    // Before enrollment there is no generation, and an empty set still reports its own.
+    let pin = hold(storage, placement.table_id).await;
+    let (active, generation) = holds(fixture.observe(drop).await.unwrap());
+    assert_eq!((active.len(), generation), (1, None));
+    enrolled(root_vector("01-genesis.json"))
+        .install(storage)
+        .await;
+    let (active, generation) = holds(fixture.observe(drop).await.unwrap());
+    assert_eq!((active.len(), generation), (1, Some(1)));
+
+    let table = placement.table_id.as_u128();
+    let own = store_version(storage, table, 1).await;
+    let other = store_version(storage, 77, 1).await;
+    enrolled(set_with(storage, &[&own, &other, &own]))
+        .install(storage)
+        .await;
+    let (active, generation) = holds(fixture.observe(drop).await.unwrap());
+    assert_eq!(generation, Some(2));
+    let ids = active.iter().map(|hold| hold.pin_id.as_str());
+    let ids = ids.collect::<Vec<_>>();
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert!(ids.contains(&pin.as_str()));
+    assert!(ids.is_sorted());
+    let new = active
+        .iter()
+        .filter(|hold| hold.pin_id.starts_with("hold_"));
+    let deadlines = new.map(|hold| hold.retained_until.timestamp_millis());
+    assert_eq!(deadlines.collect::<Vec<_>>(), [1_800_003_660_000; 2]);
+}
+
+#[tokio::test]
+async fn retirement_evidence_is_incomplete_in_every_block_state() {
+    let fixture = Fixture::new().await;
+    let placement = fixture.allocate().await;
+    let drop = fixture.drop_table().await;
+    hold(&fixture.storage, placement.table_id).await;
+    for state in crate::managed_delta_holds::tests::workspace::block_states() {
+        state.install(&fixture.storage).await;
+        let evidence = fixture.observe(drop).await.unwrap();
+        assert_eq!(
+            evidence.holds,
+            HoldObservations::Incomplete,
+            "{}",
+            state.name
+        );
     }
 }

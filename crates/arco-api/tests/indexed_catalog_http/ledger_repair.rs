@@ -33,8 +33,7 @@ async fn a_repair_never_fills_a_slot_that_head_covers() {
 
     let repaired = metastore.ledger.repair_slots("operator").await;
     let cold = metastore.server().await;
-    let answer = create(&cold, "bob", "k1", "sales").await;
-    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+    assert_unavailable(&create(&cold, "bob", "k1", "sales").await);
     let error = repaired.unwrap_err();
     assert!(error.to_string().contains("HEAD"), "{error}");
     assert_eq!(metastore.data.contents(&ledger).await, damaged);

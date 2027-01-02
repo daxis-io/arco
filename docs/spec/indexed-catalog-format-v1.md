@@ -4,8 +4,8 @@
 > [ADR-049](../adr/adr-049-indexed-catalog-authority.md).
 > Implementation status: the engine reads and writes this format. The rules for
 > servers are only partly implemented; section 13 lists what each step adds. In
-> particular, **no server checks the tenant identity yet**, neither at admission nor
-> before the answer. Existing roots are recreated, not migrated.
+> particular, **only a server of a metastore that is bound to tenant identity checks
+> it**, at admission and before the answer. Existing roots are recreated, not migrated.
 
 "Must" is a rule of the format. "Writer rule" is a rule that version 1 writers
 follow but readers do not check. Section 14 lists where this text reads,
@@ -465,8 +465,10 @@ read, needs the same check, started after its last command arrived. ADR-049 sect
 the complete rule. It belongs to the HEAD publisher and not to the shared checks.
 
 The experimental create adapter checks the caller binding and enforcing
-permission view again, even when the position stayed the same. It does not yet
-read tenant identity (item 1.5). A catalog create can be denied at metastore
+permission view again, even when the position stayed the same. On a metastore that
+is bound to tenant identity, it also reads the identity of each caller after the
+pin, at admission and at this final check. Without that binding it reads no tenant
+identity (item 1.5). A catalog create can be denied at metastore
 scope before reading packed root pages. The HEAD witness still checks ancestry.
 The adapter authenticates both root pages before using the trees.
 
@@ -716,11 +718,36 @@ attempt's commit ID decides:
   still lower: not published, and it never will be.
 - The attempt's revision is older than `history.oldest`: still unclear.
 
-An ordered publisher keeps the pending attempt across a failed proof. It may
-repeat the proof but may not submit a follower until the attempt settles. An
-unpublished attempt can be prepared again after authorization and receipt
-lookup on a fresh base. A published attempt clears the gate before disclosure.
-Its proof pin cannot serve as the disclosure pin. Read HEAD again after proof,
+An ordered publisher reads this proof once. If the attempt stays unclear, its
+callers get an unknown outcome and the publisher keeps nothing. It may submit a
+follower at once, on these terms:
+
+- The follower pins HEAD again, authorizes its callers, looks up their receipts
+  and writes on the condition of the version that it pinned.
+- If the unclear attempt landed before that pin, the follower starts from the
+  state and the receipts of the attempt. Both can then take effect, one after
+  the other. If another write landed before the pin, the attempt can never land.
+- If HEAD has not moved at the pin, both writes name the same version. The
+  provider accepts at most one of them. `write.sequence` rises and
+  `write.attempt` is random, so HEAD bytes never repeat and the version never
+  returns, also when it is a hash of the bytes. If the follower lands first, the
+  attempt can never land, whatever its delay.
+- If the attempt lands between the pin and the write of the follower, the
+  follower gets a conflict. It starts again on a base that shows the state and
+  the receipts of the attempt.
+- A retry with the same key obeys the same rule. Either the receipt is there and
+  is replayed, or the retry competes with a new object ID on the version that the
+  first attempt still needs. One key never selects two creates. ADR-049 has this
+  rule, and the one case where a retry is denied before the attempt is settled: a
+  caller who was disabled in the meantime.
+
+The follower has no duty to settle the attempt. It still needs all evidence for
+its own commands, which includes the check that HEAD was not rolled back. That
+evidence can lie in the same history as the attempt. If it cannot be read, the
+follower fails too.
+
+An unpublished attempt can be prepared again after authorization and receipt
+lookup on a fresh base. A proof pin cannot serve as the disclosure pin. Read HEAD again after proof,
 then evaluate each caller separately on that selection. If final evidence
 cannot be read, withhold even a refusal and return an unknown outcome. This
 does not reopen a settled publication or prevent the next group from running.

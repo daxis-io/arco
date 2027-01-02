@@ -4,7 +4,7 @@ use super::*;
 use crate::catalog_authority::indexed_catalog::NewCatalog;
 use crate::catalog_authority::indexed_commit::{Command, Create, Publisher};
 use crate::catalog_authority::indexed_records::CatalogBody;
-use arco_indexed_state::Resolution;
+use crate::metastore::ledger::permission_checkpoint::PermissionPin;
 
 fn publisher(writer: &IndexedSchemaWriter) -> Publisher<'_> {
     Publisher::new(
@@ -38,7 +38,7 @@ fn create<'a>(
 async fn a_lost_group_reply_keeps_order_and_only_audits_selected_creates() {
     let fixture = allocated_command().await;
     let authority = &fixture.writer.authority;
-    let mut publisher = publisher(&fixture.writer);
+    let publisher = publisher(&fixture.writer);
     // The oversized receipt fails after staging the schema, name and guard.
     // Its name must be available to the next request in this very revision.
     let large = "x".repeat(1_550);
@@ -98,7 +98,7 @@ async fn a_lost_group_reply_keeps_order_and_only_audits_selected_creates() {
 async fn a_mixed_group_publishes_catalog_and_schema_together() {
     let fixture = allocated_command().await;
     let authority = &fixture.writer.authority;
-    let mut publisher = publisher(&fixture.writer);
+    let publisher = publisher(&fixture.writer);
     let input = NewCatalog {
         id: Uuid::now_v7().to_string(),
         name: "new_catalog",
@@ -138,7 +138,7 @@ async fn a_mixed_group_publishes_catalog_and_schema_together() {
 async fn a_full_prefix_of_replays_leaves_the_suffix_in_order_without_writing() {
     let fixture = allocated_command().await;
     let writer = &fixture.writer;
-    let mut publisher = publisher(writer);
+    let publisher = publisher(writer);
     let command = |name: &'static str| create(&writer.authority, "alice", name, name, None);
     let original = writer
         .create_schema("parent", "a", None, options("alice", "a"), permitted())
@@ -182,50 +182,35 @@ async fn a_full_prefix_of_replays_leaves_the_suffix_in_order_without_writing() {
 }
 
 #[tokio::test]
-async fn an_unsettled_group_blocks_followers_until_its_base_is_fenced() {
+async fn a_group_publishes_on_the_base_of_an_unknown_attempt() {
     let fixture = allocated_command().await;
     let authority = &fixture.writer.authority;
-    let mut publisher = publisher(&fixture.writer);
+    let publisher = publisher(&fixture.writer);
     let command = |name: &'static str| create(authority, "alice", name, name, None);
+    let load = |scope, pin: PermissionPin| permitted()(scope, pin.into_position());
+    let base = authority.capture_current().await.unwrap();
     fixture.catalog.counts.reset();
     fixture.catalog.lose("/indexed/head", false);
-    for name in ["first", "later"] {
-        let result = publisher
-            .commit(vec![command(name)], &|scope, pin| {
-                permitted()(scope, pin.into_position())
-            })
-            .await;
-        assert!(matches!(
-            result,
-            Err(CatalogError::AmbiguousAuthorityOutcome { .. })
-        ));
-        assert_eq!(
-            publisher.settle(&mut Work::default()).await.unwrap(),
-            Resolution::Unclear
-        );
-    }
+    let unknown = publisher.commit(vec![command("first")], &load).await;
+    assert!(matches!(
+        unknown,
+        Err(CatalogError::AmbiguousAuthorityOutcome { .. })
+    ));
     assert_eq!(fixture.catalog.counts.snapshot()[4], 1);
-    let next = MetastoreLedgerWatermark {
-        sequence: 2,
-        event_id: "advanced".into(),
-    };
-    publish_position(authority, next.clone()).await;
-    assert_eq!(
-        publisher.settle(&mut Work::default()).await.unwrap(),
-        Resolution::NotPublished
-    );
-    let load = |_, named| {
-        assert_eq!(named, next);
-        std::future::ready(Ok(authorizer_at(&named, true)))
-    };
-    let group = publisher
-        .commit(vec![command("first"), command("later")], &|scope, pin| {
-            load(scope, pin.into_position())
-        })
-        .await
-        .unwrap();
-    assert_eq!(group.outcomes.len(), 2);
-    assert!(group.outcomes.iter().all(Result::is_ok));
+
+    // No other writer moved HEAD. The next group takes the revision that the
+    // first attempt asked for, so the first attempt can never use its base.
+    for (offset, name) in [(1, "later"), (2, "first")] {
+        let mut group = publisher.commit(vec![command(name)], &load).await.unwrap();
+        let created = group.outcomes.pop().unwrap().unwrap();
+        assert!(group.outcomes.is_empty() && group.not_taken.is_empty());
+        assert_eq!(
+            created.revision.revision(),
+            base.token().revision() + offset
+        );
+        let body: SchemaBody = serde_json::from_str(created.response.get()).unwrap();
+        assert_eq!(body.name, name);
+    }
     assert_eq!(fixture.catalog.counts.snapshot()[4], 3);
 }
 
@@ -233,7 +218,7 @@ async fn an_unsettled_group_blocks_followers_until_its_base_is_fenced() {
 async fn disclosure_is_per_caller_and_does_not_reopen_a_settled_group() {
     let fixture = allocated_command().await;
     let authority = &fixture.writer.authority;
-    let mut publisher = publisher(&fixture.writer);
+    let publisher = publisher(&fixture.writer);
     let catalog = NewCatalog {
         id: Uuid::now_v7().to_string(),
         name: "alice_catalog",

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use crate::catalog_access::CatalogAccess;
+use crate::catalog_access::{CatalogAccess, ObjectPath};
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogErrorResponse, UnityCatalogResult};
 use crate::routes::{common, preview};
@@ -132,10 +132,19 @@ const fn has_details(schema: &arco_catalog::writer::Schema) -> bool {
 /// The schema as this caller may read it.
 fn visible_schema_info(
     view: &common::DetailView,
+    catalog: &ObjectPath,
     catalog_name: &str,
     schema: arco_catalog::writer::Schema,
 ) -> SchemaInfo {
-    let shown = view.shows(&CatalogAccess::manage_schema(catalog_name, &schema.name));
+    // A schema from before catalogs had records does not name its catalog.
+    let catalog_id = schema.catalog_id.clone();
+    let path = catalog_id
+        .map_or_else(
+            || catalog.clone(),
+            |id| ObjectPath::catalog(catalog_name, Some(id)),
+        )
+        .with_schema(&schema.name, Some(schema.id.clone()));
+    let shown = view.shows(&CatalogAccess::manage_schema(&path));
     let mut info = schema_info(catalog_name, schema);
     if !shown {
         info.properties = None;
@@ -249,9 +258,13 @@ pub(crate) async fn get_schemas(
     let schemas = page.into_items();
     let needed = schemas.iter().any(has_details);
     let view = common::DetailView::resolve(&state, &ctx, needed).await?;
+    let catalog = reader
+        .resolve_path(&catalog_name, None)
+        .await
+        .map_err(common::map_catalog_error)?;
     let schemas = schemas
         .into_iter()
-        .map(|schema| visible_schema_info(&view, &catalog_name, schema))
+        .map(|schema| visible_schema_info(&view, &catalog, &catalog_name, schema))
         .collect::<Vec<_>>();
     tracing::debug!(
         tenant = %ctx.tenant,
@@ -310,10 +323,12 @@ pub(crate) async fn post_schemas(
         "unity catalog create schema on authoritative catalog state"
     );
 
+    let path =
+        common::resolve_path(&state, &ctx, &catalog_name, None, "create_schema_denied").await?;
     common::require_catalog_access(
         &state,
         &ctx,
-        &CatalogAccess::create_schema(&catalog_name).with_storage_root(storage_root.is_some()),
+        &CatalogAccess::create_schema(&path).with_storage_root(storage_root.is_some()),
         "create_schema_denied",
     )
     .await?;
@@ -325,7 +340,7 @@ pub(crate) async fn post_schemas(
             payload.comment.as_deref(),
             payload.properties,
             storage_root.as_deref(),
-            common::writer_options(&state, &ctx),
+            common::writer_options(&state, &ctx).with_expected_path(path),
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -388,7 +403,16 @@ pub(crate) async fn get_schema(
             message: format!("schema not found: {catalog_name}.{schema_name}"),
         })?;
     let view = common::DetailView::resolve(&state, &ctx, has_details(&schema)).await?;
-    Ok(Json(visible_schema_info(&view, &catalog_name, schema)))
+    let catalog = reader
+        .resolve_path(&catalog_name, None)
+        .await
+        .map_err(common::map_catalog_error)?;
+    Ok(Json(visible_schema_info(
+        &view,
+        &catalog,
+        &catalog_name,
+        schema,
+    )))
 }
 
 /// Updates a schema.
@@ -434,10 +458,18 @@ pub(crate) async fn update_schema(
         "unity catalog update schema on authoritative catalog state"
     );
 
+    let path = common::resolve_path(
+        &state,
+        &ctx,
+        &catalog_name,
+        Some(&schema_name),
+        "update_schema_denied",
+    )
+    .await?;
     let access = if new_name.as_ref().is_some_and(|new| *new != schema_name) {
-        CatalogAccess::rename_schema(&catalog_name, &schema_name)
+        CatalogAccess::rename_schema(&path)
     } else {
-        CatalogAccess::manage_schema(&catalog_name, &schema_name)
+        CatalogAccess::manage_schema(&path)
     };
     common::require_catalog_access(
         &state,
@@ -457,7 +489,7 @@ pub(crate) async fn update_schema(
                 properties: payload.properties,
                 storage_root,
             },
-            common::writer_options(&state, &ctx),
+            common::writer_options(&state, &ctx).with_expected_path(path),
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -503,10 +535,18 @@ pub(crate) async fn delete_schema(
         "unity catalog delete schema from authoritative catalog state"
     );
 
+    let path = common::resolve_path(
+        &state,
+        &ctx,
+        &catalog_name,
+        Some(&schema_name),
+        "delete_schema_denied",
+    )
+    .await?;
     common::require_catalog_access(
         &state,
         &ctx,
-        &CatalogAccess::manage_schema(&catalog_name, &schema_name),
+        &CatalogAccess::manage_schema(&path),
         "delete_schema_denied",
     )
     .await?;
@@ -518,7 +558,7 @@ pub(crate) async fn delete_schema(
             &catalog_name,
             &schema_name,
             force,
-            common::writer_options(&state, &ctx),
+            common::writer_options(&state, &ctx).with_expected_path(path),
         )
         .await
         .map_err(map_delete_schema_error)?;

@@ -80,6 +80,9 @@ over HTTP and gRPC:
 | Create schema | `USE_CATALOG` and `CREATE_SCHEMA` on the catalog |
 | Create catalog | `CREATE_CATALOG` on the metastore |
 
+The grants are on the stable IDs of the catalog, schema and table that the names
+lead to when the request is authorized, and the commit applies only to those.
+
 Metastore `MANAGE` satisfies every row, and `MANAGE` on a catalog satisfies the
 schema row. Compiled permissions do not read `CREATE_CATALOG` and
 `CREATE_SCHEMA` grants yet, so today these are the only ways to meet the last two

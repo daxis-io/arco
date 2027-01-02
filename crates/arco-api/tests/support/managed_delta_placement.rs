@@ -907,16 +907,23 @@ async fn seed_scope(
         .create_schema(CATALOG, SCHEMA, None, WriteOptions::default())
         .await
         .unwrap();
-    let schema = format!("{CATALOG}.{SCHEMA}");
+    let schema_name = format!("{CATALOG}.{SCHEMA}");
+    let catalog_id = arco_test_utils::object_id(&catalog, CATALOG).await;
+    let schema = arco_test_utils::object_id(&catalog, &schema_name).await;
     publish(
         &catalog,
         [
             reader_principal(),
-            object(&schema, "SCHEMA", &schema),
+            object(&schema, "SCHEMA", &schema_name),
             grant(&schema, "SCHEMA", "CREATE_TABLE", LifecycleState::Active),
             grant(&schema, "SCHEMA", "USE_SCHEMA", LifecycleState::Active),
-            object(CATALOG, "CATALOG", CATALOG),
-            grant(CATALOG, "CATALOG", "USE_CATALOG", LifecycleState::Active),
+            object(&catalog_id, "CATALOG", CATALOG),
+            grant(
+                &catalog_id,
+                "CATALOG",
+                "USE_CATALOG",
+                LifecycleState::Active,
+            ),
         ]
         .into_iter()
         .chain(root.map(|uri| managed_root(&catalog, uri, LifecycleState::Active))),

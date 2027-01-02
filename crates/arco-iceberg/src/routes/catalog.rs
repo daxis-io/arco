@@ -30,7 +30,7 @@ use crate::coordinator::{
 use crate::error::{IcebergError, IcebergResult};
 use crate::idempotency::{IdempotencyMarker, transaction_request_hash};
 use crate::pointer::{PointerStoreImpl, UpdateSource};
-use crate::routes::authority::{self, NATIVE_CATALOG};
+use crate::routes::authority;
 
 /// The operation family a multi-table transaction binding records.
 const ICEBERG_MULTI_TABLE_COMMIT_FAMILY: &str = "iceberg_multi_table_commit";
@@ -131,6 +131,7 @@ async fn rename_table(
     // The name is resolved before the receipt is looked up, so a name that a
     // concurrent attempt with this key already moved has a receipt to find.
     let reader = authority::read_for_write(&state, &ctx).await?;
+    let path = authority::resolve_path(&reader, Some(&source_namespace)).await?;
     let current = match reader
         .get_native_table(&source_namespace, &req.source.name)
         .await
@@ -149,8 +150,8 @@ async fn rename_table(
         .await;
     let target = MutationTarget::resolve(current, replay);
     let access = target.table_id().map_or_else(
-        || CatalogAccess::manage_schema(NATIVE_CATALOG, &source_namespace),
-        |id| CatalogAccess::rename_table(NATIVE_CATALOG, &source_namespace, id),
+        || CatalogAccess::manage_schema(&path),
+        |id| CatalogAccess::rename_table(&path, id),
     );
     authority::require(&state, &ctx, &access, "rename_table_denied").await?;
     let expect = target.admit().map_err(IcebergError::from)?;
@@ -162,7 +163,7 @@ async fn rename_table(
             &req.source.name,
             &req.destination.name,
             expect,
-            options,
+            options.with_expected_path(path),
         )
         .await
         .map_err(IcebergError::from)?;
@@ -280,16 +281,17 @@ async fn commit_transaction(
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     let catalog = authority::read_for_write(&state, &ctx).await?;
+    let schema = authority::resolve_path(&catalog, Some(&namespace_name)).await?;
 
     let table = catalog
         .get_native_table(&namespace_name, &identifier.name)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()));
+        .filter(|table| is_iceberg_table(table.format.as_deref()) && schema.holds(table));
     authority::require_commit(
         &state,
         &ctx,
-        &namespace_name,
+        &schema,
         table.as_ref().map(|table| table.id.as_str()),
     )
     .await?;
@@ -450,15 +452,16 @@ async fn handle_multi_table_commit(
             })?;
 
         let namespace_name = join_namespace(&identifier.namespace, &separator)?;
+        let schema = authority::resolve_path(&catalog, Some(&namespace_name)).await?;
         let table = catalog
             .get_native_table(&namespace_name, &identifier.name)
             .await
             .map_err(IcebergError::from)?
-            .filter(|t| is_iceberg_table(t.format.as_deref()));
+            .filter(|t| is_iceberg_table(t.format.as_deref()) && schema.holds(t));
         authority::require_commit(
             &state,
             &ctx,
-            &namespace_name,
+            &schema,
             table.as_ref().map(|table| table.id.as_str()),
         )
         .await?;

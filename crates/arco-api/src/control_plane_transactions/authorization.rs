@@ -8,6 +8,9 @@
 //! The rules and denial messages are those of the native table routes:
 //! [`CatalogAccess`] evaluated by [`catalog_authz::require`].
 //!
+//! The names of an operation are resolved once, to an [`ObjectPath`]. The decision
+//! is made on its stable IDs, the claim records them, and the commit checks them.
+//!
 //! A table keeps the location it was registered with. An update that names one
 //! is refused for every caller, because a grant on the table follows its stable
 //! ID and would reach whatever the new location holds.
@@ -24,7 +27,7 @@ use arco_core::control_plane_transactions::{
     ControlPlaneTxDomain, ControlPlaneTxKind, ControlPlaneTxPaths, ControlPlaneTxRecord,
     ControlPlaneTxStatus, DomainCommit, RootTxReceipt, RootTxRecord,
 };
-use arco_uc::catalog_access::CatalogAccess;
+use arco_uc::catalog_access::{CatalogAccess, ObjectPath};
 
 use crate::error::ApiError;
 use crate::routes::catalog_authz;
@@ -123,16 +126,34 @@ impl<'a> Subject<'a> {
         matches!(self.target, Target::Table { .. })
     }
 
-    /// The scope of this operation when its name resolves to `table_id`.
-    fn scope(&self, table_id: Option<String>) -> ClaimCatalogScope {
+    /// The names of the catalog and schema that the operation acts in.
+    const fn names(&self) -> Option<(&'a str, Option<&'a str>)> {
+        match self.target {
+            Target::NewCatalog => None,
+            Target::NewSchema { catalog } => Some((catalog, None)),
+            Target::NewTable { catalog, schema }
+            | Target::Table {
+                catalog, schema, ..
+            } => Some((catalog, Some(schema))),
+        }
+    }
+
+    /// The scope of this operation when its names resolve to `path`, if that is
+    /// known, and to `table_id`.
+    fn scope(&self, path: Option<&ObjectPath>, table_id: Option<String>) -> ClaimCatalogScope {
+        let catalog_id = path.and_then(|path| path.catalog_id().map(str::to_string));
+        let schema_id = path.and_then(|path| path.schema_id().map(str::to_string));
         match self.target {
             Target::NewCatalog => ClaimCatalogScope::NewCatalog,
             Target::NewSchema { catalog } => ClaimCatalogScope::NewSchema {
                 catalog: catalog.to_string(),
+                catalog_id,
             },
             Target::NewTable { catalog, schema } => ClaimCatalogScope::NewTable {
                 catalog: catalog.to_string(),
+                catalog_id,
                 schema: schema.to_string(),
+                schema_id,
             },
             Target::Table {
                 catalog, schema, ..
@@ -141,38 +162,79 @@ impl<'a> Subject<'a> {
                 match table_id {
                     Some(table_id) => ClaimCatalogScope::Table {
                         catalog,
+                        catalog_id,
                         schema,
+                        schema_id,
                         table_id,
                     },
-                    None => ClaimCatalogScope::Schema { catalog, schema },
+                    None => ClaimCatalogScope::Schema {
+                        catalog,
+                        catalog_id,
+                        schema,
+                        schema_id,
+                    },
                 }
             }
         }
     }
 }
 
-/// The native rule for a scope. A claim whose scope is not known takes the
-/// strictest one.
-fn required_access(scope: Option<&ClaimCatalogScope>) -> Option<CatalogAccess> {
+/// The table of a scope.
+fn table_of(scope: Option<&ClaimCatalogScope>) -> Option<&str> {
     match scope {
-        Some(ClaimCatalogScope::NoCatalogOperation) => None,
-        Some(ClaimCatalogScope::NewCatalog) => Some(CatalogAccess::create_catalog()),
-        Some(ClaimCatalogScope::NewSchema { catalog }) => {
-            Some(CatalogAccess::create_schema(catalog))
-        }
-        Some(ClaimCatalogScope::NewTable { catalog, schema }) => {
-            Some(CatalogAccess::create_table(catalog, schema))
-        }
-        Some(ClaimCatalogScope::Schema { catalog, schema }) => {
-            Some(CatalogAccess::manage_schema(catalog, schema))
-        }
-        Some(ClaimCatalogScope::Table {
-            catalog,
-            schema,
-            table_id,
-        }) => Some(CatalogAccess::manage_table(catalog, schema, table_id)),
-        None => Some(CatalogAccess::manage_metastore()),
+        Some(ClaimCatalogScope::Table { table_id, .. }) => Some(table_id),
+        _ => None,
     }
+}
+
+/// The catalog and schema of a scope, with the IDs that it recorded.
+fn scope_path(scope: &ClaimCatalogScope) -> Option<ObjectPath> {
+    match scope {
+        ClaimCatalogScope::NoCatalogOperation | ClaimCatalogScope::NewCatalog => None,
+        ClaimCatalogScope::NewSchema {
+            catalog,
+            catalog_id,
+        } => Some(ObjectPath::catalog(catalog, catalog_id.clone())),
+        ClaimCatalogScope::NewTable {
+            catalog,
+            catalog_id,
+            schema,
+            schema_id,
+        }
+        | ClaimCatalogScope::Schema {
+            catalog,
+            catalog_id,
+            schema,
+            schema_id,
+        }
+        | ClaimCatalogScope::Table {
+            catalog,
+            catalog_id,
+            schema,
+            schema_id,
+            ..
+        } => Some(
+            ObjectPath::catalog(catalog, catalog_id.clone()).with_schema(schema, schema_id.clone()),
+        ),
+    }
+}
+
+/// The native rule for a scope. A claim whose scope is not known takes the
+/// strictest one, and so does a scope without the IDs of its catalog and schema:
+/// no grant covers an object that is not known.
+fn required_access(scope: Option<&ClaimCatalogScope>) -> Option<CatalogAccess> {
+    let Some(scope) = scope else {
+        return Some(CatalogAccess::manage_metastore());
+    };
+    let Some(path) = scope_path(scope) else {
+        return matches!(scope, ClaimCatalogScope::NewCatalog).then(CatalogAccess::create_catalog);
+    };
+    Some(match scope {
+        ClaimCatalogScope::NewSchema { .. } => CatalogAccess::create_schema(&path),
+        ClaimCatalogScope::NewTable { .. } => CatalogAccess::create_table(&path),
+        ClaimCatalogScope::Table { table_id, .. } => CatalogAccess::manage_table(&path, table_id),
+        _ => CatalogAccess::manage_schema(&path),
+    })
 }
 
 fn is_catalog(commit: &DomainCommit) -> bool {
@@ -196,6 +258,11 @@ impl AuthorizedCatalogMutation {
     /// What the decision covers, which the claim records.
     pub(super) const fn scope(&self) -> &ClaimCatalogScope {
         &self.scope
+    }
+
+    /// The catalog and schema that the operation must still find at commit.
+    pub(super) fn path(&self) -> Option<ObjectPath> {
+        scope_path(&self.scope)
     }
 
     /// The identity an update, rename or drop must bind at commit.
@@ -252,18 +319,18 @@ impl ControlPlaneTransactionService<'_> {
         let subject = Subject::of(&command);
         // Without a principal nothing is read: neither the name nor a claim.
         catalog_authz::require_principal(&self.ctx, subject.operation)?;
-        // A rename also creates a name in the schema. No table scope covers
-        // that, so it is required here for a first attempt and a retry alike.
-        if let CatalogMutation::RenameTable {
-            catalog, schema, ..
-        } = &command
-        {
-            let access = CatalogAccess::create_table(catalog, schema);
-            catalog_authz::require(self.state, &self.ctx, &access, subject.operation).await?;
-        }
         // Resolve the name before looking for a claim, so that a name which a
         // concurrent attempt already dropped always has a claim to find.
-        let current = self.authorize_current(&subject).await?;
+        let scope = self.current_scope(&subject).await?;
+        // A rename also creates a name in the schema. No table scope covers
+        // that, so it is required here for a first attempt and a retry alike.
+        if matches!(command, CatalogMutation::RenameTable { .. })
+            && let Some(path) = scope_path(&scope)
+        {
+            let access = CatalogAccess::create_table(&path);
+            catalog_authz::require(self.state, &self.ctx, &access, subject.operation).await?;
+        }
+        let current = self.authorize_current(&subject, scope).await;
 
         // A root claims its own key first, so it can hold one while its catalog
         // participant has none.
@@ -551,7 +618,7 @@ impl ControlPlaneTransactionService<'_> {
             .await?;
         if same
             && matches!(scope, Some(ClaimCatalogScope::Table { .. }))
-            && scope.as_ref() != held
+            && table_of(scope.as_ref()) != table_of(held)
             && !self.claim_is_freed(domain, claim).await
         {
             // A new request finds this claim and is authorized for its table.
@@ -610,38 +677,48 @@ impl ControlPlaneTransactionService<'_> {
         );
     }
 
-    /// Decides the operation on what its name resolves to now: a table, or the
-    /// schema of a name that does not resolve or is to be registered. The outer
-    /// error is a failed catalog read, the inner one the refusal.
-    async fn authorize_current(
-        &self,
-        subject: &Subject<'_>,
-    ) -> Result<Result<ClaimCatalogScope, ApiError>, ApiError> {
+    /// What the operation's names resolve to now: a table, or the schema of a
+    /// name that does not resolve or is to be registered. Reads only the catalog.
+    async fn current_scope(&self, subject: &Subject<'_>) -> Result<ClaimCatalogScope, ApiError> {
+        let Some((catalog, schema)) = subject.names() else {
+            return Ok(subject.scope(None, None));
+        };
+        let reader = CatalogReader::new(self.storage.clone());
+        let path = reader
+            .resolve_path(catalog, schema)
+            .await
+            .map_err(ApiError::from)?;
         let table = if let Target::Table {
             catalog,
             schema,
             table,
         } = subject.target
         {
-            match CatalogReader::new(self.storage.clone())
-                .get_table_in_schema(catalog, schema, table)
-                .await
-            {
-                Ok(table) => table.map(|table| table.id),
+            match reader.get_table_in_schema(catalog, schema, table).await {
+                // A table of another schema that got the name since is not one
+                // that `path` decides on. The commit refuses the change.
+                Ok(table) => table
+                    .filter(|table| path.holds(table))
+                    .map(|table| table.id),
                 Err(CatalogError::NotFound { .. }) => None,
                 Err(error) => return Err(ApiError::from(error)),
             }
         } else {
             None
         };
-        let scope = subject.scope(table);
-        if let Some(access) = required_access(Some(&scope))
-            && let Err(refusal) =
-                catalog_authz::require(self.state, &self.ctx, &access, subject.operation).await
-        {
-            return Ok(Err(refusal));
+        Ok(subject.scope(Some(&path), table))
+    }
+
+    /// Decides the operation on what its names resolve to now.
+    async fn authorize_current(
+        &self,
+        subject: &Subject<'_>,
+        scope: ClaimCatalogScope,
+    ) -> Result<ClaimCatalogScope, ApiError> {
+        if let Some(access) = required_access(Some(&scope)) {
+            catalog_authz::require(self.state, &self.ctx, &access, subject.operation).await?;
         }
-        Ok(Ok(scope))
+        Ok(scope)
     }
 
     /// Requires that the principal may learn about `claim`, and returns its
@@ -707,9 +784,9 @@ impl ControlPlaneTransactionService<'_> {
     }
 
     /// The scope of a claim from a version that did not record one, or `None`
-    /// when it cannot be known. An update or drop needs evidence of its table:
-    /// lost evidence looks the same as an attempt that changed nothing. The error
-    /// is a failed read.
+    /// when it cannot be known. It needs evidence of the objects: lost evidence
+    /// looks the same as an attempt that changed nothing. The error is a failed
+    /// read.
     async fn unrecorded_scope(
         &self,
         subject: Option<&Subject<'_>>,
@@ -719,17 +796,25 @@ impl ControlPlaneTransactionService<'_> {
         same: bool,
     ) -> Result<Option<ClaimCatalogScope>, ApiError> {
         if same {
-            // The claim's hash covers the operation, its catalog and its schema.
+            // The claim's hash covers the operation and the names of its catalog
+            // and schema. Only the event says which objects had those names.
             let Some(subject) = subject else {
                 return Ok(Some(ClaimCatalogScope::NoCatalogOperation));
             };
-            if !subject.changes_existing() {
-                return Ok(Some(subject.scope(None)));
+            let event = self.recorded_event(domain, meta, claim).await;
+            let Some(event) = self.understood(event)? else {
+                return Ok(None);
+            };
+            let table = event.changed_table_id().map(str::to_string);
+            if subject.changes_existing() && table.is_none() {
+                return Ok(None);
             }
-            let table = self.recorded_table(domain, meta, claim).await;
-            return Ok(self
-                .understood(table)?
-                .map(|table| subject.scope(Some(table))));
+            // A schema never changes its catalog.
+            let path = CatalogReader::new(self.storage.clone())
+                .schema_path(event.schema_id())
+                .await
+                .map_err(ApiError::from)?;
+            return Ok(Some(subject.scope(path.as_ref(), table)));
         }
         if domain == ControlPlaneTxDomain::Root {
             let record = self.claim_record::<RootTxReceipt>(domain, claim).await;
@@ -811,14 +896,14 @@ impl ControlPlaneTransactionService<'_> {
         }
     }
 
-    /// The ID of the table that the event of `claim` changes, if its evidence
-    /// names one. A root's table is that of its catalog participant.
-    async fn recorded_table(
+    /// The catalog event of `claim`, if there is evidence of one. A root's event is
+    /// that of its catalog participant.
+    async fn recorded_event(
         &self,
         domain: ControlPlaneTxDomain,
         meta: &ResolvedRequestMetadata,
         claim: &ControlPlaneIdempotencyRecord,
-    ) -> Result<Option<String>, Evidence> {
+    ) -> Result<Option<CatalogDdlEvent>, Evidence> {
         let child = if domain == ControlPlaneTxDomain::Root {
             self.claim_record::<RootTxReceipt>(domain, claim)
                 .await?
@@ -870,6 +955,6 @@ impl ControlPlaneTransactionService<'_> {
         } else {
             None
         };
-        Ok(event.and_then(|event| event.payload.changed_table_id().map(str::to_string)))
+        Ok(event.map(|event| event.payload))
     }
 }

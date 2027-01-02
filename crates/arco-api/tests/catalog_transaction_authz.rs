@@ -45,8 +45,9 @@ mod support;
 mod transaction_runs;
 
 use support::catalog_grants::{
-    grant, grant_again, register_table, revoke, seed_metastore_admin, seed_principal, seed_schema,
-    seed_securable, seed_table_fixture, store_cut,
+    grant_named as grant, grant_named_again as grant_again, register_table, revoke_named as revoke,
+    seed_metastore_admin, seed_named_securable as seed_securable, seed_principal, seed_schema,
+    seed_table_fixture, store_cut,
 };
 use support::{
     SCHEMA, USER, catalog_create_catalog_request, catalog_create_schema_request,

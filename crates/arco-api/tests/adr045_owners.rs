@@ -121,12 +121,6 @@ fn iceberg_table(name: &str) -> Value {
     })
 }
 
-/// Grants `creator` the table-create privileges on `native_cat.raw` (`USE_CATALOG`,
-/// `USE_SCHEMA`, `CREATE_TABLE`) so the table protocols record it as the owner.
-async fn seed_native_creator(backend: &Arc<dyn StorageBackend>, creator: &str) {
-    arco_test_utils::seed_table_creator(&storage(backend), "native_cat", "raw", creator).await;
-}
-
 /// Registers administrators of the metastore, who may create any catalog and
 /// schema.
 async fn seed_admins(backend: &Arc<dyn StorageBackend>, principals: &[&str]) {
@@ -286,7 +280,6 @@ async fn table_owner(
 async fn after_the_marker_every_protocol_records_the_creating_principal_as_owner() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     publish_marker(&backend).await;
-    seed_native_creator(&backend, "alice").await;
     seed_admins(&backend, &["alice"]).await;
     for (object, owner) in create_on_every_protocol(&backend, Some("alice")).await {
         assert_eq!(owner.as_deref(), Some("alice"), "{object}");
@@ -297,7 +290,6 @@ async fn after_the_marker_every_protocol_records_the_creating_principal_as_owner
 #[tokio::test]
 async fn before_the_marker_no_protocol_records_an_owner() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
-    seed_native_creator(&backend, "alice").await;
     seed_admins(&backend, &["alice"]).await;
     for (object, owner) in create_on_every_protocol(&backend, Some("alice")).await {
         assert_eq!(owner, None, "{object}");
@@ -389,14 +381,10 @@ async fn recording_owners_changes_no_allow_or_deny_decision() {
             publish_marker(&backend).await;
         }
         // An administrator creates the catalogs. alice manages them, which lets
-        // her create schemas and nothing below them.
+        // her create schemas and nothing below them. The grant is on the ID.
         seed_admins(&backend, &["root"]).await;
         let scope = storage(&backend);
         arco_test_utils::seed_principal(&scope, "alice").await;
-        for catalog in ["uc_cat", "native_cat"] {
-            arco_test_utils::seed_securable_owner(&scope, catalog, "CATALOG", "root").await;
-            arco_test_utils::seed_grant(&scope, catalog, "CATALOG", "alice", "MANAGE").await;
-        }
         let router = router(&backend);
         let mut statuses = Vec::new();
         for (uri, body) in [
@@ -431,7 +419,14 @@ async fn recording_owners_changes_no_allow_or_deny_decision() {
             } else {
                 principal
             };
-            statuses.push(post(&router, &uri, caller, None, body).await.0);
+            let status = post(&router, &uri, caller, None, body.clone()).await.0;
+            if uri.ends_with("/catalogs") && status.is_success() {
+                let name = body["name"].as_str().expect("catalog name");
+                let id = arco_test_utils::object_id(&scope, name).await;
+                arco_test_utils::seed_securable_owner(&scope, &id, "CATALOG", "root").await;
+                arco_test_utils::seed_grant(&scope, &id, "CATALOG", "alice", "MANAGE").await;
+            }
+            statuses.push(status);
         }
         statuses
     }

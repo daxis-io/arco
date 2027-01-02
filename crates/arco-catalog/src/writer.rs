@@ -46,6 +46,7 @@ use arco_core::{
     ControlPlaneTxRecord, ControlPlaneTxStatus, DeltaPaths, EventId, ScopedStorage, TableFormat,
 };
 
+use crate::authz::object_access::ObjectPath;
 use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
 use crate::catalog_authority::TableExpectation;
 use crate::error::{CatalogError, Result};
@@ -59,7 +60,7 @@ use crate::lock::DistributedLock;
 use crate::managed_delta::{
     self, ManagedDeltaAllocation, ManagedDeltaPlacement, ManagedDeltaStorage, ManagedDeltaTarget,
 };
-use crate::manifest::SnapshotInfo;
+use crate::manifest::{CatalogManifest, SnapshotInfo};
 use crate::metastore::events::{MetastoreEvent, MetastoreMutation, TableSecurableRecord};
 use crate::metastore::ledger::MetastoreLedger;
 use crate::parquet_util::{
@@ -3439,6 +3440,36 @@ impl CatalogWriter {
         })
     }
 
+    /// Loads the state that a change commits on, after its lock was taken, and
+    /// refuses the change when the names it was authorized on lead to another
+    /// object by now. On an error the caller's lock guard is dropped, which
+    /// releases the lock.
+    async fn load_expected_state(
+        &self,
+        manifest: &CatalogManifest,
+        opts: &WriteOptions,
+    ) -> Result<CatalogState> {
+        let state =
+            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        if let Some(expected) = &opts.expected_path {
+            expected.require_current(&ObjectPath::resolve(
+                expected.names(),
+                state
+                    .catalogs
+                    .iter()
+                    .map(|catalog| (catalog.name.as_str(), catalog.id.as_str())),
+                state.namespaces.iter().map(|schema| {
+                    (
+                        schema.name.as_str(),
+                        schema.id.as_str(),
+                        schema.catalog_id.as_deref(),
+                    )
+                }),
+            ))?;
+        }
+        Ok(state)
+    }
+
     fn default_catalog_id(state: &CatalogState) -> Option<&str> {
         state
             .catalogs
@@ -3715,9 +3746,7 @@ impl CatalogWriter {
                     ),
                 });
             }
-            let state =
-                tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
-                    .await?;
+            let state = self.load_expected_state(&manifest, &opts).await?;
 
             // Check for duplicate
             if state.catalogs.iter().any(|c| c.name == name) {
@@ -3861,8 +3890,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         if state.catalogs.iter().any(|existing| existing.name == name) {
             guard.release().await?;
@@ -3974,8 +4002,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let existing = state
             .catalogs
@@ -4125,8 +4152,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let target_catalog = state
             .catalogs
@@ -4399,9 +4425,7 @@ impl CatalogWriter {
                     ),
                 });
             }
-            let state =
-                tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
-                    .await?;
+            let state = self.load_expected_state(&manifest, &opts).await?;
 
             let Some(catalog_record) = state.catalogs.iter().find(|c| c.name == catalog) else {
                 guard.release().await?;
@@ -4567,8 +4591,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let Some(catalog_record) = state.catalogs.iter().find(|record| record.name == catalog)
         else {
@@ -4698,8 +4721,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         if Self::find_default_namespace(&state, name).is_some() {
             guard.release().await?;
@@ -4809,8 +4831,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         if Self::find_default_namespace(&state, name).is_some() {
             guard.release().await?;
@@ -4956,8 +4977,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let target_catalog = if catalog == "default" {
             match self
@@ -5139,8 +5159,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let (catalog_id, default_catalog_id) = if catalog == "default" {
             let default_catalog = match self
@@ -5301,8 +5320,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let default_catalog = match self
             .ensure_default_catalog_locked(&guard, &state, compactor, &opts)
@@ -5411,8 +5429,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let default_catalog = match self
             .ensure_default_catalog_locked(&guard, &state, compactor, &opts)
@@ -5531,8 +5548,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, &req.namespace) {
             Some(namespace) => namespace,
@@ -5696,8 +5712,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, &req.namespace) {
             Some(namespace) => namespace,
@@ -6192,9 +6207,7 @@ impl CatalogWriter {
                     ),
                 });
             }
-            let state =
-                tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
-                    .await?;
+            let state = self.load_expected_state(&manifest, &opts).await?;
 
             // Published history keeps an absent incarnation from being allocated again.
             if recovering_managed_reservation
@@ -6457,8 +6470,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let (namespace_id, default_catalog_repair_pending) = if catalog == "default" {
             let namespace = match Self::find_default_namespace(&state, schema) {
@@ -6692,8 +6704,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, namespace) {
             Some(namespace) => namespace,
@@ -6881,8 +6892,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, namespace) {
             Some(namespace) => namespace,
@@ -7095,8 +7105,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let (namespace_id, default_catalog_repair_pending) = if catalog == "default" {
             let namespace = match Self::find_default_namespace(&state, schema) {
@@ -7330,8 +7339,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, namespace) {
             Some(namespace) => namespace,
@@ -7462,8 +7470,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let ns = match Self::find_default_namespace(&state, namespace) {
             Some(namespace) => namespace,
@@ -7620,8 +7627,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let (namespace_id, dropped_table, default_catalog_repair_pending) = if catalog == "default"
         {
@@ -7843,9 +7849,7 @@ impl CatalogWriter {
                 });
             }
 
-            let state =
-                tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
-                    .await?;
+            let state = self.load_expected_state(&manifest, &opts).await?;
 
             let default_catalog = match self
                 .ensure_default_catalog_locked(&guard, &state, compactor, &opts)
@@ -7927,8 +7931,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let default_catalog = match self
             .ensure_default_catalog_locked(&guard, &state, compactor, &opts)
@@ -8128,8 +8131,7 @@ impl CatalogWriter {
                 ),
             });
         }
-        let state =
-            tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
+        let state = self.load_expected_state(&manifest, &opts).await?;
 
         let (catalog_id, repair_pending) = if catalog == "default" {
             match self

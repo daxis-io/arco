@@ -135,7 +135,8 @@ async fn list_tables(
 
     let view = authority::read_view(&state, &ctx).await?;
     let catalog = authority::read(&state, &ctx).await?;
-    if !view.tables().may_list(NATIVE_CATALOG, &namespace_name) {
+    let schema = authority::resolve_path(&catalog, Some(&namespace_name)).await?;
+    if !view.tables().may_list(&schema) {
         return Err(IcebergError::namespace_not_found(&namespace_name));
     }
 
@@ -157,9 +158,7 @@ async fn list_tables(
             .into_iter()
             .filter(|table| {
                 is_iceberg_table(table.format.as_deref())
-                    && view
-                        .tables()
-                        .table_visible(NATIVE_CATALOG, &namespace_name, &table.id)
+                    && view.tables().table_visible(&schema, table)
             })
             .map(|table| TableIdent::new(namespace_ident.clone(), table.name))
             .collect::<Vec<_>>();
@@ -190,8 +189,8 @@ async fn list_control_tables_page(
         if let Some(token) = page_token.take() {
             request = request.with_page_token(token);
         }
-        let page = catalog
-            .list_native_tables_page(namespace_name, request)
+        let (page, schema, _) = catalog
+            .list_native_tables_page_with_reader(namespace_name, request)
             .await
             .map_err(IcebergError::from)?;
         let next = page.next_page_token().map(str::to_string);
@@ -200,9 +199,7 @@ async fn list_control_tables_page(
                 .into_iter()
                 .filter(|table| {
                     is_iceberg_table(table.format.as_deref())
-                        && view
-                            .tables()
-                            .table_visible(NATIVE_CATALOG, namespace_name, &table.id)
+                        && view.tables().table_visible(&schema, table)
                 })
                 .map(|table| TableIdent::new(namespace_ident.clone(), table.name)),
         );
@@ -261,16 +258,18 @@ async fn create_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
+    let reader = authority::read_for_write(&state, &ctx).await?;
+    let schema = authority::resolve_path(&reader, Some(&namespace_name)).await?;
     authority::require(
         &state,
         &ctx,
-        &CatalogAccess::create_table(NATIVE_CATALOG, &namespace_name),
+        &CatalogAccess::create_table(&schema),
         "create_table_denied",
     )
     .await?;
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = authority::write_options(&state, &ctx);
+    let mut options = authority::write_options(&state, &ctx).with_expected_path(schema.clone());
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -483,15 +482,13 @@ async fn load_table(
     let catalog = authority::read(&state, &ctx).await?;
 
     let table = catalog
-        .get_native_table(&namespace_name, &path.table)
+        .get_native_table_with_reader(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| {
-            is_iceberg_table(table.format.as_deref())
-                && view
-                    .tables()
-                    .table_loadable(NATIVE_CATALOG, &namespace_name, &table.id)
+        .filter(|(table, schema, _)| {
+            is_iceberg_table(table.format.as_deref()) && view.tables().table_loadable(schema, table)
         })
+        .map(|(table, _, _)| table)
         .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
 
     let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
@@ -643,15 +640,13 @@ async fn head_table(
     let catalog = authority::read(&state, &ctx).await?;
 
     let table = catalog
-        .get_native_table(&namespace_name, &path.table)
+        .get_native_table_with_reader(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| {
-            is_iceberg_table(table.format.as_deref())
-                && view
-                    .tables()
-                    .table_visible(NATIVE_CATALOG, &namespace_name, &table.id)
-        });
+        .filter(|(table, schema, _)| {
+            is_iceberg_table(table.format.as_deref()) && view.tables().table_visible(schema, table)
+        })
+        .map(|(table, _, _)| table);
 
     let exists = if let Some(table) = table {
         let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
@@ -760,16 +755,17 @@ async fn commit_table(
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     let catalog = authority::read_for_write(&state, &ctx).await?;
+    let schema = authority::resolve_path(&catalog, Some(&namespace_name)).await?;
 
     let table = catalog
         .get_native_table(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()));
+        .filter(|table| is_iceberg_table(table.format.as_deref()) && schema.holds(table));
     authority::require_commit(
         &state,
         &ctx,
-        &namespace_name,
+        &schema,
         table.as_ref().map(|table| table.id.as_str()),
     )
     .await?;
@@ -939,6 +935,7 @@ async fn drop_table(
     // The name is resolved before the receipt is looked up, so a name that a
     // concurrent attempt with this key already dropped has a receipt to find.
     let catalog = authority::read_for_write(&state, &ctx).await?;
+    let schema = authority::resolve_path(&catalog, Some(&namespace_name)).await?;
     let current = catalog
         .get_native_table(&namespace_name, &path.table)
         .await
@@ -956,8 +953,8 @@ async fn drop_table(
         .await;
     let target = MutationTarget::resolve(current, replay);
     let access = target.table_id().map_or_else(
-        || CatalogAccess::manage_schema(NATIVE_CATALOG, &namespace_name),
-        |id| CatalogAccess::manage_table(NATIVE_CATALOG, &namespace_name, id),
+        || CatalogAccess::manage_schema(&schema),
+        |id| CatalogAccess::manage_table(&schema, id),
     );
     authority::require(&state, &ctx, &access, "drop_table_denied").await?;
     // A receipt that names no table does not say that it was an Iceberg one.
@@ -975,7 +972,12 @@ async fn drop_table(
         format: TableFormat::Iceberg,
     };
     catalog
-        .drop_native_table_expecting(&namespace_name, &path.table, expect, options)
+        .drop_native_table_expecting(
+            &namespace_name,
+            &path.table,
+            expect,
+            options.with_expected_path(schema),
+        )
         .await
         .map_err(IcebergError::from)?;
 
@@ -1046,15 +1048,13 @@ async fn get_credentials(
     let catalog = authority::read(&state, &ctx).await?;
 
     let table = catalog
-        .get_native_table(&namespace_name, &path.table)
+        .get_native_table_with_reader(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| {
-            is_iceberg_table(table.format.as_deref())
-                && view
-                    .tables()
-                    .table_loadable(NATIVE_CATALOG, &namespace_name, &table.id)
+        .filter(|(table, schema, _)| {
+            is_iceberg_table(table.format.as_deref()) && view.tables().table_loadable(schema, table)
         })
+        .map(|(table, _, _)| table)
         .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
 
     let credentials = maybe_vended_credentials(
@@ -1127,15 +1127,13 @@ async fn report_metrics(
     let catalog = authority::read_for_write(&state, &ctx).await?;
 
     catalog
-        .get_native_table(&namespace_name, &path.table)
+        .get_native_table_with_reader(&namespace_name, &path.table)
         .await
         .map_err(IcebergError::from)?
-        .filter(|table| {
-            is_iceberg_table(table.format.as_deref())
-                && view
-                    .tables()
-                    .table_visible(NATIVE_CATALOG, &namespace_name, &table.id)
+        .filter(|(table, schema, _)| {
+            is_iceberg_table(table.format.as_deref()) && view.tables().table_visible(schema, table)
         })
+        .map(|(table, _, _)| table)
         .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
 
     Response::builder()
@@ -1192,21 +1190,22 @@ async fn register_table(
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
 
+    let catalog = authority::read_for_write(&state, &ctx).await?;
+    let schema = authority::resolve_path(&catalog, Some(&namespace_name)).await?;
     authority::require(
         &state,
         &ctx,
-        &CatalogAccess::create_table(NATIVE_CATALOG, &namespace_name),
+        &CatalogAccess::create_table(&schema),
         "create_table_denied",
     )
     .await?;
 
-    let catalog = authority::read_for_write(&state, &ctx).await?;
     let existing = catalog
         .get_native_table(&namespace_name, &req.name)
         .await
         .map_err(IcebergError::from)?;
 
-    let mut options = authority::write_options(&state, &ctx);
+    let mut options = authority::write_options(&state, &ctx).with_expected_path(schema.clone());
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
     }
@@ -1230,7 +1229,7 @@ async fn register_table(
             });
         }
         // An overwrite also drops the table that has the name now.
-        let access = CatalogAccess::manage_table(NATIVE_CATALOG, &namespace_name, &existing.id);
+        let access = CatalogAccess::manage_table(&schema, &existing.id);
         authority::require(&state, &ctx, &access, "drop_table_denied").await?;
     }
     recorded.map_err(IcebergError::from)?;

@@ -552,6 +552,15 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Fixed
 
+- **Catalog and schema grants apply to the object, not to its name** (ADR-054).
+  They were looked up by name, so after a drop or rename they applied to whatever
+  got the name next, and a renamed object lost them. They are now looked up by
+  stable ID on the native, transaction, UC and Iceberg routes, and the commit of a
+  create, update, rename or drop applies only to the catalog and schema that the
+  request was authorized on. **Operators:** grants recorded on a catalog or schema
+  name stop matching and are not converted. Grant them again by ID. See
+  [granting again](docs/guide/src/reference/catalog-authorization-operations.md#grants-recorded-on-a-catalog-or-schema-name).
+
 - The task-completed callback answer shows the state of the task. It had only
   `finalState`, which repeats the outcome that the worker reported, so it said
   `SUCCEEDED` even when a required output failed verification and the task failed.
@@ -652,6 +661,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - Native API conversions from `CoreError::Storage` and `CatalogError::Storage` return fixed public messages. Operator logs retain the cause with URL credentials and recognized credential fields masked, including dotted keys in compact and escaped JSON.
 
 ### Breaking (Rust API)
+
+- `arco_catalog::authz::object_access::CatalogAccess` and `TableVisibility` take an
+  `ObjectPath` with stable IDs in place of catalog and schema names. Resolve one
+  with `CatalogReader::resolve_path` or `CatalogAuthority::resolve_path`, and pass
+  it to the change with `WriteOptions::with_expected_path`.
+  `CatalogReader::table_path` replaces `table_parents`, and the variants of
+  `ClaimCatalogScope` have optional `catalog_id` and `schema_id` fields.
 
 - Removed the public legacy catalog collector API (`arco_catalog::gc::GarbageCollector`,
   `GcReport`, and `GcResult`), including collection and dry-run methods and

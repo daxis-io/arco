@@ -109,17 +109,21 @@ pub(crate) async fn create_namespace(
     );
 
     catalog_authority::require_format_writes(&state, &ctx).await?;
+    let path =
+        catalog_authz::resolve_path(&state, &ctx, NATIVE_CATALOG, None, "create_schema_denied")
+            .await?;
     catalog_authz::require(
         &state,
         &ctx,
-        &CatalogAccess::create_schema(NATIVE_CATALOG),
+        &CatalogAccess::create_schema(&path),
         "create_schema_denied",
     )
     .await?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+        .with_request_id(&ctx.request_id)
+        .with_expected_path(path);
 
     let options = if let Some(key) = ctx.idempotency_key.as_ref() {
         options.with_idempotency_key(key)
@@ -296,17 +300,26 @@ pub(crate) async fn delete_namespace(
     );
 
     catalog_authority::require_format_writes(&state, &ctx).await?;
+    let path = catalog_authz::resolve_path(
+        &state,
+        &ctx,
+        NATIVE_CATALOG,
+        Some(&name),
+        "delete_schema_denied",
+    )
+    .await?;
     catalog_authz::require(
         &state,
         &ctx,
-        &CatalogAccess::manage_schema(NATIVE_CATALOG, &name),
+        &CatalogAccess::manage_schema(&path),
         "delete_schema_denied",
     )
     .await?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+        .with_request_id(&ctx.request_id)
+        .with_expected_path(path);
 
     let options = if let Some(key) = ctx.idempotency_key.as_ref() {
         options.with_idempotency_key(key)

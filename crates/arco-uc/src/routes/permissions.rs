@@ -80,7 +80,7 @@ pub async fn get_permissions(
     let compiled_permissions = require_manage(
         &state,
         &ctx,
-        &object_id,
+        object_id.as_deref(),
         &object_type,
         None,
         "get_permissions",
@@ -90,7 +90,7 @@ pub async fn get_permissions(
     let assignments = permission_assignments(
         &compiled_permissions,
         &object_type,
-        &object_id,
+        object_id.as_deref(),
         query.principal.as_deref(),
     );
     let payload = json!({
@@ -127,7 +127,7 @@ async fn update_table_select(
     require_manage(
         &state,
         &ctx,
-        &table_id,
+        Some(&table_id),
         "TABLE",
         metastore.ledger_watermark.as_deref(),
         "table_select_grant",
@@ -250,10 +250,12 @@ fn direct_select_change(
     })
 }
 
+/// Requires `MANAGE` on a securable. `object_id` is `None` for an absent one,
+/// which answers like one that the caller has no grant on.
 async fn require_manage(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
-    object_id: &str,
+    object_id: Option<&str>,
     object_type: &str,
     ledger_watermark: Option<&str>,
     operation: &str,
@@ -263,14 +265,27 @@ async fn require_manage(
         .ok_or_else(|| UnityCatalogError::Forbidden {
             message: format!("{operation}:permissions_unavailable"),
         })?;
-    if let Some(reason) = common::authz_denial_reason_for_watermark(
-        Some(&permissions),
-        ctx,
-        object_id,
-        object_type,
-        Privilege::Manage,
-        ledger_watermark,
-    ) {
+    let denial = object_id.map_or_else(
+        || {
+            common::authz_context_denial_reason_for_watermark(
+                Some(&permissions),
+                ctx,
+                ledger_watermark,
+            )
+            .or_else(|| Some("authz_absence_of_allow".to_string()))
+        },
+        |object_id| {
+            common::authz_denial_reason_for_watermark(
+                Some(&permissions),
+                ctx,
+                object_id,
+                object_type,
+                Privilege::Manage,
+                ledger_watermark,
+            )
+        },
+    );
+    if let Some(reason) = denial {
         return Err(UnityCatalogError::Forbidden {
             message: format!("{operation}:{reason}"),
         });
@@ -278,35 +293,42 @@ async fn require_manage(
     Ok(permissions)
 }
 
+/// The object ID that grants on a securable use. For a catalog or schema it is
+/// the stable ID that enforcement resolves the name to, and never the name, so
+/// `None` when the name does not resolve.
 async fn resolve_permission_object_id(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
     object_type: &str,
     full_name: &str,
-) -> UnityCatalogResult<String> {
+) -> UnityCatalogResult<Option<String>> {
+    let by_id_only = matches!(object_type, "CATALOG" | "SCHEMA");
     let Some(reader) = common::authoritative_catalog_reader(state, ctx).await? else {
-        return Ok(full_name.to_string());
+        return Ok((!by_id_only).then(|| full_name.to_string()));
     };
 
     let resolved = match object_type {
-        "CATALOG" => {
-            map_optional_object(reader.get_catalog(full_name).await)?.map(|catalog| catalog.id)
-        }
+        "CATALOG" => reader
+            .resolve_path(full_name, None)
+            .await
+            .map_err(common::map_catalog_error)?
+            .catalog_id()
+            .map(str::to_string),
         "SCHEMA" => {
             let Some((catalog_name, schema_name)) = parse_schema_full_name(full_name) else {
-                return Ok(full_name.to_string());
+                return Ok(None);
             };
-            map_optional_object(reader.list_schemas(catalog_name).await.map(|schemas| {
-                schemas
-                    .into_iter()
-                    .find(|schema| schema.name == schema_name)
-            }))?
-            .map(|schema| schema.id)
+            reader
+                .resolve_path(catalog_name, Some(schema_name))
+                .await
+                .map_err(common::map_catalog_error)?
+                .schema_id()
+                .map(str::to_string)
         }
         "TABLE" => {
             let Some((catalog_name, schema_name, table_name)) = parse_table_full_name(full_name)
             else {
-                return Ok(full_name.to_string());
+                return Ok(Some(full_name.to_string()));
             };
             map_optional_object(
                 reader
@@ -318,7 +340,7 @@ async fn resolve_permission_object_id(
         _ => None,
     };
 
-    Ok(resolved.unwrap_or_else(|| full_name.to_string()))
+    Ok(resolved.or_else(|| (!by_id_only).then(|| full_name.to_string())))
 }
 
 fn map_optional_object<T>(
@@ -355,7 +377,7 @@ fn parse_table_full_name(full_name: &str) -> Option<(&str, &str, &str)> {
 fn permission_assignments(
     compiled_permissions: &CompiledPermissionSet,
     securable_type: &str,
-    full_name: &str,
+    object_id: Option<&str>,
     principal_filter: Option<&str>,
 ) -> Vec<serde_json::Value> {
     let object_type = securable_type.to_ascii_uppercase();
@@ -363,7 +385,7 @@ fn permission_assignments(
         .rows()
         .iter()
         .filter(|row| row.object_type.eq_ignore_ascii_case(&object_type))
-        .filter(|row| row.object_id == full_name)
+        .filter(|row| object_id == Some(row.object_id.as_str()))
         .filter(|row| principal_filter.is_none_or(|principal| row.principal_id == principal))
         .map(permission_assignment)
         .collect()

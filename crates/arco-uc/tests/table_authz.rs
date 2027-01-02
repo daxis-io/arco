@@ -10,6 +10,8 @@
 #![allow(clippy::expect_used)]
 #![allow(clippy::too_many_lines)]
 
+#[path = "support/object_ids.rs"]
+mod object_ids;
 #[path = "../../arco-core/tests/support/spy_backend.rs"]
 mod spy_backend;
 
@@ -690,8 +692,10 @@ async fn seed_scope(backend: &Arc<MemoryBackend>, tenant: &str) -> (String, Stri
         "MANAGE",
     )
     .await;
-    seed_securable(&storage, "analytics", "CATALOG").await;
-    seed_securable(&storage, "analytics.sales", "SCHEMA").await;
+    let (catalog_id, schema_id) =
+        object_ids::catalog_and_schema(&storage, "analytics", "sales").await;
+    seed_securable(&storage, &catalog_id, "CATALOG").await;
+    seed_securable(&storage, &schema_id, "SCHEMA").await;
     for id in &ids {
         seed_securable(&storage, id, "TABLE").await;
     }
@@ -742,15 +746,15 @@ async fn send(
 }
 
 async fn grant_usage(storage: &ScopedStorage, principal: &str) {
-    grant(storage, "analytics", "CATALOG", principal, "USE_CATALOG").await;
-    grant(
-        storage,
-        "analytics.sales",
-        "SCHEMA",
-        principal,
-        "USE_SCHEMA",
-    )
-    .await;
+    let (catalog_id, _) = object_ids::catalog_and_schema(storage, "analytics", "sales").await;
+    grant(storage, &catalog_id, "CATALOG", principal, "USE_CATALOG").await;
+    grant_on_schema(storage, principal, "USE_SCHEMA").await;
+}
+
+/// Grants `privilege` on the schema `analytics.sales`.
+async fn grant_on_schema(storage: &ScopedStorage, principal: &str, privilege: &str) {
+    let (_, schema_id) = object_ids::catalog_and_schema(storage, "analytics", "sales").await;
+    grant(storage, &schema_id, "SCHEMA", principal, privilege).await;
 }
 
 fn table_path(name: &str) -> String {
@@ -870,14 +874,7 @@ async fn create_table_without_parent_usage_leaves_no_durable_effect() {
     });
 
     // CREATE_TABLE on the schema without USE_CATALOG and USE_SCHEMA is denied.
-    grant(
-        &storage,
-        "analytics.sales",
-        "SCHEMA",
-        "alice",
-        "CREATE_TABLE",
-    )
-    .await;
+    grant_on_schema(&storage, "alice", "CREATE_TABLE").await;
     let (status, body) = send(
         &app,
         "POST",
@@ -911,14 +908,7 @@ async fn create_table_with_usage_and_create_table_succeeds() {
     let app = production_app(&backend);
 
     grant_usage(&storage, "alice").await;
-    grant(
-        &storage,
-        "analytics.sales",
-        "SCHEMA",
-        "alice",
-        "CREATE_TABLE",
-    )
-    .await;
+    grant_on_schema(&storage, "alice", "CREATE_TABLE").await;
     let (status, body) = send(
         &app,
         "POST",
@@ -1020,7 +1010,7 @@ async fn absent_table_delete_needs_schema_manage_not_a_not_found_oracle() {
     .await;
     assert_eq!((status, body), existing);
 
-    grant(&storage, "analytics.sales", "SCHEMA", "alice", "MANAGE").await;
+    grant_on_schema(&storage, "alice", "MANAGE").await;
     let (status, _) = send(
         &app,
         "DELETE",
@@ -1051,14 +1041,16 @@ async fn a_missing_or_stale_view_fails_closed_before_any_lookup() {
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
+    let (catalog_id, schema_id) =
+        object_ids::catalog_and_schema(&scoped(&backend, TENANT), "analytics", "sales").await;
     // A pinned view that is not fresh: unavailable, even though the grant exists.
     let stale = CompiledPermissionSet::new(
         "event_1",
         "groups",
         false,
         vec![
-            row("alice", "analytics", "CATALOG", Privilege::UseCatalog),
-            row("alice", "analytics.sales", "SCHEMA", Privilege::UseSchema),
+            row("alice", &catalog_id, "CATALOG", Privilege::UseCatalog),
+            row("alice", &schema_id, "SCHEMA", Privilege::UseSchema),
             row("alice", &orders, "TABLE", Privilege::Select),
         ],
     );

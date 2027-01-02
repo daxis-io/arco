@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest};
+use arco_catalog::authz::object_access::ObjectPath;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::publish::publish_storage_governance_projection as publish_governance;
@@ -409,6 +410,28 @@ pub(crate) fn require_principal(
         });
     }
     Ok(())
+}
+
+/// Resolves the catalog, and the schema in it, that a change is authorized on.
+///
+/// The caller decides on the stable IDs in the path and passes the same path to
+/// the change, with [`WriteOptions::with_expected_path`]. Without a principal
+/// nothing is read. In a workspace without a catalog nothing resolves.
+pub(crate) async fn resolve_path(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    catalog: &str,
+    schema: Option<&str>,
+    message_prefix: &str,
+) -> Result<ObjectPath, UnityCatalogError> {
+    require_principal(ctx, message_prefix)?;
+    let Some(reader) = authoritative_catalog_reader(state, ctx).await? else {
+        return Ok(ObjectPath::unresolved(catalog, schema));
+    };
+    reader
+        .resolve_path(catalog, schema)
+        .await
+        .map_err(map_catalog_error)
 }
 
 /// Authorizes a catalog, schema or table DDL operation against the request

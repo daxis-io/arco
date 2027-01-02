@@ -172,10 +172,18 @@ pub(crate) async fn register_table(
         "Registering table"
     );
 
+    let path = catalog_authz::resolve_path(
+        &state,
+        &ctx,
+        catalog_authz::NATIVE_CATALOG,
+        Some(&namespace),
+        "create_table_denied",
+    )
+    .await?;
     catalog_authz::require(
         &state,
         &ctx,
-        &CatalogAccess::create_table(catalog_authz::NATIVE_CATALOG, &namespace),
+        &CatalogAccess::create_table(&path),
         "create_table_denied",
     )
     .await?;
@@ -184,7 +192,8 @@ pub(crate) async fn register_table(
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+        .with_request_id(&ctx.request_id)
+        .with_expected_path(path);
 
     let options = if let Some(key) = ctx.idempotency_key.as_ref() {
         options.with_idempotency_key(key)
@@ -292,30 +301,30 @@ pub(crate) async fn list_tables(
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
-
     let snapshot = reader
         .legacy_table_snapshot()
         .await
         .map_err(ApiError::from)?;
 
-    let (tables, next_cursor, columns) = if let Some(snapshot) = snapshot {
+    let (tables, next_cursor, path, columns) = if let Some(snapshot) = snapshot {
         // Keep the legacy name cursor format. Control cursors carry their own revision.
         let (items, next) = page_by_key(
             snapshot.list_tables(&namespace).map_err(ApiError::from)?,
             &query,
             |table| &table.name,
         )?;
-        (items, next, snapshot.into())
+        let path = snapshot.resolve_path(catalog_authz::NATIVE_CATALOG, Some(&namespace));
+        (items, next, path, snapshot.into())
     } else {
-        let (page, columns) = reader
+        let (page, path, columns) = reader
             .list_native_tables_page_with_reader(&namespace, catalog_list_request(&query)?)
             .await
             .map_err(ApiError::from)?;
         let next = page.next_page_token().map(str::to_string);
-        (page.into_items(), next, columns)
+        (page.into_items(), next, path, columns)
     };
 
-    if !view.may_list(catalog_authz::NATIVE_CATALOG, &namespace) {
+    if !view.may_list(&path) {
         return Err(catalog_authz::schema_not_found(
             catalog_authz::NATIVE_CATALOG,
             &namespace,
@@ -323,7 +332,7 @@ pub(crate) async fn list_tables(
     }
     let tables = tables
         .into_iter()
-        .filter(|table| view.table_visible(catalog_authz::NATIVE_CATALOG, &namespace, &table.id))
+        .filter(|table| view.table_visible(&path, table))
         .collect::<Vec<_>>();
 
     let mut responses = Vec::new();
@@ -400,14 +409,13 @@ pub(crate) async fn get_table(
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
-
-    let (table, columns) = reader
+    let (table, path, columns) = reader
         .get_native_table_with_reader(&namespace, &name)
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Table not found: {namespace}.{name}")))?;
     // A hidden table answers the same not-found as a missing one.
-    if !view.table_visible(catalog_authz::NATIVE_CATALOG, &namespace, &table.id) {
+    if !view.table_visible(&path, &table) {
         return Err(ApiError::not_found(format!(
             "Table not found: {namespace}.{name}"
         )));
@@ -497,7 +505,7 @@ pub(crate) async fn update_table(
         ..Default::default()
     };
 
-    let expect = catalog_authz::authorize_table_mutation(
+    let (expect, schema_path) = catalog_authz::authorize_table_mutation(
         &state,
         &ctx,
         &reader,
@@ -510,7 +518,13 @@ pub(crate) async fn update_table(
 
     let authority = catalog_authority::resolve(&state, &ctx).await?;
     let table = authority
-        .update_native_table_expecting(&namespace, &name, patch, expect, options)
+        .update_native_table_expecting(
+            &namespace,
+            &name,
+            patch,
+            expect,
+            options.with_expected_path(schema_path),
+        )
         .await
         .map_err(ApiError::from)?;
 
@@ -589,7 +603,7 @@ pub(crate) async fn drop_table(
         options
     };
 
-    let expect = catalog_authz::authorize_table_mutation(
+    let (expect, schema_path) = catalog_authz::authorize_table_mutation(
         &state,
         &ctx,
         &reader,
@@ -608,7 +622,12 @@ pub(crate) async fn drop_table(
 
     catalog_authority::resolve(&state, &ctx)
         .await?
-        .drop_native_table_expecting(&namespace, &name, expect, options)
+        .drop_native_table_expecting(
+            &namespace,
+            &name,
+            expect,
+            options.with_expected_path(schema_path),
+        )
         .await
         .map_err(ApiError::from)?;
 

@@ -28,14 +28,20 @@ states otherwise.
   an error and without an effect.
 - Creating an object gives its creator no `MANAGE` on it. They get it when a
   metastore ledger record names them as owner, or through a grant.
-- Today's grants on a catalog or schema name it, not a stable ID. They do not
-  follow a rename or end with a drop: they stay on the old name and apply to
-  whatever gets that name later. Revoke them when a name is given up. Because a
-  new name may already carry grants, a rename needs the right to create it.
-- The object ID of a schema is `catalog.schema`. When either name holds a dot,
-  each name is escaped (`~` as `~0`, `.` as `~1`) and `~~` joins them: schema
-  `b.c` of catalog `a` is `a~~b~1c`. A grant recorded as `a.b.c` matches no
-  schema.
+- A grant on a catalog, schema or table is on its stable ID (ADR-054). It stays
+  with the object through a rename, and ends with it: an object that is created
+  again, or that takes the name later, starts without grants. A rename still
+  needs the right to create the new name.
+- A route resolves each name to an ID once per request and decides on that ID.
+  The commit applies only to the same catalog and schema. If another object got
+  the name since, the change is refused: `412` on the native and transaction
+  routes, `409` on the UC and Iceberg routes.
+- A catalog or schema name that leads to no object is covered by metastore
+  `MANAGE` only. Everyone else gets the same refusal as for an object that they
+  hold no grant on.
+- Grants that were recorded on a catalog name or on `catalog.schema` match
+  nothing and are not converted. See
+  [granting again by ID](./catalog-authorization-operations.md#grants-recorded-on-a-catalog-or-schema-name).
 
 ## Securable Hierarchy
 
@@ -65,15 +71,15 @@ access.
 |---|---|---|---|
 | Catalog | create catalog | metastore admin or catalog create | Enforced on the native, transaction and UC routes |
 | Catalog | read/list | browse or ownership/inherited read | Partial: names are listed to every principal of the workspace; UC shows `properties` and `storage_root` only with `MANAGE` |
-| Catalog | update/delete | owner or manage; a `storage_root` also needs metastore `MANAGE`, and a rename to another name needs the right to create a catalog | Enforced on the UC routes, the only ones with these operations |
+| Catalog | update/delete | owner or manage; a `storage_root` also needs metastore `MANAGE`, and a rename to another name needs the right to create a catalog | Enforced on the UC routes, the only ones with these operations, and bound to the authorized catalog ID |
 | Table | update/drop | `USE_CATALOG`, `USE_SCHEMA`, and `MANAGE` on the table; an absent table needs `MANAGE` on its schema | Enforced on native update/drop and UC delete, before any durable effect. The commit applies only to the authorized table ID, and refuses a table replaced since. A keyed `control/v1` replay, on the native, UC and Iceberg routes, is authorized on the table its receipt recorded; a drop receipt from before the scope's format marker records none and needs `MANAGE` on the schema |
-| Schema | create schema | catalog owner or schema create on parent catalog | Enforced on the native, transaction, UC and Iceberg routes |
-| Schema | update/delete | `USE_CATALOG` and `MANAGE` on the schema; a `storage_root` also needs metastore `MANAGE`, and a rename to another name needs the right to create a schema in the catalog | Enforced on the native, UC and Iceberg routes |
+| Schema | create schema | catalog owner or schema create on parent catalog | Enforced on the native, transaction, UC and Iceberg routes, and bound to the authorized catalog ID |
+| Schema | update/delete | `USE_CATALOG` and `MANAGE` on the schema; a `storage_root` also needs metastore `MANAGE`, and a rename to another name needs the right to create a schema in the catalog | Enforced on the native, UC and Iceberg routes, and bound to the authorized catalog and schema IDs |
 | Schema | read/list | owner or inherited read | Partial: as for catalogs |
 | Table | rename | the table update grants, and `CREATE_TABLE` on the schema | Enforced on the transaction and Iceberg routes, bound to the authorized table ID |
 | Table | change location | none | Refused: a location is fixed at registration |
 | Table | register over another table's files | none | Refused for every principal, whatever it holds |
-| Table | create table | `USE_CATALOG` and `USE_SCHEMA` on the parent, plus `CREATE_TABLE` on the schema (metastore admin satisfies) | Enforced on native `/namespaces/{ns}/tables`, native `/catalogs/{c}/schemas/{s}/tables` and UC `POST /tables`, before any durable effect |
+| Table | create table | `USE_CATALOG` and `USE_SCHEMA` on the parent, plus `CREATE_TABLE` on the schema (metastore admin satisfies) | Enforced on native `/namespaces/{ns}/tables`, native `/catalogs/{c}/schemas/{s}/tables` and UC `POST /tables`, before any durable effect, and bound to the authorized catalog and schema IDs |
 | Browser snapshot | Mint URLs for `catalog`, `lineage`, `search` | Metastore `SELECT` | Enforced before path validation. Metastore `MANAGE` satisfies the current compiler. ADR-045 section 10.4 will require explicit `SELECT` for administrators too. |
 | Browser snapshot | Mint URLs for `executions` | Workspace access | Enforced by workspace scoping and the manifest allowlist |
 | Table | read metadata, point read and listing | Visible when `BROWSE` on the metastore or catalog, or `USE_CATALOG` and `USE_SCHEMA` plus `SELECT`, `MODIFY` or `MANAGE` on the table (ADR-045 section 10.1). A hidden table answers the same `404` as a missing one. | Enforced on native and UC table point reads and listings. Governed discovery keeps its existing `BROWSE` or `SELECT` predicate in this slice. |

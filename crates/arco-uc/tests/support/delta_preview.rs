@@ -10,11 +10,14 @@ use arco_uc::{UnityCatalogState, unity_catalog_router};
 use axum::Router;
 use uuid::Uuid;
 
+#[path = "object_ids.rs"]
+mod object_ids;
+
 const PRINCIPAL: &str = "user_delta_preview";
 
 /// A router whose principal may use the schema `prod.analytics` and holds
 /// `privileges` on each of `table_ids`.
-pub fn router_with_table_privileges(
+pub async fn router_with_table_privileges(
     storage: &ScopedStorage,
     table_ids: &[&str],
     privileges: &[Privilege],
@@ -32,9 +35,11 @@ pub fn router_with_table_privileges(
         grant_option: false,
         group_snapshot_version: "test-groups".to_string(),
     };
+    let (catalog_id, schema_id) =
+        object_ids::catalog_and_schema(storage, "prod", "analytics").await;
     let mut rows = vec![
-        row("prod", "CATALOG", Privilege::UseCatalog),
-        row("prod.analytics", "SCHEMA", Privilege::UseSchema),
+        row(&catalog_id, "CATALOG", Privilege::UseCatalog),
+        row(&schema_id, "SCHEMA", Privilege::UseSchema),
     ];
     for table_id in table_ids {
         for privilege in privileges {

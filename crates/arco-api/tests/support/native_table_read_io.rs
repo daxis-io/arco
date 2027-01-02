@@ -423,7 +423,14 @@ async fn control_v1_cursor_keeps_original_columns_after_drop_and_recreate() {
 async fn control_v1_cursor_rechecks_table_access_after_revocation() {
     let (app, source, created) = control_tables().await;
     let storage = ScopedStorage::new(source, TENANT, WORKSPACE).expect("storage");
-    grant_usage(&storage, READER).await;
+    let (_, catalogs) = get(&app, "/api/v1/catalogs", Some(ADMIN)).await;
+    let catalog = catalogs["catalogs"][0]["id"].as_str().expect("catalog ID");
+    let (_, schemas) = get(&app, "/api/v1/catalogs/default/schemas", Some(ADMIN)).await;
+    let schema = schemas["schemas"][0]["id"].as_str().expect("schema ID");
+    for (id, object_type) in [(catalog, "CATALOG"), (schema, "SCHEMA")] {
+        seed_securable(&storage, id, object_type).await;
+    }
+    grant_usage_on(&storage, READER, catalog, schema).await;
     for table in &created {
         let id = table["id"].as_str().expect("table ID");
         seed_securable(&storage, id, "TABLE").await;
@@ -510,13 +517,13 @@ async fn control_v1_table_reads_cost_one_pinned_lookup_plus_authorization() {
                     .expect("authority");
             let (tables, reader) = if let Some(rows) = limit {
                 let request = CatalogListRequest::new(rows).expect("page request");
-                let (page, reader) = authority
+                let (page, _, reader) = authority
                     .list_native_tables_page_with_reader("sales", request)
                     .await
                     .expect("authority page");
                 (page.into_items(), reader)
             } else {
-                let (table, reader) = authority
+                let (table, _, reader) = authority
                     .get_native_table_with_reader("sales", "table_001")
                     .await
                     .expect("authority read")

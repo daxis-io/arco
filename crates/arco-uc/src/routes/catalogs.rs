@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use crate::catalog_access::CatalogAccess;
+use crate::catalog_access::{CatalogAccess, ObjectPath};
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogErrorResponse, UnityCatalogResult};
 use crate::routes::{common, preview};
@@ -129,7 +129,8 @@ fn visible_catalog_info(
     view: &common::DetailView,
     catalog: arco_catalog::writer::Catalog,
 ) -> CatalogInfo {
-    let shown = view.shows(&CatalogAccess::manage_catalog(&catalog.name));
+    let path = ObjectPath::catalog(&catalog.name, Some(catalog.id.clone()));
+    let shown = view.shows(&CatalogAccess::manage_catalog(&path));
     let mut info = catalog_info(catalog);
     if !shown {
         info.properties = None;
@@ -418,10 +419,11 @@ pub(crate) async fn update_catalog(
         "unity catalog update catalog on authoritative catalog state"
     );
 
+    let path = common::resolve_path(&state, &ctx, &name, None, "update_catalog_denied").await?;
     let access = if new_name.as_ref().is_some_and(|new| *new != name) {
-        CatalogAccess::rename_catalog(&name)
+        CatalogAccess::rename_catalog(&path)
     } else {
-        CatalogAccess::manage_catalog(&name)
+        CatalogAccess::manage_catalog(&path)
     };
     common::require_catalog_access(
         &state,
@@ -440,7 +442,7 @@ pub(crate) async fn update_catalog(
                 properties: payload.properties,
                 storage_root,
             },
-            common::writer_options(&state, &ctx),
+            common::writer_options(&state, &ctx).with_expected_path(path),
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -485,10 +487,11 @@ pub(crate) async fn delete_catalog(
         "unity catalog delete catalog from authoritative catalog state"
     );
 
+    let path = common::resolve_path(&state, &ctx, &name, None, "delete_catalog_denied").await?;
     common::require_catalog_access(
         &state,
         &ctx,
-        &CatalogAccess::manage_catalog(&name),
+        &CatalogAccess::manage_catalog(&path),
         "delete_catalog_denied",
     )
     .await?;
@@ -496,7 +499,11 @@ pub(crate) async fn delete_catalog(
     // The commit itself refuses a catalog with children. A check here would answer
     // a retry, whose first attempt removed the catalog, before its receipt does.
     authority
-        .delete_catalog(&name, force, common::writer_options(&state, &ctx))
+        .delete_catalog(
+            &name,
+            force,
+            common::writer_options(&state, &ctx).with_expected_path(path),
+        )
         .await
         .map_err(map_delete_catalog_error)?;
     Ok((StatusCode::OK, Json(json!({}))))

@@ -143,7 +143,7 @@ async fn revoke(
     .await;
 }
 
-/// Registers the scope's principals and its catalog and schema securables.
+/// Registers the scope's principals.
 /// `ADMIN` administers the metastore; the namespace `sales` is the schema
 /// `default.sales` of the implicit native catalog.
 async fn seed_scope(backend: &Arc<MemoryBackend>, tenant: &str) -> ScopedStorage {
@@ -152,8 +152,6 @@ async fn seed_scope(backend: &Arc<MemoryBackend>, tenant: &str) -> ScopedStorage
     seed_principal(&storage, READER).await;
     let scope = ControlPlaneScope::workspace_alias(tenant, WORKSPACE).expect("scope");
     grant(&storage, scope.metastore_id(), "METASTORE", ADMIN, "MANAGE").await;
-    seed_securable(&storage, "default", "CATALOG").await;
-    seed_securable(&storage, "default.sales", "SCHEMA").await;
     storage
 }
 
@@ -198,7 +196,7 @@ async fn send(
 }
 
 /// Creates namespace `sales` with tables `orders` and `returns` as the admin,
-/// registers each table as a securable so grants on it compile, and returns
+/// registers them as securables so grants on them compile, and returns
 /// the two table IDs.
 async fn create_sales(app: &Router, storage: &ScopedStorage, tenant: &str) -> (String, String) {
     let (status, body) = send(
@@ -211,6 +209,10 @@ async fn create_sales(app: &Router, storage: &ScopedStorage, tenant: &str) -> (S
     )
     .await;
     assert!(status.is_success(), "namespace create: {status} {body}");
+    for (name, object_type) in [("default", "CATALOG"), ("default.sales", "SCHEMA")] {
+        let id = arco_test_utils::object_id(storage, name).await;
+        seed_securable(storage, &id, object_type).await;
+    }
     let mut ids = Vec::new();
     for name in ["orders", "returns"] {
         let (status, body) = send(
@@ -240,8 +242,14 @@ async fn create_sales(app: &Router, storage: &ScopedStorage, tenant: &str) -> (S
 }
 
 async fn grant_usage(storage: &ScopedStorage, principal: &str) {
-    grant(storage, "default", "CATALOG", principal, "USE_CATALOG").await;
-    grant(storage, "default.sales", "SCHEMA", principal, "USE_SCHEMA").await;
+    let catalog = arco_test_utils::object_id(storage, "default").await;
+    let schema = arco_test_utils::object_id(storage, "default.sales").await;
+    grant_usage_on(storage, principal, &catalog, &schema).await;
+}
+
+async fn grant_usage_on(storage: &ScopedStorage, principal: &str, catalog: &str, schema: &str) {
+    grant(storage, catalog, "CATALOG", principal, "USE_CATALOG").await;
+    grant(storage, schema, "SCHEMA", principal, "USE_SCHEMA").await;
 }
 
 fn names(list: &Value) -> Vec<String> {
@@ -378,7 +386,8 @@ async fn native_register_without_create_table_leaves_no_durable_effect() {
         "a denied register must create nothing"
     );
 
-    grant(&storage, "default.sales", "SCHEMA", READER, "CREATE_TABLE").await;
+    let schema = arco_test_utils::object_id(&storage, "default.sales").await;
+    grant(&storage, &schema, "SCHEMA", READER, "CREATE_TABLE").await;
     let (status, body) = send(
         &app,
         "POST",

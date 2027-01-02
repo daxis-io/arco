@@ -38,6 +38,7 @@ use arco_core::control_plane_transactions::{
 };
 use arco_core::{CatalogDomain, CatalogPaths, ControlPlaneScope, ScopedStorage};
 
+use crate::authz::object_access::ObjectPath;
 use crate::error::{CatalogError, Result};
 use crate::manifest::{
     CatalogDomainManifest, CatalogManifest, DomainManifestPointer, ExecutionsManifest,
@@ -693,10 +694,45 @@ impl CatalogReader {
         Ok(read_model.get_table_by_id(table_id))
     }
 
-    pub(crate) async fn table_parents(&self, table_id: &str) -> Result<Option<(String, String)>> {
+    /// Resolves a catalog name, and a schema name in it, to their stable IDs on
+    /// one catalog snapshot. In a workspace without a catalog nothing resolves.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if snapshot reads fail.
+    pub async fn resolve_path(&self, catalog: &str, schema: Option<&str>) -> Result<ObjectPath> {
+        let manifest = match self.read_catalog_domain_manifest().await {
+            Ok(manifest) => manifest,
+            Err(CatalogError::NotFound { .. }) => {
+                return Ok(ObjectPath::unresolved(catalog, schema));
+            }
+            Err(error) => return Err(error),
+        };
+        let read_model = self.catalog_read_model(&manifest).await?;
+        Ok(read_model.resolve_path(catalog, schema))
+    }
+
+    /// The catalog and schema that hold a table, or `None` when no table has the ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if snapshot reads fail, and for a table whose schema or
+    /// catalog is missing.
+    pub async fn table_path(&self, table_id: &str) -> Result<Option<ObjectPath>> {
         let manifest = self.read_catalog_domain_manifest().await?;
         let read_model = self.catalog_read_model(&manifest).await?;
-        read_model.table_parents(table_id)
+        read_model.table_path(table_id)
+    }
+
+    /// The path of the schema with an ID, or `None` when no schema has it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if snapshot reads fail.
+    pub async fn schema_path(&self, schema_id: &str) -> Result<Option<ObjectPath>> {
+        let manifest = self.read_catalog_domain_manifest().await?;
+        let read_model = self.catalog_read_model(&manifest).await?;
+        Ok(read_model.schema_path(schema_id))
     }
 
     pub(crate) async fn explicit_table_catalog_id(

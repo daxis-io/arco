@@ -693,10 +693,12 @@ pub(crate) async fn create_schema(
     // durable effect, including the idempotency claim below: a scope this
     // binary cannot write is refused without leaving a claim behind.
     catalog_authority::require_format_writes(&state, &ctx).await?;
+    let path =
+        catalog_authz::resolve_path(&state, &ctx, &catalog, None, "create_schema_denied").await?;
     catalog_authz::require(
         &state,
         &ctx,
-        &CatalogAccess::create_schema(&catalog),
+        &CatalogAccess::create_schema(&path),
         "create_schema_denied",
     )
     .await?;
@@ -710,7 +712,7 @@ pub(crate) async fn create_schema(
                 req.description.as_deref(),
                 None,
                 None,
-                authority_write_options(&state, &ctx),
+                authority_write_options(&state, &ctx).with_expected_path(path),
             )
             .await
             .map_err(ApiError::from)?;
@@ -805,7 +807,8 @@ pub(crate) async fn create_schema(
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+        .with_request_id(&ctx.request_id)
+        .with_expected_path(path);
 
     let create_result = authority
         .create_schema_with_metadata(
@@ -978,10 +981,13 @@ pub(crate) async fn register_table_in_schema(
         "Registering table in schema"
     );
 
+    let path =
+        catalog_authz::resolve_path(&state, &ctx, &catalog, Some(&schema), "create_table_denied")
+            .await?;
     catalog_authz::require(
         &state,
         &ctx,
-        &CatalogAccess::create_table(&catalog, &schema),
+        &CatalogAccess::create_table(&path),
         "create_table_denied",
     )
     .await?;
@@ -1038,7 +1044,7 @@ pub(crate) async fn register_table_in_schema(
                     properties: None,
                     columns,
                 },
-                authority_write_options(&state, &ctx),
+                authority_write_options(&state, &ctx).with_expected_path(path),
             )
             .await
             .map_err(ApiError::from)?;
@@ -1141,7 +1147,8 @@ pub(crate) async fn register_table_in_schema(
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+        .with_request_id(&ctx.request_id)
+        .with_expected_path(path);
 
     let columns = req
         .columns
@@ -1263,30 +1270,33 @@ pub(crate) async fn list_tables_in_schema(
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
-
-    let (page_tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
-        page_by_key(
-            reader
-                .list_tables(&catalog, &schema)
-                .await
+    let snapshot = reader
+        .legacy_table_snapshot()
+        .await
+        .map_err(ApiError::from)?;
+    let (page_tables, next_cursor, path) = if let Some(snapshot) = snapshot {
+        let (items, next) = page_by_key(
+            snapshot
+                .list_tables_in_schema(&catalog, &schema)
                 .map_err(ApiError::from)?,
             &query,
             |table| &table.name,
-        )?
+        )?;
+        (items, next, snapshot.resolve_path(&catalog, Some(&schema)))
     } else {
-        let page = reader
-            .list_tables_page(&catalog, &schema, catalog_list_request(&query)?)
+        let (page, path) = reader
+            .list_tables_page_with_path(&catalog, &schema, catalog_list_request(&query)?)
             .await
             .map_err(ApiError::from)?;
         let next = page.next_page_token().map(str::to_string);
-        (page.into_items(), next)
+        (page.into_items(), next, path)
     };
-    if !view.may_list(&catalog, &schema) {
+    if !view.may_list(&path) {
         return Err(catalog_authz::schema_not_found(&catalog, &schema));
     }
     let page_tables = page_tables
         .into_iter()
-        .filter(|table| view.table_visible(&catalog, &schema, &table.id))
+        .filter(|table| view.table_visible(&path, table))
         .collect::<Vec<_>>();
     let mut tables = Vec::new();
     for table in page_tables {
@@ -1346,16 +1356,15 @@ pub(crate) async fn get_table_in_schema(
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
-
-    let table = reader
-        .get_table(&catalog, &schema, &name)
+    let (table, path) = reader
+        .get_table_with_path(&catalog, &schema, &name)
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| {
             ApiError::not_found(format!("Table not found: {catalog}.{schema}.{name}"))
         })?;
     // A hidden table answers the same not-found as a missing one.
-    if !view.table_visible(&catalog, &schema, &table.id) {
+    if !view.table_visible(&path, &table) {
         return Err(ApiError::not_found(format!(
             "Table not found: {catalog}.{schema}.{name}"
         )));

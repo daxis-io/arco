@@ -11,6 +11,7 @@ use arco_catalog::metastore::events::{
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::projections::ProjectionRegistry;
 use arco_catalog::metastore::publish::publish_current_metastore_projection;
+use arco_catalog::{CatalogWriter, Tier1Compactor, WriteOptions};
 use arco_core::ControlPlaneScope;
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
@@ -118,6 +119,20 @@ async fn router_with_grant(
     state.managed_delta_storage = Some(ManagedDeltaStorage::open(ROOT, |_| Ok(data))?);
     let scope = ControlPlaneScope::workspace_alias("tenant1", "workspace1")?;
     let catalog = ScopedStorage::new(state.storage_backend()?, "tenant1", "workspace1")?;
+    let writer = CatalogWriter::new(catalog.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(catalog.clone())));
+    writer.initialize().await?;
+    writer
+        .create_catalog(managed_delta::CATALOG, None, WriteOptions::default())
+        .await?;
+    let schema = writer
+        .create_schema(
+            managed_delta::CATALOG,
+            managed_delta::SCHEMA,
+            None,
+            WriteOptions::default(),
+        )
+        .await?;
     let ledger = MetastoreLedger::new(catalog.clone())?;
     for (sequence, mutation) in [
         MetastoreMutation::PrincipalUpserted(PrincipalRecord {
@@ -130,7 +145,7 @@ async fn router_with_grant(
             properties: BTreeMap::new(),
         }),
         MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
-            object_id: "turntable.verification".to_string(),
+            object_id: schema.id.clone(),
             object_type: "SCHEMA".to_string(),
             qualified_name: "turntable.verification".to_string(),
             owner: "admin".to_string(),
@@ -140,7 +155,7 @@ async fn router_with_grant(
         }),
         MetastoreMutation::GrantUpserted(GrantRecord {
             grant_id: "owner_create_table".to_string(),
-            object_id: "turntable.verification".to_string(),
+            object_id: schema.id,
             object_type: grant_object_type.to_string(),
             principal_id: "owner".to_string(),
             privilege: grant_privilege.to_string(),

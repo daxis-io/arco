@@ -188,8 +188,6 @@ async fn seed_scope() -> ScopedStorage {
     let scope = ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())
         .expect("scope");
     grant(&storage, scope.metastore_id(), "METASTORE", ADMIN, "MANAGE").await;
-    seed_securable(&storage, "default", "CATALOG").await;
-    seed_securable(&storage, "default.sales", "SCHEMA").await;
     storage
 }
 
@@ -259,7 +257,7 @@ async fn send(
 }
 
 /// Creates namespace `sales` with tables `orders` and `returns` as the admin,
-/// registers each table as a securable, and returns `(orders, returns)` IDs.
+/// registers them as securables, and returns `(orders, returns)` IDs.
 async fn create_sales(app: &Router, storage: &ScopedStorage) -> (String, String) {
     // The control/v1 authority does not create the implicit default catalog
     // on first use; the legacy authority does. An existing catalog is fine.
@@ -288,6 +286,10 @@ async fn create_sales(app: &Router, storage: &ScopedStorage) -> (String, String)
     )
     .await;
     assert!(status.is_success(), "namespace create: {status} {body}");
+    for (name, object_type) in [("default", "CATALOG"), ("default.sales", "SCHEMA")] {
+        let id = object_id(app, storage, name).await;
+        seed_securable(storage, &id, object_type).await;
+    }
     let orders = create_table(app, storage, "orders").await;
     let returns = create_table(app, storage, "returns").await;
     (orders, returns)
@@ -319,9 +321,32 @@ async fn create_table(app: &Router, storage: &ScopedStorage, name: &str) -> Stri
     id
 }
 
-async fn grant_usage(storage: &ScopedStorage, principal: &str) {
-    grant(storage, "default", "CATALOG", principal, "USE_CATALOG").await;
-    grant(storage, "default.sales", "SCHEMA", principal, "USE_SCHEMA").await;
+/// The stable ID of a catalog, `"catalog"`, or schema, `"catalog.schema"`, as the
+/// native listings report it.
+async fn object_id(app: &Router, storage: &ScopedStorage, name: &str) -> String {
+    let (uri, list, name) = match name.split_once('.') {
+        Some((catalog, schema)) => (
+            format!("/api/v1/catalogs/{catalog}/schemas"),
+            "schemas",
+            schema,
+        ),
+        None => ("/api/v1/catalogs".to_string(), "catalogs", name),
+    };
+    let (status, body) = send(app, storage, "GET", &uri, Some(ADMIN), None, None).await;
+    assert_eq!(status, StatusCode::OK, "{name}: {body}");
+    let objects = body.get(list).and_then(Value::as_array).expect("objects");
+    let id = objects
+        .iter()
+        .find(|object| object.get("name").and_then(Value::as_str) == Some(name))
+        .and_then(|object| object.get("id")?.as_str());
+    id.expect("object ID").to_string()
+}
+
+async fn grant_usage(app: &Router, storage: &ScopedStorage, principal: &str) {
+    let catalog = object_id(app, storage, "default").await;
+    let schema = object_id(app, storage, "default.sales").await;
+    grant(storage, &catalog, "CATALOG", principal, "USE_CATALOG").await;
+    grant(storage, &schema, "SCHEMA", principal, "USE_SCHEMA").await;
 }
 
 /// A direct handle on the authority `kind` resolves to for this scope, built
@@ -640,7 +665,7 @@ async fn dropped_orders(marker: bool) -> (ScopedStorage, Router, String) {
     }
     let app = router(&storage, Backend::ControlV1);
     let (orders, _returns) = create_sales(&app, &storage).await;
-    grant_usage(&storage, READER).await;
+    grant_usage(&app, &storage, READER).await;
     grant(&storage, &orders, "TABLE", READER, "MANAGE").await;
     let (status, body) = drop_orders(&app, &storage, READER, KEY).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "first drop: {body}");
@@ -703,7 +728,7 @@ async fn keyed_drop_replay_is_refused_after_the_original_authority_is_revoked() 
 #[tokio::test]
 async fn keyed_drop_replay_is_bound_to_its_caller_and_key() {
     let (storage, app, orders) = dropped_orders(true).await;
-    grant_usage(&storage, OTHER).await;
+    grant_usage(&app, &storage, OTHER).await;
     grant(&storage, &orders, "TABLE", OTHER, "MANAGE").await;
 
     let before = setup_cut(&storage, Backend::ControlV1).await;
@@ -757,7 +782,7 @@ async fn legacy_keyed_drop_has_no_receipt_to_replay() {
     let storage = seed_scope().await;
     let app = router(&storage, Backend::Legacy);
     let (orders, _returns) = create_sales(&app, &storage).await;
-    grant_usage(&storage, READER).await;
+    grant_usage(&app, &storage, READER).await;
     grant(&storage, &orders, "TABLE", READER, "MANAGE").await;
     let (status, body) = drop_orders(&app, &storage, READER, KEY).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "first drop: {body}");
@@ -773,7 +798,7 @@ async fn keyed_update_replay_is_authorized_on_the_table_it_updated() {
     let storage = seed_scope().await;
     let app = router(&storage, Backend::ControlV1);
     let (orders, _returns) = create_sales(&app, &storage).await;
-    grant_usage(&storage, READER).await;
+    grant_usage(&app, &storage, READER).await;
     grant(&storage, &orders, "TABLE", READER, "MANAGE").await;
     let patch = json!({ "description": "owned by reader" });
     let update = || {
@@ -830,7 +855,6 @@ async fn exists(storage: &ScopedStorage, path: &str) -> bool {
 async fn uc_delete_with_a_used_key_keeps_the_replacement_and_its_pointer() {
     for marker in [false, true] {
         let storage = seed_scope().await;
-        grant_usage(&storage, ADMIN).await;
         if marker {
             publish_marker(&storage).await;
         }
@@ -890,7 +914,7 @@ async fn uc_and_iceberg_drop_retries_are_authorized_on_the_table_they_dropped() 
         let orders = replace_orders(&authority, "iceberg").await;
         seed_securable(&storage, &orders, "TABLE").await;
         for user in [READER, OTHER] {
-            grant_usage(&storage, user).await;
+            grant_usage(&app, &storage, user).await;
             grant(&storage, &orders, "TABLE", user, "MANAGE").await;
         }
         let drop =
@@ -931,7 +955,7 @@ async fn uc_and_iceberg_drop_retries_are_authorized_on_the_table_they_dropped() 
 }
 
 /// A UC delete without `force` checks for children in its commit, so a keyed
-/// retry finds its receipt instead of a missing object.
+/// retry of the administrator finds its receipt instead of a missing object.
 #[tokio::test]
 async fn uc_catalog_and_schema_delete_retries_return_the_first_outcome() {
     let storage = seed_scope().await;
@@ -955,12 +979,14 @@ async fn uc_catalog_and_schema_delete_retries_return_the_first_outcome() {
         ("lake.bronze", "SCHEMA"),
         ("default.sales", "SCHEMA"),
     ] {
+        let id = object_id(&app, &storage, object).await;
         if object != "default.sales" {
-            seed_securable(&storage, object, object_type).await;
+            seed_securable(&storage, &id, object_type).await;
         }
-        grant(&storage, object, object_type, READER, "MANAGE").await;
+        grant(&storage, &id, object_type, READER, "MANAGE").await;
     }
-    grant(&storage, "default", "CATALOG", READER, "USE_CATALOG").await;
+    let default = object_id(&app, &storage, "default").await;
+    grant(&storage, &default, "CATALOG", READER, "USE_CATALOG").await;
 
     for (path, key) in [("catalogs/lake", KEY), ("schemas/default.sales", OTHER_KEY)] {
         let uri = format!("{UC}/{path}");
@@ -976,26 +1002,22 @@ async fn uc_catalog_and_schema_delete_retries_return_the_first_outcome() {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{path} has children: {body}");
     }
-    for (path, object, object_type, key) in [
-        ("schemas/lake.bronze", "lake.bronze", "SCHEMA", KEY),
-        ("catalogs/lake", "lake", "CATALOG", OTHER_KEY),
-    ] {
+    for (path, key) in [("schemas/lake.bronze", KEY), ("catalogs/lake", OTHER_KEY)] {
         let uri = format!("{UC}/{path}");
         let delete =
             |user: &'static str| send(&app, &storage, "DELETE", &uri, Some(user), None, Some(key));
-        let (status, body) = delete(READER).await;
+        let (status, body) = delete(ADMIN).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
         let before = setup_cut(&storage, Backend::ControlV1).await;
-        let (status, body) = delete(READER).await;
+        let (status, body) = delete(ADMIN).await;
         assert_eq!(status, StatusCode::OK, "{path} retry: {body}");
-        let (status, body) = delete(OTHER).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{path} other caller: {body}");
-        assert_unchanged(&storage, &before, path).await;
-        if object_type == "CATALOG" {
-            revoke(&storage, object, object_type, READER, "MANAGE").await;
-            let (status, body) = delete(READER).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{path} revoked: {body}");
+        // The receipt does not name the object that was deleted, so a grant on it
+        // cannot be matched any more. Only the metastore administrator is left.
+        for user in [READER, OTHER] {
+            let (status, body) = delete(user).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path} {user}: {body}");
         }
+        assert_unchanged(&storage, &before, path).await;
     }
 }
 
@@ -1049,7 +1071,6 @@ mod replaced_during_the_request {
             ] {
                 let what = format!("{kind:?} {method} {uri}");
                 let storage = seed_scope().await;
-                grant_usage(&storage, ADMIN).await;
                 create_sales(&router(&storage, kind), &storage).await;
                 let authority = authority(&storage, kind).await;
                 let original = replace_orders(&authority, "iceberg").await;

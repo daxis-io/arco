@@ -640,7 +640,7 @@ async fn grpc_table_operations_need_their_grant() -> Result<()> {
         let (mut client, handle) = spawn_grpc_client(backend.clone()).await?;
         let existing =
             catalog_grants::register_table(&storage, SCHEMA, "existing", TEST_USER_ID).await?;
-        let schema = format!("default.{SCHEMA}");
+        let schema = catalog_grants::object_id(&storage, &format!("default.{SCHEMA}")).await?;
         for (name, op, privilege, object) in [
             (
                 "register",
@@ -1283,7 +1283,7 @@ async fn grpc_disclosure_lookup_checks_current_grants() -> Result<()> {
         let storage = scoped_storage(backend.clone());
         catalog_grants::seed_table_fixture(&storage, SCHEMA, TEST_USER_ID).await?;
         catalog_grants::seed_metastore_admin(&storage, "admin").await?;
-        let schema = format!("default.{SCHEMA}");
+        let schema = catalog_grants::object_id(&storage, &format!("default.{SCHEMA}")).await?;
         let object = ("SCHEMA", schema.as_str());
         catalog_grants::grant(&storage, TEST_USER_ID, "CREATE_TABLE", object).await?;
         let (mut client, handle) = spawn_grpc_client(backend.clone()).await?;

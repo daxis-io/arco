@@ -131,9 +131,11 @@ Probes receive no admin grants. A starter grant names one declared principal,
 the stable ID of an active native catalog or schema, and one of
 `USE_CATALOG`, `CREATE_SCHEMA`, `USE_SCHEMA`, or `CREATE_TABLE`, on the
 corresponding securable type. It does not imply parent usage or create
-catalog objects. Today's routes look catalog and schema grants up by name and
-do not read `CREATE_SCHEMA`, so a starter grant is recorded but has no effect on
-them. Do not put credentials or tokens in the file.
+catalog objects. Today's routes do not read `CREATE_SCHEMA`, and read the others
+only when the ledger also has an active record of the object with the same type
+and ID. No route or command writes such a record for a catalog or schema yet, so
+a starter grant is recorded but has no effect on them. Do not put credentials or
+tokens in the file.
 
 ```json
 {
@@ -279,6 +281,40 @@ log then names the key and this permission.
 The caller's identity always comes from a signed token, in debug mode too.
 The server needs both `ARCO_JWT_ISSUER` and `ARCO_JWT_AUDIENCE`. For local use,
 sign a test token. The metastore ID must equal the workspace ID.
+
+## Grants recorded on a catalog or schema name
+
+Releases before ADR-054 looked up catalog and schema grants by name: `lake` for a
+catalog and `lake.sales` for a schema. They applied to whatever had the name.
+Grants are now looked up by the stable ID only. Rows on a name match nothing, and
+they are not converted: a name does not show which object a grant was meant for.
+Metastore grants and table grants are not affected.
+
+After the upgrade, a principal that had access through such a row is refused
+until the access is granted again:
+
+1. Before the upgrade, list the active grants in the metastore ledger whose type
+   is `CATALOG` or `SCHEMA` and whose object ID is a name.
+2. For each one, decide which object it is for, and read that object's ID. The
+   native `GET /api/v1/catalogs` and `GET /api/v1/catalogs/{catalog}/schemas`
+   return it as `id`.
+3. Record the object and the grant in the ledger again under that ID, in the way
+   that the old rows were recorded. Arco has no route for it.
+4. Revoke the old rows. They have no effect, so this is for tidiness.
+
+Until then a principal with `MANAGE` on the metastore can do the work.
+
+Three more things change:
+
+- Only a metastore administrator can use a catalog or schema name that leads to no
+  object. That includes `default` in a workspace whose legacy catalog has schemas
+  but no catalog record yet.
+- A rename or delete of a catalog or schema that succeeded and is sent again with
+  the same `Idempotency-Key` is refused with `403` when the old name no longer
+  leads to an object, unless the caller administers the metastore.
+- A transaction claim from the last releases before the upgrade recorded the
+  catalog and schema names without their IDs. Only a metastore administrator can
+  read the outcome of such a transaction or retry it.
 
 ## Forward-only orphan exception
 
@@ -479,8 +515,8 @@ reason. Control/v1 timestamp regression takes precedence for every
 time-based mapping. An older gap can leave a recent catalog address provable.
 
 A grant on a schema with a dot in its name or its catalog's always needs an exact
-approval. Its [object ID](./catalog-privilege-matrix.md#principles), such as
-`a~~b~1c`, can also be the name of a namespace from before catalogs had IDs, and
+approval. The object ID that such a grant had, such as
+`a~~b~1c` for schema `b.c` of catalog `a`, can also be the name of a namespace from before catalogs had IDs, and
 no history tells which one the grant meant. The planner reports
 `ambiguous_historical_name` for every schema grant whose ID contains `~~` and no
 dot, and for every table grant whose name starts with such a schema.

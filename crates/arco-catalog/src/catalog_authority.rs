@@ -18,6 +18,7 @@ use arco_core::{AuthorityRoot, ScopedStorage, TableFormat, WritePrecondition, Wr
 
 use crate::authz::enforce::CatalogCaller;
 use crate::authz::formats::{FormatAccess, FormatCapabilityMarkerV1, FormatGate, load_format_gate};
+use crate::authz::object_access::ObjectPath;
 use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
 use crate::error::{CatalogError, Result};
 use crate::idempotency::validate_uuidv7;
@@ -1116,6 +1117,9 @@ struct FrozenMutation {
     caller: Option<CatalogCaller>,
     /// Sink for the mutation's best-effort shadow records.
     decision_sink: Option<DecisionSink>,
+    /// The catalog and schema that the mutation was authorized on. It is not in
+    /// the digest: a receipt answers whatever the names lead to now.
+    expected_path: Option<ObjectPath>,
     command: FrozenCommand,
 }
 
@@ -3108,7 +3112,7 @@ impl ControlCatalogAuthority {
         schema: &str,
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Table>> {
-        let (page, _) = self
+        let (page, _, _) = self
             .list_tables_page_with_reader(catalog, schema, request)
             .await?;
         Ok(page)
@@ -3119,7 +3123,7 @@ impl ControlCatalogAuthority {
         catalog: &str,
         schema: &str,
         request: CatalogListRequest,
-    ) -> Result<(CatalogListPage<Table>, Box<dyn ArcoStateReader>)> {
+    ) -> Result<(CatalogListPage<Table>, ObjectPath, Box<dyn ArcoStateReader>)> {
         let continuation = self.decode_scan_continuation(&request, None)?;
         let store = &self.store;
         // Keep the qualification fixture's format gate and use the same
@@ -3167,9 +3171,9 @@ impl ControlCatalogAuthority {
             self.resolve_table_page(&reader, catalog, schema, &request, continuation.as_ref())
                 .await?
         };
-        let (page, token) = page.ok_or_else(missing)?;
+        let (page, path, token) = page.ok_or_else(missing)?;
         store.recheck_page_token(&token).await?;
-        Ok((page, Box::new(reader)))
+        Ok((page, path, Box::new(reader)))
     }
 
     async fn resolve_table_page(
@@ -3179,7 +3183,7 @@ impl ControlCatalogAuthority {
         schema: &str,
         request: &CatalogListRequest,
         continuation: Option<&ScanContinuation>,
-    ) -> Result<Option<(CatalogListPage<Table>, StateToken)>> {
+    ) -> Result<Option<(CatalogListPage<Table>, ObjectPath, StateToken)>> {
         let Some(parent) = get_schema_from_reader(reader, catalog, schema).await? else {
             return Ok(None);
         };
@@ -3213,7 +3217,7 @@ impl ControlCatalogAuthority {
             items,
             next_page_token: encode_scan_page_token(&page, &self.continuation_key, None)?,
         };
-        Ok(Some((tables, token)))
+        Ok(Some((tables, schema_object_path(catalog, parent), token)))
     }
 
     async fn scan_name_index_page(
@@ -3324,6 +3328,30 @@ impl ControlCatalogAuthority {
             .map(|value| value.map(Schema::from))
     }
 
+    /// Resolves a catalog name, and a schema name in it, to their stable IDs on
+    /// one authority view.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for corrupt or unavailable authority state.
+    pub async fn resolve_path(&self, catalog: &str, schema: Option<&str>) -> Result<ObjectPath> {
+        let reader = self.store.read_current().await?;
+        let mut catalog_id = None;
+        let mut schema_id = None;
+        if let Some(reader) = &reader {
+            catalog_id = lookup_name_from_reader(reader, CATALOG_KIND, None, catalog).await?;
+            if let (Some(catalog_id), Some(schema)) = (&catalog_id, schema) {
+                schema_id =
+                    lookup_name_from_reader(reader, SCHEMA_KIND, Some(catalog_id), schema).await?;
+            }
+        }
+        let path = ObjectPath::catalog(catalog, catalog_id);
+        Ok(match schema {
+            Some(schema) => path.with_schema(schema, schema_id),
+            None => path,
+        })
+    }
+
     /// Lists schemas under one catalog stable ID.
     ///
     /// # Errors
@@ -3365,7 +3393,7 @@ impl ControlCatalogAuthority {
         Ok(self
             .get_table_with_reader(catalog, schema, table)
             .await?
-            .map(|(table, _)| table))
+            .map(|(table, _, _)| table))
     }
 
     async fn get_table_with_reader<'a>(
@@ -3373,7 +3401,7 @@ impl ControlCatalogAuthority {
         catalog: &str,
         schema: &str,
         table: &str,
-    ) -> Result<Option<(Table, impl ArcoStateReader + use<'a>)>> {
+    ) -> Result<Option<(Table, ObjectPath, impl ArcoStateReader + use<'a>)>> {
         let Some(lookup) = self.store.begin_compound_read().await? else {
             return Ok(None);
         };
@@ -3384,7 +3412,7 @@ impl ControlCatalogAuthority {
         } else {
             Self::resolve_table(&reader, catalog, schema, table).await?
         };
-        let Some(record) = record else {
+        let Some((record, path)) = record else {
             return Ok(None);
         };
         #[cfg(feature = "test-utils")]
@@ -3392,7 +3420,7 @@ impl ControlCatalogAuthority {
             let _ = resolved.send(record.id.clone());
             let _ = resume.await;
         }
-        Ok(Some((Table::from(record), reader)))
+        Ok(Some((Table::from(record), path, reader)))
     }
 
     async fn resolve_table(
@@ -3400,7 +3428,7 @@ impl ControlCatalogAuthority {
         catalog: &str,
         schema: &str,
         table: &str,
-    ) -> Result<Option<TableRecordV1>> {
+    ) -> Result<Option<(TableRecordV1, ObjectPath)>> {
         let Some(schema) = get_schema_from_reader(reader, catalog, schema).await? else {
             return Ok(None);
         };
@@ -3422,7 +3450,7 @@ impl ControlCatalogAuthority {
                 message: format!("table name index does not match its object {id}"),
             });
         }
-        Ok(Some(record))
+        Ok(Some((record, schema_object_path(catalog, schema))))
     }
 
     /// Lists tables under one exact catalog/schema pair.
@@ -3608,6 +3636,21 @@ pub struct LegacyTableSnapshot {
 }
 
 impl LegacyTableSnapshot {
+    /// Resolves a catalog name, and a schema name in it, to their stable IDs.
+    #[must_use]
+    pub fn resolve_path(&self, catalog: &str, schema: Option<&str>) -> ObjectPath {
+        self.model.resolve_path(catalog, schema)
+    }
+
+    /// Lists the tables of a schema in a catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns a not-found error when the catalog or schema is absent.
+    pub fn list_tables_in_schema(&self, catalog: &str, schema: &str) -> Result<Vec<Table>> {
+        self.model.list_tables_in_schema(catalog, schema)
+    }
+
     /// Lists the tables in a native namespace.
     ///
     /// # Errors
@@ -3903,7 +3946,61 @@ impl CatalogAuthority {
         }
     }
 
-    /// Gets a named table and its ordered columns. `ControlV1` reads both at one revision.
+    /// Gets a named table and the path it was found under, from one authority
+    /// view.
+    ///
+    /// # Errors
+    ///
+    /// Returns authority read errors.
+    pub async fn get_table_with_path(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<(Table, ObjectPath)>> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                let model = reader.current_catalog_snapshot().await?;
+                let found = model.get_table_in_schema(catalog, schema, table)?;
+                Ok(found.map(|table| (table, model.resolve_path(catalog, Some(schema)))))
+            }
+            Self::ControlV1(authority) => Ok(authority
+                .get_table_with_reader(catalog, schema, table)
+                .await?
+                .map(|(table, path, _)| (table, path))),
+        }
+    }
+
+    /// Lists one bounded table page and the path of its schema, from one
+    /// authority view. For a continuation that is the retained view.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, missing-parent, or authority read errors.
+    pub async fn list_tables_page_with_path(
+        &self,
+        catalog: &str,
+        schema: &str,
+        request: CatalogListRequest,
+    ) -> Result<(CatalogListPage<Table>, ObjectPath)> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                let model = reader.current_catalog_snapshot().await?;
+                let items = model.list_tables_in_schema(catalog, schema)?;
+                let page = legacy_catalog_page(items, &request, |item| &item.name)?;
+                Ok((page, model.resolve_path(catalog, Some(schema))))
+            }
+            Self::ControlV1(authority) => {
+                let (page, path, _) = authority
+                    .list_tables_page_with_reader(catalog, schema, request)
+                    .await?;
+                Ok((page, path))
+            }
+        }
+    }
+
+    /// Gets a named table, its ordered columns and the path it was found under,
+    /// from one authority view.
     ///
     /// # Errors
     ///
@@ -3913,24 +4010,25 @@ impl CatalogAuthority {
         catalog: &str,
         schema: &str,
         name: &str,
-    ) -> Result<Option<(Table, Vec<Column>)>> {
+    ) -> Result<Option<(Table, Vec<Column>, ObjectPath)>> {
         let result = match self {
             Self::Legacy { reader, .. } => {
-                let Some(table) = reader.get_table_in_schema(catalog, schema, name).await? else {
+                let model = reader.current_catalog_snapshot().await?;
+                let Some(table) = model.get_table_in_schema(catalog, schema, name)? else {
                     return Ok(None);
                 };
-                let columns = reader.get_columns(&table.id).await?;
-                (table, columns)
+                let columns = model.get_columns(&table.id);
+                (table, columns, model.resolve_path(catalog, Some(schema)))
             }
             Self::ControlV1(authority) => {
-                let Some((table, reader)) = authority
+                let Some((table, path, reader)) = authority
                     .get_table_with_reader(catalog, schema, name)
                     .await?
                 else {
                     return Ok(None);
                 };
                 let columns = get_columns_from_reader(&reader, &table.id).await?;
-                (table, columns)
+                (table, columns, path)
             }
         };
         Ok(Some(result))
@@ -3986,20 +4084,37 @@ impl CatalogAuthority {
         }
     }
 
-    /// The names of the catalog and schema that hold a table, from one authority
-    /// view, or `None` when no table has the ID.
+    /// Resolves a catalog name, and a schema name in it, to their stable IDs on
+    /// one authority view. Authorization decides on these IDs (ADR-054).
+    ///
+    /// # Errors
+    ///
+    /// Returns selected-authority read errors. A name that does not resolve is
+    /// not an error: the path then has no ID for it.
+    pub async fn resolve_path(&self, catalog: &str, schema: Option<&str>) -> Result<ObjectPath> {
+        match self {
+            Self::Legacy { reader, .. } => reader.resolve_path(catalog, schema).await,
+            Self::ControlV1(authority) => authority.resolve_path(catalog, schema).await,
+        }
+    }
+
+    /// The catalog and schema that hold a table, from one authority view, or
+    /// `None` when no table has the ID.
     ///
     /// # Errors
     ///
     /// Returns selected-authority read or integrity errors, also for a table
     /// whose schema or catalog is missing.
-    pub async fn table_parents(&self, table_id: &str) -> Result<Option<(String, String)>> {
+    pub async fn table_path(&self, table_id: &str) -> Result<Option<ObjectPath>> {
         match self {
-            Self::Legacy { reader, .. } => reader.table_parents(table_id).await,
+            Self::Legacy { reader, .. } => reader.table_path(table_id).await,
             Self::ControlV1(authority) => match authority.table_ancestry(table_id).await? {
                 None => Ok(None),
                 Some((_, None)) => Err(table_without_parents()),
-                Some((_, Some((schema, catalog)))) => Ok(Some((catalog.name, schema.name))),
+                Some((_, Some((schema, catalog)))) => Ok(Some(
+                    ObjectPath::catalog(catalog.name, Some(catalog.id))
+                        .with_schema(schema.name, Some(schema.id)),
+                )),
             },
         }
     }
@@ -4153,13 +4268,14 @@ impl CatalogAuthority {
         namespace: &str,
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Table>> {
-        let (page, _) = self
+        let (page, _, _) = self
             .list_native_tables_page_with_reader(namespace, request)
             .await?;
         Ok(page)
     }
 
-    /// Lists a native page and retains its revision for authorized column reads.
+    /// Lists a native page with the path of its schema, and retains its revision
+    /// for authorized column reads.
     ///
     /// # Errors
     ///
@@ -4168,7 +4284,7 @@ impl CatalogAuthority {
         &self,
         namespace: &str,
         request: CatalogListRequest,
-    ) -> Result<(CatalogListPage<Table>, NativeTableColumns<'_>)> {
+    ) -> Result<(CatalogListPage<Table>, ObjectPath, NativeTableColumns<'_>)> {
         match self {
             Self::Legacy { reader, .. } => {
                 let snapshot = LegacyTableSnapshot {
@@ -4176,21 +4292,24 @@ impl CatalogAuthority {
                 };
                 let page =
                     legacy_catalog_page(snapshot.list_tables(namespace)?, &request, |t| &t.name)?;
-                Ok((page, snapshot.into()))
+                let path = snapshot.resolve_path("default", Some(namespace));
+                Ok((page, path, snapshot.into()))
             }
             Self::ControlV1(authority) => {
-                let (page, reader) = authority
+                let (page, path, reader) = authority
                     .list_tables_page_with_reader("default", namespace, request)
                     .await?;
                 Ok((
                     page,
+                    path,
                     NativeTableColumns(TableColumnSource::ControlV1(reader)),
                 ))
             }
         }
     }
 
-    /// Gets a native table and retains its revision for authorized column reads.
+    /// Gets a native table with the path it was found under, and retains its
+    /// revision for authorized column reads.
     ///
     /// # Errors
     ///
@@ -4199,18 +4318,19 @@ impl CatalogAuthority {
         &self,
         namespace: &str,
         name: &str,
-    ) -> Result<Option<(Table, NativeTableColumns<'_>)>> {
+    ) -> Result<Option<(Table, ObjectPath, NativeTableColumns<'_>)>> {
         match self {
             Self::Legacy { reader, .. } => {
                 let snapshot = LegacyTableSnapshot {
                     model: reader.current_catalog_snapshot().await?,
                 };
+                let path = snapshot.resolve_path("default", Some(namespace));
                 Ok(snapshot
                     .get_table(namespace, name)?
-                    .map(|table| (table, snapshot.into())))
+                    .map(|table| (table, path, snapshot.into())))
             }
             Self::ControlV1(authority) => {
-                let Some((table, reader)) = authority
+                let Some((table, path, reader)) = authority
                     .get_table_with_reader("default", namespace, name)
                     .await?
                 else {
@@ -4218,6 +4338,7 @@ impl CatalogAuthority {
                 };
                 Ok(Some((
                     table,
+                    path,
                     NativeTableColumns(TableColumnSource::ControlV1(Box::new(reader))),
                 )))
             }
@@ -5187,6 +5308,7 @@ fn freeze_mutation(
         decision_audit: opts.decision_audit,
         caller: opts.caller,
         decision_sink: opts.decision_sink,
+        expected_path: opts.expected_path,
         command: command.clone(),
     })
 }
@@ -6091,6 +6213,30 @@ async fn delete_table_record(
     txn.delete(&object_key(TABLE_KIND, &table.id)).await
 }
 
+/// Requires that the names of `expected` lead to the same objects in `txn`, whose
+/// commit fails if that changes.
+async fn require_expected_path(
+    txn: &mut ControlMvpTxn,
+    expected: Option<&ObjectPath>,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let (catalog, schema) = expected.names();
+    let catalog_id = lookup_index(txn, &name_index_key(CATALOG_KIND, None, catalog)).await?;
+    let schema_id = match (&catalog_id, schema) {
+        (Some(catalog_id), Some(schema)) => {
+            lookup_index(txn, &name_index_key(SCHEMA_KIND, Some(catalog_id), schema)).await?
+        }
+        _ => None,
+    };
+    let mut current = ObjectPath::catalog(catalog, catalog_id);
+    if let Some(schema) = schema {
+        current = current.with_schema(schema, schema_id);
+    }
+    expected.require_current(&current)
+}
+
 async fn resolve_catalog(
     txn: &mut (impl SchemaPointTxn + ?Sized),
     name: &str,
@@ -6143,16 +6289,24 @@ async fn resolve_table_expecting(
     Ok((index_key, record))
 }
 
+async fn lookup_index(
+    txn: &mut (impl SchemaPointTxn + ?Sized),
+    key: &[u8],
+) -> Result<Option<String>> {
+    txn.point_get(key)
+        .await?
+        .map(|value| decode_index_id(value.bytes()))
+        .transpose()
+}
+
 async fn require_index(
     txn: &mut (impl SchemaPointTxn + ?Sized),
     key: &[u8],
     entity: &str,
     name: &str,
 ) -> Result<String> {
-    txn.point_get(key)
+    lookup_index(txn, key)
         .await?
-        .map(|value| decode_index_id(value.bytes()))
-        .transpose()?
         .ok_or_else(|| CatalogError::NotFound {
             entity: entity.to_string(),
             name: name.to_string(),
@@ -6597,6 +6751,11 @@ async fn get_catalog_from_reader(
         .await?
         .map(|bytes| decode_catalog(&bytes).map(Catalog::from))
         .transpose()
+}
+
+/// The path of `schema`, which was read under the catalog name `catalog`.
+fn schema_object_path(catalog: &str, schema: Schema) -> ObjectPath {
+    ObjectPath::catalog(catalog, schema.catalog_id).with_schema(schema.name, Some(schema.id))
 }
 
 async fn get_schema_from_reader(
@@ -7502,6 +7661,7 @@ impl ControlCatalogAuthority {
             let occurred_at_ms = Utc::now().timestamp_millis();
             #[cfg(feature = "test-utils")]
             let occurred_at_ms = fixture_schema_time.unwrap_or(occurred_at_ms);
+            require_expected_path(&mut txn, frozen.expected_path.as_ref()).await?;
             let response = apply_command(
                 &mut txn,
                 &frozen.command,
@@ -7627,6 +7787,7 @@ impl ControlCatalogAuthority {
                 return Ok(receipt.response);
             }
 
+            require_expected_path(&mut txn, frozen.expected_path.as_ref()).await?;
             let response = apply_command(
                 &mut txn,
                 &frozen.command,
@@ -7737,6 +7898,7 @@ pub fn bounded_capacity_v2_record_pair(ordinal: u64) -> Result<BoundedCapacityV2
         decision_audit: None,
         caller: None,
         decision_sink: None,
+        expected_path: None,
         command: FrozenCommand::DeleteCatalog {
             name: "capacity".into(),
             force: false,
@@ -7795,6 +7957,7 @@ mod bounded_record_tests {
             decision_audit: None,
             caller: None,
             decision_sink: None,
+            expected_path: None,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -7881,6 +8044,7 @@ mod receipt_expiry_tests {
             decision_audit: None,
             caller: None,
             decision_sink: None,
+            expected_path: None,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -8192,6 +8356,7 @@ mod audit_projection_tests {
             decision_audit: None,
             caller: None,
             decision_sink: None,
+            expected_path: None,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,

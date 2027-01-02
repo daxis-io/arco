@@ -107,7 +107,7 @@ pub async fn seed_principal(storage: &ScopedStorage, principal: &str) {
 /// Registers an active securable with an owner in a fixture's permission ledger.
 ///
 /// `object_id` uses the securable keys of `arco_uc::catalog_access`: the
-/// metastore ID, a catalog name, `schema_object_id`, or a table UUID.
+/// metastore ID, or the stable ID of a catalog, schema or table.
 pub async fn seed_securable_owner(
     storage: &ScopedStorage,
     object_id: &str,
@@ -175,21 +175,46 @@ pub async fn seed_metastore_admin(storage: &ScopedStorage, principal: &str) {
     .await;
 }
 
+/// The stable ID of a catalog, `"catalog"`, or of a schema, `"catalog.schema"`.
+///
+/// Grants are on the ID, so the object must exist in the legacy catalog.
+///
+/// # Panics
+///
+/// When the name does not resolve.
+pub async fn object_id(storage: &ScopedStorage, name: &str) -> String {
+    let (catalog, schema) = match name.split_once('.') {
+        Some((catalog, schema)) => (catalog, Some(schema)),
+        None => (name, None),
+    };
+    let path = arco_catalog::CatalogReader::new(storage.clone())
+        .resolve_path(catalog, schema)
+        .await
+        .expect("read the fixture catalog");
+    match schema {
+        Some(_) => path.schema_id(),
+        None => path.catalog_id(),
+    }
+    .unwrap_or_else(|| panic!("fixture has no catalog object named {name}"))
+    .to_string()
+}
+
 /// Registers `principal` as active, with `USE_CATALOG` on the catalog and
 /// `USE_SCHEMA` on the schema. The catalog and schema are registered as
 /// securables with a non-principal owner, so the grants compile without
-/// granting ownership.
+/// granting ownership. Both must exist.
 pub async fn seed_schema_usage(
     storage: &ScopedStorage,
     catalog: &str,
     schema: &str,
     principal: &str,
 ) {
-    let schema_id = arco_catalog::authz::object_access::schema_object_id(catalog, schema);
+    let catalog_id = object_id(storage, catalog).await;
+    let schema_id = object_id(storage, &format!("{catalog}.{schema}")).await;
     seed_principal(storage, principal).await;
-    seed_securable_owner(storage, catalog, "CATALOG", "fixture_owner").await;
+    seed_securable_owner(storage, &catalog_id, "CATALOG", "fixture_owner").await;
     seed_securable_owner(storage, &schema_id, "SCHEMA", "fixture_owner").await;
-    seed_grant(storage, catalog, "CATALOG", principal, "USE_CATALOG").await;
+    seed_grant(storage, &catalog_id, "CATALOG", principal, "USE_CATALOG").await;
     seed_grant(storage, &schema_id, "SCHEMA", principal, "USE_SCHEMA").await;
 }
 
@@ -201,7 +226,7 @@ pub async fn seed_table_creator(
     schema: &str,
     principal: &str,
 ) {
-    let schema_id = arco_catalog::authz::object_access::schema_object_id(catalog, schema);
+    let schema_id = object_id(storage, &format!("{catalog}.{schema}")).await;
     seed_schema_usage(storage, catalog, schema, principal).await;
     seed_grant(storage, &schema_id, "SCHEMA", principal, "CREATE_TABLE").await;
 }

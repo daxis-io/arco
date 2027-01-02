@@ -197,15 +197,14 @@ async fn require_catalog_managed_delta_table(
         message: format!("table not found: {table_id_text}"),
     };
     let reader = common::authoritative_catalog_reader(state, ctx).await?;
-    let parents = match &reader {
+    let path = match &reader {
         Some(reader) => reader
-            .table_parents(&table_id_text)
+            .table_path(&table_id_text)
             .await
             .map_err(common::map_catalog_error)?,
         None => None,
     };
-    let parents = parents.as_ref().map(|(c, s)| (c.as_str(), s.as_str()));
-    let access = CatalogAccess::table_by_id(parents, &table_id_text, privilege);
+    let access = CatalogAccess::table_by_id(path.as_ref(), &table_id_text, privilege);
     common::require_catalog_access(state, ctx, &access, "delta_preview_denied").await?;
 
     reject_event_stream_target(state, ctx, storage, table_id).await?;

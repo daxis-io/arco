@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arco_catalog::authz::formats::{FormatAccess, load_legacy_format_gate};
-use arco_catalog::authz::object_access::{CallerView, CatalogAccess};
+use arco_catalog::authz::object_access::{CallerView, CatalogAccess, ObjectPath};
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
 
@@ -49,6 +49,21 @@ pub(super) fn caller(
 /// The catalog whose schemas are the Iceberg namespaces.
 pub(super) const NATIVE_CATALOG: &str = "default";
 
+/// Resolves the catalog of the Iceberg namespaces, and the schema of one, to
+/// the stable IDs that a request is authorized on. A change binds the same path,
+/// with [`WriteOptions::with_expected_path`].
+///
+/// [`WriteOptions::with_expected_path`]: arco_catalog::write_options::WriteOptions::with_expected_path
+pub(super) async fn resolve_path(
+    catalog: &CatalogAuthority,
+    namespace: Option<&str>,
+) -> IcebergResult<ObjectPath> {
+    catalog
+        .resolve_path(NATIVE_CATALOG, namespace)
+        .await
+        .map_err(IcebergError::from)
+}
+
 /// Requires `access` for a change by the request's principal.
 pub(super) async fn require(
     state: &IcebergState,
@@ -68,12 +83,12 @@ pub(super) async fn require(
 pub(super) async fn require_commit(
     state: &IcebergState,
     ctx: &IcebergRequestContext,
-    namespace: &str,
+    schema: &ObjectPath,
     table_id: Option<&str>,
 ) -> IcebergResult<()> {
     let access = table_id.map_or_else(
-        || CatalogAccess::manage_schema(NATIVE_CATALOG, namespace),
-        |id| CatalogAccess::commit_table(NATIVE_CATALOG, namespace, id),
+        || CatalogAccess::manage_schema(schema),
+        |id| CatalogAccess::commit_table(schema, id),
     );
     require(state, ctx, &access, "commit_table_denied").await
 }

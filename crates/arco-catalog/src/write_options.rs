@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use crate::authz::enforce::CatalogCaller;
+use crate::authz::object_access::ObjectPath;
 use crate::writer::CatalogTransactionRequest;
 
 /// The decision-audit sink that receives a write's best-effort shadow
@@ -172,6 +173,8 @@ pub struct WriteOptions {
     pub(crate) request_digest: Option<String>,
     /// Records the transaction's event before it is appended.
     pub(crate) append_recorder: Option<AppendRecorder>,
+    /// The catalog and schema that the change was authorized on.
+    pub(crate) expected_path: Option<ObjectPath>,
 }
 
 impl WriteOptions {
@@ -261,6 +264,20 @@ impl WriteOptions {
     #[must_use]
     pub fn with_request_digest(mut self, digest: impl Into<String>) -> Self {
         self.request_digest = Some(digest.into());
+        self
+    }
+
+    /// Applies the change only to the catalog and schema that it was authorized on.
+    ///
+    /// Every change names its catalog and schema, and a name can lead to another
+    /// object by the time the change commits. The commit resolves the names of
+    /// `path` again, on the state that it changes, and refuses the change when an
+    /// ID differs (ADR-054). A receipt of an earlier attempt answers before that.
+    /// An update, rename or drop of a table also binds the table, with a
+    /// [`TableExpectation`](crate::TableExpectation).
+    #[must_use]
+    pub fn with_expected_path(mut self, path: ObjectPath) -> Self {
+        self.expected_path = Some(path);
         self
     }
 

@@ -275,7 +275,6 @@ impl TestApp {
         MicroCompactor::provision_workspace(&storage)
             .await
             .expect("provision workspace");
-        arco_test_utils::seed_table_creator(&storage, CATALOG, SCHEMA_NAME, DELTA_WRITER).await;
         Self { router, storage }
     }
 }
@@ -294,6 +293,7 @@ async fn create_catalog_schema(app: &TestApp) {
             .insert("X-User-Id", ADMIN.parse().expect("header"));
         let _: Value = send_json(&app.router, request, StatusCode::CREATED).await;
     }
+    arco_test_utils::seed_table_creator(&app.storage, CATALOG, SCHEMA_NAME, DELTA_WRITER).await;
 }
 
 async fn register_table(

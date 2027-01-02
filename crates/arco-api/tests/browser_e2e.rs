@@ -454,15 +454,22 @@ mod authorization {
         let scope =
             ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())?;
         arco_test_utils::seed_metastore_admin(&storage, BROWSER_ADMIN).await;
-        let schema_id = arco_uc::catalog_access::schema_object_id("default", "sales");
         for (principal, id, kind) in [
             (
                 "user_table",
                 "0190d6a4-0000-7000-8000-000000000001",
                 "TABLE",
             ),
-            ("user_schema", schema_id.as_str(), "SCHEMA"),
-            ("user_catalog", "default", "CATALOG"),
+            (
+                "user_schema",
+                "0190d6a4-0000-7000-8000-000000000002",
+                "SCHEMA",
+            ),
+            (
+                "user_catalog",
+                "0190d6a4-0000-7000-8000-000000000003",
+                "CATALOG",
+            ),
         ] {
             seed_principal(&storage, principal).await;
             arco_test_utils::seed_securable_owner(&storage, id, kind, BROWSER_ADMIN).await;

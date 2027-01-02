@@ -4,7 +4,11 @@
 //! permission view and table model as the Unity Catalog facade, through
 //! `AppState::catalog_permissions` and [`arco_uc::catalog_access`]. The native
 //! API addresses schemas as namespaces of the implicit [`NATIVE_CATALOG`]
-//! catalog, so a native namespace `ns` is the schema securable `default.ns`.
+//! catalog, so a native namespace `ns` is the schema `ns` of that catalog.
+//!
+//! A route resolves the names in its request to an [`ObjectPath`] once
+//! ([`resolve_path`]), decides on the stable IDs in it, and binds the same path
+//! to the change it commits.
 //!
 //! The control-plane transaction service authorizes its catalog operations with
 //! the same [`require`], over HTTP, gRPC and root transactions, and so do the
@@ -12,6 +16,7 @@
 
 use std::sync::Arc;
 
+use arco_catalog::writer::Table;
 use arco_catalog::{
     CatalogAuthority, CatalogError, KeyedTableReplay, MutationTarget, TableExpectation,
 };
@@ -19,12 +24,14 @@ use arco_core::ControlPlaneScope;
 use arco_iceberg::context::IcebergRequestContext;
 use arco_iceberg::error::{IcebergError, IcebergResult};
 use arco_iceberg::state::ObjectAuthorizer;
-use arco_uc::catalog_access::{CallerView, CatalogAccess};
+use arco_uc::catalog_access::{CallerView, CatalogAccess, ObjectPath};
 use axum::http::StatusCode;
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::server::AppState;
+
+use super::catalog_authority;
 
 /// Catalog that native namespaces belong to.
 pub const NATIVE_CATALOG: &str = "default";
@@ -43,6 +50,31 @@ pub fn require_principal<'a>(
         .as_deref()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| ApiError::forbidden(format!("{operation}:unauthenticated_principal")))
+}
+
+/// Resolves the catalog, and the schema in it, that `operation` is decided on.
+///
+/// The caller also passes the path to the change, with
+/// [`WriteOptions::with_expected_path`](arco_catalog::WriteOptions::with_expected_path).
+///
+/// # Errors
+///
+/// Returns `403` when the request has no principal, before anything is read,
+/// and catalog read errors. A name that does not resolve is not an error:
+/// [`require`] then refuses everyone but a metastore administrator.
+pub async fn resolve_path(
+    state: &AppState,
+    ctx: &RequestContext,
+    catalog: &str,
+    schema: Option<&str>,
+    operation: &str,
+) -> Result<ObjectPath, ApiError> {
+    require_principal(ctx, operation)?;
+    catalog_authority::resolve_read(state, ctx)
+        .await?
+        .resolve_path(catalog, schema)
+        .await
+        .map_err(ApiError::from)
 }
 
 /// Authorizes `access` for the request principal, fail-closed.
@@ -128,14 +160,14 @@ impl TableReadView {
 
     /// Whether the caller may list tables in the schema.
     #[must_use]
-    pub fn may_list(&self, catalog: &str, schema: &str) -> bool {
-        self.0.tables().may_list(catalog, schema)
+    pub fn may_list(&self, schema: &ObjectPath) -> bool {
+        self.0.tables().may_list(schema)
     }
 
     /// Whether the caller may see the table on a point read or listing.
     #[must_use]
-    pub fn table_visible(&self, catalog: &str, schema: &str, table_id: &str) -> bool {
-        self.0.tables().table_visible(catalog, schema, table_id)
+    pub fn table_visible(&self, schema: &ObjectPath, table: &Table) -> bool {
+        self.0.tables().table_visible(schema, table)
     }
 }
 
@@ -197,9 +229,9 @@ impl ObjectAuthorizer for IcebergAuthorizer {
 /// name resolved to. Without a receipt the target is the table the name
 /// resolves to, and an absent name is authorized at its schema, so the
 /// authority's not-found outcome is only reachable by a principal that could
-/// manage the schema. The returned expectation carries that decision into the
-/// mutation, which admits only that live identity, and only a receipt the
-/// decision covers.
+/// manage the schema. The returned expectation and schema path carry that
+/// decision into the mutation, which admits only those live identities, and only
+/// a receipt the decision covers.
 ///
 /// The mutation looks the receipt up again. One committed after the probe may
 /// need a different decision than the one made here; the mutation then refuses
@@ -216,15 +248,19 @@ pub async fn authorize_table_mutation(
     schema: &str,
     table: &str,
     operation: &str,
-) -> Result<TableExpectation, ApiError> {
+) -> Result<(TableExpectation, ObjectPath), ApiError> {
+    let path = reader
+        .resolve_path(NATIVE_CATALOG, Some(schema))
+        .await
+        .map_err(ApiError::from)?;
     let current = current_table_id(reader, schema, table).await?;
     let target = MutationTarget::resolve(current, replay.await);
     let access = target.table_id().map_or_else(
-        || CatalogAccess::manage_schema(NATIVE_CATALOG, schema),
-        |id| CatalogAccess::manage_table(NATIVE_CATALOG, schema, id),
+        || CatalogAccess::manage_schema(&path),
+        |id| CatalogAccess::manage_table(&path, id),
     );
     require(state, ctx, &access, operation).await?;
-    target.admit().map_err(ApiError::from)
+    Ok((target.admit().map_err(ApiError::from)?, path))
 }
 
 /// The stable ID a native table name resolves to now, or `None` when it does

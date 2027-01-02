@@ -2066,6 +2066,186 @@ async fn commit_orchestration_batch_repairs_ambiguous_append_from_stored_event_p
     Ok(())
 }
 
+/// A compactor that answers like the real one. Until `folds` is set it fails
+/// before it reads anything, so the caller cannot know what happened.
+async fn spawn_compactor_that_fails_first(
+    backend: Arc<dyn StorageBackend>,
+    folds: Arc<std::sync::atomic::AtomicBool>,
+    folded: Arc<std::sync::atomic::AtomicUsize>,
+) -> String {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let storage = scoped_storage(backend);
+    let compact = move |Json(request): Json<OrchestrationCompactRequest>| {
+        let (storage, folds, folded) = (storage.clone(), folds.clone(), folded.clone());
+        async move {
+            let lost = (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "no answer"})),
+            );
+            if !folds.load(SeqCst) {
+                return lost;
+            }
+            folded.fetch_add(1, SeqCst);
+            let result = MicroCompactor::new(storage)
+                .compact_events_fenced(
+                    request.event_paths,
+                    request.fencing_token,
+                    &request.lock_path,
+                )
+                .await;
+            match result {
+                Err(error @ arco_flow::error::Error::ProtectedWorkspace { .. }) => (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "code": arco_flow::error::PROTECTED_WORKSPACE_CODE,
+                        "message": error.to_string(),
+                        "error": error.to_string(),
+                    })),
+                ),
+                _ => lost,
+            }
+        }
+    };
+    let app = Router::new().route("/compact", post(compact));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind compactor server");
+    let address = listener.local_addr().expect("compactor address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}")
+}
+
+/// Gives the selected workspace its protected forms: reservation, manifest, pointer.
+async fn protect_selected_workspace(storage: &arco_core::ScopedStorage) -> Result<()> {
+    const ORIGIN_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let pointer_path = arco_flow::orchestration_manifest_pointer_path();
+    let pointer: serde_json::Value = serde_json::from_slice(&storage.get_raw(pointer_path).await?)?;
+    let manifest_path = pointer["manifest_path"].as_str().context("manifest path")?;
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&storage.get_raw(manifest_path).await?)?;
+    manifest["protected_origin_id"] = ORIGIN_ID.into();
+    let reservation = serde_json::json!({
+        "format_version": 2,
+        "mode": "protected",
+        "origin_id": ORIGIN_ID,
+        "tenant_id": TENANT,
+        "workspace_id": WORKSPACE,
+    });
+    let protected = serde_json::json!({
+        "protected_pointer_version": 1,
+        "origin_id": ORIGIN_ID,
+        "history_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "pointer": pointer,
+    });
+    for (path, value) in [
+        ("state/orchestration/bootstrap-reservation.v1", &reservation),
+        (manifest_path, &manifest),
+        (pointer_path, &protected),
+    ] {
+        let bytes = arco_core::canonical_json::to_canonical_bytes(value)?;
+        storage
+            .put_raw(path, bytes.into(), WritePrecondition::None)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The events were appended while the workspace was an ordinary one. The repair
+/// takes the compaction lock and is then refused, with either compactor.
+#[tokio::test]
+async fn orchestration_repair_is_refused_in_a_workspace_that_is_now_protected() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    const RUN: &str = "run-repair-protected";
+    const KEY: &str = "idem-repair-protected";
+    let path = "/api/v1/transactions/commitOrchestrationBatch";
+    for remote in [false, true] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let storage = scoped_storage(backend.clone());
+        seed_transaction_runs(&storage, &[RUN]).await?;
+        let (folds, folded) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let url =
+            spawn_compactor_that_fails_first(backend.clone(), folds.clone(), folded.clone()).await;
+        let with_url = arco_api::config::Config {
+            orchestration_compactor_url: Some(url.into()),
+            idempotency_stale_timeout_secs: 0,
+            ..arco_api::config::Config::default()
+        };
+        let request = orchestration_request(KEY, "req-repair-protected-01", RUN);
+        let (status, error) = post_error_json(
+            test_router_with_config_backend(with_url.clone(), backend.clone()),
+            path,
+            &request,
+            KEY,
+            "req-repair-protected-01",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        let claim =
+            load_idempotency_record(backend.clone(), ControlPlaneTxDomain::Orchestration, KEY)
+                .await?;
+        let before = load_orchestration_tx_record(backend.clone(), &claim.tx_id).await?;
+        assert_eq!(before.status, ControlPlaneTxStatus::Prepared);
+        assert!(before.repair_pending);
+
+        protect_selected_workspace(&storage).await?;
+        folds.store(true, SeqCst);
+        let pointer_path = arco_flow::orchestration_manifest_pointer_path();
+        let pointer = storage.get_raw(pointer_path).await?;
+        let manifests = storage.list("state/orchestration/manifests/").await?;
+        let lock = arco_core::DistributedLock::new(
+            backend.clone(),
+            arco_flow::orchestration_compaction_lock_path(),
+        );
+        let acquired = lock.read_lock_info().await?.context("lock record")?;
+
+        let config = if remote {
+            with_url
+        } else {
+            arco_api::config::Config {
+                orchestration_compactor_url: None,
+                ..with_url
+            }
+        };
+        let (status, error) = post_error_json(
+            test_router_with_config_backend(config, backend.clone()),
+            path,
+            &request,
+            KEY,
+            "req-repair-protected-02",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "remote {remote}: {error}");
+        assert_eq!(error["code"], arco_flow::error::PROTECTED_WORKSPACE_CODE);
+
+        // The repair itself was refused, not an earlier check of the request.
+        let repaired = lock.read_lock_info().await?.context("lock record")?;
+        assert!(repaired.sequence_number > acquired.sequence_number);
+        assert_eq!(folded.load(SeqCst), usize::from(remote));
+        assert_eq!(storage.get_raw(pointer_path).await?, pointer);
+        assert_eq!(
+            storage.list("state/orchestration/manifests/").await?,
+            manifests
+        );
+        let after = load_orchestration_tx_record(backend.clone(), &claim.tx_id).await?;
+        assert_eq!(after.status, ControlPlaneTxStatus::Prepared);
+        assert!(after.repair_pending);
+        assert!(after.visible_at.is_none() && after.result.is_none());
+        let claim =
+            load_idempotency_record(backend.clone(), ControlPlaneTxDomain::Orchestration, KEY)
+                .await?;
+        assert!(claim.visible_at.is_none());
+        assert!(storage.list("commits/orchestration").await?.is_empty());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn commit_root_transaction_takes_its_lock_inside_the_request_scope() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());

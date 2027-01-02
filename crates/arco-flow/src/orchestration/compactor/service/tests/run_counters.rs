@@ -276,6 +276,67 @@ async fn the_size_of_a_plan_outlives_the_retention_window_until_its_run_exists()
 }
 
 #[tokio::test]
+async fn a_row_that_looks_like_a_plan_size_expires_without_the_recount() -> Result<()> {
+    const DAY: i64 = 86_400_000;
+    for capability in [None, Some(CONTROL)] {
+        let (compactor, _) = create_emitting_test_compactor().await?;
+        if let Some(capability) = capability {
+            compactor
+                .require_fold_capabilities(&BTreeSet::from([capability.to_owned()]))
+                .await?;
+        }
+        // The ledger takes the serialized event type as it is.
+        let mut plan = event(make_plan_created_event().data, 2);
+        plan.event_type = "PlanCreated:2".into();
+        publish(&compactor, vec![plan]).await?;
+        let (_, state) = compactor.load_state().await?;
+        assert_eq!(
+            state.idempotency_keys["plan:run_01"].event_type, "PlanCreated:2",
+            "{capability:?}"
+        );
+
+        let other = make_run_triggered_event_at("other", None, at(0), 1).data;
+        publish(&compactor, vec![event(other, 31 * DAY)]).await?;
+        let (_, state) = compactor.load_state().await?;
+        assert!(
+            !state.idempotency_keys.contains_key("plan:run_01"),
+            "{capability:?}"
+        );
+        assert_eq!(state.tasks.len(), 2, "{capability:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_waiting_plan_row_outlives_the_window_and_only_under_the_recount() {
+    let mut before = FoldState::new();
+    let mut plan = event(make_plan_created_event().data, 2);
+    plan.event_type = "PlanCreated:2".into();
+    before.fold_event(&plan);
+    let mut unrelated = before.idempotency_keys["plan:run_01"].clone();
+    unrelated.idempotency_key = "unrelated".into();
+    before
+        .idempotency_keys
+        .insert("unrelated".into(), unrelated);
+    let mut with_run = before.clone();
+    with_run.fold_event(&event(make_run_triggered_event().data, 3));
+
+    for (mut state, recount, kept) in [
+        (before.clone(), false, false),
+        (before, true, true),
+        (with_run.clone(), false, false),
+        (with_run, true, false),
+    ] {
+        if recount {
+            state.begin_recount();
+        }
+        prune_idempotency_keys(&mut state, at(0) + chrono::Duration::days(31));
+        assert_eq!(state.idempotency_keys.contains_key("plan:run_01"), kept);
+        assert!(!state.idempotency_keys.contains_key("unrelated"));
+    }
+}
+
+#[tokio::test]
 async fn no_request_event_or_manifest_enables_the_recount_without_admission() -> Result<()> {
     let capability = BTreeSet::from([COMPLETION_RECORD_V1.to_owned()]);
     let (compactor, _) = create_test_compactor().await?;

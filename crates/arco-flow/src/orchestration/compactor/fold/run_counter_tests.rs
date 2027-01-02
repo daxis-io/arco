@@ -33,7 +33,8 @@ const TWIN_LIMIT: usize = 500;
 /// Returns `None` if the run was already damaged, because the results then differ on purpose.
 ///
 /// The recount keeps the size of a plan that folds before its run, which the other fold does
-/// not. The twin gets the size before the trigger, and its row is put back afterwards.
+/// not. The twin gets the size before the trigger, and its row is put back afterwards. A second
+/// plan is not compared if the row of the first looks like one with a size.
 pub(super) fn recounted_twin(
     state: &FoldState,
     event: &OrchestrationEvent,
@@ -55,6 +56,13 @@ pub(super) fn recounted_twin(
         }
         let key = format!("plan:{run_id}");
         plan = state.idempotency_keys.get(&key).cloned();
+        if matches!(event.data, OrchestrationEventData::PlanCreated { .. })
+            && plan
+                .as_ref()
+                .is_some_and(|plan| plan.event_type.starts_with(PLAN_SIZE_PREFIX))
+        {
+            return None;
+        }
         if run.is_none() && counts.rows > 0 {
             let row = twin.idempotency_keys.get_mut(&key)?;
             row.event_type = format!("{PLAN_SIZE_PREFIX}{}", counts.rows);
@@ -70,10 +78,12 @@ pub(super) fn recounted_twin(
     if let Some(plan) = plan {
         twin.idempotency_keys
             .insert(plan.idempotency_key.clone(), plan);
-        Some(twin)
-    } else {
-        Some(without_plan_sizes(&twin))
+    } else if matches!(event.data, OrchestrationEventData::PlanCreated { .. })
+        && let Some(row) = twin.idempotency_keys.get_mut(&event.idempotency_key)
+    {
+        row.event_type.clone_from(&event.event_type);
     }
+    Some(twin)
 }
 
 /// The counts that the fold keeps current must be those of the rows.
@@ -884,6 +894,34 @@ fn a_second_plan_before_the_trigger_does_not_replace_the_kept_size() {
         fold_recounted(&mut state, &[trigger]);
         assert_eq!(summary(&state), (RunState::Running, 0, 2));
     }
+}
+
+#[test]
+fn a_stored_event_type_that_looks_like_a_size_means_nothing_without_the_recount() {
+    let single: &[Task<'_>] = &[("up", &[], false)];
+    let mut plan = plan_created(single);
+    plan.event_type = "PlanCreated:5".into();
+    let planned = numbered(1, vec![plan]);
+    let key = format!("plan:{RUN}");
+    let mut state = FoldState::new();
+    fold_legacy(&mut state, &planned);
+    assert_eq!(state.idempotency_keys[&key].event_type, "PlanCreated:5");
+
+    // A second plan is accepted when the first has lost its rows.
+    let mut replaced = state.clone();
+    replaced.tasks.clear();
+    let mut second = with_id(plan_created(UP_DOWN), 10);
+    second.idempotency_key = "another key".into();
+    fold_legacy(&mut replaced, &[second]);
+    assert_eq!(replaced.tasks.len(), 2);
+
+    // The trigger neither reads the number nor changes the row.
+    let [dispatch, start] = started("up");
+    let trigger = run_triggered(false, HashMap::new());
+    let work = numbered(20, vec![dispatch, start, succeeded("up", 1), trigger]);
+    fold_legacy(&mut state, &work);
+    assert_eq!(summary(&state), (RunState::Succeeded, 1, 1));
+    assert_eq!(state.idempotency_keys[&key].event_type, "PlanCreated:5");
 }
 
 #[test]

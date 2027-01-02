@@ -34,8 +34,16 @@ use crate::orchestration::events::{
 
 /// Event type, up to the size, in the idempotency row of a plan that folded before its run.
 ///
-/// The row has it only until the run folds, and is not expired before that.
-pub(super) const PLAN_SIZE_PREFIX: &str = "PlanCreated:";
+/// The row has it only until the run folds, and is not expired before that. A stored
+/// event type can start like this by itself, so it means a size only while runs are
+/// recounted.
+const PLAN_SIZE_PREFIX: &str = "PlanCreated:";
+
+/// The idempotency key that every plan event of `run_id` derives. The size of the plan
+/// is written, read and removed under this key only.
+fn plan_key(run_id: &str) -> String {
+    format!("plan:{run_id}")
+}
 
 /// Task state machine states.
 ///
@@ -1264,6 +1272,17 @@ pub struct IdempotencyKeyRow {
 }
 
 impl IdempotencyKeyRow {
+    /// Returns whether this row keeps the size of a plan whose run has not folded.
+    ///
+    /// Only meaningful while runs are recounted, see [`PLAN_SIZE_PREFIX`].
+    pub(super) fn keeps_waiting_plan_size(&self, runs: &HashMap<String, RunRow>) -> bool {
+        self.event_type.starts_with(PLAN_SIZE_PREFIX)
+            && self
+                .idempotency_key
+                .strip_prefix("plan:")
+                .is_some_and(|run_id| !runs.contains_key(run_id))
+    }
+
     /// Returns the primary key tuple.
     #[must_use]
     pub fn primary_key(&self) -> (&str, &str, &str) {
@@ -1549,6 +1568,11 @@ impl FoldState {
 
     pub(crate) fn end_recount(&mut self) {
         self.task_counts = None;
+    }
+
+    /// Whether the folded publication records `completion_record.v1`.
+    pub(super) const fn recounts_runs(&self) -> bool {
+        self.task_counts.is_some()
     }
 
     /// Drops the counts of runs whose task rows the retention window removed.
@@ -2444,14 +2468,18 @@ impl FoldState {
                 if !self.runs.contains_key(run_id) =>
             {
                 let size = self.count_run_tasks(run_id).rows;
-                if let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key) {
+                if let Some(row) = self.idempotency_keys.get_mut(&plan_key(run_id)) {
                     row.event_type = format!("{PLAN_SIZE_PREFIX}{size}");
                 }
             }
             OrchestrationEventData::RunTriggered { run_id, .. } => {
-                if let Some(row) = self.idempotency_keys.get_mut(&format!("plan:{run_id}"))
+                if let Some(row) = self.idempotency_keys.get_mut(&plan_key(run_id))
                     && row.event_type.starts_with(PLAN_SIZE_PREFIX)
                 {
+                    // The row version stays that of the plan, as in a history without
+                    // a stored size. The change is still published and kept: a delta
+                    // has every row that differs in any field, and of two rows with
+                    // the same version the merge takes the later one.
                     row.event_type = "PlanCreated".to_string();
                 }
             }
@@ -2459,10 +2487,14 @@ impl FoldState {
         }
     }
 
-    /// The size of a plan that folded before its run.
+    /// The size of a plan that folded before its run. Always `None` unless runs
+    /// are recounted.
     fn waiting_plan_size(&self, run_id: &str) -> Option<u32> {
+        if !self.recounts_runs() {
+            return None;
+        }
         self.idempotency_keys
-            .get(&format!("plan:{run_id}"))?
+            .get(&plan_key(run_id))?
             .event_type
             .strip_prefix(PLAN_SIZE_PREFIX)?
             .parse()
@@ -2476,11 +2508,7 @@ impl FoldState {
     fn expected_run_tasks(&self, run_id: &str, rows: u32) -> u32 {
         if let Some(size) = self.waiting_plan_size(run_id) {
             size.max(rows)
-        } else if rows == 0
-            && !self
-                .idempotency_keys
-                .contains_key(&format!("plan:{run_id}"))
-        {
+        } else if rows == 0 && !self.idempotency_keys.contains_key(&plan_key(run_id)) {
             0
         } else {
             rows.saturating_add(1)

@@ -3693,15 +3693,18 @@ fn prune_sensor_evals(state: &mut FoldState, retention_now: DateTime<Utc>) {
 /// server-derived.
 ///
 /// A row that carries the size of a plan is kept until the run of that plan has
-/// folded, because the run cannot be settled without it. Only publications that
-/// record `completion_record.v1` write such rows.
+/// folded, because the run cannot be settled without it. That holds only while a
+/// publication that records `completion_record.v1` is folded. In any other, a row
+/// with such an event type expires like the rest.
 fn prune_idempotency_keys(state: &mut FoldState, retention_now: DateTime<Utc>) {
     let cutoff = retention_now - chrono::Duration::days(IDEMPOTENCY_KEY_RETENTION_DAYS);
     let mut task_versions: Option<BTreeSet<&str>> = None;
     let tasks = &state.tasks;
+    let runs = &state.runs;
+    let recounts_runs = state.recounts_runs();
     state.idempotency_keys.retain(|_, row| {
         row.recorded_at >= cutoff
-            || row.event_type.starts_with(super::fold::PLAN_SIZE_PREFIX)
+            || (recounts_runs && row.keeps_waiting_plan_size(runs))
             || (row.event_type == "TaskLeaseExpired"
                 && task_versions
                     .get_or_insert_with(|| {

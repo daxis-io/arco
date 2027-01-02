@@ -556,8 +556,8 @@ impl MicroCompactor {
             ));
         }
         let bytes = put.candidate_snapshot.read(&self.storage, &path).await?;
-        let manifest: OrchestrationManifest = serde_json::from_slice(&bytes)
-            .map_err(|error| Error::serialization(error.to_string()))?;
+        let manifest =
+            super::parse_manifest(&bytes, |error| Error::serialization(error.to_string()))?;
         if manifest.manifest_id != selected.manifest_id
             || manifest.epoch != selected.epoch
             || manifest.previous_manifest_path.as_deref() != parent_path

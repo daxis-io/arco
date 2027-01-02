@@ -192,7 +192,7 @@ impl ApiError {
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
-        let message = error.missing_manifest_pointer_message();
+        let message = error.workspace_refusal_message();
         Self {
             status: if message.is_some() {
                 StatusCode::CONFLICT
@@ -253,7 +253,7 @@ async fn run_handler(
         state.orch_compactor_url.as_ref().map(Redacted::expose_str),
         &manifest,
     )
-    .await
+    .await?
     {
         (manifest, fold_state) = updated;
     }
@@ -956,6 +956,87 @@ mod tests {
             "one failed refresh should increment the counter once: {}",
             handle.render()
         );
+        server.abort();
+    }
+
+    /// A protected refusal of the refresh stops the pass before a stuck dispatch
+    /// is enqueued again. Any other failure lets the same pass do it. This runs
+    /// in its own process, because the refresh has one slot per process.
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    #[tokio::test]
+    async fn a_protected_refresh_answer_stops_the_sweeper_before_any_effect() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const CHILD: &str = "ARCO_TEST_PROTECTED_REFRESH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "orchestration::sweeper_service::tests::a_protected_refresh_answer_stops_the_sweeper_before_any_effect",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        let mut state = test_state(memory_storage(), SweeperClock::system());
+        state.compactor = state.compactor.with_lease_expiry_fold_support(false);
+        let plan = accepted_plan(HEALTHY_RUN);
+        let sha256 = plan
+            .persist(&state.storage, HEALTHY_RUN, &plan_id_of(HEALTHY_RUN))
+            .await
+            .expect("persist accepted plan");
+        append_and_compact(&state, plan.publication_events(&sha256)).await;
+        assert_eq!(dispatch_ready_attempts(&state).await.len(), 1);
+
+        let protected = Arc::new(AtomicBool::new(true));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback({
+            let (protected, requests) = (protected.clone(), requests.clone());
+            move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let protected = protected.load(Ordering::SeqCst);
+                async move {
+                    if protected {
+                        crate::service::flow_conflict_response_with_code(
+                            crate::error::PROTECTED_WORKSPACE_CODE,
+                            "it is protected",
+                        )
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let queue = Arc::new(RecordingQueue::default());
+        state.compactor = state.compactor.with_lease_expiry_fold_support(true);
+        state.orch_compactor_url = Some(url.into());
+        state.task_queue = queue.clone();
+        let state = at(&state, Utc::now() + chrono::Duration::hours(1));
+        let appended = read_ledger_events(&state.storage).await.len();
+
+        // The second pass starts within the minute between two refreshes.
+        for pass in 1..=2 {
+            let (status, body) = post_run_summary(state.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(requests.load(Ordering::SeqCst), pass);
+            assert_eq!(queue.envelopes.lock().expect("queue lock").len(), 0);
+            assert_eq!(read_ledger_events(&state.storage).await.len(), appended);
+        }
+
+        // The same pass has work to do. Its compaction then fails here.
+        protected.store(false, Ordering::SeqCst);
+        let (status, body) = post_run_summary(state.clone()).await;
+        assert_ne!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(queue.envelopes.lock().expect("queue lock").len(), 1);
+        assert!(read_ledger_events(&state.storage).await.len() > appended);
         server.abort();
     }
 

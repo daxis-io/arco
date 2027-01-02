@@ -577,6 +577,7 @@ fn map_flow_compaction_error(error: FlowError) -> ApiError {
         return ApiError::missing_flow_pointer(message);
     }
     match error {
+        FlowError::ProtectedWorkspace { message } => ApiError::protected_flow_workspace(message),
         FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
         | FlowError::ConcurrentPublish
@@ -597,6 +598,9 @@ pub fn map_flow_state_load_error(
     error: FlowError,
     fallback: impl FnOnce(FlowError) -> ApiError,
 ) -> ApiError {
+    if let FlowError::ProtectedWorkspace { message } = error {
+        return ApiError::protected_flow_workspace(message);
+    }
     error.missing_manifest_pointer_message().map_or_else(
         || {
             if error.refuses_legacy_pointer_effects() {
@@ -609,11 +613,14 @@ pub fn map_flow_state_load_error(
     )
 }
 
-/// Keeps pointer loss distinct from other callback storage errors.
+/// Keeps pointer loss and a refused workspace distinct from other callback storage errors.
 pub fn callback_storage_error(
     error: ApiError,
     fallback: impl FnOnce(ApiError) -> String,
 ) -> CallbackStorageError {
+    if error.code() == arco_flow::error::PROTECTED_WORKSPACE_CODE {
+        return CallbackStorageError::ProtectedWorkspace(error.message().to_owned());
+    }
     match error.into_missing_flow_pointer() {
         Ok(message) => CallbackStorageError::MissingManifestPointer(message),
         Err(error) => CallbackStorageError::Other(fallback(error)),
@@ -1120,6 +1127,66 @@ mod tests {
             }
             lease.release().await;
             assert_eq!(append().await, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_protected_workspace_is_the_same_conflict_from_either_compactor() {
+        let storage = sample_storage();
+        let embedded = Config::default();
+        append_events_and_compact(
+            &embedded,
+            storage.clone(),
+            vec![run_triggered("first")],
+            None,
+        )
+        .await
+        .expect("publish");
+        let pointer = storage
+            .get_raw(arco_flow::orchestration_manifest_pointer_path())
+            .await
+            .expect("pointer");
+        let selected: serde_json::Value = serde_json::from_slice(&pointer).expect("pointer JSON");
+        let path = selected["manifest_path"].as_str().expect("manifest path");
+        let stored = storage.get_raw(path).await.expect("manifest");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&stored).expect("manifest JSON");
+        manifest["protected_origin_id"] = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+        storage
+            .put_raw(path, manifest.to_string().into(), WritePrecondition::None)
+            .await
+            .expect("protect it");
+
+        let refusal =
+            "this build does not support protected orchestration workspaces: refused its manifest";
+        let url = spawn_error_server(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "code": arco_flow::error::PROTECTED_WORKSPACE_CODE,
+                "message": refusal,
+                "error": refusal,
+            }),
+        )
+        .await;
+        let remote = Config {
+            orchestration_compactor_url: Some(url.into()),
+            ..Config::default()
+        };
+        // The remote compactor answers for a workspace that looks ordinary here.
+        for (config, storage) in [(&embedded, storage), (&remote, sample_storage())] {
+            let error =
+                append_events_and_compact(config, storage, vec![run_triggered("later")], None)
+                    .await
+                    .expect_err("published to a protected workspace");
+            assert_eq!(error.status(), StatusCode::CONFLICT);
+            assert_eq!(error.code(), arco_flow::error::PROTECTED_WORKSPACE_CODE);
+            assert_eq!(error.message(), refusal);
+            // A worker retries a 500 from a callback for ever.
+            let callback = callback_storage_error(error, |error| format!("{error:?}"));
+            assert!(
+                matches!(&callback, CallbackStorageError::ProtectedWorkspace(message) if message == refusal),
+                "{callback:?}"
+            );
         }
     }
 

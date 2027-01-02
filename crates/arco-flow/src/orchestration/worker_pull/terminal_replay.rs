@@ -135,7 +135,7 @@ impl WorkerPull {
         {
             return Err(invalid());
         }
-        serde_json::from_slice(&bytes).map_err(|_| invalid())
+        serde_json::from_slice::<TerminalWave>(&bytes).map_err(|_| invalid())
     }
 
     pub(super) async fn apply_fixture_terminal_cut(

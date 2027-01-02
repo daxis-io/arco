@@ -504,6 +504,169 @@ async fn fenced_cut_restores_lost_pointer_with_surviving_reservation() -> Result
     Ok(())
 }
 
+const RESERVATION_PATH: &str = "state/orchestration/bootstrap-reservation.v1";
+const ORIGIN_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const HISTORY_ID: &str = "01BX5ZZKBKACTAV9WEVGEMMVRZ";
+
+fn protected_reservation() -> String {
+    format!(
+        r#"{{"format_version":2,"mode":"protected","origin_id":"{ORIGIN_ID}","tenant_id":"{TENANT}","workspace_id":"{WORKSPACE}"}}"#
+    )
+}
+
+/// The protected form of a pointer, as its canonical bytes.
+fn protected_pointer(pointer: &serde_json::Value) -> Vec<u8> {
+    arco_core::canonical_json::to_canonical_bytes(&serde_json::json!({
+        "protected_pointer_version": 1,
+        "origin_id": ORIGIN_ID,
+        "history_id": HISTORY_ID,
+        "pointer": pointer,
+    }))
+    .expect("canonical pointer")
+}
+
+fn assert_protected_refusal(result: Result<()>, what: &str) {
+    let error = result.expect_err("restored into or from a protected workspace");
+    assert!(error.refuses_legacy_pointer_effects(), "{error}");
+    assert!(
+        matches!(error, arco_flow::error::Error::ProtectedWorkspace { .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains(&format!(
+            "this build does not support protected orchestration workspaces: refused its {what}"
+        )),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn restore_refuses_a_lost_pointer_whose_surviving_reservation_is_not_ordinary() -> Result<()>
+{
+    let (_, _, cut) = populated_source().await?;
+    let protected = protected_reservation();
+    for (reservation, what) in [
+        (protected.clone(), "reservation"),
+        (
+            protected.replace(r#""format_version":2"#, r#""format_version":3"#),
+            "reservation, its format version is unknown",
+        ),
+        ("v2".to_owned(), "reservation, it is damaged"),
+    ] {
+        // The scope holds only the reservation, or also what its history left.
+        for retained in [false, true] {
+            let (destination, storage) = empty_destination()?;
+            if retained {
+                restore_fenced(&destination, &storage, &cut, None).await?;
+                storage.delete(POINTER_PATH).await?;
+                storage.delete(RESERVATION_PATH).await?;
+            }
+            storage
+                .put_raw(
+                    RESERVATION_PATH,
+                    Bytes::from(reservation.clone()),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+            let before = scoped_object_versions(&storage).await?;
+
+            assert_protected_refusal(
+                restore_fenced(&destination, &storage, &cut, None).await,
+                what,
+            );
+            assert!(matches!(
+                destination.visible_manifest().await,
+                Err(arco_flow::error::Error::MissingManifestPointer { .. })
+            ));
+            assert!(matches!(
+                destination.compact_events(vec![]).await,
+                Err(arco_flow::error::Error::MissingManifestPointer { .. })
+            ));
+            assert!(
+                MicroCompactor::provision_workspace(&storage).await.is_err(),
+                "provisioned a reserved scope"
+            );
+            assert_eq!(scoped_object_versions(&storage).await?, before);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_refuses_a_protected_cut_and_a_protected_destination() -> Result<()> {
+    let (_, _, cut) = populated_source().await?;
+    let cut: serde_json::Value = serde_json::from_slice(&cut).expect("cut JSON");
+    let raw = STANDARD
+        .decode(cut["pointer"].as_str().expect("cut has pointer"))
+        .expect("pointer is base64");
+    let pointer: serde_json::Value = serde_json::from_slice(&raw).expect("pointer is JSON");
+    let pending = format!(
+        r#"{{"bootstrap":"pending-v2","history_id":"{HISTORY_ID}","origin_id":"{ORIGIN_ID}"}}"#
+    );
+
+    let with_pointer = |bytes: &[u8]| {
+        let mut cut = cut.clone();
+        cut["pointer"] = STANDARD.encode(bytes).into();
+        serde_json::to_vec(&cut).expect("cut serializes")
+    };
+    // A manifest with an origin is enough, even below an ordinary pointer.
+    let mut with_manifest = cut.clone();
+    let (mut head, path) = head_manifest(&with_manifest);
+    head["protected_origin_id"] = ORIGIN_ID.into();
+    replace_head_manifest(&mut with_manifest, &head, &path);
+    let cuts = [
+        (with_pointer(&protected_pointer(&pointer)), "pointer"),
+        (with_pointer(pending.as_bytes()), "pointer"),
+        (
+            serde_json::to_vec(&with_manifest).expect("cut serializes"),
+            "manifest",
+        ),
+    ];
+    for (protected, what) in &cuts {
+        for reservation in [None, Some("v1".to_owned()), Some(protected_reservation())] {
+            let (destination, storage) = empty_destination()?;
+            if let Some(reservation) = reservation {
+                storage
+                    .put_raw(
+                        RESERVATION_PATH,
+                        Bytes::from(reservation),
+                        WritePrecondition::DoesNotExist,
+                    )
+                    .await?;
+            }
+            let before = scoped_object_versions(&storage).await?;
+            assert_protected_refusal(
+                restore_fenced(&destination, &storage, protected, None).await,
+                what,
+            );
+            assert_eq!(scoped_object_versions(&storage).await?, before);
+        }
+    }
+
+    // An ordinary cut cannot replace a protected pointer.
+    let ordinary = serde_json::to_vec(&cut).expect("cut serializes");
+    for stored in [pending.into_bytes(), protected_pointer(&pointer)] {
+        let (destination, storage) = empty_destination()?;
+        storage
+            .put_raw(
+                POINTER_PATH,
+                Bytes::from(stored),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        let before = scoped_object_versions(&storage).await?;
+        let version = before.get(POINTER_PATH).map(String::as_str);
+        for expected in [None, version] {
+            assert_protected_refusal(
+                restore_fenced(&destination, &storage, &ordinary, expected).await,
+                "pointer",
+            );
+        }
+        assert_eq!(scoped_object_versions(&storage).await?, before);
+    }
+    Ok(())
+}
+
 /// Checks the restore's non-lock PUT attempts: reservation, one ledger event, two distinct L0
 /// paths, the selected manifest, then the exact pointer last. Deletes and duplicate L0 keys fail.
 fn assert_replay_shape(replayed: &[String], scope: &str, selected_manifest: &str, pointer: &str) {

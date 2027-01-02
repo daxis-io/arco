@@ -9375,6 +9375,15 @@ mod adr045_writer_tests {
             .with_caller(caller(principal))
     }
 
+    /// A retry that a receipt admits: one that is not `bound` needs an administrator.
+    fn retry_by_alice(bound: bool) -> WriteOptions {
+        let options = as_("alice", KEY_A);
+        if bound {
+            return options;
+        }
+        options.with_unattributed_receipts()
+    }
+
     fn table_request(name: &str) -> RegisterTableInSchemaRequest {
         RegisterTableInSchemaRequest {
             name: name.into(),
@@ -9848,13 +9857,7 @@ mod adr045_writer_tests {
             }
 
             // A receipt without a principal answers only a metastore administrator.
-            let alice = || {
-                let options = as_("alice", KEY_A);
-                if bound {
-                    return options;
-                }
-                options.with_unattributed_receipts()
-            };
+            let alice = || retry_by_alice(bound);
             let before = authority.store.current_state_token().await.unwrap();
             if !bound {
                 let unchecked = || TableExpectation::Unchecked;

@@ -11,6 +11,7 @@ use utoipa::ToSchema;
 
 use arco_catalog::CatalogError;
 use arco_core::Error as CoreError;
+use arco_flow::error::WorkspaceRefusal;
 
 use crate::redaction::redact_diagnostic;
 
@@ -109,14 +110,21 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "CONFLICT", message)
     }
 
-    /// Refuses a Flow workspace that this build does not support (`409`, code
-    /// `PROTECTED_WORKSPACE`).
-    pub(crate) fn protected_flow_workspace(message: String) -> Self {
-        Self::new(
-            StatusCode::CONFLICT,
-            arco_flow::error::PROTECTED_WORKSPACE_CODE,
-            message,
-        )
+    /// Refuses a whole Flow workspace (`409`, with the code of the refusal).
+    pub(crate) fn refused_flow_workspace(refusal: WorkspaceRefusal, message: String) -> Self {
+        Self::new(StatusCode::CONFLICT, refusal.code(), message)
+    }
+
+    /// The conflict of a workspace that stays refused until an operator acts. Its
+    /// code comes from `workspace_conflict_code` of the Flow error.
+    pub(crate) fn flow_workspace_conflict(code: &'static str, message: String) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+
+    /// The response for a Flow error that refuses the whole workspace.
+    pub(crate) fn from_flow_refusal(error: &arco_flow::error::Error) -> Option<Self> {
+        let refusal = error.workspace_refusal()?;
+        Some(Self::refused_flow_workspace(refusal, error.to_string()))
     }
 
     pub(crate) fn missing_flow_pointer(message: String) -> Self {

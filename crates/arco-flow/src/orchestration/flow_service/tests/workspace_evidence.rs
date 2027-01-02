@@ -273,7 +273,9 @@ async fn evidence_adds_no_storage_request() {
             _ => {
                 let guard = acquire(&storage).await;
                 let fence = guard.fencing_token().sequence();
-                let fenced = fence_earlier_publishers(&storage, None, fence).await;
+                let fenced =
+                    fence_earlier_publishers(&MicroCompactor::new(storage.clone()), None, fence)
+                        .await;
                 let _ = fenced.expect("fence");
                 guard.release().await.expect("release");
             }
@@ -403,5 +405,7 @@ async fn a_compaction_reports_published_only_at_its_own_fence() {
     assert!(!compact(Vec::new()).await, "the epoch stays higher");
     let guard = acquire(&a).await;
     let fence = guard.fencing_token().sequence();
-    assert!(!fence_earlier_publishers(&a, None, fence).await.unwrap());
+    let compactor = MicroCompactor::new(a.clone());
+    let fenced = fence_earlier_publishers(&compactor, None, fence).await;
+    assert!(!fenced.unwrap());
 }

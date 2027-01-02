@@ -534,7 +534,8 @@ impl World {
             .await
             .expect("acquire");
         let sequence = guard.fencing_token().sequence();
-        let published = fence_earlier_publishers(storage, None, sequence).await;
+        let published =
+            fence_earlier_publishers(&MicroCompactor::new(storage.clone()), None, sequence).await;
         assert!(published.expect("fence"));
         guard.release_published().await.expect("release");
         let after = self.cut().await;

@@ -860,7 +860,11 @@ async fn pointer_takeover_refuses_a_protected_manifest_before_it_claims() {
             "{error:?}"
         );
         // 503 would ask the worker to retry for ever.
-        assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], crate::error::PROTECTED_WORKSPACE_CODE);
     }
     assert!(backend.pointer_writes.lock().unwrap().is_empty());
     assert_eq!(host.storage.get_raw(pointer).await.unwrap(), bytes);

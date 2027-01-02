@@ -198,9 +198,10 @@ no single known code, or a code with a status that is not in its row, for exampl
 from an older compactor or a proxy. These callers wait six seconds, so they report
 a contended lock as a timeout.
 
-One answer stops the activation: a 409 whose body has the code
-`PROTECTED_WORKSPACE`. The caller then appends and enqueues nothing, answers 409
-itself, logs `lease expiry refresh refused; stopping this pass`, and increments
+One kind of answer stops the activation: a 409 whose body has the code
+`PROTECTED_WORKSPACE`, `WORKSPACE_REQUIRES_RECREATION` or
+`PROTECTED_WORKSPACE_DAMAGED`. The caller then appends and enqueues nothing,
+answers 409 itself, logs `lease expiry refresh refused; stopping this pass`, and increments
 the same counter. For the next minute, each process answers its other activations
 with the same 409 and sends no request. The message of such an answer ends with
 `(repeated from a refusal in the last minute; the compactor was not asked again)`.
@@ -210,14 +211,17 @@ wait one minute before you judge the result, or restart the process.
 ### Refused protected workspaces
 
 No released build serves protected workspaces yet. A component that does serve
-them refuses every other workspace, and its message says what to do:
+them refuses every other workspace. The compactor and the API answer 409, and no
+caller retries. The code and the start of the message say what to do:
 
-- `orchestration workspace requires recreation`: the workspace was not protected
-  from its start. Nothing can add the protection later.
-- `protected orchestration state is damaged or incomplete`: stop the writers and
-  **check whether recovery is possible**. It may not be. Create nothing until you
-  know. This message does not prove that the workspace was ever protected. It says
-  only that its stored parts are damaged, missing or contradict each other.
+- `WORKSPACE_REQUIRES_RECREATION`, `orchestration workspace requires recreation`:
+  the workspace was not protected from its start. Nothing can add the protection
+  later.
+- `PROTECTED_WORKSPACE_DAMAGED`, `protected orchestration state is damaged or
+  incomplete`: stop the writers and **check whether recovery is possible**. It may
+  not be. Create nothing until you know. This message does not prove that the
+  workspace was ever protected. It says only that its stored parts are damaged,
+  missing or contradict each other.
 
 A damaged workspace stays refused at restore in these cases:
 

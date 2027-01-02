@@ -336,7 +336,7 @@ impl PointTxn {
     async fn publish_inner(&mut self) -> Result<(Token, Head, String)> {
         self.ready()?;
         let authority = self.authority.clone();
-        let staged = authority.staged_pages(&self.trees, &self.session)?;
+        let staged = self.staged_pages()?;
         let [catalog, records] = self.trees.clone();
         let mut head = self.session.head.clone();
         let previous = head.metadata.current.committed_at_ms;

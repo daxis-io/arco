@@ -11,9 +11,11 @@
 //! 2. Each deletion is bound to the version of the object that was judged,
 //!    because manifest ids are reused.
 //!
-//! This describes ordinary workspaces. A component that serves protected ones has
-//! another walk, which reads the complete history or fails, and never deletes. The
-//! file `reconciler/protected.rs` describes it.
+//! # Ordinary and protected workspaces
+//!
+//! The rest of this documentation describes ordinary workspaces. A component that
+//! serves protected ones refuses every repair, and has another walk, which reads the
+//! complete history or fails. The file `reconciler/protected.rs` describes it.
 //!
 //! # Manifest chain walk
 //!

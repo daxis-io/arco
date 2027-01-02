@@ -1,0 +1,2 @@
+{"commitInfo":{"operation":"WRITE"}}
+{"add":{"dataChange":true,"modificationTime":0,"partitionValues":{},"path":"part-v2.parquet","size":719,"tags":{"arco.content.sha256":"3ee054d857448e3c8148bfbdeae3a6d0b297f15296220f5a06c89fd567d76b01"}}}

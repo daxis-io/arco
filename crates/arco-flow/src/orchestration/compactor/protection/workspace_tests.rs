@@ -19,6 +19,7 @@ use super::*;
 
 mod claimed;
 mod cleanup;
+mod restored;
 
 use crate::orchestration::LedgerWriter;
 use crate::orchestration::compactor::manifest::{
@@ -1073,13 +1074,6 @@ async fn operations_outside_this_mode_refuse_every_workspace() {
                 "fenced salvage by path",
                 compactor
                     .salvage_from_ledger_manifest_path_fenced("missing.json", 1, path)
-                    .await
-                    .map(drop),
-            ),
-            (
-                "restore",
-                compactor
-                    .restore_selected_cut(b"{}", None, 1, path)
                     .await
                     .map(drop),
             ),

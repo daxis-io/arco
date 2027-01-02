@@ -1286,11 +1286,11 @@ fn an_armed_hold_is_legal_only_in_its_own_in_flight_epoch() {
 
 #[test]
 fn an_armed_hold_must_have_a_valid_intent() {
+    type Edit = fn(&mut Value);
+
     let name = "epoch-v4-armed-hold-32-members.json";
-    let edit = |change: fn(&mut Value)| {
-        changed(name, |value| change(&mut value["armed_hold_publication"]))
-    };
-    let cases: [(fn(&mut Value), &str); 7] = [
+    let edit = |change: Edit| changed(name, |value| change(&mut value["armed_hold_publication"]));
+    let cases: [(Edit, &str); 7] = [
         (
             |intent| intent["barrier"] = intent["candidate"].clone(),
             "two distinct",
@@ -1626,6 +1626,7 @@ mod released {
     }
 
     #[derive(Debug, Serialize, Deserialize)]
+    #[allow(clippy::struct_field_names, reason = "the stored field names")]
     pub struct Record {
         record_type: String,
         version: u32,

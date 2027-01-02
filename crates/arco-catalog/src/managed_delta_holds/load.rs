@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use arco_core::ScopedStorage;
+use arco_core::{ScopedStorage, StorageBackend as _};
 
 use super::barrier::genesis;
 use super::enrollment::Enrollment;
@@ -102,6 +102,48 @@ pub async fn load_hold_set(
     }))
 }
 
+/// A claim adds one to the number that it finds. Without this correction, the claim of a
+/// collector would hide a number that is still at the floor.
+fn require_later_epoch(
+    witness: &HoldSetWitness,
+    number: u64,
+    in_flight: bool,
+    enrollment: &Enrollment,
+) -> Result<()> {
+    let settled = number.saturating_sub(u64::from(in_flight));
+    if witness.allocation_id == enrollment.allocation_id && settled > enrollment.epoch_floor {
+        Ok(())
+    } else {
+        blocked("the epoch witness belongs to another enrollment")
+    }
+}
+
+/// Requires that an epoch with this witness is later than the enrollment. Every claim and
+/// recovery checks this before it writes, because its write raises or settles the number and
+/// would make an epoch at the floor look valid. It does not read the root.
+///
+/// The enrollment never changes, so one request without a second look is enough.
+pub async fn require_witness_after_enrollment(
+    storage: &ScopedStorage,
+    witness: &HoldSetWitness,
+    number: u64,
+    in_flight: bool,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<()> {
+    let probe = MAX_ENROLLMENT_BYTES + 1;
+    budget.reserve_bytes(probe)?;
+    budget.charge_operations(1)?;
+    let bytes = match storage.get_range(ENROLLMENT_PATH, 0..probe as u64).await {
+        Ok(bytes) => bytes,
+        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
+            return blocked("the enrollment is missing");
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let enrollment = Enrollment::decode(&bytes, storage)?;
+    require_later_epoch(witness, number, in_flight, &enrollment)
+}
+
 /// Checks the epoch against a valid enrollment and returns the witness of a settled set.
 fn selected_witness(
     epoch: Option<HoldSetEpoch>,
@@ -121,13 +163,7 @@ fn selected_witness(
             blocked("the enrollment is incomplete")
         };
     };
-    // A claim adds one to the number that it finds. Without this correction, the claim of a
-    // collector would hide a number that is still at the floor.
-    let settled = epoch.number - u64::from(epoch.in_flight);
-    let after_enrollment = settled > enrollment.epoch_floor;
-    if witness.allocation_id != enrollment.allocation_id || !after_enrollment {
-        return blocked("the epoch witness belongs to another enrollment");
-    }
+    require_later_epoch(&witness, epoch.number, epoch.in_flight, enrollment)?;
     if let Some(intent) = epoch.armed {
         let outcomes = [
             &witness.root_sha256,

@@ -26,6 +26,7 @@ use arco_core::{
 
 use self::hold_intent::ArmedHoldPublicationIntent;
 use crate::error::{CatalogError, Result};
+use crate::managed_delta_holds::load::require_witness_after_enrollment;
 use crate::managed_delta_holds::{
     ENROLLMENT_PATH, ENROLLMENT_VERSION, HOLD_SET_VERSION, MAX_INTEGER, has_portable_integers,
     is_ulid, require,
@@ -292,6 +293,20 @@ impl RetentionMutationEpochRecord {
         self
     }
 
+    /// Call this before every write that replaces a record which this invocation did not claim.
+    async fn require_after_enrollment(
+        &self,
+        storage: &RootStorage,
+        budget: &mut WorkspaceIoBudget,
+    ) -> Result<()> {
+        let (Some(witness), Some(storage)) = (&self.hold_set_witness, storage.as_legacy_scoped())
+        else {
+            return Ok(());
+        };
+        let in_flight = self.state == RetentionMutationState::InFlight;
+        require_witness_after_enrollment(storage, witness, self.epoch, in_flight, budget).await
+    }
+
     fn completed(&self) -> Result<Self> {
         if self.has_armed_intent() {
             return Err(validation(
@@ -481,6 +496,9 @@ impl RetentionMutationEpoch {
             Some(meta) => {
                 let previous_bytes = storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await?;
                 let previous = decode_scoped_record(&previous_bytes, storage.scope())?;
+                previous
+                    .require_after_enrollment(&storage, &mut WorkspaceIoBudget::new())
+                    .await?;
                 witness.clone_from(&previous.hold_set_witness);
                 let mut observed_version = meta.version;
                 let identical_root = replay_maintenance_root
@@ -775,6 +793,9 @@ impl RetentionMutationEpoch {
             // boundary. This recovery helper does not adopt or rewrite it.
             return Ok(false);
         }
+        record
+            .require_after_enrollment(&storage, &mut WorkspaceIoBudget::new())
+            .await?;
 
         guard.extend(RETENTION_GC_LOCK_TTL).await.map_err(|error| {
             CatalogError::PreconditionFailed {
@@ -915,11 +936,13 @@ impl RetentionMutationEpoch {
 /// override after every remote mutation has been resolved.
 ///
 /// An armed hold publication is refused. Its root write may still arrive, so only hold
-/// recovery can settle it.
+/// recovery can settle it. In an enrolled workspace an epoch that is not later than the
+/// enrollment is refused too, because settling it would make it look valid.
 ///
 /// # Errors
 ///
-/// Returns an error for an identity root or an armed hold publication, when `reason` is not a
+/// Returns an error for an identity root, an armed hold publication or an epoch that does not
+/// follow its enrollment, when `reason` is not a
 /// safe audit string, when the retention lease cannot be acquired (a live holder is still
 /// running), or when the record cannot be read or settled exactly.
 pub async fn recover_stale_retention_epoch(
@@ -988,6 +1011,9 @@ async fn recover_stale_epoch_while_locked(
         record.armed_hold_publication.is_none(),
         "an armed hold publication requires hold recovery, not the operator override",
     )?;
+    record
+        .require_after_enrollment(storage, &mut WorkspaceIoBudget::new())
+        .await?;
     if !holds_live_retention_lease(storage, guard).await? {
         return Err(CatalogError::PreconditionFailed {
             message: "retention lease was lost before stale epoch recovery".to_string(),

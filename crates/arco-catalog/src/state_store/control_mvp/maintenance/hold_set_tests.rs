@@ -6,7 +6,7 @@ use super::*;
 use crate::managed_delta_holds::tests::workspace::{
     Probe, State, block_states, enrolled, enrolled_r2, never_enrolled, root_vector,
 };
-use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
+use crate::retention_coordination::{RETENTION_MUTATION_EPOCH_PATH, RetentionMutationKind};
 use arco_core::{MemoryBackend, ScopedStorage, WritePrecondition};
 use std::collections::BTreeMap;
 
@@ -104,6 +104,48 @@ async fn no_page_of_control_gc_passes_a_block_state() {
     }
 }
 
+/// A refused collection must not repair the evidence that stopped it. Each claim raises the
+/// epoch number, so the second pass runs on exactly what the first one left.
+#[tokio::test]
+async fn repeated_collections_never_launder_an_epoch_at_the_floor() {
+    let states = block_states();
+    let at_floor = states
+        .iter()
+        .filter(|state| state.row == 13 && state.name.contains("at the floor"));
+    let mut tested = 0;
+    for state in at_floor {
+        for preserve_only in [false, true] {
+            let storage = memory();
+            let (worker, now) = expired_job(&storage).await;
+            state.install(&storage).await;
+            let before = inventory(&storage).await;
+            for pass in 1..=3 {
+                let case = format!("pass {pass}, preserve only {preserve_only}");
+                let page = worker.collect_gc_page_at(now, [], None).await;
+                assert_blocked(page, state, false, &case);
+                assert_eq!(inventory(&storage).await, before, "{}: {case}", state.name);
+                if preserve_only {
+                    let _ = preserve(&storage).await;
+                }
+            }
+            tested += 1;
+        }
+    }
+    assert_eq!(tested, 4);
+}
+
+/// A claim that deletes nothing and settles at once, as a snapshot does.
+async fn preserve(storage: &ScopedStorage) -> Result<()> {
+    let root = RootStorage::from(storage.clone());
+    let mut guard = DistributedLock::new(Arc::new(root.clone()), RETENTION_GC_LOCK_PATH)
+        .acquire(RETENTION_GC_LOCK_TTL, 1)
+        .await?;
+    let kind = RetentionMutationKind::CatalogCheckpointPublish;
+    let claim = RetentionMutationEpoch::claim(root, &mut guard, kind, "preserve").await;
+    guard.release().await?;
+    claim?.settle().await
+}
+
 /// Without a HEAD both phases return early, before they look at retained roots.
 #[tokio::test]
 async fn a_missing_head_does_not_hide_a_block_state() {
@@ -131,16 +173,45 @@ async fn neither_the_horizon_nor_external_protection_passes_a_block_state() {
     }
 }
 
+#[tokio::test]
+async fn no_page_of_control_gc_passes_a_denied_read() {
+    let (backend, storage) = Probe::workspace();
+    let (worker, now) = expired_job(&storage).await;
+    for state in [
+        never_enrolled().remove(1),
+        enrolled_r2(root_vector("03-renewed.json")),
+    ] {
+        for name in ["epoch", "enrollment", "root"] {
+            for cursor in [None, Some(PIN_GC_CURSOR)] {
+                let case = format!("{}: {name} {cursor:?}", state.name);
+                state.install(&storage).await;
+                let before = inventory(&storage).await;
+                backend.deny(Some(name));
+                let page = worker.collect_gc_page_at(now, [], cursor).await;
+                backend.deny(None);
+                let error = page.err().unwrap_or_else(|| panic!("{case}: continued"));
+                assert!(error.to_string().contains("denied"), "{case}: {error}");
+                assert_eq!(inventory(&storage).await, before, "{case}");
+            }
+        }
+    }
+}
+
 /// Delta files do not pin catalog sequences.
 #[tokio::test]
 async fn holds_do_not_change_the_horizon() {
-    let storage = memory();
+    let (backend, storage) = Probe::workspace();
     let (worker, now) = expired_job(&storage).await;
     let (_, _, before) = worker.retention_horizon_inputs(now).await.unwrap();
-    enrolled(root_vector("03-renewed.json"))
+    enrolled_r2(root_vector("03-renewed.json"))
         .install(&storage)
         .await;
+    backend.take();
     let (_, _, after) = worker.retention_horizon_inputs(now).await.unwrap();
+    // The same call read the set, so an equal horizon is not an overlooked one.
+    let reads = backend.take();
+    let roots = reads.iter().filter(|request| *request == "GET root");
+    assert_eq!(roots.count(), 1, "{reads:?}");
     assert_eq!(after.horizon_sequence, before.horizon_sequence);
     assert!(
         !worker

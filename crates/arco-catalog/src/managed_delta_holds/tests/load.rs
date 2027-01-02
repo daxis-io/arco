@@ -169,6 +169,29 @@ async fn a_change_during_the_read_is_a_lost_race() {
     }
 }
 
+/// A denied read proves nothing about the record. It is never absence, which would let a
+/// workspace with a missing witness pass as never enrolled.
+#[tokio::test]
+async fn a_denied_read_of_any_record_is_not_absence() {
+    for state in [
+        never_enrolled().remove(0),
+        never_enrolled().remove(1),
+        enrolled_r2(vector("03-renewed.json")),
+    ] {
+        let (backend, storage) = Probe::workspace();
+        state.install(&storage).await;
+        for name in ["epoch", "enrollment", "root"] {
+            backend.deny(Some(name));
+            let error = load(&storage).await.err();
+            let error = error.unwrap_or_else(|| panic!("{}: {name} passed", state.name));
+            let error = error.to_string();
+            assert!(error.contains("denied"), "{}: {name}: {error}", state.name);
+            backend.deny(None);
+            load(&storage).await.unwrap();
+        }
+    }
+}
+
 /// The root alone changes only after an arm, which also changes the epoch.
 #[tokio::test]
 async fn a_root_that_changes_without_its_epoch_is_refused() {

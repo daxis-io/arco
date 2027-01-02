@@ -17,9 +17,7 @@
 
 use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
 use arco_catalog::metastore::publish::validate_governed_location_if_configured;
-use arco_catalog::{
-    CatalogAuthorityKind, CatalogDdlEvent, CatalogError, CatalogReader, TableExpectation,
-};
+use arco_catalog::{CatalogAuthorityKind, CatalogDdlEvent, CatalogReader, TableExpectation};
 use arco_core::catalog_event::CatalogEvent;
 use arco_core::catalog_paths::{CatalogDomain, CatalogPaths};
 use arco_core::control_plane_transactions::{
@@ -321,16 +319,28 @@ impl ControlPlaneTransactionService<'_> {
         catalog_authz::require_principal(&self.ctx, subject.operation)?;
         // Resolve the name before looking for a claim, so that a name which a
         // concurrent attempt already dropped always has a claim to find.
-        let scope = self.current_scope(&subject).await?;
-        // A rename also creates a name in the schema. No table scope covers
-        // that, so it is required here for a first attempt and a retry alike.
-        if matches!(command, CatalogMutation::RenameTable { .. })
-            && let Some(path) = scope_path(&scope)
-        {
-            let access = CatalogAccess::create_table(&path);
-            catalog_authz::require(self.state, &self.ctx, &access, subject.operation).await?;
-        }
-        let current = self.authorize_current(&subject, scope).await;
+        let mut unread = false;
+        let current = match self.current_scope(&subject).await {
+            Ok(scope) => {
+                // A rename also creates a name in the schema. No table scope covers
+                // that, so it is required here for a first attempt and a retry alike.
+                if matches!(command, CatalogMutation::RenameTable { .. })
+                    && let Some(path) = scope_path(&scope)
+                {
+                    let access = CatalogAccess::create_table(&path);
+                    catalog_authz::require(self.state, &self.ctx, &access, subject.operation)
+                        .await?;
+                }
+                self.authorize_current(&subject, scope).await
+            }
+            // A retry of a create can still be decided on the IDs that its claim
+            // recorded. Without such a claim this error is the answer.
+            Err(error) if !subject.changes_existing() => {
+                unread = true;
+                Err(error)
+            }
+            Err(error) => return Err(error),
+        };
 
         // A root claims its own key first, so it can hold one while its catalog
         // participant has none.
@@ -386,13 +396,14 @@ impl ControlPlaneTransactionService<'_> {
                 Err(error) => return Err(current.err().unwrap_or(error)),
             };
             if same
-                && matches!(scope, Some(ClaimCatalogScope::Table { .. }))
+                && (unread || matches!(scope, Some(ClaimCatalogScope::Table { .. })))
                 && !self.claim_is_freed(domain, &claim).await
             {
                 claimed = claimed.or(scope);
             }
         }
-        // A retry is authorized on the table its earlier attempt was for.
+        // A retry is authorized on the table its earlier attempt was for, and so is
+        // one of a create when the catalog cannot be read now.
         let scope = match claimed {
             Some(scope) => scope,
             None => current?,
@@ -684,28 +695,19 @@ impl ControlPlaneTransactionService<'_> {
             return Ok(subject.scope(None, None));
         };
         let reader = CatalogReader::new(self.storage.clone());
-        let path = reader
-            .resolve_path(catalog, schema)
-            .await
-            .map_err(ApiError::from)?;
-        let table = if let Target::Table {
+        let (path, table) = if let Target::Table {
             catalog,
             schema,
             table,
         } = subject.target
         {
-            match reader.get_table_in_schema(catalog, schema, table).await {
-                // A table of another schema that got the name since is not one
-                // that `path` decides on. The commit refuses the change.
-                Ok(table) => table
-                    .filter(|table| path.holds(table))
-                    .map(|table| table.id),
-                Err(CatalogError::NotFound { .. }) => None,
-                Err(error) => return Err(ApiError::from(error)),
-            }
+            reader.resolve_table(catalog, schema, table).await
         } else {
-            None
-        };
+            let path = reader.resolve_path(catalog, schema).await;
+            path.map(|path| (path, None))
+        }
+        .map_err(ApiError::from)?;
+        let table = table.map(|table| table.id);
         Ok(subject.scope(Some(&path), table))
     }
 

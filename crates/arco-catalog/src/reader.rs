@@ -712,6 +712,33 @@ impl CatalogReader {
         Ok(read_model.resolve_path(catalog, schema))
     }
 
+    /// Resolves a table name together with its catalog and schema, on one catalog
+    /// snapshot. What does not resolve has no ID in the path, and no table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if snapshot reads fail.
+    pub async fn resolve_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<(ObjectPath, Option<Table>)> {
+        let model = match self.current_catalog_snapshot().await {
+            Ok(model) => model,
+            Err(CatalogError::NotFound { .. }) => {
+                return Ok((ObjectPath::unresolved(catalog, Some(schema)), None));
+            }
+            Err(error) => return Err(error),
+        };
+        let table = match model.get_table_in_schema(catalog, schema, table) {
+            Ok(table) => table,
+            Err(CatalogError::NotFound { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        Ok((model.resolve_path(catalog, Some(schema)), table))
+    }
+
     /// The catalog and schema that hold a table, or `None` when no table has the ID.
     ///
     /// # Errors

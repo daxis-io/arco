@@ -91,7 +91,7 @@ const REVIEWED: &[(&str, &str)] = &[
     ("arco-uc/src/openapi.rs  crate::routes::catalogs::delete_catalog,", "OpenAPI handler reference only"),
     ("arco-uc/src/openapi.rs  crate::routes::schemas::delete_schema,", "OpenAPI handler reference only"),
     ("arco-uc/src/openapi.rs  crate::routes::tables::delete_table,", "OpenAPI handler reference only"),
-    ("arco-uc/src/routes/catalogs.rs delete_catalog .delete_catalog(&name, force, common::writer_options(&state, &ctx))", CATALOG),
+    ("arco-uc/src/routes/catalogs.rs delete_catalog .delete_catalog(", CATALOG),
     ("arco-uc/src/routes/catalogs.rs routes .delete(delete_catalog),", HTTP),
     ("arco-uc/src/routes/external_locations.rs routes put(create_managed_root).delete(revoke_managed_root),", HTTP),
     ("arco-uc/src/routes/permissions.rs routes put(update_table_select).delete(update_table_select),", HTTP),

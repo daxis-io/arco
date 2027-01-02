@@ -566,7 +566,6 @@ mod tests {
     use super::*;
     use std::error::Error as StdError;
 
-    /// Operators and older callers know the codes as written here.
     #[test]
     fn a_conflict_answer_is_an_object_with_one_code() {
         let answer =
@@ -590,6 +589,7 @@ mod tests {
         }
     }
 
+    /// Operators and older callers know the codes as written here.
     #[test]
     fn each_workspace_refusal_keeps_its_type_through_its_own_code() {
         for (refusal, code) in [

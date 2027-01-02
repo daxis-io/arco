@@ -39,8 +39,8 @@ use arco_flow::metrics::{
     record_orch_repair_repeat, set_orch_repair_backlog,
 };
 use arco_flow::orchestration::compactor::{
-    CompactionResult, MicroCompactor, OrchestrationReconciler, OrchestrationReconciliationReport,
-    OrchestrationRepairResult, OrchestrationRepairScope,
+    CompactionResult, MicroCompactor, OrchestrationReconciliationReport, OrchestrationRepairResult,
+    OrchestrationRepairScope,
 };
 use arco_flow::orchestration::flow_service::{LEASE_EXPIRY_REFRESH_HEADER, LeaseExpiryRefresh};
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
@@ -681,7 +681,7 @@ async fn reconcile_handler(
     State(state): State<AppState>,
     Json(request): Json<ReconcileRequest>,
 ) -> std::result::Result<Json<ReconcileResponse>, ApiError> {
-    let reconciler = OrchestrationReconciler::new(state.storage.clone());
+    let reconciler = state.compactor.reconciler();
     let report = reconciler.check().await?;
     let repair_result = if request.repair {
         Some(
@@ -799,7 +799,7 @@ async fn run_repair_automation_once(state: &AppState) {
     let mode = state.repair_automation.mode.as_str();
     let scope = repair_scope_as_str(state.repair_automation.scope);
     let start = Instant::now();
-    let reconciler = OrchestrationReconciler::new(state.storage.clone());
+    let reconciler = state.compactor.reconciler();
 
     let report = match reconciler.check().await {
         Ok(report) => report,

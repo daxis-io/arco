@@ -45,9 +45,7 @@ use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData, SourceRef};
 use arco_flow::orchestration::ledger::LedgerWriter;
 use arco_flow::orchestration::proto::event_from_proto_envelope;
-use arco_flow::orchestration::state::{
-    OrchestrationPublicationWitness, validate_selected_orchestration_publication,
-};
+use arco_flow::orchestration::state::OrchestrationPublicationWitness;
 use arco_flow::orchestration_compaction_lock_path;
 use arco_proto::arco::catalog::v1::{
     CatalogDdlOperation, CreateCatalogOp, CreateSchemaOp, DropTableOp, MetastoreMutation,
@@ -1830,12 +1828,9 @@ impl<'a> ControlPlaneTransactionService<'a> {
 
         let witness = OrchestrationPublicationWitness::for_events(expected_events)
             .map_err(ApiError::conflict)?;
-        validate_selected_orchestration_publication(
-            &self.storage,
-            &commit.manifest_id,
-            &commit.manifest_revision,
-            commit.fencing_token,
-            commit.delta_id.as_deref(),
+        crate::orchestration_compaction::validate_selected_commit(
+            self.storage.clone(),
+            commit,
             &witness,
         )
         .await

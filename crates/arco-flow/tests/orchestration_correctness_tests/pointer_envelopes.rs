@@ -102,7 +102,7 @@ async fn pointer_envelopes_preserve_lineage_and_portable_retained_bytes() -> Res
         );
         assert_eq!(
             validate_selected_orchestration_publication(
-                &storage,
+                &compactor,
                 &visible.manifest_id,
                 &visible.revision_ulid,
                 visible.epoch,

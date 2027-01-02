@@ -351,7 +351,7 @@ async fn selected_publication_witness_refuses_a_missing_pointer() -> Result<()> 
     let manifest = compactor.load_current_manifest_only().await?;
     storage.delete(POINTER_PATH).await?;
     let error = validate_selected_orchestration_publication(
-        &storage,
+        &MicroCompactor::new(storage.clone()),
         &manifest.manifest_id,
         &manifest.revision_ulid,
         manifest.epoch,
@@ -1457,7 +1457,7 @@ async fn restore_accepts_an_ancestor_prefix_and_refuses_a_sibling_cursor() -> Re
     let prefix: OrchestrationManifest =
         serde_json::from_value(prefix_json).expect("cut head is a manifest");
     validate_selected_orchestration_publication(
-        &storage,
+        &MicroCompactor::new(storage.clone()),
         &prefix.manifest_id,
         &prefix.revision_ulid,
         prefix.epoch,

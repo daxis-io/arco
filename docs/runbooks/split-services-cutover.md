@@ -247,10 +247,11 @@ does not record a required capability, do not add the capability to it: that wou
 only relabel a history that was made without it. Recovery then needs a protected
 cut that was verified separately.
 
-`/internal/reconcile` only reports orphans of a protected workspace. A request with
-`repair` gets 409 `PROTECTED_WORKSPACE`, and nothing is deleted. The same is true for
-repair automation: use its dry-run mode, because enforcement fails in each run that
-finds an orphan. The report reads the complete history first. There is no report if
+`/internal/reconcile` only reports orphans of a protected workspace, and never deletes
+one. It makes the report first, also for a request with `repair`. If the report fails,
+the answer is the error of the report. Otherwise a request with `repair` gets 409
+`PROTECTED_WORKSPACE`. Use the dry-run mode of repair automation, because enforcement
+fails in each run that finds an orphan. The report reads the complete history first. There is no report if
 the workspace is refused, if a manifest is missing or damaged, if the history has more
 than 65,536 manifests, or if the pointer changes meanwhile. A longer history is not
 damaged. A reported path is a candidate only, because a running publication has

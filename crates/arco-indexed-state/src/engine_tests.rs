@@ -444,13 +444,7 @@ async fn an_excluded_command_leaves_nothing_behind() {
     let plain = build(false).await;
     let excluded = build(true).await;
     assert_eq!(plain.trees, excluded.trees);
-    let pages = |txn: &PointTxn| {
-        authority
-            .staged_pages(&txn.trees, &txn.session)
-            .unwrap()
-            .into_keys()
-            .collect::<Vec<_>>()
-    };
+    let pages = |txn: &PointTxn| txn.staged_pages().unwrap().into_keys().collect::<Vec<_>>();
     assert_eq!(pages(&plain), pages(&excluded));
     let token = excluded.publish().await.unwrap().0;
     let head = authority.pin().await.unwrap().head.encode().unwrap();

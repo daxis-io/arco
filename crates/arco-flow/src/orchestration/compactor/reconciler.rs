@@ -1,8 +1,8 @@
 //! Orchestration snapshot reconciliation and orphan cleanup.
 //!
 //! This describes ordinary workspaces. A component that serves protected ones has
-//! another walk, which reads the complete history or fails. The file
-//! `reconciler/protected.rs` describes it.
+//! another walk, which reads the complete history or fails, and never deletes. The
+//! file `reconciler/protected.rs` describes it.
 //!
 //! # Manifest chain walk
 //!
@@ -459,9 +459,6 @@ impl Default for OrchestrationReconciliationPolicy {
 #[derive(Debug, Clone, Default)]
 struct ProtectedReferences {
     current_manifest_path: Option<String>,
-    /// The pointer version that the whole walk started from, if the workspace is
-    /// protected. Nothing is deleted after it changed.
-    pinned_pointer_version: Option<String>,
     pointer_missing: bool,
     /// Every path the walk read a manifest from, mapped to its index in
     /// `hops`. Each path is stored once, here, so the walk order is the
@@ -780,14 +777,17 @@ impl OrchestrationReconciler {
     /// manifest, or if it ends at the legacy root while the report lists an
     /// older snapshot outside it (see [`Self::check`]).
     ///
-    /// For a protected workspace, also returns an error if its whole history cannot
-    /// be read, or if its pointer changes meanwhile. It then deletes nothing more.
+    /// A component that serves protected workspaces always gets
+    /// [`Error::ProtectedWorkspace`], before anything is read.
     #[allow(clippy::too_many_lines)]
     pub async fn repair_with_scope(
         &self,
         report: &OrchestrationReconciliationReport,
         scope: OrchestrationRepairScope,
     ) -> Result<OrchestrationRepairResult> {
+        if let Some(walk) = &self.protected {
+            walk.refuse_repair()?;
+        }
         let protected = self.current_references(ReadPointer::LegacyEffects).await?;
         let report_ready_for_delete = self.report_ready_for_delete(report);
         // A report inside the quarantine, or a scope without generic cleanup,
@@ -876,7 +876,6 @@ impl OrchestrationReconciler {
                 continue;
             }
 
-            self.require_pinned_pointer(&protected).await?;
             if let Some(meta) = self.storage.head_raw(manifest_path).await? {
                 self.storage.delete(manifest_path).await?;
                 result.deleted_objects += 1;
@@ -928,7 +927,6 @@ impl OrchestrationReconciler {
                 continue;
             }
 
-            self.require_pinned_pointer(&protected).await?;
             let (deleted_objects, deleted_bytes) = self.delete_prefix(prefix).await?;
             result.deleted_objects += deleted_objects;
             result.deleted_bytes += deleted_bytes;
@@ -982,7 +980,6 @@ impl OrchestrationReconciler {
                 continue;
             }
 
-            self.require_pinned_pointer(&protected).await?;
             let (deleted_objects, deleted_bytes) = self.delete_prefix(prefix).await?;
             result.deleted_objects += deleted_objects;
             result.deleted_bytes += deleted_bytes;
@@ -1021,7 +1018,7 @@ impl OrchestrationReconciler {
     /// legacy root and cycle handling.
     async fn current_references(&self, mode: ReadPointer) -> Result<ProtectedReferences> {
         if let Some(walk) = &self.protected {
-            return Box::pin(walk.references(mode)).await;
+            return Box::pin(walk.references()).await;
         }
         let mut protected = ProtectedReferences::default();
         let Some((current_manifest_path, mut manifest)) = self.read_current_manifest(mode).await?

@@ -172,6 +172,11 @@ impl<'a> SelectedAncestry<'a> {
         })
     }
 
+    /// Returns whether the walk has read the first manifest of the history.
+    pub(in crate::orchestration) const fn is_finished(&self) -> bool {
+        self.path.is_none()
+    }
+
     pub(crate) async fn next(
         &mut self,
     ) -> crate::error::Result<Option<(String, bytes::Bytes, OrchestrationManifest)>> {

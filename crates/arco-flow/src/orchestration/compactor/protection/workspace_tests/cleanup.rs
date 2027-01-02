@@ -1,5 +1,5 @@
-//! Orphan cleanup and export of a protected workspace. Both need the complete
-//! history, and cleanup deletes nothing without it.
+//! Orphan report and export of a protected workspace. Both need the complete
+//! history. Nothing here deletes an orphan: every repair is refused.
 
 use std::ops::Range;
 use std::sync::Mutex;
@@ -11,47 +11,19 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 
 use super::*;
-use crate::orchestration::compactor::{OrchestrationReconciler, OrchestrationReconciliationReport};
+use crate::orchestration::compactor::{
+    OrchestrationReconciler, OrchestrationReconciliationReport, OrchestrationRepairScope,
+};
 use crate::paths::{orchestration_base_snapshot_dir, orchestration_l0_dir};
 
 const MANIFESTS: &str = "state/orchestration/manifests/";
 
 /// Writes the stored pointer again, so that it gets another version, right after
-/// the first read or deletion whose path ends like this.
+/// the next read of one path.
 #[derive(Debug, Default)]
 struct MovingBackend {
     inner: MemoryBackend,
-    move_after: Mutex<Option<(&'static str, String)>>,
-}
-
-impl MovingBackend {
-    fn move_after(&self, operation: &'static str, path: &str) {
-        *self.move_after.lock().unwrap() = Some((operation, path.to_owned()));
-    }
-
-    async fn after(&self, operation: &str, path: &str) -> arco_core::Result<()> {
-        let armed = {
-            let mut armed = self.move_after.lock().unwrap();
-            let hit = armed
-                .as_ref()
-                .is_some_and(|(on, end)| *on == operation && path.ends_with(end.as_str()));
-            hit.then(|| armed.take()).flatten()
-        };
-        if armed.is_some() {
-            let pointer = self
-                .inner
-                .list("")
-                .await?
-                .into_iter()
-                .find(|object| object.path.ends_with(orchestration_manifest_pointer_path()));
-            let path = pointer.unwrap().path;
-            let bytes = self.inner.get(&path).await?;
-            self.inner
-                .put(&path, bytes, WritePrecondition::None)
-                .await?;
-        }
-        Ok(())
-    }
+    move_after: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -70,7 +42,19 @@ impl StorageBackend for MovingBackend {
 
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         let bytes = self.inner.get(path).await?;
-        self.after("get", path).await?;
+        let armed = self
+            .move_after
+            .lock()
+            .unwrap()
+            .take_if(|armed| path.ends_with(armed.as_str()));
+        if let Some(armed) = armed {
+            let root = path.strip_suffix(armed.as_str()).unwrap();
+            let pointer = format!("{root}{}", orchestration_manifest_pointer_path());
+            let stored = self.inner.get(&pointer).await?;
+            self.inner
+                .put(&pointer, stored, WritePrecondition::None)
+                .await?;
+        }
         Ok(bytes)
     }
 
@@ -88,8 +72,7 @@ impl StorageBackend for MovingBackend {
     }
 
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
-        self.inner.delete(path).await?;
-        self.after("delete", path).await
+        self.inner.delete(path).await
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
@@ -176,52 +159,175 @@ async fn report_of_everything(storage: &ScopedStorage) -> OrchestrationReconcili
     })
 }
 
-#[tokio::test]
-async fn cleanup_deletes_only_what_no_manifest_refers_to() {
-    let _admission = admit_completion_record();
-    let storage = memory();
-    let history = history(&storage).await;
-    let before = inventory(&storage).await;
-    let orphans = add_orphans(&storage).await;
+/// Every directory and manifest that a report calls an orphan.
+fn reported(report: &OrchestrationReconciliationReport) -> Vec<&String> {
+    report
+        .orphan_manifest_snapshots
+        .iter()
+        .chain(&report.orphan_base_dirs)
+        .chain(&report.orphan_l0_dirs)
+        .collect()
+}
 
-    let reconciler = reconciler(&storage);
-    let report = reconciler.check().await.unwrap();
-    assert_eq!(report.current_manifest_path.as_ref(), history.last());
-    assert_eq!(report.orphan_manifest_snapshots, orphans[..1]);
-    assert_eq!(report.orphan_base_dirs.len(), 1);
-    assert_eq!(report.orphan_l0_dirs.len(), 1);
-    // A fresh report deletes nothing.
-    let deferred = reconciler.repair(&report).await.unwrap();
-    assert_eq!((deferred.deleted_objects, deferred.deferred_paths), (0, 3));
-
-    let repaired = reconciler.repair(&aged(report)).await.unwrap();
-    assert_eq!(repaired.deleted_objects, 3);
-    assert_eq!(inventory(&storage).await, before);
-    // A report that names the whole history does not delete any of it either.
-    let everything = report_of_everything(&storage).await;
-    let repaired = reconciler.repair(&everything).await.unwrap();
-    assert_eq!(repaired.deleted_objects, 0);
-    assert_eq!(inventory(&storage).await, before);
+fn directory(path: &str) -> &str {
+    path.rsplit_once('/').unwrap().0
 }
 
 #[tokio::test]
-async fn cleanup_of_a_refused_workspace_deletes_nothing() {
+async fn a_report_names_only_what_no_manifest_refers_to() {
+    let _admission = admit_completion_record();
+    let storage = memory();
+    let history = history(&storage).await;
+    let reconciler = reconciler(&storage);
+    let report = reconciler.check().await.unwrap();
+    assert!(reported(&report).is_empty(), "{report:?}");
+    assert_eq!(report.current_manifest_path.as_ref(), history.last());
+
+    let orphans = add_orphans(&storage).await;
+    let before = inventory(&storage).await;
+    let report = reconciler.check().await.unwrap();
+    assert_eq!(
+        reported(&report),
+        [&*orphans[0], directory(&orphans[1]), directory(&orphans[2])]
+    );
+    assert_eq!(inventory(&storage).await, before);
+}
+
+/// An earlier life of this scope: an ordinary workspace with the same orphans.
+async fn report_before_the_protection(
+    storage: &ScopedStorage,
+) -> OrchestrationReconciliationReport {
+    MicroCompactor::provision_workspace(storage).await.unwrap();
+    append_events_and_compact(
+        &LedgerWriter::new(storage.clone()),
+        None,
+        vec![triggered("unprotected")],
+    )
+    .await
+    .unwrap();
+    add_orphans(storage).await;
+    let report = MicroCompactor::new(storage.clone())
+        .reconciler()
+        .check()
+        .await
+        .unwrap();
+    assert_eq!(reported(&report).len(), 3);
+    for object in storage.backend().list("").await.unwrap() {
+        storage.backend().delete(&object.path).await.unwrap();
+    }
+    aged(report)
+}
+
+/// The refusal comes first: the repair reads and deletes nothing at all.
+#[tokio::test]
+async fn a_repair_of_a_protected_workspace_is_refused_before_any_request() {
+    let _admission = admit_completion_record();
+    let backend = Arc::new(ListDeniedBackend::default());
+    let storage = ScopedStorage::new(backend.full_access(), "tenant", "workspace").unwrap();
+    let earlier = report_before_the_protection(&storage).await;
+    history(&storage).await;
+    add_orphans(&storage).await;
+    let fresh = reconciler(&storage).check().await.unwrap();
+    assert_eq!(reported(&fresh).len(), 3);
+    let everything = report_of_everything(&storage).await;
+    let before = inventory(&storage).await;
+
+    let watched = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+    backend.take_operations();
+    for (name, report) in [
+        ("fresh", fresh.clone()),
+        ("aged", aged(fresh)),
+        ("names everything", everything.clone()),
+        ("from before the protection", earlier.clone()),
+    ] {
+        for scope in [
+            OrchestrationRepairScope::Full,
+            OrchestrationRepairScope::CurrentHeadOnly,
+        ] {
+            let result = reconciler(&watched).repair_with_scope(&report, scope).await;
+            // The listing first, so that a failure names what was lost.
+            let after = inventory(&storage).await;
+            let deleted: Vec<_> = before
+                .keys()
+                .filter(|path| !after.contains_key(*path))
+                .collect();
+            assert!(deleted.is_empty(), "{name}, {scope:?}: deleted {deleted:?}");
+            assert_eq!(after, before, "{name}, {scope:?}");
+            assert!(
+                matches!(&result, Err(Error::ProtectedWorkspace { message })
+                    if message.contains("refused orphan deletion")),
+                "{name}, {scope:?}: {result:?}"
+            );
+            assert_eq!(backend.take_operations(), Vec::<String>::new(), "{name}");
+        }
+    }
+
+    // An ordinary component cannot read the history, so it deletes nothing either.
+    let ordinary = MicroCompactor::new(storage.clone()).reconciler();
+    assert!(ordinary.check().await.is_err());
+    for report in [everything, earlier] {
+        assert!(ordinary.repair(&report).await.is_err());
+        assert_eq!(inventory(&storage).await, before);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_workspace_gets_no_report() {
     let _admission = admit_completion_record();
     for (broken, expected, why) in Broken::ALL {
         let storage = broken.build().await;
-        add_orphans(&storage).await;
-        let report = report_of_everything(&storage).await;
-        let before = inventory(&storage).await;
-        let reconciler = reconciler(&storage);
-        for (name, result) in [
-            ("check", reconciler.check().await.map(drop)),
-            ("repair", reconciler.repair(&report).await.map(drop)),
-        ] {
-            let (advice, message) = refusal(result);
-            assert_eq!(advice, expected, "{broken:?}, {name}: {message}");
-            assert!(message.contains(why), "{broken:?}, {name}: {message}");
+        let (advice, message) = refusal(reconciler(&storage).check().await);
+        assert_eq!(advice, expected, "{broken:?}: {message}");
+        assert!(message.contains(why), "{broken:?}: {message}");
+    }
+}
+
+/// Which directory a manifest names wrongly.
+#[derive(Debug, Clone, Copy)]
+enum Directory {
+    Delta,
+    Base,
+}
+
+/// Readers follow the artifact path, and the report goes by the directory ID. If the
+/// two differ, the directory that holds live data looks like an orphan.
+#[tokio::test]
+async fn a_manifest_that_names_another_directory_is_damaged() {
+    let _admission = admit_completion_record();
+    for form in [Directory::Delta, Directory::Base] {
+        let storage = memory();
+        history(&storage).await;
+        // The next publication merges everything into a base snapshot.
+        edit_selected_manifest(&storage, |stored| {
+            stored["l0_limits"]["max_count"] = json!(1);
+        })
+        .await;
+        publish(&storage, "merged").await;
+        publish(&storage, "after").await;
+        let report = reconciler(&storage).check().await.unwrap();
+        assert!(reported(&report).is_empty(), "{form:?}: {report:?}");
+
+        // The third manifest has deltas, and the last one has the base snapshot.
+        let paths = manifests(&storage).await;
+        let (path, id) = match form {
+            Directory::Delta => (&paths[2], "/l0_deltas/0/delta_id"),
+            Directory::Base => (&paths[4], "/base_snapshot/snapshot_id"),
+        };
+        let stored = storage.get_raw(path).await.unwrap();
+        let mut stored: Value = serde_json::from_slice(&stored).unwrap();
+        let named = stored.pointer_mut(id).unwrap();
+        assert!(named.is_string(), "{form:?}: {named}");
+        *named = json!(Ulid::new().to_string());
+        overwrite(&storage, path, serde_json::to_vec(&stored).unwrap()).await;
+
+        match reconciler(&storage).check().await {
+            Ok(report) => panic!("{form:?}: reported {:?}", reported(&report)),
+            Err(error) => {
+                let (advice, message) = refusal::<()>(Err(error));
+                assert_eq!(advice, Advice::CheckRecovery);
+                assert!(message.contains("other directories"), "{form:?}: {message}");
+            }
         }
-        assert_eq!(inventory(&storage).await, before, "{broken:?}");
     }
 }
 
@@ -278,7 +384,7 @@ impl Gap {
 }
 
 #[tokio::test]
-async fn an_incomplete_history_is_neither_cleaned_nor_exported() {
+async fn an_incomplete_history_is_neither_reported_nor_exported() {
     let _admission = admit_completion_record();
     for gap in Gap::ALL {
         let storage = memory();
@@ -289,102 +395,60 @@ async fn an_incomplete_history_is_neither_cleaned_nor_exported() {
         let (compactor, _) = protected_component(&storage);
         let _ = compactor.admit_effects().await.unwrap();
 
-        let report = report_of_everything(&storage).await;
-        let before = inventory(&storage).await;
-        let reconciler = compactor.reconciler();
-        for result in [
-            reconciler.check().await.map(drop),
-            reconciler.repair(&report).await.map(drop),
-        ] {
-            let (advice, message) = refusal(result);
-            assert_eq!(advice, Advice::CheckRecovery, "{gap:?}: {message}");
-        }
+        let (advice, message) = refusal(compactor.reconciler().check().await);
+        assert_eq!(advice, Advice::CheckRecovery, "{gap:?}: {message}");
         let exported = compactor.export_selected_cut().await;
         assert!(exported.is_err(), "{gap:?}");
-        assert_eq!(inventory(&storage).await, before, "{gap:?}");
     }
 }
 
 #[tokio::test]
-async fn a_history_over_the_limit_stops_cleanup() {
+async fn a_history_over_the_limit_gets_no_report() {
     let _admission = admit_completion_record();
-    let storage = memory();
-    history(&storage).await;
-    add_orphans(&storage).await;
-    let report = aged(reconciler(&storage).check().await.unwrap());
-    let before = inventory(&storage).await;
-
-    let limited = reconciler(&storage).with_max_history(2);
-    for result in [
-        limited.check().await.map(drop),
-        limited.repair(&report).await.map(drop),
-    ] {
-        let error = result.expect_err("three manifests");
-        // Nothing is wrong with the workspace itself.
-        assert_eq!(error.workspace_refusal_message(), None);
-        assert!(error.to_string().contains("more than 2 manifests"));
-    }
-    assert_eq!(inventory(&storage).await, before);
+    let backend = Arc::new(ListDeniedBackend::default());
+    let storage = ScopedStorage::new(backend.full_access(), "tenant", "workspace").unwrap();
+    let history = history(&storage).await;
+    let watched = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+    let limited = reconciler(&watched).with_max_history(2);
+    let error = limited.check().await.expect_err("three manifests");
+    // Nothing is wrong with the workspace itself.
+    assert_eq!(error.workspace_refusal_message(), None);
+    assert!(error.to_string().contains("more than 2 manifests"));
+    // The manifest beyond the limit was not read.
+    let operations = backend.take_operations();
+    let read = |path: &String| operations.iter().any(|done| done.ends_with(path.as_str()));
+    assert_eq!([0, 1, 2].map(|at| read(&history[at])), [false, true, true]);
 
     let enough = reconciler(&storage).with_max_history(3);
-    assert_eq!(enough.repair(&report).await.unwrap().deleted_objects, 3);
-}
-
-fn assert_changed(result: Result<()>) {
-    let error = result.expect_err("another pointer version");
-    assert!(
-        matches!(&error, Error::Core(arco_core::Error::PreconditionFailed { message })
-            if message.contains("changed during orphan cleanup")),
-        "{error:?}"
-    );
+    assert!(reported(&enough.check().await.unwrap()).is_empty());
 }
 
 #[tokio::test]
-async fn cleanup_stops_when_the_pointer_changes() {
+async fn there_is_no_report_if_the_pointer_changes_during_the_walk() {
     let _admission = admit_completion_record();
     let backend = Arc::new(MovingBackend::default());
     let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
     let history = history(&storage).await;
-    let orphans = add_orphans(&storage).await;
-    let reconciler = reconciler(&storage);
-    let report = aged(reconciler.check().await.unwrap());
-    let pointer = orchestration_manifest_pointer_path();
-    let contents = async || {
-        let mut contents = inventory(&storage).await;
-        contents.retain(|path, _| !path.ends_with(pointer));
-        contents
-    };
-    let before = contents().await;
-
-    // During the walk: nothing is deleted.
-    backend.move_after("get", &history[0]);
-    assert_changed(reconciler.check().await.map(drop));
-    backend.move_after("get", &history[0]);
-    assert_changed(reconciler.repair(&report).await.map(drop));
-    assert_eq!(contents().await, before);
-
-    // After the first deletion: nothing more is deleted.
-    backend.move_after("delete", &orphans[0]);
-    assert_changed(reconciler.repair(&report).await.map(drop));
-    let mut expected = before.clone();
-    expected.retain(|path, _| !path.ends_with(&orphans[0]));
-    assert_eq!(expected.len(), before.len() - 1);
-    assert_eq!(contents().await, expected);
-
-    // The next pass finishes the work.
-    let repaired = reconciler.repair(&report).await.unwrap();
-    assert_eq!(repaired.deleted_objects, 2);
+    *backend.move_after.lock().unwrap() = Some(history[0].clone());
+    let error = reconciler(&storage)
+        .check()
+        .await
+        .expect_err("another pointer version");
+    assert!(
+        matches!(&error, Error::Core(arco_core::Error::PreconditionFailed { message })
+            if message.contains("changed while its history was read")),
+        "{error:?}"
+    );
+    reconciler(&storage).check().await.unwrap();
 }
 
 #[tokio::test]
-async fn cleanup_deletes_nothing_under_a_pending_or_claimed_pointer() {
+async fn a_pending_or_claimed_pointer_gets_a_report() {
     let _admission = admit_completion_record();
     let pending = memory();
     activate(&pending).await;
-    add_orphans(&pending).await;
     let claimed = memory();
     history(&claimed).await;
-    add_orphans(&claimed).await;
     let (compactor, _) = protected_component(&claimed);
     let lease = compactor.acquire_push_compaction_lease().await.unwrap();
     compactor
@@ -394,12 +458,9 @@ async fn cleanup_deletes_nothing_under_a_pending_or_claimed_pointer() {
     lease.release().await.unwrap();
 
     for storage in [pending, claimed] {
-        let before = inventory(&storage).await;
-        let reconciler = reconciler(&storage);
-        let report = aged(reconciler.check().await.unwrap());
-        assert_eq!(report.orphan_manifest_snapshots.len(), 1);
-        assert!(reconciler.repair(&report).await.is_err());
-        assert_eq!(inventory(&storage).await, before);
+        add_orphans(&storage).await;
+        let report = reconciler(&storage).check().await.unwrap();
+        assert_eq!(reported(&report).len(), 3, "{report:?}");
     }
 }
 
@@ -424,11 +485,4 @@ async fn an_export_holds_the_whole_protected_history() {
         ordinary.export_selected_cut().await,
         Err(Error::ProtectedWorkspace { .. })
     ));
-    // An ordinary cleanup cannot read the history, so it deletes nothing.
-    let report = report_of_everything(&storage).await;
-    let before = inventory(&storage).await;
-    let reconciler = ordinary.reconciler();
-    assert!(reconciler.check().await.is_err());
-    assert!(reconciler.repair(&report).await.is_err());
-    assert_eq!(inventory(&storage).await, before);
 }

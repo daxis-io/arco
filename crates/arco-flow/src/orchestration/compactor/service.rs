@@ -97,6 +97,7 @@ use durable_push::DurableAdmission;
 pub(in crate::orchestration) use durable_push::refuse_durable_push_journal;
 pub use push_recovery::ClaimedPushAcknowledgment;
 use push_recovery::{OriginalPushPut, PushCapture, PushCaptureTarget};
+pub(super) use replay::bound_artifacts;
 
 #[derive(Clone, Copy)]
 enum PublicationMode<'a> {

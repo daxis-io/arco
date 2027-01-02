@@ -163,19 +163,7 @@ impl MicroCompactor {
             if &OrchestrationPublicationWitness::for_events(&events).map_err(invalid)? != witness {
                 return Err(invalid("event witness mismatch"));
             }
-            for (directory, file, artifact) in projection_artifacts(&manifest)? {
-                let hash = artifact
-                    .checksum_sha256()
-                    .ok_or_else(|| invalid("missing artifact checksum"))?;
-                if !hash
-                    .strip_prefix("sha256:")
-                    .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    return Err(invalid("invalid artifact SHA-256"));
-                }
-                if hash_suffixed_artifact_path(&directory, &file, hash) != artifact.path() {
-                    return Err(invalid("non-canonical projection artifact path"));
-                }
+            for (artifact, hash) in bound_artifacts(&manifest)? {
                 let bytes = read_object(&self.storage, &mut objects, artifact.path()).await?;
                 if artifact.byte_size() != Some(bytes.len() as u64)
                     || sha256_prefixed(bytes) != hash
@@ -501,6 +489,33 @@ fn restored(
         repair_pending: false,
         published: false,
     }
+}
+
+/// Returns every artifact of a manifest with its hash, and requires that its path is
+/// the one which the ID of its directory and the hash give.
+///
+/// Readers follow the path. Whoever keeps or reports directories goes by the ID.
+pub(in crate::orchestration::compactor) fn bound_artifacts(
+    manifest: &OrchestrationManifest,
+) -> Result<Vec<(&TableArtifact, &str)>> {
+    projection_artifacts(manifest)?
+        .into_iter()
+        .map(|(directory, file, artifact)| {
+            let hash = artifact
+                .checksum_sha256()
+                .ok_or_else(|| invalid("missing artifact checksum"))?;
+            if !hash
+                .strip_prefix("sha256:")
+                .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(invalid("invalid artifact SHA-256"));
+            }
+            if hash_suffixed_artifact_path(&directory, &file, hash) != artifact.path() {
+                return Err(invalid("non-canonical projection artifact path"));
+            }
+            Ok((artifact, hash))
+        })
+        .collect()
 }
 
 fn projection_artifacts(

@@ -1,39 +1,47 @@
-//! Orphan cleanup of a protected workspace.
+//! Orphan report of a protected workspace. It never deletes.
 //!
 //! A protected history has no exceptions: its pointer, its reservation and every
 //! manifest have one origin, and it goes back to a first publication that replaced
-//! the pending pointer. So the walk reads all of it, or fails. Cleanup deletes
-//! nothing if
+//! the pending pointer. So the walk reads all of it, or fails. There is no report if
 //!
 //! - the workspace is not admitted, which includes a missing pointer, an ordinary
 //!   one, and a retired root manifest under a pending pointer;
 //! - a manifest is missing, damaged, or not the predecessor of the one before it;
+//! - a manifest names a directory that is not the one of its artifacts;
 //! - the history has more than [`MAX_HISTORY`] manifests;
 //! - the pointer changed while the walk ran.
 //!
-//! It reads the pointer again before each manifest or directory that it deletes, and
-//! stops there if it changed. What it deleted before was unreferenced under the
-//! earlier pointer. Storage cannot bind that read and the deletion together. Between
-//! them, as in an ordinary workspace, only the quarantine of the report protects an
-//! object that a slow publication is about to select.
+//! A reported path is a candidate. A publication that is still running has written
+//! some of its objects, and no manifest refers to them yet.
 //!
-//! A claimed pointer can be checked, but a repair refuses it, as in an ordinary
-//! workspace.
-
-use arco_core::ScopedStorage;
+//! # Why a repair is refused
+//!
+//! Two things are missing before a deletion can be safe here. The age of the report
+//! replaces neither.
+//!
+//! 1. A way to end every outstanding right to publish, and to keep publications out
+//!    while a deletion runs. A publisher can pause between its last check of the lock
+//!    and its pointer write for longer than any report age. Its conditional write
+//!    still succeeds if the pointer did not change, and then it selects objects that
+//!    a cleanup deleted meanwhile.
+//! 2. A deletion bound to the version of the object that was judged. Manifest IDs
+//!    are reused: after one repair deletes an abandoned manifest, a publication can
+//!    write and select that path again, and a second repair with the same report
+//!    would delete it. Another read before a plain delete does not close that gap.
 
 use super::{OrchestrationReconciler, ProtectedReferences};
 use crate::error::{Error, Result};
 use crate::orchestration::compactor::MicroCompactor;
 use crate::orchestration::compactor::pointer::{self, LogicalPointer, ReadPointer};
 use crate::orchestration::compactor::protection::damaged_state;
+use crate::orchestration::compactor::service::bound_artifacts;
 use crate::orchestration::state::SelectedAncestry;
 use crate::paths::orchestration_manifest_pointer_path;
 
 /// Most manifests of one history that a walk reads.
 ///
-/// It bounds the time and the memory of one pass. A longer history is not damaged,
-/// but its cleanup stays off, and each pass says so.
+/// It bounds the time and the memory of one report. A longer history is not damaged,
+/// but it gets no report. The walk reads no manifest beyond the limit.
 pub(super) const MAX_HISTORY: usize = 65_536;
 
 /// Walks the history of a protected workspace for the compactor that serves it.
@@ -60,16 +68,17 @@ impl MicroCompactor {
 }
 
 impl ProtectedWalk {
+    /// Refuses to delete anything. The module documentation says what is missing.
+    pub(super) fn refuse_repair(&self) -> Result<()> {
+        self.compactor
+            .require_unprotected_mode("orphan deletion, which is report-only here")
+    }
+
     /// Returns everything that the complete history refers to.
-    pub(super) async fn references(&self, mode: ReadPointer) -> Result<ProtectedReferences> {
-        // Both of these read a version. Only the second one is for effects.
-        let mode = match mode {
-            ReadPointer::Logical => ReadPointer::Versioned,
-            _ => ReadPointer::LegacyWrite,
-        };
+    pub(super) async fn references(&self) -> Result<ProtectedReferences> {
         let storage = self.compactor.scoped_storage();
         let workspace = self.compactor.workspace_mode();
-        let observed = pointer::read_as(storage, workspace, mode).await?;
+        let observed = pointer::read_as(storage, workspace, ReadPointer::Versioned).await?;
         let _admission = self.compactor.admit_selection(&observed.decoded).await?;
         let version = observed
             .physical_version
@@ -77,14 +86,21 @@ impl ProtectedWalk {
         let mut references = ProtectedReferences::default();
         if matches!(observed.decoded.logical, LogicalPointer::Selected(_)) {
             let mut ancestry = SelectedAncestry::new(storage, &observed.decoded)?;
-            while let Some((path, _, manifest)) = ancestry.next().await? {
+            while !ancestry.is_finished() {
                 if references.hops.len() == self.max_history {
                     return Err(Error::storage(format!(
-                        "orphan cleanup of this workspace is off: its history has more than {} \
-                         manifests; nothing was deleted",
+                        "this workspace gets no orphan report: its history has more than {} \
+                         manifests",
                         self.max_history
                     )));
                 }
+                let Some((path, _, manifest)) = ancestry.next().await? else {
+                    break;
+                };
+                // The directories below come from IDs, and readers use the paths.
+                bound_artifacts(&manifest).map_err(|_| {
+                    damaged_state("a manifest names other directories than its artifacts have")
+                })?;
                 let first = manifest.previous_manifest_path.is_none();
                 if manifest
                     .replay
@@ -101,15 +117,22 @@ impl ProtectedWalk {
                 references.record_hop(path, &manifest);
             }
         }
-        require_pointer_version(storage, &version).await?;
-        references.pinned_pointer_version = Some(version);
+        let current = storage
+            .head_raw(orchestration_manifest_pointer_path())
+            .await?;
+        if current.is_none_or(|current| current.version != version) {
+            return Err(arco_core::Error::PreconditionFailed {
+                message: "the orchestration pointer changed while its history was read".into(),
+            }
+            .into());
+        }
         Ok(references)
     }
 }
 
+#[cfg(test)]
 impl OrchestrationReconciler {
     /// Lowers the limit of a protected walk.
-    #[cfg(test)]
     #[must_use]
     pub(in crate::orchestration::compactor) const fn with_max_history(
         mut self,
@@ -120,31 +143,4 @@ impl OrchestrationReconciler {
         }
         self
     }
-
-    /// Requires that the pointer is still the one that the walk started from. An
-    /// ordinary workspace has no such rule, and this reads nothing there.
-    pub(super) async fn require_pinned_pointer(
-        &self,
-        references: &ProtectedReferences,
-    ) -> Result<()> {
-        match &references.pinned_pointer_version {
-            Some(version) => require_pointer_version(&self.storage, version).await,
-            None => Ok(()),
-        }
-    }
-}
-
-async fn require_pointer_version(storage: &ScopedStorage, version: &str) -> Result<()> {
-    let current = storage
-        .head_raw(orchestration_manifest_pointer_path())
-        .await?;
-    if current.is_some_and(|current| current.version == version) {
-        return Ok(());
-    }
-    Err(arco_core::Error::PreconditionFailed {
-        message: "the orchestration pointer changed during orphan cleanup; nothing more was \
-                  deleted"
-            .into(),
-    }
-    .into())
 }

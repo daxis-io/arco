@@ -247,13 +247,24 @@ does not record a required capability, do not add the capability to it: that wou
 only relabel a history that was made without it. Recovery then needs a protected
 cut that was verified separately.
 
-Orphan cleanup of a protected workspace reads its complete history first. It deletes
-nothing if the workspace is refused, if a manifest is missing or damaged, or if the
-history has more than 65,536 manifests. A longer history is not damaged, but its
-cleanup stays off and each pass reports the limit. If the pointer changes during a
-pass, the pass stops with a conflict and deletes nothing more. Run it again when the
-workspace publishes less. A repair also refuses a pointer that a claimed push holds,
-as in an ordinary workspace.
+`/internal/reconcile` only reports orphans of a protected workspace. A request with
+`repair` gets 409 `PROTECTED_WORKSPACE`, and nothing is deleted. The same is true for
+repair automation: use its dry-run mode, because enforcement fails in each run that
+finds an orphan. The report reads the complete history first. There is no report if
+the workspace is refused, if a manifest is missing or damaged, if the history has more
+than 65,536 manifests, or if the pointer changes meanwhile. A longer history is not
+damaged. A reported path is a candidate only, because a running publication has
+written objects that no manifest refers to yet.
+
+**Do not delete a reported path by hand.** Two conditions must be met before any
+deletion is enabled. The age of a report replaces neither:
+
+1. Every outstanding right to publish can be ended, and no publication can run during
+   the deletion. Without this, a publisher that pauses before its pointer write can
+   resume after the deletion and select objects that no longer exist.
+2. Each deletion is bound to the version of the object that was judged. Manifest IDs
+   are reused. Without this, a second cleanup with the same report can delete a
+   manifest that was published again under the same path.
 
 ### After activation
 

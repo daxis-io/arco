@@ -85,6 +85,12 @@ pub const WORKER_PULL_IMMEDIATE_WAKE_V1: &str = "worker_pull.immediate_wake.v1";
 /// host configured as ready, and no host acknowledges a wake without it.
 pub const WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1: &str = "worker_pull.wake_acknowledgement.v1";
 
+/// Runs are counted from their task rows once an event is folded completely.
+///
+/// It is not in [`SUPPORTED_FOLD_CAPABILITIES`]: this build refuses it in every request, event and
+/// manifest, so no workspace can record it yet. Only unit tests admit it.
+pub const COMPLETION_RECORD_V1: &str = "completion_record.v1";
+
 /// Every fold capability this build implements, sorted.
 pub const SUPPORTED_FOLD_CAPABILITIES: &[&str] = &[
     DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1,
@@ -97,6 +103,10 @@ pub const SUPPORTED_FOLD_CAPABILITIES: &[&str] = &[
 /// Returns whether this build implements `capability`.
 #[must_use]
 pub fn is_supported(capability: &str) -> bool {
+    #[cfg(test)]
+    if capability == COMPLETION_RECORD_V1 && test_admission::is_admitted() {
+        return true;
+    }
     SUPPORTED_FOLD_CAPABILITIES.contains(&capability)
 }
 
@@ -144,9 +154,51 @@ where
         .collect()
 }
 
+/// Admits [`COMPLETION_RECORD_V1`] on the current thread of a unit test. The
+/// module is not part of any other build, whatever its features are.
+#[cfg(test)]
+pub(crate) mod test_admission {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ADMITTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Withdraws the admission when it is dropped.
+    #[must_use]
+    pub struct Admission(());
+
+    impl Drop for Admission {
+        fn drop(&mut self) {
+            ADMITTED.set(false);
+        }
+    }
+
+    pub fn admit_completion_record() -> Admission {
+        ADMITTED.set(true);
+        Admission(())
+    }
+
+    pub fn is_admitted() -> bool {
+        ADMITTED.get()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_records_are_refused_unless_a_test_admits_them() {
+        let requested = BTreeSet::from([COMPLETION_RECORD_V1.to_owned()]);
+        assert!(!SUPPORTED_FOLD_CAPABILITIES.contains(&COMPLETION_RECORD_V1));
+        assert_eq!(first_unsupported(&requested), Some(COMPLETION_RECORD_V1));
+        {
+            let _admission = test_admission::admit_completion_record();
+            assert_eq!(first_unsupported(&requested), None);
+        }
+        assert_eq!(first_unsupported(&requested), Some(COMPLETION_RECORD_V1));
+    }
 
     #[test]
     fn registry_lists_every_capability_once_in_sorted_order() {

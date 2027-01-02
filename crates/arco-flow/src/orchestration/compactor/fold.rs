@@ -1266,6 +1266,42 @@ impl IdempotencyKeyRow {
     }
 }
 
+/// The task rows of one run, counted by state.
+#[derive(Debug, Clone, Copy, Default)]
+struct RunTaskCounts {
+    rows: u32,
+    completed: u32,
+    succeeded: u32,
+    failed: u32,
+    skipped: u32,
+    cancelled: u32,
+}
+
+impl RunTaskCounts {
+    const fn agree_with(self, run: &RunRow) -> bool {
+        self.rows == run.tasks_total
+            && self.completed == run.tasks_completed
+            && self.succeeded == run.tasks_succeeded
+            && self.failed == run.tasks_failed
+            && self.skipped == run.tasks_skipped
+            && self.cancelled == run.tasks_cancelled
+    }
+
+    /// `run` with these counters. Its total never shrinks: a task without a row
+    /// is a task that has not finished.
+    fn applied_to(self, run: &RunRow) -> RunRow {
+        RunRow {
+            tasks_total: run.tasks_total.max(self.rows),
+            tasks_completed: self.completed,
+            tasks_succeeded: self.succeeded,
+            tasks_failed: self.failed,
+            tasks_skipped: self.skipped,
+            tasks_cancelled: self.cancelled,
+            ..run.clone()
+        }
+    }
+}
+
 /// Fold state accumulator.
 ///
 /// Holds the current state being built from events.
@@ -1355,6 +1391,15 @@ pub struct FoldState {
     /// Transient fold mode selected by the publication's partition ordering marker.
     pub(crate) partition_materialization_order: bool,
 
+    /// Transient fold mode selected by `completion_record.v1` as the folded publication records it.
+    /// A run's counters are then counted from its task rows once an event is folded completely,
+    /// instead of being raised with each task change.
+    pub(crate) recount_runs: bool,
+
+    /// Whether the run of the event being folded already disagreed with its task rows before that
+    /// event. Set only under [`Self::recount_runs`], and only while an event is folded.
+    run_counters_disagreed: bool,
+
     /// Tenant secret for HMAC-based `run_id` generation.
     /// Default is empty (for testing); should be set in production.
     pub tenant_secret: Redacted<Vec<u8>>,
@@ -1411,12 +1456,21 @@ impl FoldState {
         self.fold_event_with_rivers_retry(event, false);
     }
 
-    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     pub(crate) fn fold_event_with_rivers_retry(
         &mut self,
         event: &OrchestrationEvent,
         rivers_retry: bool,
     ) {
+        #[cfg(test)]
+        let twin = run_counter_tests::recounted_twin(self, event, rivers_retry);
+        self.fold_one_event(event, rivers_retry);
+        self.run_counters_disagreed = false;
+        #[cfg(test)]
+        run_counter_tests::assert_twin(twin.as_ref(), self, event);
+    }
+
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    fn fold_one_event(&mut self, event: &OrchestrationEvent, rivers_retry: bool) {
         if matches!(event.data, OrchestrationEventData::Unknown) {
             let event_type = match event.event_type.as_str() {
                 "TaskLeaseExpired" => "TaskLeaseExpired",
@@ -1451,6 +1505,7 @@ impl FoldState {
             }
             return;
         }
+        self.check_run_counters(event);
         let applied: bool;
         match &event.data {
             OrchestrationEventData::RunTriggered {
@@ -1473,12 +1528,7 @@ impl FoldState {
                 );
                 applied = changed;
                 if changed {
-                    self.refresh_catalog_run_index_for_run(
-                        &event.tenant_id,
-                        &event.workspace_id,
-                        run_id,
-                        event.timestamp,
-                    );
+                    self.finish_run_event(event, run_id);
                 }
             }
             OrchestrationEventData::PlanCreated { run_id, tasks, .. } => {
@@ -1491,12 +1541,7 @@ impl FoldState {
                 );
                 applied = changed;
                 if changed {
-                    self.refresh_catalog_run_index_for_run(
-                        &event.tenant_id,
-                        &event.workspace_id,
-                        run_id,
-                        event.timestamp,
-                    );
+                    self.finish_run_event(event, run_id);
                 }
             }
             OrchestrationEventData::TaskStarted {
@@ -1516,12 +1561,7 @@ impl FoldState {
                 );
                 applied = changed;
                 if changed {
-                    self.refresh_catalog_run_index_for_run(
-                        &event.tenant_id,
-                        &event.workspace_id,
-                        run_id,
-                        event.timestamp,
-                    );
+                    self.finish_run_event(event, run_id);
                 }
             }
             OrchestrationEventData::TaskHeartbeat {
@@ -1538,12 +1578,7 @@ impl FoldState {
                     self.fold_task_heartbeat(run_id, task_key, *attempt, attempt_id, ts, event);
                 applied = changed;
                 if changed {
-                    self.refresh_catalog_run_index_for_run(
-                        &event.tenant_id,
-                        &event.workspace_id,
-                        run_id,
-                        event.timestamp,
-                    );
+                    self.finish_run_event(event, run_id);
                 }
             }
             OrchestrationEventData::TaskLeaseExpired { .. } => {
@@ -1590,18 +1625,12 @@ impl FoldState {
                         *attempt,
                         attempt_id,
                         *outcome == TaskOutcome::Succeeded,
-                        &event.tenant_id,
-                        &event.workspace_id,
+                        event,
                     );
                 }
                 applied = changed;
                 if changed {
-                    self.refresh_catalog_run_index_for_run(
-                        &event.tenant_id,
-                        &event.workspace_id,
-                        run_id,
-                        event.timestamp,
-                    );
+                    self.finish_run_event(event, run_id);
                 }
             }
             OrchestrationEventData::TaskCompletionRecorded {
@@ -1667,18 +1696,12 @@ impl FoldState {
                         *attempt,
                         attempt_id,
                         *outcome == TaskOutcome::Succeeded,
-                        &event.tenant_id,
-                        &event.workspace_id,
+                        event,
                     );
                 }
                 applied = completion_applied || visibility_applied;
                 if completion_applied || visibility_applied {
-                    self.refresh_catalog_run_index_for_run(
-                        &event.tenant_id,
-                        &event.workspace_id,
-                        run_id,
-                        event.timestamp,
-                    );
+                    self.finish_run_event(event, run_id);
                 }
             }
             OrchestrationEventData::TaskOutputVisibilityChanged {
@@ -1707,12 +1730,7 @@ impl FoldState {
                 );
                 applied = changed;
                 if changed {
-                    self.refresh_catalog_run_index_for_run(
-                        &event.tenant_id,
-                        &event.workspace_id,
-                        run_id,
-                        event.timestamp,
-                    );
+                    self.finish_run_event(event, run_id);
                 }
             }
             OrchestrationEventData::DispatchRequested {
@@ -1735,12 +1753,7 @@ impl FoldState {
                 );
                 applied = changed;
                 if changed {
-                    self.refresh_catalog_run_index_for_run(
-                        &event.tenant_id,
-                        &event.workspace_id,
-                        run_id,
-                        event.timestamp,
-                    );
+                    self.finish_run_event(event, run_id);
                 }
             }
             OrchestrationEventData::DispatchEnqueued {
@@ -1815,12 +1828,7 @@ impl FoldState {
                     self.fold_run_cancel_requested(run_id, &event.event_id, event.timestamp);
                 applied = changed;
                 if changed {
-                    self.refresh_catalog_run_index_for_run(
-                        &event.tenant_id,
-                        &event.workspace_id,
-                        run_id,
-                        event.timestamp,
-                    );
+                    self.finish_run_event(event, run_id);
                 }
             }
 
@@ -2132,6 +2140,7 @@ impl FoldState {
         }
 
         if applied {
+            self.settle_run_of_dispatch_or_timer(event);
             self.record_idempotency_key(event);
             if let OrchestrationEventData::RunRequestRejected { reason, .. } = &event.data
                 && let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key)
@@ -2206,8 +2215,7 @@ impl FoldState {
         attempt: u32,
         attempt_id: &str,
         succeeded: bool,
-        tenant_id: &str,
-        workspace_id: &str,
+        event: &OrchestrationEvent,
     ) -> bool {
         let key = (run_id.to_string(), task_key.to_string());
         let Some(task) = self.tasks.get_mut(&key) else {
@@ -2221,11 +2229,17 @@ impl FoldState {
             .partition(|held| held.attempt <= attempt);
         task.held_output_visibility = later;
         if succeeded {
-            for held in due
+            let due: Vec<_> = due
                 .into_iter()
                 .filter(|held| held.attempt == attempt && held.attempt_id == attempt_id)
-            {
-                self.fold_task_output_visibility_changed(
+                .collect();
+            // A held fact is an earlier event with its own ID. What the
+            // completion did to the run is settled before the fact applies.
+            if !due.is_empty() {
+                self.settle_recounted_run(run_id, &event.event_id, event.timestamp);
+            }
+            for held in due {
+                let applied = self.fold_task_output_visibility_changed(
                     run_id,
                     task_key,
                     held.attempt,
@@ -2236,9 +2250,12 @@ impl FoldState {
                     held.publication.as_ref(),
                     &held.event_id,
                     held.timestamp,
-                    tenant_id,
-                    workspace_id,
+                    &event.tenant_id,
+                    &event.workspace_id,
                 );
+                if applied {
+                    self.settle_recounted_run(run_id, &held.event_id, held.timestamp);
+                }
             }
         }
         true
@@ -2253,14 +2270,17 @@ impl FoldState {
     /// verification settles it. Runs without the binding never qualify.
     #[must_use]
     pub fn run_awaits_publication(&self, run_id: &str) -> bool {
-        let Some(run) = self.runs.get(run_id) else {
-            return false;
-        };
+        self.runs
+            .get(run_id)
+            .is_some_and(|run| self.awaits_publication(run))
+    }
+
+    fn awaits_publication(&self, run: &RunRow) -> bool {
         dependency_release::releases_on_verified_output(run)
             && !run.state.is_terminal()
             && run.tasks_total > 0
             && run.tasks_completed == run.tasks_total
-            && self.has_unverified_required_output(run_id)
+            && self.has_unverified_required_output(&run.run_id)
     }
 
     /// Returns whether a successful task of the run still awaits owner
@@ -2272,6 +2292,139 @@ impl FoldState {
                 && task.state == TaskState::Succeeded
                 && task.output_visibility_state != Some(OutputVisibilityState::Visible)
         })
+    }
+
+    fn count_run_tasks(&self, run_id: &str) -> RunTaskCounts {
+        let mut counts = RunTaskCounts::default();
+        for task in self.tasks.values().filter(|task| task.run_id == run_id) {
+            counts.rows = counts.rows.saturating_add(1);
+            let by_state = match task.state {
+                TaskState::Succeeded => &mut counts.succeeded,
+                TaskState::Failed => &mut counts.failed,
+                TaskState::Skipped => &mut counts.skipped,
+                TaskState::Cancelled => &mut counts.cancelled,
+                TaskState::Planned
+                | TaskState::Blocked
+                | TaskState::Ready
+                | TaskState::Dispatched
+                | TaskState::Running
+                | TaskState::RetryWait => continue,
+            };
+            *by_state = by_state.saturating_add(1);
+            counts.completed = counts.completed.saturating_add(1);
+        }
+        counts
+    }
+
+    /// Reports a run whose stored counters disagree with its task rows, or that
+    /// has fewer rows than its plan had tasks.
+    ///
+    /// This runs before the event is folded. Afterwards the event has changed
+    /// the rows, so a healthy run would look damaged, and the recount would hide
+    /// real damage.
+    fn check_run_counters(&mut self, event: &OrchestrationEvent) {
+        if !self.recount_runs {
+            return;
+        }
+        let Some(run) = event.data.run_id().and_then(|run_id| self.runs.get(run_id)) else {
+            return;
+        };
+        let counts = self.count_run_tasks(&run.run_id);
+        if counts.agree_with(run) {
+            return;
+        }
+        counter!(metrics_names::RUN_COUNTER_MISMATCH_TOTAL).increment(1);
+        tracing::warn!(
+            run_id = %run.run_id,
+            event_id = %event.event_id,
+            event_type = %event.event_type,
+            tasks_total = run.tasks_total,
+            task_rows = counts.rows,
+            tasks_completed = run.tasks_completed,
+            completed_task_rows = counts.completed,
+            "run counters disagree with the task rows of the run"
+        );
+        self.run_counters_disagreed = true;
+    }
+
+    /// Settles the run that `event` changed, and only then refreshes the catalog
+    /// index, which copies the run's state.
+    fn finish_run_event(&mut self, event: &OrchestrationEvent, run_id: &str) {
+        self.settle_recounted_run(run_id, &event.event_id, event.timestamp);
+        self.refresh_catalog_run_index_for_run(
+            &event.tenant_id,
+            &event.workspace_id,
+            run_id,
+            event.timestamp,
+        );
+    }
+
+    /// Dispatch acknowledgements and timers change no task state, so they never
+    /// refreshed the catalog index. They only need it when the recount corrects
+    /// a run that was already damaged.
+    fn settle_run_of_dispatch_or_timer(&mut self, event: &OrchestrationEvent) {
+        if matches!(
+            event.data,
+            OrchestrationEventData::DispatchEnqueued { .. }
+                | OrchestrationEventData::TimerRequested { .. }
+                | OrchestrationEventData::TimerEnqueued { .. }
+                | OrchestrationEventData::TimerFired { .. }
+        ) && let Some(run_id) = event.data.run_id()
+            && self.settle_recounted_run(run_id, &event.event_id, event.timestamp)
+        {
+            self.refresh_catalog_run_index_for_run(
+                &event.tenant_id,
+                &event.workspace_id,
+                run_id,
+                event.timestamp,
+            );
+        }
+    }
+
+    /// Counts a run from its task rows and settles its state, completion time
+    /// and row version. Returns whether the run row changed.
+    ///
+    /// Only under [`Self::recount_runs`]; otherwise each task change has already
+    /// raised the counters. A missing task row counts as not finished, so a
+    /// damaged run stays open. A finished run keeps its state and completion
+    /// time, and one that was already damaged is left as it is.
+    fn settle_recounted_run(
+        &mut self,
+        run_id: &str,
+        event_id: &str,
+        timestamp: DateTime<Utc>,
+    ) -> bool {
+        if !self.recount_runs {
+            return false;
+        }
+        let Some(run) = self.runs.get(run_id) else {
+            return false;
+        };
+        let finished = run.state.is_terminal();
+        if finished && self.run_counters_disagreed {
+            return false;
+        }
+        let mut settled = self.count_run_tasks(run_id).applied_to(run);
+        // Without tasks there is nothing to derive a state from: the plan and
+        // the cancellation of such a run set it themselves.
+        if !finished && settled.tasks_total > 0 {
+            settled.state = self.settled_run_state(&settled);
+            if settled.state.is_terminal() {
+                settled.completed_at =
+                    Some(if dependency_release::releases_on_verified_output(run) {
+                        self.verified_output_run_completed_at(run_id, settled.state)
+                            .unwrap_or(timestamp)
+                    } else {
+                        timestamp
+                    });
+            }
+        }
+        if settled == *run {
+            return false;
+        }
+        settled.row_version = event_id.to_string();
+        self.runs.insert(run_id.to_string(), settled);
+        true
     }
 
     /// The state a run's task counters settle it to: `Triggered` before it has
@@ -2419,7 +2572,14 @@ impl FoldState {
         let run_is_terminal = self.runs.get(run_id).is_some_and(|r| r.state.is_terminal());
         // A bound run that only awaits owner verification has stopped
         // executing: like a terminal run, it is not cancelled.
-        if run_is_terminal || self.run_awaits_publication(run_id) {
+        let awaits_publication = if self.recount_runs {
+            self.runs.get(run_id).is_some_and(|run| {
+                self.awaits_publication(&self.count_run_tasks(run_id).applied_to(run))
+            })
+        } else {
+            self.run_awaits_publication(run_id)
+        };
+        if run_is_terminal || awaits_publication {
             return false;
         }
 
@@ -2460,7 +2620,9 @@ impl FoldState {
                 changed = true;
             }
 
-            if let Some(run) = self.runs.get_mut(run_id) {
+            if !self.recount_runs
+                && let Some(run) = self.runs.get_mut(run_id)
+            {
                 run.tasks_cancelled += 1;
                 run.tasks_completed += 1;
                 run.row_version = event_id.to_string();
@@ -2474,9 +2636,16 @@ impl FoldState {
         } else {
             timestamp
         };
-        if let Some(run) = self.runs.get_mut(run_id)
-            && run.tasks_completed == run.tasks_total
-        {
+        // A recounted run is settled from its rows after the event. Only a run
+        // without tasks is finished here, because it has no row to settle from.
+        let completes = self.runs.get(run_id).is_some_and(|run| {
+            if self.recount_runs {
+                run.tasks_total == 0 && !self.tasks.values().any(|task| task.run_id == run_id)
+            } else {
+                run.tasks_completed == run.tasks_total
+            }
+        });
+        if completes && let Some(run) = self.runs.get_mut(run_id) {
             run.state = RunState::Cancelled;
             run.completed_at = Some(completed_at);
             run.row_version = event_id.to_string();
@@ -2732,12 +2901,7 @@ impl FoldState {
                     .checked_add_signed(chrono::Duration::seconds(jitter))
                     .or(Some(deadline));
             }
-            self.refresh_catalog_run_index_for_run(
-                &event.tenant_id,
-                &event.workspace_id,
-                run_id,
-                event.timestamp,
-            );
+            self.finish_run_event(event, run_id);
         } else {
             counter!(metrics_names::LEASE_EXPIRY_PRECONDITION_FAILED_TOTAL).increment(1);
         }
@@ -3038,6 +3202,7 @@ impl FoldState {
 
             // Update run counters
             if new_state.is_terminal()
+                && !self.recount_runs
                 && let Some(run) = self.runs.get_mut(run_id)
             {
                 run.tasks_completed += 1;
@@ -3327,6 +3492,10 @@ impl FoldState {
         event_id: &str,
         timestamp: DateTime<Utc>,
     ) {
+        // A recounted run is settled once, after the whole event.
+        if self.recount_runs {
+            return;
+        }
         let Some(run) = self.runs.get(run_id) else {
             return;
         };
@@ -3381,7 +3550,9 @@ impl FoldState {
             .materialization_event_id
             .clone()
             .unwrap_or_else(|| event_id.to_string());
-        if let Some(run) = self.runs.get_mut(run_id) {
+        if !self.recount_runs
+            && let Some(run) = self.runs.get_mut(run_id)
+        {
             run.tasks_succeeded = run.tasks_succeeded.saturating_sub(1);
             run.tasks_failed = run.tasks_failed.saturating_add(1);
             run.row_version = event_id.to_string();
@@ -4875,7 +5046,9 @@ impl FoldState {
                     to_propagate.push_back((downstream_key, next_resolution));
 
                     // Update run counters
-                    if let Some(run) = self.runs.get_mut(run_id) {
+                    if !self.recount_runs
+                        && let Some(run) = self.runs.get_mut(run_id)
+                    {
                         run.tasks_completed += 1;
                         match new_state {
                             TaskState::Skipped => run.tasks_skipped += 1,
@@ -5125,6 +5298,11 @@ pub fn merge_backfill_chunk_rows(rows: Vec<BackfillChunkRow>) -> Option<Backfill
 // Advisory lint scope for test code (#331), as for `tests` below.
 #[allow(clippy::cognitive_complexity)]
 mod dependency_release_tests;
+
+#[cfg(test)]
+// Advisory lint scope for test code (#331), as for `tests` below.
+#[allow(clippy::cognitive_complexity)]
+mod run_counter_tests;
 
 #[cfg(test)]
 // Advisory lint scope for test code (#331): the allowed pedantic/nursery

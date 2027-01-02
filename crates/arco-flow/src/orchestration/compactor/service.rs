@@ -541,6 +541,10 @@ impl MicroCompactor {
             fold_capabilities::WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1 => {
                 self.wake_acknowledgement_ready
             }
+            #[cfg(test)]
+            fold_capabilities::COMPLETION_RECORD_V1 => {
+                fold_capabilities::test_admission::is_admitted()
+            }
             _ => false,
         }
     }
@@ -1213,6 +1217,11 @@ impl MicroCompactor {
                 || !required_capabilities.is_empty();
             state.partition_materialization_order =
                 manifest.fold_capabilities.contains(po) || required_capabilities.contains(po);
+            // What this publication records decides, never a setting or the build,
+            // so a history replays to its recorded result.
+            let completion_record = fold_capabilities::COMPLETION_RECORD_V1;
+            state.recount_runs = manifest.fold_capabilities.contains(completion_record)
+                || required_capabilities.contains(completion_record);
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -1266,6 +1275,7 @@ impl MicroCompactor {
                 }
             }
             state.partition_materialization_order = false;
+            state.recount_runs = false;
             if replay.is_some()
                 && let Some(timer_id) = state.clock_timer()
             {
@@ -3942,6 +3952,7 @@ mod tests {
     mod push_pointer_takeover;
     mod push_publish_recovery;
     mod recorded_settings;
+    mod run_counters;
     mod selected_history;
     use super::super::manifest::{MANIFEST_SCHEMA_VERSION_LEGACY, parse_manifest_id};
     use super::super::reconciler::OrchestrationReconciler;

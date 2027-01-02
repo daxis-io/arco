@@ -1,23 +1,56 @@
-# ADR-052 Catalog column identity
+# ADR-052 Column identity
 
 ## Status
 
-Proposed. This change exposes existing registrations. It adds no column mutation, physical mapping, branch or merge operation.
+Accepted on 2027-01-01. An earlier version of this ADR made Arco's own column UUIDs the identity of a column. This version gives that role to the table format.
 
 ## Decision
 
-Arco owns the pair `(table_id, column_id)` within an authorized catalog scope. A reader must check the scope and table fingerprint for the read it is using. Names, positions, storage paths and fingerprints can change independently of identity. Knowing an ID grants no access.
+A column is identified by the Arco table ID plus the field ID that the table format assigned:
 
-Follow [ADR-002](adr-002-id-strategy.md) and keep the UUIDv7 IDs assigned by the [ControlV1 writer](../../crates/arco-catalog/src/catalog_authority.rs) and the [legacy writer](../../crates/arco-catalog/src/writer.rs). Give each new column a fresh ID, including columns created independently on different branches. A retry of the same accepted registration must return the original IDs. A future rename or reorder preserves the ID when the operation explicitly identifies the original column. A drop retires that ID. A subsequent add always receives a new one, even at the same name and position. Re-registering a table creates a new identity too.
+- **Iceberg:** the field ID.
+- **Delta with column mapping:** the column mapping ID. The physical name is recorded with it.
 
-Under [ADR-049](adr-049-indexed-catalog-authority.md#7-restore), restoring earlier catalog content revives the original IDs of the column records restored. This applies only when ADR-049 permits the restore. It refuses one that names a released table, so a dropped table cannot always be revived. Restore reuses those records without allocating new IDs. Each table keeps its latest settled data and the columns that belong to it.
+These IDs survive a rename. A column that is dropped and added again gets a new one. Arco reads them from the same table version as the data. It never guesses or repairs them. [ADR-054](adr-054-object-identity.md) says when a table keeps its ID.
 
-The [Iceberg projector](../../crates/arco-iceberg/src/schema_projection.rs) derives a UUID from a table UUID and field number. It has no production caller. Treat it as a format-specific reference. Keep existing catalog IDs unchanged. Record verified links to Iceberg or Delta field identities separately for each applicable table history and schema version. A match by name, type or ordinal cannot establish continuity. An ambiguous import or apparent rename requires explicit review before binding.
+Nested fields use the same rule where the format gives them an ID. Iceberg does so for struct fields, list elements, and map keys and values. Ordinary Delta column mapping covers struct fields only. Arco never makes up a missing ID.
 
-## Disclosure and limits
+### One version, or many
 
-The [descriptor extension](../guide/src/reference/table-read-extension.md#catalog-column-identity) exposes the authorized catalog columns for the descriptor's fingerprint. Its first version always reports `physical_binding: "unresolved"`. Even a pinned historical Delta snapshot can be described alongside current catalog metadata. Consumers must keep the two sets separate and refuse execution that requires a proven binding. A future resolved binding needs its own evidence and contract.
+A field ID read from one table version says what that field is at that version. It identifies the same column across versions only if Arco has checked that the history between them is continuous:
 
-Version 1 covers top-level columns only. Nested identity is deferred. Delta already fills `schema[].meaning` from the description of the first catalog column with the same name. This text is descriptive only and never establishes identity.
+- the highest field ID ever assigned never goes down, including after a restore
+- a new field never takes an ID that an earlier field used. In a mapped Delta table it also never takes an earlier field's physical path, meaning its physical name together with those of its parents
+- the table's own format ID does not change
 
-Schema mutation remains deferred until the format writer and every admitted reader agree on the change. [ADR-053](adr-053-in-place-column-changes.md) proposes the rules. A consumer may use IDs for comparison and impact analysis. A stable ID alone establishes neither semantic compatibility nor approval to promote an edit.
+A valid current schema does not prove this. If the history cannot be checked, the ID is good for that version only.
+
+### Tables without field IDs
+
+| Table | What Arco promises |
+|---|---|
+| Delta without column mapping | The schema of one exact version. No column identity across versions. If mapping is enabled later, identity starts at that version |
+| Plain Parquet | The schema of one exact object. No column identity |
+| Iceberg with older files that have no IDs | Normal identity, using the table's own name mapping as the Iceberg specification defines it. If that is missing or ambiguous, the column is unresolved |
+
+Arco never matches by name, type or position on its own to fill a gap. A consumer that needs stable columns must refuse any column that is unresolved.
+
+New Arco-managed Delta tables should be created with column mapping from version 0. This stays opt-in until every supported reader and writer has passed tests on mapped tables.
+
+### Disclosure
+
+An opt-in descriptor field returns, for the selected table version: the format, the format's own table ID, the version, the mapping mode, and each field's ID, name, physical name and type. Arco may report the binding as `resolved` when the mapping is valid and the reader supports it. This states which physical field an ID means at that version. It says separately whether continuity with earlier versions has been checked, and until Arco checks schema changes on every commit it reports that it has not. It does not state that two columns have the same meaning, and it does not prove that every data file is well formed.
+
+### Arco's column UUIDs
+
+Arco already stores a UUIDv7 for each registered column, and an opt-in descriptor field returns it with `physical_binding: "unresolved"`. Those values stay as internal row keys for the catalog, search and existing fingerprints. They are not column identity. New consumers must not store them. The opt-in field stays for compatibility until the format field IDs are available, and is then removed if nothing uses it.
+
+The [Iceberg projector](../../crates/arco-iceberg/src/schema_projection.rs) derives a UUID from a table UUID and field ID. It has no production caller, and the pair it is derived from is the identity.
+
+Today Delta fills `schema[].meaning` by matching the catalog column name. This text is descriptive only. Under this decision, Arco leaves it out unless it can show that the description belongs to that field.
+
+## Consequences
+
+- Column identity needs readers that support column mapping. The bounded Delta reader and the standard browser engine refuse mapped tables today, so supporting them is the main work.
+- Until then a consumer keeps its column bindings unresolved.
+- Before Arco relies on Iceberg field IDs, its Iceberg commit path must reject reused field IDs, count nested fields when it tracks the highest ID, and refuse a changed table UUID.

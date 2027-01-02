@@ -6,12 +6,12 @@ use arco_core::storage::StorageBackend;
 use arco_core::{ScopedStorage, VisibilityStatus};
 use std::collections::BTreeSet;
 
-use arco_flow::compaction_client::compact_orchestration_events_fenced_requiring;
 use arco_flow::error::{Error as FlowError, WorkspaceRefusal};
 use arco_flow::orchestration::OrchestrationLedgerWriter;
 use arco_flow::orchestration::callbacks::CallbackStorageError;
 use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::events::OrchestrationEvent;
+use arco_flow::orchestration::flow_service::{AdmittedWorkspace, admit_workspace};
 use arco_flow::orchestration::fold_capabilities;
 use arco_flow::orchestration::ledger::LedgerWriter;
 use arco_flow::orchestration_compaction_lock_path;
@@ -187,7 +187,7 @@ pub async fn append_events_and_compact_with_result(
 /// another holder has called [`Self::fence_earlier_publishers`] or published.
 pub struct CompactionLease<'a> {
     config: &'a Config,
-    storage: ScopedStorage,
+    compactor: MicroCompactor,
     guard: LockGuard<dyn StorageBackend>,
     appends: Appends,
 }
@@ -239,7 +239,7 @@ pub async fn acquire_compaction_lease(
         .map_err(map_lock_acquisition_error)?;
     Ok(CompactionLease {
         config,
-        storage,
+        compactor: MicroCompactor::new(storage),
         guard,
         appends: Appends::Untouched,
     })
@@ -250,10 +250,11 @@ impl CompactionLease<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error if this lease has ended or the publication fails.
+    /// Returns an error if the workspace is refused, this lease has ended or the
+    /// publication fails.
     pub async fn fence_earlier_publishers(&mut self) -> Result<(), ApiError> {
         let confirmed = arco_flow::orchestration::flow_service::fence_earlier_publishers(
-            &self.storage,
+            &self.compactor,
             self.config
                 .orchestration_compactor_url
                 .as_ref()
@@ -276,23 +277,26 @@ impl CompactionLease<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the append, the compaction or its visibility fails.
+    /// Returns an error if the workspace is refused, and then it appended nothing.
+    /// Also returns an error if the append, the compaction or its visibility fails.
     pub async fn append_and_compact(
         &mut self,
         events: Vec<OrchestrationEvent>,
         request_id: Option<&str>,
     ) -> Result<OrchestrationCommitOutcome, OrchestrationCommitError> {
+        let workspace = admit_workspace(&self.compactor).await.map_err(|error| {
+            OrchestrationCommitError::Definite(map_flow_compaction_error(error))
+        })?;
         let lock_path = orchestration_compaction_lock_path();
         let fencing_token = self.guard.fencing_token().sequence();
         let required_fold_capabilities = fold_capabilities::required_by(&events);
         let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
-        let ledger = LedgerWriter::new(self.storage.clone());
         // Set first, so that a failed or cancelled call leaves the batch unpublished.
         let earlier = self.appends;
         if !event_paths.is_empty() {
             self.appends = Appends::Unpublished;
         }
-        ledger.append_all(events).await.map_err(|e| {
+        workspace.append(events).await.map_err(|e| {
             OrchestrationCommitError::Definite(ApiError::internal(format!(
                 "failed to append orchestration events: {e}"
             )))
@@ -300,10 +304,9 @@ impl CompactionLease<'_> {
 
         let publish_result = compact_orchestration_events_requiring(
             self.config,
-            self.storage.clone(),
+            &workspace,
             event_paths.clone(),
             fencing_token,
-            lock_path,
             request_id,
             &required_fold_capabilities,
         )
@@ -356,7 +359,8 @@ impl CompactionLease<'_> {
 ///
 /// # Errors
 ///
-/// Returns an error if lock acquisition, compaction, or visibility validation fails.
+/// Returns an error if the workspace is refused, or if lock acquisition, compaction,
+/// or visibility validation fails.
 pub async fn compact_event_paths_with_result(
     config: &Config,
     storage: ScopedStorage,
@@ -379,23 +383,26 @@ pub async fn compact_event_paths_with_result(
         .map_err(map_lock_acquisition_error)?;
     let fencing_token = guard.fencing_token().sequence();
 
-    // A remote compactor must see the fold capabilities the repaired events
-    // depend on, so one that predates them refuses instead of mis-folding.
-    let publish_result = match repaired_fold_capabilities(config, &storage, &event_paths).await {
-        Ok(required_fold_capabilities) => {
-            compact_orchestration_events_requiring(
-                config,
-                storage,
-                event_paths.clone(),
-                fencing_token,
-                lock_path,
-                request_id,
-                &required_fold_capabilities,
-            )
+    let compactor = MicroCompactor::new(storage.clone());
+    let publish_result = async {
+        let workspace = admit_workspace(&compactor)
             .await
-        }
-        Err(error) => Err(error),
-    };
+            .map_err(map_flow_compaction_error)?;
+        // A remote compactor must see the fold capabilities the repaired events
+        // depend on, so one that predates them refuses instead of mis-folding.
+        let required_fold_capabilities =
+            repaired_fold_capabilities(config, &storage, &event_paths).await?;
+        compact_orchestration_events_requiring(
+            config,
+            &workspace,
+            event_paths.clone(),
+            fencing_token,
+            request_id,
+            &required_fold_capabilities,
+        )
+        .await
+    }
+    .await;
 
     let published = publish_result.as_ref().is_ok_and(|result| result.published);
     let released = if published {
@@ -454,15 +461,17 @@ async fn compact_orchestration_events_with_fencing(
     storage: ScopedStorage,
     event_paths: Vec<String>,
     fencing_token: u64,
-    lock_path: &str,
     request_id: Option<&str>,
 ) -> Result<OrchestrationCompactionResult, ApiError> {
+    let compactor = MicroCompactor::new(storage);
+    let workspace = admit_workspace(&compactor)
+        .await
+        .map_err(map_flow_compaction_error)?;
     compact_orchestration_events_requiring(
         config,
-        storage,
+        &workspace,
         event_paths,
         fencing_token,
-        lock_path,
         request_id,
         &BTreeSet::new(),
     )
@@ -471,10 +480,9 @@ async fn compact_orchestration_events_with_fencing(
 
 async fn compact_orchestration_events_requiring(
     config: &Config,
-    storage: ScopedStorage,
+    workspace: &AdmittedWorkspace<'_>,
     event_paths: Vec<String>,
     fencing_token: u64,
-    lock_path: &str,
     request_id: Option<&str>,
     required_fold_capabilities: &BTreeSet<String>,
 ) -> Result<OrchestrationCompactionResult, ApiError> {
@@ -491,40 +499,15 @@ async fn compact_orchestration_events_requiring(
         });
     }
 
-    if let Some(url) = config.orchestration_compactor_url.as_ref() {
-        let response = compact_orchestration_events_fenced_requiring(
-            url.expose_str(),
-            event_paths,
-            fencing_token,
-            lock_path,
-            request_id,
-            required_fold_capabilities,
-        )
-        .await
-        .map_err(map_flow_compaction_error)?;
-        return require_visible_compaction(response);
-    }
-
-    let compactor = MicroCompactor::new(storage);
-    let result = compactor
-        .compact_events_fenced_requiring(
-            event_paths,
-            required_fold_capabilities,
-            fencing_token,
-            lock_path,
-        )
-        .await
-        .map_err(map_flow_compaction_error)?;
-    require_visible_compaction(OrchestrationCompactionResult {
-        events_processed: result.events_processed,
-        delta_id: result.delta_id,
-        manifest_id: result.manifest_id,
-        manifest_revision: result.manifest_revision,
-        pointer_version: result.pointer_version,
-        repair_pending: result.repair_pending,
-        visibility_status: result.visibility_status.into(),
-        published: result.published,
-    })
+    let url = config.orchestration_compactor_url.as_ref();
+    let compaction = workspace.compact_fenced(
+        url.map(arco_core::Redacted::expose_str),
+        event_paths,
+        required_fold_capabilities,
+        fencing_token,
+        request_id,
+    );
+    require_visible_compaction(compaction.await.map_err(map_flow_compaction_error)?)
 }
 
 #[allow(dead_code)]
@@ -1370,7 +1353,6 @@ mod tests {
             sample_storage(),
             vec!["ledger/orchestration/2026-11-30/01JLEGACY.json".to_string()],
             3,
-            orchestration_compaction_lock_path(),
             None,
         )
         .await
@@ -1393,7 +1375,6 @@ mod tests {
             sample_storage(),
             vec!["ledger/orchestration/2026-03-28/01JREMOTEFENCED.json".to_string()],
             7,
-            orchestration_compaction_lock_path(),
             Some("req_remote_fenced"),
         )
         .await;
@@ -1433,7 +1414,6 @@ mod tests {
             sample_storage(),
             vec!["ledger/orchestration/2026-03-28/01JREMOTEAUTH.json".to_string()],
             11,
-            orchestration_compaction_lock_path(),
             Some("req_remote_auth"),
         )
         .await;

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arco_core::ScopedStorage;
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
+use arco_core::orchestration_compaction::OrchestrationCompactionResponse;
 use arco_core::storage::StorageBackend;
 
 use crate::compaction_client::{
@@ -30,6 +31,7 @@ use crate::compaction_client::{
 use crate::error::{Result, WorkspaceRefusal};
 use crate::orchestration::LedgerWriter;
 use crate::orchestration::compactor::manifest::OrchestrationManifest;
+use crate::orchestration::compactor::protection::Admission;
 use crate::orchestration::compactor::{
     CompactionVisibility, FoldState, LEASE_EXPIRY_V1, MicroCompactor, manifest_supports,
 };
@@ -397,37 +399,118 @@ pub async fn publish_lease_expiry_marker(
 ///
 /// # Errors
 ///
-/// Returns an error if the fencing token is stale, or if the compaction fails
-/// or does not become visible.
+/// Returns an error if the workspace is refused, if the fencing token is stale, or
+/// if the compaction fails or does not become visible.
 pub async fn fence_earlier_publishers(
-    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
     fencing_token: u64,
 ) -> Result<bool> {
-    let lock_path = orchestration_compaction_lock_path();
-    let (visible, published) = if let Some(url) = orch_compactor_url {
-        let response =
-            publish_fenced_compaction(url, &[], fencing_token, lock_path, None, &BTreeSet::new())
-                .await?;
-        (
-            response.visibility_status == arco_core::VisibilityStatus::Visible,
-            response.published,
+    let response = admit_workspace(compactor)
+        .await?
+        .compact_fenced(
+            orch_compactor_url,
+            Vec::new(),
+            &BTreeSet::new(),
+            fencing_token,
+            None,
         )
-    } else {
-        let result = MicroCompactor::new(storage.clone())
-            .compact_events_fenced(Vec::new(), fencing_token, lock_path)
-            .await?;
-        (
-            result.visibility_status == CompactionVisibility::Visible,
-            result.published,
-        )
-    };
-    if visible {
-        Ok(published)
+        .await?;
+    if response.visibility_status == arco_core::VisibilityStatus::Visible {
+        Ok(response.published)
     } else {
         Err(crate::error::Error::dispatch(
             "orchestration fence did not become visible",
         ))
+    }
+}
+
+/// A workspace that its component may change while it holds the compaction lock.
+///
+/// It is for callers that take and release the lock themselves. They append and
+/// compact through it, so neither can go to another workspace than the admitted
+/// one, and every compaction request names what the workspace requires.
+#[must_use]
+pub struct AdmittedWorkspace<'a> {
+    compactor: &'a MicroCompactor,
+    admission: Admission,
+}
+
+/// Admits the workspace of `compactor`. Call it under the compaction lock, and
+/// again under each new acquisition.
+///
+/// A component that serves ordinary workspaces reads nothing here.
+///
+/// # Errors
+///
+/// In protected mode, returns the error of a [`WorkspaceRefusal`] if the workspace
+/// is not protected or is damaged. The caller must then append nothing.
+pub async fn admit_workspace(compactor: &MicroCompactor) -> Result<AdmittedWorkspace<'_>> {
+    let admission = Box::pin(compactor.admit_effects()).await?;
+    Ok(AdmittedWorkspace {
+        compactor,
+        admission,
+    })
+}
+
+impl AdmittedWorkspace<'_> {
+    /// Appends a batch to the ledger.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error encountered while writing the batch. Part of it may
+    /// then be in the ledger.
+    pub async fn append(&self, events: Vec<OrchestrationEvent>) -> Result<()> {
+        self.admission.append(events).await
+    }
+
+    /// Compacts appended events under the caller's fencing token, in process or
+    /// with the remote compactor at `orch_compactor_url`. Without events it still
+    /// publishes the token.
+    ///
+    /// The request names `capabilities` and what the workspace requires. The
+    /// caller checks whether the result is visible.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the token is stale, a capability is not supported, or
+    /// the compaction fails.
+    pub async fn compact_fenced(
+        &self,
+        orch_compactor_url: Option<&str>,
+        event_paths: Vec<String>,
+        capabilities: &BTreeSet<String>,
+        fencing_token: u64,
+        request_id: Option<&str>,
+    ) -> Result<OrchestrationCompactionResponse> {
+        let mut required = self.admission.required_capabilities();
+        required.extend(capabilities.iter().cloned());
+        let lock_path = orchestration_compaction_lock_path();
+        if let Some(url) = orch_compactor_url {
+            return publish_fenced_compaction(
+                url,
+                &event_paths,
+                fencing_token,
+                lock_path,
+                request_id,
+                &required,
+            )
+            .await;
+        }
+        let result = self
+            .compactor
+            .compact_events_fenced_requiring(event_paths, &required, fencing_token, lock_path)
+            .await?;
+        Ok(OrchestrationCompactionResponse {
+            events_processed: result.events_processed,
+            delta_id: result.delta_id,
+            manifest_id: result.manifest_id,
+            manifest_revision: result.manifest_revision,
+            pointer_version: result.pointer_version,
+            visibility_status: result.visibility_status.into(),
+            repair_pending: result.repair_pending,
+            published: result.published,
+        })
     }
 }
 

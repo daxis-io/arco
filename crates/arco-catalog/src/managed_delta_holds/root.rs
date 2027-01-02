@@ -13,7 +13,7 @@ use super::barrier::genesis;
 use super::encode_canonical;
 use super::enrollment::Enrollment;
 use super::{
-    ENCODER, FLOW_LIFETIME_MS, FLOW_SHARE, KEY_WINDOW_MS, MAX_HOLD_SET_BYTES,
+    ENCODER, FLOW_LIFETIME_MS, FLOW_SHARE, HOLD_SET_VERSION, KEY_WINDOW_MS, MAX_HOLD_SET_BYTES,
     MAX_NAMED_LIFETIME_MS, MAX_RENEWAL_RECEIPTS, MIN_NAMED_LIFETIME_MS, NAMED_SHARE,
     POLICY_VERSION, SPARE_SLOTS, Share, canonical, decode_canonical, is_ulid, require, sha256_hex,
 };
@@ -485,7 +485,7 @@ impl HoldSet {
     fn validate_envelope(&self, enrollment: &Enrollment) -> Result<()> {
         require(
             self.record_type == RECORD_TYPE
-                && self.version == 1
+                && self.version == HOLD_SET_VERSION
                 && self.encoder == ENCODER
                 && self.policy_version == POLICY_VERSION,
             "unsupported hold set envelope",

@@ -566,7 +566,9 @@ missing` or `the hold set differs from the epoch witness`. Then:
    error. The disagreement is the only evidence that holds may exist, and the next pass would
    delete files that a reader still uses.
 2. Do not use the operator override above for an epoch whose `operation_kind` is
-   `managed_delta_hold_publish`. It is refused. That attempt needs hold recovery.
+   `managed_delta_hold_publish`. That attempt needs hold recovery. The override refuses it
+   when the attempt is armed, because its write may still arrive. An attempt that is only
+   claimed is not refused, so check `operation_kind` yourself.
    For every other kind, all prerequisites of the override still apply: verify the actual
    state, confirm that the holder is dead, establish the terminal outcome of every remote
    mutation it issued, and reconcile the retained root. If any evidence is unavailable, keep
@@ -578,6 +580,12 @@ Repair and control-store GC claim the epoch before they read the hold set. Witho
 the epoch, that claim is refused first, with the general message `workspace is enrolled for
 managed Delta holds, but its retention mutation epoch has no hold set witness`. The
 retirement check of a managed table claims nothing, so it names the exact state.
+
+The API, the compactor and the control-store worker log one line `readable retention record
+versions` at start, with the fields `retention_epoch`, `hold_enrollment`, `hold_set` and
+`hold_intent`. Before an enrollment, compare the lines of every deployed binary. They must all
+show `4`, `1`, `1` and `1`. A binary without this line is too old to run beside a hold set. It
+refuses the epoch of an enrolled workspace, so a rollback stops its collectors and every claim.
 
 Snapshots, exports and restores never contain these records. A restore keeps the current hold
 set and its witness.

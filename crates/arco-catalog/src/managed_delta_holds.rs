@@ -34,6 +34,10 @@ pub const HOLD_SET_PATH: &str = "retention/managed-delta-holds/v1/current.json";
 /// The create-only enrollment record beside it.
 pub const ENROLLMENT_PATH: &str = "retention/managed-delta-holds/v1/enrollment.json";
 
+/// The newest record versions that this build reads.
+pub const ENROLLMENT_VERSION: u32 = 1;
+pub const HOLD_SET_VERSION: u32 = 1;
+
 /// Name of the canonical encoder in every record.
 pub const ENCODER: &str = "arco.canonical-json.v1";
 /// Changing any limit or window below needs a new policy version.

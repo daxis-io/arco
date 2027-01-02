@@ -27,7 +27,8 @@ use arco_core::{
 use self::hold_intent::ArmedHoldPublicationIntent;
 use crate::error::{CatalogError, Result};
 use crate::managed_delta_holds::{
-    ENROLLMENT_PATH, MAX_INTEGER, has_portable_integers, is_ulid, require,
+    ENROLLMENT_PATH, ENROLLMENT_VERSION, HOLD_SET_VERSION, MAX_INTEGER, has_portable_integers,
+    is_ulid, require,
 };
 use crate::workspace_io_budget::WorkspaceIoBudget;
 use crate::workspace_snapshot::{
@@ -39,13 +40,6 @@ const VERSION: u32 = 1;
 const ARMED_RESTORE_VERSION: u32 = 2;
 // Version 3 belongs to draft #675 and is never accepted.
 const WITNESS_VERSION: u32 = 4;
-/// Whether this build may read a version 4 epoch.
-///
-/// A build that accepts the witness but ignores the hold set could delete held files.
-/// The last task of PR 1A turns this on, when every collector reads the hold set. It is
-/// never a Cargo feature. `tests/managed_delta_hold_gate.rs` proves the refusal.
-const READS_WITNESS_VERSION: bool = cfg!(test);
-
 /// The one workspace-scoped durable exclusion record.
 pub const RETENTION_MUTATION_EPOCH_PATH: &str = "retention/coordination/mutation-epoch.json";
 
@@ -1201,16 +1195,25 @@ fn encode_record(record: &RetentionMutationEpochRecord) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Logs the newest version of each hold record that this build reads.
+///
+/// Every binary that deletes or coordinates retention calls this at start. An operator compares
+/// the lines before an enrollment, because an older binary must not run beside a hold set.
+pub fn log_readable_versions() {
+    tracing::info!(
+        retention_epoch = WITNESS_VERSION,
+        hold_enrollment = ENROLLMENT_VERSION,
+        hold_set = HOLD_SET_VERSION,
+        hold_intent = hold_intent::VERSION,
+        "readable retention record versions"
+    );
+}
+
 fn decode_record(bytes: &[u8]) -> Result<RetentionMutationEpochRecord> {
     let record: RetentionMutationEpochRecord =
         serde_json::from_slice(bytes).map_err(|error| CatalogError::Serialization {
             message: format!("failed to deserialize retention mutation epoch: {error}"),
         })?;
-    if record.version == WITNESS_VERSION && !READS_WITNESS_VERSION {
-        return Err(validation(
-            "retention mutation epoch version 4 is not readable by this build",
-        ));
-    }
     record.validate()?;
     if record.is_bounded() && bytes.len() > ARMED_EPOCH_LIMIT {
         return Err(validation("bounded retention epoch exceeds 256 KiB"));

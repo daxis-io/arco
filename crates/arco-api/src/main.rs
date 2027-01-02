@@ -116,6 +116,7 @@ async fn main() -> Result<ExitCode> {
     let config = Config::from_env()?;
 
     init_logging(choose_log_format(&config));
+    arco_catalog::retention_coordination::log_readable_versions();
 
     // Validate the lifecycle settings before any other startup work, and
     // install the signal handlers so a signal during startup is drained too.

@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 #[cfg(test)]
 use super::encode_canonical;
-use super::{MAX_ENROLLMENT_BYTES, decode_canonical, is_ulid, require};
+use super::{ENROLLMENT_VERSION, MAX_ENROLLMENT_BYTES, decode_canonical, is_ulid, require};
 use crate::error::Result;
 use crate::managed_delta_snapshot::supports_local_reader_holds;
 
@@ -50,7 +50,7 @@ impl Enrollment {
 
     fn validate(&self, storage: &ScopedStorage) -> Result<()> {
         require(
-            self.record_type == RECORD_TYPE && self.version == 1,
+            self.record_type == RECORD_TYPE && self.version == ENROLLMENT_VERSION,
             "unsupported hold enrollment envelope",
         )?;
         require(

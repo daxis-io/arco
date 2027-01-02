@@ -30,11 +30,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, Result};
 use crate::gc;
+use crate::managed_delta_holds::load::load_hold_set;
 use crate::manifest::{
     CatalogDomainManifest, DomainManifestPointer, ExecutionsManifest, LineageManifest, RootManifest,
 };
 use crate::reader::MAX_SNAPSHOT_URL_TTL_SECONDS;
 use crate::retention_coordination::{RetentionMutationEpoch, RetentionMutationKind};
+use crate::workspace_io_budget::WorkspaceIoBudget;
 use crate::workspace_snapshot::{
     RETENTION_GC_LOCK_MAX_RETRIES, RETENTION_GC_LOCK_PATH, RETENTION_GC_LOCK_TTL,
 };
@@ -437,6 +439,9 @@ impl Reconciler {
         let deletions = Self::eligible_deletions(report, scope, &protected_paths, &mut result);
 
         if deletions.is_empty() {
+            // Success must not hide a state that stops every repair. Nothing is deleted, so
+            // this needs no claim. Other repairs load the set under theirs.
+            load_hold_set(&self.storage, &mut WorkspaceIoBudget::new()).await?;
             return Ok(result);
         }
 
@@ -2264,6 +2269,53 @@ mod tests {
             }
             let kept = storage.head_raw(&stale).await.unwrap();
             assert!(kept.is_some(), "{}: deleted", state.name);
+        }
+    }
+
+    /// A repair with nothing to delete reports success only when the hold state is sound.
+    #[tokio::test]
+    async fn repair_without_a_deletion_still_stops_at_a_block_state() {
+        use crate::managed_delta_holds::tests::workspace::{
+            block_states, enrolled, never_enrolled, root_vector,
+        };
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        seed_unversioned_orphan(&storage, "stale.parquet").await;
+        let reconciler = reconciler_without_minimum_age(storage.clone());
+        let filtered = {
+            let mut report = reconciler.check(CatalogDomain::Catalog).await.unwrap();
+            assert!(!report.issues.is_empty());
+            for issue in &mut report.issues {
+                issue.repairable = false;
+            }
+            report
+        };
+        let mut empty = filtered.clone();
+        empty.issues.clear();
+        for (case, report) in [("empty", &empty), ("filtered", &filtered)] {
+            for state in block_states() {
+                state.install(&storage).await;
+                let repaired = reconciler
+                    .repair_with_scope(report, RepairScope::Full)
+                    .await;
+                let Err(error) = repaired else {
+                    panic!("{}: repaired the {case} report", state.name);
+                };
+                let error = error.to_string();
+                assert!(error.contains(state.refusal), "{}: {error}", state.name);
+            }
+            for state in [
+                never_enrolled().remove(0),
+                enrolled(root_vector("03-renewed.json")),
+            ] {
+                state.install(&storage).await;
+                let result = reconciler
+                    .repair_with_scope(report, RepairScope::Full)
+                    .await
+                    .unwrap();
+                assert_eq!(result.repaired_count, 0, "{}", state.name);
+            }
         }
     }
 }

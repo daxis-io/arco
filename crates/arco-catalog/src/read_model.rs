@@ -294,25 +294,36 @@ impl CatalogReadModel {
     /// The names of the catalog and schema that hold a table. A table whose
     /// schema or catalog is missing is an error: nothing could authorize its use.
     pub(crate) fn table_parents(&self, table_id: &str) -> Result<Option<(String, String)>> {
-        let Some(table) = self.tables_by_id.get(table_id) else {
+        let found = self.table_by_id(table_id)?;
+        Ok(found.map(|(catalog, schema, _)| (catalog.to_string(), schema.name.clone())))
+    }
+
+    /// The catalog with an ID.
+    pub(crate) fn catalog_by_id(&self, id: &str) -> Option<&Catalog> {
+        self.catalogs.iter().find(|catalog| catalog.id == id)
+    }
+
+    /// The schema with an ID, after the name of its catalog.
+    pub(crate) fn schema_by_id(&self, id: &str) -> Option<(&str, &Schema)> {
+        let schema = self.namespaces.iter().find(|schema| schema.id == id)?;
+        let catalog = match &schema.catalog_id {
+            Some(id) => self.catalog_by_id(id)?.name.as_str(),
+            // A schema from before catalogs had records.
+            None => "default",
+        };
+        Some((catalog, schema))
+    }
+
+    /// The table with an ID, after the name of its catalog and its schema. A
+    /// table whose schema or catalog is missing is an error.
+    pub(crate) fn table_by_id(&self, id: &str) -> Result<Option<(&str, &Schema, &Table)>> {
+        let Some(table) = self.tables_by_id.get(id) else {
             return Ok(None);
         };
-        let schema = self
-            .namespaces
-            .iter()
-            .find(|schema| schema.id == table.namespace_id);
-        let parents = schema.and_then(|schema| {
-            let catalog = match &schema.catalog_id {
-                Some(id) => {
-                    let mut catalogs = self.catalogs.iter();
-                    catalogs.find(|catalog| &catalog.id == id)?.name.clone()
-                }
-                // A schema from before catalogs had records.
-                None => "default".to_string(),
-            };
-            Some((catalog, schema.name.clone()))
-        });
-        parents.map(Some).ok_or_else(table_without_parents)
+        let (catalog, schema) = self
+            .schema_by_id(&table.namespace_id)
+            .ok_or_else(table_without_parents)?;
+        Ok(Some((catalog, schema, table)))
     }
 
     pub(crate) fn explicit_table_catalog_id(

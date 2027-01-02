@@ -553,10 +553,15 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 ### Fixed
 
 - A retried create of a catalog, schema or table through `/api/v1/catalogs` on
-  the legacy authority never describes another object (ADR-054). If the created
-  object was deleted or replaced, the retry gets `409` instead of `500` or the
-  details of the object that has the name now. A renamed object is found by its
-  ID.
+  the legacy authority never describes another object (ADR-054). The created object
+  is found by its ID, also after it or a parent was renamed.
+  - If the object was deleted or replaced, the retry gets `409` instead of `500` or
+    the details of the object that has the name now. If its catalog or schema was
+    dropped, it gets `409` instead of `404`.
+  - The retry shows the object only to a caller who may see it now, and a table's
+    `location` only to one who may load the table. Otherwise it gets the same `409`
+    as for a deleted object, so a caller who may create tables but not read them no
+    longer gets the created table back.
 
 - The task-completed callback answer shows the state of the task. It had only
   `finalState`, which repeats the outcome that the worker reported, so it said

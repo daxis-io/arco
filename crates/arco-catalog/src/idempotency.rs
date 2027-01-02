@@ -1277,14 +1277,15 @@ pub async fn check_idempotency_bound<S: StorageBackend>(
 ///
 /// The record of a create holds the ID of the object that it made. A replay
 /// answers only with that object, never with another one that has its name now
-/// (ADR-054, rule 4).
+/// (ADR-054, rule 4). An object that the caller may not see answers the same.
 #[must_use]
 pub fn replay_target_changed(kind: &str) -> CatalogError {
     CatalogError::RequestFailed {
         http_status: 409,
         message: format!(
             "the {kind} created by this request was deleted or replaced since it was \
-             created; use a new Idempotency-Key to create it again"
+             created, or the caller may not see it; use a new Idempotency-Key to \
+             create it again"
         ),
     }
 }

@@ -26,12 +26,13 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use arco_catalog::catalog_authority::LegacyTableSnapshot;
 use arco_catalog::idempotency::{
     CatalogOperation, IdempotencyCheck, IdempotencyStore, IdempotencyStoreImpl,
     calculate_retry_after, canonical_request_hash, check_idempotency_bound, replay_target_changed,
 };
 use arco_catalog::manifest::SnapshotInfo;
-use arco_catalog::{CatalogAuthorityKind, CatalogError, CatalogReader};
+use arco_catalog::{CatalogAuthorityKind, CatalogReader};
 use arco_core::TableFormat;
 use arco_uc::catalog_access::CatalogAccess;
 
@@ -60,110 +61,83 @@ fn uses_control_v1(state: &AppState, ctx: &RequestContext) -> bool {
         == CatalogAuthorityKind::ControlV1
 }
 
-/// The catalog that a replayed create made, under the name it has now.
-async fn replayed_catalog(
-    state: &AppState,
-    ctx: &RequestContext,
-    id: &str,
-) -> Result<CatalogResponse, ApiError> {
-    let catalog = catalog_authority::resolve_read(state, ctx)
-        .await?
-        .list_catalogs()
-        .await
-        .map_err(ApiError::from)?
-        .into_iter()
-        .find(|catalog| catalog.id == id)
-        .ok_or_else(|| ApiError::from(replay_target_changed("catalog")))?;
-    Ok(CatalogResponse {
-        id: catalog.id,
-        name: catalog.name,
-        description: catalog.description,
-        created_at: format_timestamp(catalog.created_at),
-        updated_at: format_timestamp(catalog.updated_at),
-    })
-}
-
-/// The schema that a replayed create made, under the name it has now. It is
-/// looked for only in the catalog that the request names and was authorized on.
-async fn replayed_schema(
-    state: &AppState,
-    ctx: &RequestContext,
-    catalog: String,
-    id: &str,
-) -> Result<SchemaResponse, ApiError> {
-    let schemas = catalog_authority::resolve_read(state, ctx)
-        .await?
-        .list_schemas(&catalog)
-        .await;
-    let schema = absent_if_not_found(schemas)?
-        .into_iter()
-        .flatten()
-        .find(|schema| schema.id == id)
-        .ok_or_else(|| ApiError::from(replay_target_changed("schema")))?;
-    Ok(SchemaResponse {
-        id: schema.id,
-        catalog,
-        name: schema.name,
-        description: schema.description,
-        created_at: format_timestamp(schema.created_at),
-        updated_at: format_timestamp(schema.updated_at),
-    })
-}
-
-/// The table that a replayed registration made.
+/// What a caller may learn now about the object that its earlier create made.
 ///
-/// When the recorded names no longer lead to it, it is looked up by ID. Its
-/// current names are then news to the caller, who must be allowed to see the
-/// table. A hidden table answers like a deleted one.
-async fn replayed_table(
-    state: &AppState,
-    ctx: &RequestContext,
-    (catalog, schema, name): (String, String, String),
-    id: &str,
-) -> Result<SchemaTableResponse, ApiError> {
-    let changed = || ApiError::from(replay_target_changed("table"));
-    let reader = catalog_authority::resolve_read(state, ctx).await?;
-    let named = absent_if_not_found(reader.get_table(&catalog, &schema, &name).await)?
-        .flatten()
-        .filter(|table| table.id == id);
-    let (table, catalog, schema) = if let Some(table) = named {
-        (table, catalog, schema)
-    } else {
-        let table = reader
-            .get_table_by_id(id)
-            .await
-            .map_err(ApiError::from)?
-            .ok_or_else(changed)?;
-        let (catalog, schema) = reader
-            .table_parents(id)
-            .await
-            .map_err(ApiError::from)?
-            .ok_or_else(changed)?;
-        let view = catalog_authz::TableReadView::resolve(state, ctx).await?;
-        if !view.table_visible(&catalog, &schema, id) {
-            return Err(changed());
-        }
-        (table, catalog, schema)
-    };
-    Ok(SchemaTableResponse {
-        id: table.id,
-        catalog,
-        schema,
-        name: table.name,
-        description: table.description,
-        location: table.location,
-        format: effective_table_format(table.format.as_deref())?,
-        created_at: format_timestamp(table.created_at),
-        updated_at: format_timestamp(table.updated_at),
-    })
+/// A finished create is replayed from the recorded object ID, on the legacy
+/// authority. The object is looked up by that ID together with its parents on one
+/// catalog snapshot, so it is found under its current names, and is authorized
+/// under the same ones. An object that is gone and one that the caller may not see
+/// answer the same: the permission view is resolved before the catalog is read,
+/// whether or not the object exists.
+struct Replay {
+    view: catalog_authz::TableReadView,
+    snapshot: LegacyTableSnapshot,
 }
 
-/// A lookup under a parent that no longer exists finds nothing.
-fn absent_if_not_found<T>(found: Result<T, CatalogError>) -> Result<Option<T>, ApiError> {
-    match found {
-        Ok(found) => Ok(Some(found)),
-        Err(CatalogError::NotFound { .. }) => Ok(None),
-        Err(error) => Err(ApiError::from(error)),
+impl Replay {
+    async fn resolve(state: &AppState, ctx: &RequestContext) -> Result<Self, ApiError> {
+        let view = catalog_authz::TableReadView::resolve(state, ctx).await?;
+        let snapshot = catalog_authority::resolve_read(state, ctx)
+            .await?
+            .legacy_table_snapshot()
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::internal("a control/v1 create is replayed by its receipt"))?;
+        Ok(Self { view, snapshot })
+    }
+
+    fn catalog(&self, id: &str) -> Result<CatalogResponse, ApiError> {
+        let catalog = self
+            .snapshot
+            .catalog_by_id(id)
+            .filter(|catalog| self.view.catalog_visible(&catalog.name))
+            .ok_or_else(|| ApiError::from(replay_target_changed("catalog")))?;
+        Ok(CatalogResponse {
+            id: catalog.id.clone(),
+            name: catalog.name.clone(),
+            description: catalog.description.clone(),
+            created_at: format_timestamp(catalog.created_at),
+            updated_at: format_timestamp(catalog.updated_at),
+        })
+    }
+
+    fn schema(&self, id: &str) -> Result<SchemaResponse, ApiError> {
+        let (catalog, schema) = self
+            .snapshot
+            .schema_by_id(id)
+            .filter(|(catalog, schema)| self.view.schema_visible(catalog, &schema.name))
+            .ok_or_else(|| ApiError::from(replay_target_changed("schema")))?;
+        Ok(SchemaResponse {
+            id: schema.id.clone(),
+            catalog: catalog.to_string(),
+            name: schema.name.clone(),
+            description: schema.description.clone(),
+            created_at: format_timestamp(schema.created_at),
+            updated_at: format_timestamp(schema.updated_at),
+        })
+    }
+
+    /// The location is a storage field: a caller that may only browse the table
+    /// gets the answer without it.
+    fn table(&self, id: &str) -> Result<SchemaTableResponse, ApiError> {
+        let (catalog, schema, table) = self
+            .snapshot
+            .table_by_id(id)
+            .map_err(ApiError::from)?
+            .filter(|(catalog, schema, _)| self.view.table_visible(catalog, &schema.name, id))
+            .ok_or_else(|| ApiError::from(replay_target_changed("table")))?;
+        let loadable = self.view.table_loadable(catalog, &schema.name, id);
+        Ok(SchemaTableResponse {
+            id: table.id.clone(),
+            catalog: catalog.to_string(),
+            schema: schema.name.clone(),
+            name: table.name.clone(),
+            description: table.description.clone(),
+            location: table.location.clone().filter(|_| loadable),
+            format: effective_table_format(table.format.as_deref())?,
+            created_at: format_timestamp(table.created_at),
+            updated_at: format_timestamp(table.updated_at),
+        })
     }
 }
 
@@ -549,7 +523,7 @@ pub(crate) async fn create_catalog(
             ));
         }
         IdempotencyCheck::Replay { entity_id, .. } => {
-            let response = replayed_catalog(&state, &ctx, &entity_id).await?;
+            let response = Replay::resolve(&state, &ctx).await?.catalog(&entity_id)?;
             return Ok((StatusCode::CREATED, Json(response)));
         }
         IdempotencyCheck::Conflict => {
@@ -854,7 +828,7 @@ pub(crate) async fn create_schema(
             ));
         }
         IdempotencyCheck::Replay { entity_id, .. } => {
-            let response = replayed_schema(&state, &ctx, catalog, &entity_id).await?;
+            let response = Replay::resolve(&state, &ctx).await?.schema(&entity_id)?;
             return Ok((StatusCode::CREATED, Json(response)));
         }
         IdempotencyCheck::Conflict => {
@@ -1170,12 +1144,8 @@ pub(crate) async fn register_table_in_schema(
                 "request with Idempotency-Key is still in progress",
             ));
         }
-        IdempotencyCheck::Replay {
-            entity_id,
-            entity_name,
-        } => {
-            let response =
-                replayed_table(&state, &ctx, (catalog, schema, entity_name), &entity_id).await?;
+        IdempotencyCheck::Replay { entity_id, .. } => {
+            let response = Replay::resolve(&state, &ctx).await?.table(&entity_id)?;
             return Ok((StatusCode::CREATED, Json(response)));
         }
         IdempotencyCheck::Conflict => {

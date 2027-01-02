@@ -132,6 +132,24 @@ impl TableReadView {
         self.0.tables().may_list(catalog, schema)
     }
 
+    /// Whether the caller may see the catalog.
+    #[must_use]
+    pub fn catalog_visible(&self, catalog: &str) -> bool {
+        self.0.tables().catalog_visible(catalog)
+    }
+
+    /// Whether the caller may see the schema.
+    #[must_use]
+    pub fn schema_visible(&self, catalog: &str, schema: &str) -> bool {
+        self.0.tables().schema_visible(catalog, schema)
+    }
+
+    /// Whether the caller may see the table's storage fields too.
+    #[must_use]
+    pub fn table_loadable(&self, catalog: &str, schema: &str, table_id: &str) -> bool {
+        self.0.tables().table_loadable(catalog, schema, table_id)
+    }
+
     /// Whether the caller may see the table on a point read or listing.
     #[must_use]
     pub fn table_visible(&self, catalog: &str, schema: &str, table_id: &str) -> bool {

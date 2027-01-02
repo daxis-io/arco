@@ -51,6 +51,10 @@ The quickstart uses Arco's production authentication path. `arco-api` runs
 with `ARCO_DEBUG=false` and accepts only bearer JWTs; it ignores the debug
 `X-Tenant-Id` and `X-Workspace-Id` headers.
 
+Tenant and workspace IDs in JWT claims and development headers must be
+nonempty and contain only lowercase ASCII letters, digits, hyphens, or
+underscores. The API rejects uppercase letters.
+
 - On first start, `arco-secrets` writes a random HS256 key into the
   `arco-secrets` volume. Only the `arco-api` user can read it, through
   `ARCO_JWT_SECRET_FILE`. No secret is committed to the repository.

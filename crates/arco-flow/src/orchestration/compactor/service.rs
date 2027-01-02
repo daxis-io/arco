@@ -2130,16 +2130,13 @@ impl MicroCompactor {
         };
 
         let manifest_data = self.storage.get_raw(&pointer.manifest_path).await?;
-        let damaged =
-            |e: serde_json::Error| Error::serialization(format!("failed to parse manifest: {e}"));
         let mut manifest = match protected {
-            Some(ids) => parse_protected_manifest(
-                &manifest_data,
-                ids.origin_id,
-                &pointer.manifest_id,
-                damaged,
-            )?,
-            None => parse_manifest(&manifest_data, damaged)?,
+            Some(ids) => {
+                parse_protected_manifest(&manifest_data, ids.origin_id, &pointer.manifest_id)?
+            }
+            None => parse_manifest(&manifest_data, |e| {
+                Error::serialization(format!("failed to parse manifest: {e}"))
+            })?,
         };
 
         if manifest.uses_worker_pull()

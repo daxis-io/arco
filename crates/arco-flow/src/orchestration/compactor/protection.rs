@@ -24,7 +24,7 @@ mod workspace_tests;
 
 use arco_core::ScopedStorage;
 use arco_core::canonical_json::to_canonical_bytes;
-use serde::de::{DeserializeOwned, Error as _, MapAccess, Visitor};
+use serde::de::{DeserializeOwned, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -353,44 +353,95 @@ pub(in crate::orchestration) fn parse_manifest(
     })
 }
 
-/// The top-level fields of a stored manifest, and one that occurs twice.
+/// The manifest fields that a refusal may name. They decide what admission reads.
+const NAMED_MANIFEST_FIELDS: [&str; 10] = [
+    "protected_origin_id",
+    "manifest_id",
+    "schema_version",
+    "fold_capabilities",
+    "fold_capability_base_schema_version",
+    "worker_pull",
+    "l0_deltas",
+    "deletions",
+    "base_snapshot",
+    "delete_channel_version",
+];
+
+/// Whether any object of a JSON text has a key twice, at any depth, and which.
 ///
-/// [`Value`] would silently keep the last of them. Then a manifest could be
-/// admitted for a capability, a schema or an origin that it also contradicts.
-struct ManifestFields {
-    fields: serde_json::Map<String, Value>,
-    repeated: Option<String>,
+/// Parsing into a [`Value`] silently keeps the last of them. Then a manifest
+/// could be admitted for something that it also contradicts.
+///
+/// It never holds a stored name, which can have any length or come from a user.
+/// The parser applies its own recursion limit.
+struct RepeatedKey(Option<&'static str>);
+
+impl<'de> Deserialize<'de> for RepeatedKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_any(RepeatedKeyVisitor)
+    }
 }
 
-impl<'de> Deserialize<'de> for ManifestFields {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct Fields;
+struct RepeatedKeyVisitor;
 
-        impl<'de> Visitor<'de> for Fields {
-            type Value = ManifestFields;
+impl<'de> Visitor<'de> for RepeatedKeyVisitor {
+    type Value = RepeatedKey;
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a manifest object")
-            }
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
 
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut found = ManifestFields {
-                    fields: serde_json::Map::new(),
-                    repeated: None,
-                };
-                while let Some((name, value)) = map.next_entry::<String, Value>()? {
-                    if found.fields.insert(name.clone(), value).is_some() {
-                        found.repeated = Some(name);
-                    }
-                }
-                Ok(found)
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+        Ok(RepeatedKey(None))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+        Ok(RepeatedKey(None))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+        Ok(RepeatedKey(None))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+        Ok(RepeatedKey(None))
+    }
+
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+        Ok(RepeatedKey(None))
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(RepeatedKey(None))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut items: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut first = None;
+        while let Some(RepeatedKey(inner)) = items.next_element()? {
+            first = first.or(inner);
+        }
+        Ok(RepeatedKey(first))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut entries: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut first = None;
+        let mut keys = BTreeSet::new();
+        while let Some((key, RepeatedKey(inner))) = entries.next_entry::<String, RepeatedKey>()? {
+            first = first.or(inner);
+            if let Some(repeated) = keys.replace(key) {
+                let known = NAMED_MANIFEST_FIELDS
+                    .into_iter()
+                    .find(|name| *name == repeated);
+                first = first.or(Some(known.unwrap_or("a field with another name")));
             }
         }
-
-        deserializer.deserialize_map(Fields)
+        Ok(RepeatedKey(first))
     }
 }
 
@@ -398,26 +449,24 @@ impl<'de> Deserialize<'de> for ManifestFields {
 ///
 /// # Errors
 ///
-/// Refuses a manifest without the origin of that pointer, with another ID than
-/// the pointer names, or with any top-level field twice. Returns what `damaged`
-/// makes of a parser error.
+/// Refuses a manifest that cannot be parsed, that lacks the origin of that
+/// pointer, that has another ID than the pointer names, or that has any key twice
+/// in one object. No refusal copies text from the manifest.
 pub(super) fn parse_protected_manifest(
     bytes: &[u8],
     origin_id: Ulid,
     manifest_id: &str,
-    damaged: impl FnOnce(serde_json::Error) -> Error,
 ) -> Result<OrchestrationManifest> {
-    let stored: ManifestFields = match serde_json::from_slice(bytes) {
-        Ok(stored) => stored,
-        Err(error) => return Err(damaged(error)),
-    };
-    if let Some(name) = stored.repeated {
+    // The parser's own message can contain a stored string of any length.
+    let unreadable = |_: serde_json::Error| damaged_state("its manifest cannot be parsed");
+    let RepeatedKey(repeated) = serde_json::from_slice(bytes).map_err(unreadable)?;
+    if let Some(name) = repeated {
         return Err(damaged_state(format!(
-            "its manifest has the field '{}' more than once",
-            name.escape_debug()
+            "its manifest has a field more than once: {name}"
         )));
     }
-    let mut fields = stored.fields;
+    let mut fields: serde_json::Map<String, Value> =
+        serde_json::from_slice(bytes).map_err(unreadable)?;
     // The field itself refuses every other reader.
     let origin = fields.remove("protected_origin_id");
     if origin != Some(Value::String(origin_id.to_string())) {
@@ -431,7 +480,7 @@ pub(super) fn parse_protected_manifest(
         ));
     }
     let mut manifest: OrchestrationManifest =
-        serde_json::from_value(Value::Object(fields)).map_err(damaged)?;
+        serde_json::from_value(Value::Object(fields)).map_err(unreadable)?;
     manifest.protected_origin_id = Some(origin_id);
     Ok(manifest)
 }

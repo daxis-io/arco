@@ -216,7 +216,8 @@ them refuses every other workspace, and its message says what to do:
   from its start. Nothing can add the protection later.
 - `protected orchestration state is damaged or incomplete`: stop the writers and
   **check whether recovery is possible**. It may not be. Create nothing until you
-  know.
+  know. This message does not prove that the workspace was ever protected. It says
+  only that its stored parts are damaged, missing or contradict each other.
 
 A damaged workspace stays refused at restore in these cases:
 

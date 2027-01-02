@@ -20,6 +20,7 @@ use crate::orchestration::LedgerWriter;
 use crate::orchestration::compactor::manifest::{
     LedgerRebuildManifest, MANIFEST_SCHEMA_VERSION_WORKER_PULL, manifest_supports,
 };
+use crate::orchestration::compactor::service::DeltaTombstoneMode;
 use crate::orchestration::compactor::{CompactionResult, MicroCompactor};
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TriggerInfo};
 use crate::orchestration::flow_service::test_support::ListDeniedBackend;
@@ -286,22 +287,22 @@ impl Broken {
         (
             Self::ManifestWithTwoOrigins,
             Advice::CheckRecovery,
-            "the field 'protected_origin_id' more than once",
+            "more than once: protected_origin_id",
         ),
         (
             Self::ManifestWithTwoCapabilityLists,
             Advice::CheckRecovery,
-            "the field 'fold_capabilities' more than once",
+            "more than once: fold_capabilities",
         ),
         (
             Self::ManifestWithTwoSchemas,
             Advice::CheckRecovery,
-            "the field 'schema_version' more than once",
+            "more than once: schema_version",
         ),
         (
             Self::ManifestWithTwoBaseSchemas,
             Advice::CheckRecovery,
-            "the field 'fold_capability_base_schema_version' more than once",
+            "more than once: fold_capability_base_schema_version",
         ),
         (
             Self::PointerDamaged,
@@ -472,6 +473,56 @@ async fn a_workspace_that_is_not_protected_throughout_gets_no_effect() {
         assert_eq!(pointer_bytes(&storage).await, pointer, "{broken:?}");
         assert_eq!(ledger_len(&storage).await, events, "{broken:?}");
     }
+}
+
+/// Admission also reads fields inside the deltas and the base snapshot. A stripped
+/// delete channel must not pass because the right value comes after the wrong one.
+#[tokio::test]
+async fn a_manifest_that_contradicts_its_delete_channel_is_damaged() {
+    let _admission = admit_completion_record();
+    let storage = memory();
+    activate(&storage).await;
+    let (compactor, _) = protected_component(&storage);
+    let compactor = compactor.with_delta_tombstones(DeltaTombstoneMode::Emit);
+    // Go on until the manifest has a base snapshot and a later delta.
+    let mut ready = false;
+    for run in 0..50 {
+        let event = vec![triggered(&format!("run_{run:02}"))];
+        let published = publish_unless_hiding(&compactor, None, event, Vec::new(), |_| true);
+        assert!(published.await.unwrap());
+        let manifest = compactor.load_current_manifest_only().await.unwrap();
+        assert_eq!(manifest.fold_capability_base_schema_version, Some(2));
+        ready = manifest.base_snapshot.snapshot_id.is_some() && !manifest.l0_deltas.is_empty();
+        if ready {
+            break;
+        }
+    }
+    assert!(ready, "no publication followed a merge");
+    compactor.admit_effects().await.unwrap();
+
+    let pointer = ProtectedPointer::decode(&pointer_bytes(&storage).await).unwrap();
+    let path = pointer.pointer.manifest_path;
+    let healthy = storage.get_raw(&path).await.unwrap();
+    let healthy = std::str::from_utf8(&healthy).unwrap();
+    let lenient: Value = serde_json::from_str(healthy).unwrap();
+    for (field, stripped) in [("deletions", "null"), ("delete_channel_version", "0")] {
+        let stored = format!(r#""{field}":"#);
+        let twice = healthy.replacen(&stored, &format!("{stored}{stripped},{stored}"), 1);
+        assert_ne!(twice, healthy);
+        // A lenient parser would still admit it.
+        assert_eq!(serde_json::from_str::<Value>(&twice).unwrap(), lenient);
+        overwrite(&storage, &path, twice).await;
+        let before = inventory(&storage).await;
+        let (advice, message) = refusal(compactor.admit_effects().await.map(drop));
+        assert_eq!(advice, Advice::CheckRecovery);
+        assert!(
+            message.ends_with(&format!("more than once: {field}")),
+            "{message}"
+        );
+        assert_eq!(inventory(&storage).await, before);
+    }
+    overwrite(&storage, &path, healthy.to_owned()).await;
+    compactor.admit_effects().await.unwrap();
 }
 
 /// The history stays readable, because it must outlive the cutover.

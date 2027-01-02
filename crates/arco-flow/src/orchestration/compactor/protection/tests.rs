@@ -311,6 +311,148 @@ fn product_code_parses_manifests_only_with_parse_manifest() {
     assert!(readers > 0, "the scan found no reader at all");
 }
 
+fn protected_manifest(text: &str) -> Result<OrchestrationManifest> {
+    parse_protected_manifest(text.as_bytes(), id(ORIGIN), "00000000000000000007")
+}
+
+/// Puts more fields in front of the others of [`MANIFEST`].
+fn manifest_with(fields: &str) -> String {
+    let rest = MANIFEST.strip_prefix('{').expect("an object");
+    format!("{{{fields},{rest}")
+}
+
+fn damage(text: &str) -> String {
+    match protected_manifest(text) {
+        Err(Error::ProtectedWorkspaceDamaged { message }) => message,
+        Err(other) => panic!("another refusal: {other:?}"),
+        Ok(_) => panic!("the manifest was accepted"),
+    }
+}
+
+#[test]
+fn a_protected_manifest_repeats_no_key_at_any_depth() {
+    protected_manifest(MANIFEST).expect("healthy manifest");
+    for (fields, named) in [
+        (r#""manifest_id":"0""#, "manifest_id"),
+        (r#""other":{"deletions":1,"deletions":2}"#, "deletions"),
+        // In the second element of an array, and in an array of an array.
+        (
+            r#""other":[{"deletions":1},{"a":{"deletions":1,"deletions":1}}]"#,
+            "deletions",
+        ),
+        (
+            r#""other":[[{"worker_pull":1,"worker_pull":1}]]"#,
+            "worker_pull",
+        ),
+        // One key in two spellings.
+        (r#""other":{"deletions":1,"\u0064eletions":2}"#, "deletions"),
+        (
+            r#""other":[{"x":1,"y":2,"x":1}]"#,
+            "a field with another name",
+        ),
+    ] {
+        let message = damage(&manifest_with(fields));
+        let expected = format!("more than once: {named}");
+        assert!(message.ends_with(&expected), "{fields}: {message}");
+    }
+}
+
+/// Keys chosen by users may be equal to each other in different objects, and to
+/// the names of manifest fields.
+#[test]
+fn a_healthy_nested_manifest_is_accepted() {
+    let artifact = |path: &str| json!({"path": path, "checksum_sha256": "00", "byte_size": 1});
+    let tables = json!({
+        "runs": artifact("runs"),
+        "catalog_run_index_by_org": {
+            "": artifact("empty"),
+            "deletions": artifact("a"),
+            "path": artifact("b"),
+            "org \"quoted\" \u{e9}": "legacy/path",
+        },
+    });
+    let mut healthy: Value = serde_json::from_str(MANIFEST).expect("fixture");
+    healthy["base_snapshot"]["tables"] = tables.clone();
+    healthy["other"] = json!([{"a": [1, -1, 1.5, true, null]}, {"a": {"a": {"a": "a"}}}]);
+    let parsed = protected_manifest(&healthy.to_string()).expect("healthy manifest");
+    assert_eq!(
+        serde_json::to_value(&parsed.base_snapshot.tables).expect("tables"),
+        tables
+    );
+    assert_eq!(parsed.protected_origin_id, Some(id(ORIGIN)));
+}
+
+#[test]
+fn no_refusal_of_a_manifest_copies_its_text() {
+    let long = "n".repeat(4 << 20);
+    let wrong_type = MANIFEST.replacen(r#""epoch":9"#, &format!(r#""epoch":"{long}""#), 1);
+    assert_ne!(wrong_type, MANIFEST);
+    for (text, why) in [
+        (
+            manifest_with(&format!(r#""{long}":1,"{long}":2"#)),
+            "more than once: a field with another name",
+        ),
+        (
+            manifest_with(&format!(r#""other":[{{"{long}":1,"{long}":2}}]"#)),
+            "more than once: a field with another name",
+        ),
+        (wrong_type, "its manifest cannot be parsed"),
+        // Deeper than the parser's recursion limit, which must stay in force.
+        (
+            manifest_with(&format!(
+                r#""other":{}{}"#,
+                "[".repeat(10_000),
+                "]".repeat(10_000)
+            )),
+            "its manifest cannot be parsed",
+        ),
+    ] {
+        let message = damage(&text);
+        assert!(message.len() < 300, "{} bytes", message.len());
+        assert!(message.ends_with(why), "{message}");
+    }
+}
+
+/// These decoders compare the stored bytes with what this build would write, so
+/// they refuse a repeated key at any depth, also when both values are equal.
+#[test]
+fn a_reservation_and_a_pointer_repeat_no_key() {
+    let twice = |text: &str, field: &str| {
+        let changed = text.replacen(field, &format!("{field},{field}"), 1);
+        assert_ne!(changed, text, "{field}");
+        changed
+    };
+    let origin = format!(r#""origin_id":"{ORIGIN}""#);
+    for field in [origin.as_str(), r#""format_version":2"#] {
+        let stored = twice(RESERVATION, field);
+        let decoded = ProtectedReservation::decode(stored.as_bytes(), "tenant", "workspace");
+        assert!(
+            matches!(decoded, Err(FormatError::Damaged(_))),
+            "{decoded:?}"
+        );
+    }
+    for field in [origin.as_str(), r#""bootstrap":"pending-v2""#] {
+        let decoded = ProtectedPending::decode(twice(PENDING, field).as_bytes());
+        assert!(
+            matches!(decoded, Err(FormatError::Damaged(_))),
+            "{decoded:?}"
+        );
+    }
+    // The last two are in the nested ordinary pointer.
+    for field in [
+        origin.as_str(),
+        r#""protected_pointer_version":1"#,
+        r#""epoch":9"#,
+        r#""manifest_id":"00000000000000000007""#,
+    ] {
+        let decoded = ProtectedPointer::decode(twice(POINTER, field).as_bytes());
+        assert!(
+            matches!(decoded, Err(FormatError::Damaged(_))),
+            "{decoded:?}"
+        );
+    }
+}
+
 #[test]
 fn unknown_versions_are_not_called_damaged() {
     for version in [0, 1, 3, 99] {

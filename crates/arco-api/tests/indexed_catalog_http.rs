@@ -57,6 +57,8 @@ use tokio::sync::oneshot;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "../../arco-indexed-state/tests/support/faults.rs"]
+mod faults;
 #[path = "indexed_catalog_http/ledger_repair.rs"]
 mod ledger_repair;
 #[path = "indexed_catalog_http/publication.rs"]
@@ -171,6 +173,8 @@ struct Backend {
     put_bytes: std::sync::atomic::AtomicUsize,
     after_checkpoint: Mutex<Option<Pause>>,
     fail_next_head: AtomicBool,
+    /// The next range read of the object with this path ending fails.
+    fail_next_range: Mutex<Option<String>>,
     steps: Arc<Steps>,
     fail_readiness: AtomicBool,
     /// The answer to every metadata request for HEAD in place of the real one.
@@ -314,6 +318,11 @@ impl StorageBackend for Backend {
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
         self.count(|counts| counts.get_range += 1);
+        let unreadable = |end: &mut String| path.ends_with(end.as_str());
+        let armed = self.fail_next_range.lock().unwrap().take_if(unreadable);
+        if armed.is_some() {
+            return Err(arco_core::Error::storage("injected: range unavailable"));
+        }
         self.steps.run(self.inner.get_range(path, range)).await
     }
 
@@ -1414,8 +1423,7 @@ async fn a_position_whose_entry_is_gone_is_neither_confirmed_nor_extended() {
     // The same for a running server that extends the prefix it has.
     metastore.publish().await.unwrap();
     metastore.data.inner.delete(&event).await.unwrap();
-    let refused = create(&warm, "bob", "k1", "new").await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_unavailable(&create(&warm, "bob", "k1", "new").await);
 }
 
 /// The ledger loses the entry after the first attempt proved it.
@@ -1493,10 +1501,7 @@ async fn an_older_or_other_ledger_never_replaces_the_published_one() {
         assert_eq!(get(&warm, ADMIN, "sales").await.status, StatusCode::OK);
         let cold = metastore.server().await;
         for who in [ADMIN, "bob"] {
-            assert_eq!(
-                create(&cold, who, "k1", "new").await.status,
-                StatusCode::FORBIDDEN
-            );
+            assert_unavailable(&create(&cold, who, "k1", "new").await);
         }
     }
 }
@@ -1670,8 +1675,7 @@ async fn a_position_that_was_never_loaded_must_be_in_every_later_prefix() {
     let revoke = metastore.latest().await.1;
     let event = format!("{ledger}metastore/{revoke}.json");
     metastore.data.inner.delete(&event).await.unwrap();
-    let refused = create(&warm, "bob", "k2", "new").await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_unavailable(&create(&warm, "bob", "k2", "new").await);
 
     for (prefix, contents) in &older {
         metastore.data.put_back(prefix, contents).await;
@@ -1682,10 +1686,8 @@ async fn a_position_that_was_never_loaded_must_be_in_every_later_prefix() {
             .create_catalog_grant(id, LifecycleState::Active)
             .await;
     }
-    let refused = create(&warm, "bob", "k2", "new").await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
-    let first = create(&opened, "bob", "k2", "new").await;
-    assert_eq!(first.status, StatusCode::FORBIDDEN, "{}", first.body);
+    assert_unavailable(&create(&warm, "bob", "k2", "new").await);
+    assert_unavailable(&create(&opened, "bob", "k2", "new").await);
     // A server that starts now has seen nothing and cannot notice.
     let cold = create(&metastore.server().await, "bob", "k2", "new").await;
     assert_eq!(cold.status, StatusCode::CREATED);
@@ -1936,10 +1938,7 @@ async fn a_bootstrap_of_an_indexed_metastore_must_be_published() {
     // Interrupted before HEAD: nobody is admitted, also not the administrator.
     assert_eq!(metastore.position().await, None);
     let server = metastore.server().await;
-    assert_eq!(
-        create(&server, ADMIN, "k1", "sales").await.status,
-        StatusCode::FORBIDDEN
-    );
+    assert_unavailable(&create(&server, ADMIN, "k1", "sales").await);
     metastore.publish().await.unwrap();
     assert_eq!(
         create(&server, ADMIN, "k1", "sales").await.status,
@@ -2468,8 +2467,7 @@ async fn permission_checkpoints_cover_at_most_eight_later_entries() {
     assert_eq!(get(&warm, ADMIN, "other").await.raw, other.raw);
     let (data, registry) = metastore.take_calls();
     assert_eq!(data.total() + registry.total(), 8 + 6);
-    let denied = create(&behind, "bob", "k", "sales").await;
-    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_unavailable(&create(&behind, "bob", "k", "sales").await);
     metastore
         .data
         .inner
@@ -3222,7 +3220,7 @@ async fn every_other_route_is_refused_without_touching_storage() {
 }
 
 #[tokio::test]
-async fn an_unauthorized_caller_gets_one_refusal_whatever_the_state() {
+async fn an_unauthorized_caller_never_learns_what_is_stored() {
     let ready = Metastore::ready().await;
     let usable = ready.server().await;
     create(&usable, ADMIN, "k0", "sales").await;
@@ -3253,15 +3251,19 @@ async fn an_unauthorized_caller_gets_one_refusal_whatever_the_state() {
         .unwrap();
     let wrong_marker = foreign.server().await;
 
-    for server in [&no_permissions, &no_marker, &wrong_marker] {
+    for server in [&no_marker, &wrong_marker] {
         assert_eq!(create(server, "stranger", "k1", "sales").await, forbidden);
         assert_eq!(get(server, "stranger", "sales").await, not_found);
     }
-    // Nobody is authorized without permissions.
+    // Without permissions nobody is authorized, and nobody is denied either.
+    // The answer is the same for everyone and has no reason.
+    let unavailable = create(&no_permissions, "stranger", "k1", "sales").await;
+    assert_unavailable(&unavailable);
     assert_eq!(
         create(&no_permissions, ADMIN, "k1", "sales").await,
-        forbidden
+        unavailable
     );
+    assert_eq!(get(&no_permissions, "stranger", "sales").await, not_found);
     // The administrator learns that the metastore is unusable.
     for server in [&no_marker, &wrong_marker] {
         for answer in [
@@ -3527,11 +3529,25 @@ async fn a_damaged_live_watermark_does_not_stop_requests() {
     assert!(metastore.publish().await.is_err());
 }
 
-/// The administrator is refused, for a stored result and for a new request.
+/// The permissions could not be loaded. That is no denial, and it has no reason.
+fn assert_unavailable(answer: &Answer) {
+    assert_eq!(
+        answer.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        answer.body
+    );
+    assert_eq!(
+        answer.body.get("code").unwrap(),
+        "CATALOG_AUTHORITY_UNAVAILABLE"
+    );
+    assert!(answer.retry_after);
+}
+
+/// The administrator gets nothing, for a stored result and for a new request.
 async fn assert_refused(server: &Router) {
     for (label, name) in [("k0", "sales"), ("k1", "new")] {
-        let answer = create(server, ADMIN, label, name).await;
-        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+        assert_unavailable(&create(server, ADMIN, label, name).await);
     }
     assert_eq!(
         get(server, ADMIN, "sales").await.status,

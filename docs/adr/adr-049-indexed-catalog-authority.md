@@ -78,9 +78,14 @@ no reader for earlier formats and no dual write.
   history reached from HEAD.
 - A missing receipt leaves the outcome unclear while the attempt's original
   HEAD predicate still matches, because a delayed write can still land.
+- An independent follower may publish after an inconclusive proof. It does not
+  wait until the earlier attempt is settled, and it does not settle it. It pins
+  HEAD again and meets every rule here for its own commands.
 - After current authorization and a receipt lookup, the same caller, key and
   frozen command may compete again on that exact HEAD predicate, provided the
-  command has no independently visible effect outside HEAD.
+  command has no independently visible effect outside HEAD. A new request with
+  the same key does this with a new object ID. At most one of the two attempts
+  can be selected, so the key never names two objects.
 - After a conflict, the writer pins HEAD again and looks for this command's
   receipt. If it is there, it is replayed. Otherwise the command is authorized
   and evaluated on the new base, but only when the earlier attempt is fenced
@@ -92,6 +97,11 @@ no reader for earlier formats and no dual write.
   disabled, because a retry's conflict could hide an earlier success.
 - Failure is reported only when the attempt is proved unpublished. Otherwise
   the caller is told that the outcome is unknown and can retry with its key.
+  There is one exception. A retry is authorized before its receipt is looked up,
+  and tenant identity has its own HEAD. A caller who was disabled after an
+  unknown outcome therefore gets 403 on a retry, although the original attempt
+  can still land. That 403 refuses the retry. It does not say that the original
+  was not applied. Direct creates, queued creates and a restarted server agree.
 - A group has one externally visible state. An API that promises the state
   directly after one command must publish a selected root for it.
 - The format tests must store two commands in one revision, replay each after

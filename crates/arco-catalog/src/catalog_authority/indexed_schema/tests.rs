@@ -23,7 +23,7 @@ use crate::authz::{
 };
 use crate::catalog_authority::indexed_records::{Decision, Permissions, new_guard};
 use crate::catalog_authority::schema_point_txn::schema_fixture_rows;
-use crate::catalog_authority::{OBJECT_KEY_TAG, object_key};
+use crate::catalog_authority::{IndexedCatalog, OBJECT_KEY_TAG, object_key};
 use crate::identity::memberships::IdentitySnapshot;
 use crate::metastore::events::{GrantRecord, LifecycleState, PrincipalKind, PrincipalRecord};
 use crate::metastore::ledger::MetastoreLedgerWatermark;
@@ -47,12 +47,12 @@ fn binding() -> IdentityBinding {
     IdentityBinding::new("https://issuer.example", "sub")
 }
 
-fn caller(principal: &str) -> CatalogCaller {
+pub(in crate::catalog_authority) fn caller(principal: &str) -> CatalogCaller {
     CatalogCaller::new(principal, scope(), Some(binding()))
 }
 
 /// A recent `UUIDv7`, always the same for one label.
-fn key_of(label: &str) -> String {
+pub(in crate::catalog_authority) fn key_of(label: &str) -> String {
     static START_MS: LazyLock<u64> = LazyLock::new(|| Utc::now().timestamp_millis().unsigned_abs());
     let mut hasher = std::hash::DefaultHasher::new();
     label.hash(&mut hasher);
@@ -391,6 +391,26 @@ async fn allocated_rows(pack_schemas: Option<usize>) -> AllocatedCommand {
         storage,
         writer,
     }
+}
+
+/// The catalog commands on a fresh allocation where alice may create catalogs.
+pub(in crate::catalog_authority) async fn open_catalog() -> (Arc<Backend>, IndexedCatalog) {
+    let fixture = allocated_command().await;
+    let owner = CatalogStorageProvisioner::new_indexed_metastore(
+        fixture.registry,
+        fixture.catalog.clone(),
+        &scope(),
+        "s3://catalog",
+        OPERATION,
+    )
+    .unwrap();
+    (fixture.catalog, owner.open_indexed_catalog().await.unwrap())
+}
+
+pub(in crate::catalog_authority) fn catalog_creator(
+    position: &MetastoreLedgerWatermark,
+) -> CatalogAuthorizer {
+    authorizer_with_catalog_grant(position, true, true)
 }
 
 #[tokio::test]

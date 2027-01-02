@@ -285,7 +285,8 @@ impl ApiError {
 
     /// Reports that another writer held the catalog lock for the whole bounded wait.
     ///
-    /// Nothing was applied and a later retry can succeed. It is distinct from
+    /// The refused request applied nothing, and a later retry can succeed. This
+    /// says nothing about an earlier request with the same key. It is distinct from
     /// the 412 for a stale version, which needs a reload and not a retry.
     #[must_use]
     pub fn catalog_write_busy() -> Self {
@@ -300,7 +301,8 @@ impl ApiError {
     /// Reports that concurrent writers kept the request from committing for the
     /// whole conflict retry budget.
     ///
-    /// Nothing was applied and repeating the same request can succeed. It shares
+    /// The refused request applied nothing, and repeating it can succeed. This says
+    /// nothing about an earlier request with the same key. It shares
     /// the stable busy code with lock contention so clients handle one signal,
     /// and is distinct from a `409` conflict the caller must resolve.
     #[must_use]

@@ -23,9 +23,10 @@ use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData, T
 use crate::orchestration::flow_service::test_support::ListDeniedBackend;
 use crate::orchestration::flow_service::{
     append_events_and_compact, append_events_at_epoch, establish_fold_capability_barrier,
-    publish_lease_expiry_marker, publish_unless_hiding,
+    fence_earlier_publishers, publish_lease_expiry_marker, publish_unless_hiding,
 };
 use crate::orchestration::fold_capabilities::test_admission::admit_completion_record;
+use crate::orchestration::state::{CancelRunRequest, OrchestrationStateService};
 use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 
 fn memory() -> ScopedStorage {
@@ -506,6 +507,43 @@ async fn an_ordinary_component_never_publishes_into_a_protected_workspace() {
         }
         assert_eq!(pointer_bytes(&storage).await, pointer);
     }
+}
+
+/// The fence and a cancellation build their own ordinary compactor and have no
+/// protected mode yet, so they refuse the workspace wherever they run.
+#[tokio::test]
+async fn the_fence_and_a_cancellation_refuse_a_protected_workspace() {
+    let _admission = admit_completion_record();
+    let storage = memory();
+    activate(&storage).await;
+    let (_, ledger) = protected_component(&storage);
+    append_events_and_compact(&ledger, None, vec![triggered("run")])
+        .await
+        .unwrap();
+    let (pointer, events) = (pointer_bytes(&storage).await, ledger_len(&storage).await);
+
+    let guard = hold(&storage).await;
+    let fenced = fence_earlier_publishers(&storage, None, guard.fencing_token().sequence()).await;
+    guard.release().await.unwrap();
+    assert!(
+        matches!(fenced, Err(Error::ProtectedWorkspace { .. })),
+        "{fenced:?}"
+    );
+    let cancelled = OrchestrationStateService::new(storage.clone())
+        .cancel_run(CancelRunRequest {
+            run_id: "run".into(),
+            reason: None,
+            requested_by: "tester".into(),
+        })
+        .await
+        .expect_err("a cancellation");
+    assert!(
+        cancelled.to_string().contains(PROTECTED_WORKSPACE),
+        "{cancelled:?}"
+    );
+
+    assert_eq!(pointer_bytes(&storage).await, pointer);
+    assert_eq!(ledger_len(&storage).await, events);
 }
 
 /// Protected mode does not have these operations yet, or never will. They refuse

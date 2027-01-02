@@ -188,7 +188,7 @@ impl IndexedCatalog {
             .into_iter()
             .map(|(name, caller, key)| self.catalog_command(name, caller, key))
             .collect::<Result<Vec<_>>>()?;
-        let mut publisher = self.publisher();
+        let publisher = self.publisher();
         let mut results = Vec::with_capacity(commands.len());
         while !commands.is_empty() {
             let count = commands.len();

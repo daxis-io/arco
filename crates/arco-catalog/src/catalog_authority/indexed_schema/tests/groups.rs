@@ -38,7 +38,7 @@ fn create<'a>(
 async fn a_lost_group_reply_keeps_order_and_only_audits_selected_creates() {
     let fixture = allocated_command().await;
     let authority = &fixture.writer.authority;
-    let mut publisher = publisher(&fixture.writer);
+    let publisher = publisher(&fixture.writer);
     // The oversized receipt fails after staging the schema, name and guard.
     // Its name must be available to the next request in this very revision.
     let large = "x".repeat(1_550);
@@ -98,7 +98,7 @@ async fn a_lost_group_reply_keeps_order_and_only_audits_selected_creates() {
 async fn a_mixed_group_publishes_catalog_and_schema_together() {
     let fixture = allocated_command().await;
     let authority = &fixture.writer.authority;
-    let mut publisher = publisher(&fixture.writer);
+    let publisher = publisher(&fixture.writer);
     let input = NewCatalog {
         id: Uuid::now_v7().to_string(),
         name: "new_catalog",
@@ -138,7 +138,7 @@ async fn a_mixed_group_publishes_catalog_and_schema_together() {
 async fn a_full_prefix_of_replays_leaves_the_suffix_in_order_without_writing() {
     let fixture = allocated_command().await;
     let writer = &fixture.writer;
-    let mut publisher = publisher(writer);
+    let publisher = publisher(writer);
     let command = |name: &'static str| create(&writer.authority, "alice", name, name, None);
     let original = writer
         .create_schema("parent", "a", None, options("alice", "a"), permitted())
@@ -185,7 +185,7 @@ async fn a_full_prefix_of_replays_leaves_the_suffix_in_order_without_writing() {
 async fn a_group_publishes_on_the_base_of_an_unknown_attempt() {
     let fixture = allocated_command().await;
     let authority = &fixture.writer.authority;
-    let mut publisher = publisher(&fixture.writer);
+    let publisher = publisher(&fixture.writer);
     let command = |name: &'static str| create(authority, "alice", name, name, None);
     let load = |scope, pin: PermissionPin| permitted()(scope, pin.into_position());
     let base = authority.capture_current().await.unwrap();
@@ -218,7 +218,7 @@ async fn a_group_publishes_on_the_base_of_an_unknown_attempt() {
 async fn disclosure_is_per_caller_and_does_not_reopen_a_settled_group() {
     let fixture = allocated_command().await;
     let authority = &fixture.writer.authority;
-    let mut publisher = publisher(&fixture.writer);
+    let publisher = publisher(&fixture.writer);
     let catalog = NewCatalog {
         id: Uuid::now_v7().to_string(),
         name: "alice_catalog",

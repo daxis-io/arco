@@ -232,7 +232,7 @@ impl State {
 
 impl Worker {
     async fn run(mut self) {
-        let mut publisher = self.queue.catalog.publisher();
+        let publisher = self.queue.catalog.publisher();
         loop {
             let next = {
                 let Ok(mut state) = self.queue.state.lock() else {
@@ -250,7 +250,7 @@ impl Worker {
                     () = self.queue.wake.notified() => {},
                 },
                 Next::Sealed(batch) => {
-                    if Box::pin(self.queue.publish(&mut publisher, batch))
+                    if Box::pin(self.queue.publish(&publisher, batch))
                         .await
                         .is_err()
                     {
@@ -263,7 +263,7 @@ impl Worker {
 }
 
 impl IndexedCatalogQueue {
-    async fn publish(&self, publisher: &mut Publisher<'_>, batch: Vec<Entry>) -> Result<()> {
+    async fn publish(&self, publisher: &Publisher<'_>, batch: Vec<Entry>) -> Result<()> {
         let mut commands = Vec::with_capacity(batch.len());
         let mut senders = VecDeque::with_capacity(batch.len());
         let (names, entries): (Vec<_>, Vec<_>) = batch

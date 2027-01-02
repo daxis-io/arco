@@ -107,8 +107,8 @@ pub(super) struct Group<'a> {
     pub(super) work: Work,
 }
 
-/// A direct request owns one publisher. An ordered queue keeps the publisher
-/// between groups. There is no lock between independent direct writers.
+/// It keeps no state between groups. The queue submits them one at a time, and
+/// there is no lock between independent direct writers.
 pub(super) struct Publisher<'a> {
     root: Publication<'a>,
     storage: &'a ScopedStorage,
@@ -389,7 +389,7 @@ impl<'a> Publisher<'a> {
     }
 
     pub(super) async fn single<F>(
-        &mut self,
+        &self,
         command: Command<'_>,
         load: &(impl Fn(ControlPlaneScope, PermissionPin) -> F + Send + Sync),
     ) -> Result<(Completed, Work)>
@@ -476,7 +476,7 @@ impl<'a> Publisher<'a> {
     /// IDs, so the next group can place it before new arrivals. Bound the number
     /// of held results even when every request is a refusal or replay.
     pub(super) async fn commit<'c, F>(
-        &mut self,
+        &self,
         commands: Vec<Command<'c>>,
         load: &(impl Fn(ControlPlaneScope, PermissionPin) -> F + Send + Sync),
     ) -> Result<Group<'c>>
@@ -489,7 +489,7 @@ impl<'a> Publisher<'a> {
     }
 
     async fn commit_group<'c, F>(
-        &mut self,
+        &self,
         mut commands: Vec<Command<'c>>,
         load: &(impl Fn(ControlPlaneScope, PermissionPin) -> F + Send + Sync),
     ) -> Result<Group<'c>>

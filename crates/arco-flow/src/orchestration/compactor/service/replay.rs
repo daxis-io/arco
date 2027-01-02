@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 use super::{
     CompactionResult, CompactionVisibility, DeltaTombstoneMode, DurabilityMode, FoldState,
     MicroCompactor, OrchestrationManifest, PublicationMode, PublicationOrigin, PublicationReplay,
-    Redacted, RetentionLimits, TableArtifact, TablePaths, catalog_run_index_org_file,
-    hash_suffixed_artifact_path, sha256_prefixed,
+    Redacted, RetentionLimits, StorageAccess, TableArtifact, TablePaths,
+    catalog_run_index_org_file, hash_suffixed_artifact_path, sha256_prefixed,
 };
 use crate::error::{Error, PROTECTED_STATE_DAMAGED, Result};
 use crate::orchestration::compactor::bootstrap;
@@ -259,6 +259,7 @@ impl MicroCompactor {
             ),
             // The mode is never recorded. The cut already has the kind that it serves.
             workspace: self.workspace,
+            access: StorageAccess::PrivateStage,
         }
     }
 

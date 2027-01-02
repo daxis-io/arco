@@ -32,7 +32,7 @@ use arco_core::orchestration_compaction::{
 };
 use arco_core::repair_backlog::RepairBacklogEntry;
 use arco_core::{InternalOidcConfig, InternalOidcError, InternalOidcVerifier, ScopedStorage};
-use arco_flow::error::{CONCURRENT_PUBLISH_CODE, Error, Result, WorkspaceRefusal};
+use arco_flow::error::{CONCURRENT_PUBLISH_CODE, Error, Result};
 use arco_flow::metrics::{
     record_orch_compactor_contract_rejection, record_orch_repair_automation_findings,
     record_orch_repair_automation_run, record_orch_repair_completion_latency,
@@ -234,9 +234,7 @@ impl From<Error> for ApiError {
             message: error.to_string(),
             conflict_code: match error {
                 Error::ConcurrentPublish => CONCURRENT_PUBLISH_CODE,
-                _ => error
-                    .workspace_refusal()
-                    .map_or("CONFLICT", WorkspaceRefusal::code),
+                _ => error.workspace_conflict_code(),
             },
         }
     }
@@ -1543,7 +1541,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_workspace_refusal_is_a_conflict_with_its_own_code() {
-        for refusal in WorkspaceRefusal::ALL {
+        for refusal in arco_flow::error::WorkspaceRefusal::ALL {
             let response = ApiError::from(refusal.received("refused".into())).into_response();
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let bytes = to_bytes(response.into_body(), 4096)

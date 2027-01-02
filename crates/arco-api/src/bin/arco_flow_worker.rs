@@ -109,10 +109,10 @@ impl IntoResponse for WorkerError {
         if let Some(error) = self.error.downcast_ref::<FlowError>()
             && let Some(message) = error.workspace_refusal_message()
         {
-            let code = error
-                .workspace_refusal()
-                .map_or("CONFLICT", WorkspaceRefusal::code);
-            return arco_flow::service::flow_conflict_response_with_code(code, &message);
+            return arco_flow::service::flow_conflict_response_with_code(
+                error.workspace_conflict_code(),
+                &message,
+            );
         }
         if self.status == StatusCode::SERVICE_UNAVAILABLE {
             tracing::warn!(error = %self.error, "flow worker refused a dispatch");

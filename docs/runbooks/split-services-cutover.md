@@ -211,8 +211,11 @@ wait one minute before you judge the result, or restart the process.
 ### Refused protected workspaces
 
 No released build serves protected workspaces yet. A component that does serve
-them refuses every other workspace. The compactor and the API answer 409, and no
-caller retries. The code and the start of the message say what to do:
+them refuses every other workspace. The compactor, the API, the dispatcher, the
+sweeper, timer ingest, the automation reconciler and worker pull answer 409 with
+one of the codes below. No Arco caller retries because of the code. A queue or a
+scheduler looks only at the status: it repeats a 409 within its own limits, and
+each repeat is refused again. The code and the start of the message say what to do:
 
 - `WORKSPACE_REQUIRES_RECREATION`, `orchestration workspace requires recreation`:
   the workspace was not protected from its start. Nothing can add the protection

@@ -396,6 +396,14 @@ impl Error {
         }
     }
 
+    /// The code of a 409 answer with this error. A workspace refusal has its own,
+    /// and everything else is a plain `CONFLICT`.
+    #[must_use]
+    pub fn workspace_conflict_code(&self) -> &'static str {
+        self.workspace_refusal()
+            .map_or("CONFLICT", WorkspaceRefusal::code)
+    }
+
     /// Returns the refusal of a workspace that stays refused until an operator
     /// acts: its pointer is missing, this build does not support it, its
     /// protected state is damaged, or it must be created again.
@@ -555,6 +563,10 @@ mod tests {
             assert_eq!(WorkspaceRefusal::from_code(code), None);
         }
         assert_eq!(Error::ConcurrentPublish.workspace_refusal(), None);
+        assert_eq!(
+            Error::ConcurrentPublish.workspace_conflict_code(),
+            "CONFLICT"
+        );
     }
 
     /// The cut falls inside a character of two bytes.

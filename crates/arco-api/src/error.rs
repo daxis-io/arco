@@ -115,6 +115,12 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, refusal.code(), message)
     }
 
+    /// The conflict of a workspace that stays refused until an operator acts. Its
+    /// code comes from `workspace_conflict_code` of the Flow error.
+    pub(crate) fn flow_workspace_conflict(code: &'static str, message: String) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+
     /// The response for a Flow error that refuses the whole workspace.
     pub(crate) fn from_flow_refusal(error: &arco_flow::error::Error) -> Option<Self> {
         let refusal = error.workspace_refusal()?;

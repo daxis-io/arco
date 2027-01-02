@@ -4939,7 +4939,10 @@ pub(crate) async fn rerun_run(
             .await
             && let Some(message) = error.workspace_refusal_message()
         {
-            return Err(ApiError::conflict(message));
+            return Err(ApiError::flow_workspace_conflict(
+                error.workspace_conflict_code(),
+                message,
+            ));
         }
     }
     require_legacy_flow_writes(&state.config)?;
@@ -5696,7 +5699,10 @@ pub(crate) async fn cancel_run(
                 PullError::Conflict(message) => ApiError::conflict(message),
                 error => {
                     if let Some(message) = error.workspace_refusal_message() {
-                        return ApiError::conflict(message);
+                        return ApiError::flow_workspace_conflict(
+                            error.workspace_conflict_code(),
+                            message,
+                        );
                     }
                     tracing::warn!(%error, "worker-pull cancellation needs a retry");
                     ApiError::from_status_and_message(

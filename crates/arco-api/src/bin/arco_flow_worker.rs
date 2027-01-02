@@ -48,7 +48,7 @@ use arco_core::ScopedStorage;
 use arco_core::lifecycle::Lifecycle;
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::storage::WritePrecondition;
-use arco_flow::error::Error as FlowError;
+use arco_flow::error::{Error as FlowError, PROTECTED_WORKSPACE_CODE};
 use arco_flow::orchestration::worker_contract::WorkerDispatchEnvelope;
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve};
 use arco_storage::from_bucket;
@@ -109,7 +109,7 @@ impl IntoResponse for WorkerError {
         if let Some(message) = self
             .error
             .downcast_ref::<FlowError>()
-            .and_then(FlowError::missing_manifest_pointer_message)
+            .and_then(FlowError::workspace_refusal_message)
         {
             return arco_flow::service::flow_conflict_response(&message);
         }
@@ -836,13 +836,18 @@ async fn post_json(
     if !accepted.contains(&status) {
         if status == StatusCode::CONFLICT
             && let Ok(body) = serde_json::from_slice::<Value>(&bytes)
-            && body.get("code").and_then(Value::as_str) == Some("CONFLICT")
+            && let Some(code) = body.get("code").and_then(Value::as_str)
             && let Some(message) = body.get("message").and_then(Value::as_str)
         {
-            let error = FlowError::from(arco_core::Error::PreconditionFailed {
-                message: message.to_owned(),
-            });
-            if error.missing_manifest_pointer_message().is_some() {
+            let message = message.to_owned();
+            let error = match code {
+                PROTECTED_WORKSPACE_CODE => Some(FlowError::ProtectedWorkspace { message }),
+                "CONFLICT" => Some(arco_core::Error::PreconditionFailed { message }.into()),
+                _ => None,
+            };
+            if let Some(error) = error
+                && error.workspace_refusal_message().is_some()
+            {
                 return Err(error.into());
             }
         }
@@ -1337,7 +1342,8 @@ mod tests {
     /// is notified.
     #[derive(Clone, Default)]
     struct FakeApi {
-        started_conflict: Option<&'static str>,
+        /// The code and the message of a refusal.
+        started_conflict: Option<(&'static str, &'static str)>,
         started_entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
         callbacks: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
@@ -1353,8 +1359,8 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if path.ends_with("/started") {
             api.callbacks.lock().expect("callbacks").push((path, body));
-            if let Some(message) = api.started_conflict {
-                return arco_flow::service::flow_conflict_response(message);
+            if let Some((code, message)) = api.started_conflict {
+                return arco_flow::service::flow_conflict_response_with_code(code, message);
             }
             // TaskStarted is now durable on the API side; hold the response.
             api.started_entered.notify_one();
@@ -1551,17 +1557,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_preserves_only_the_upstream_pointer_conflict() {
+    async fn dispatch_preserves_only_an_upstream_workspace_refusal() {
         let missing = "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])";
-        for (message, expected) in [
-            (missing, StatusCode::CONFLICT),
+        for (code, message, expected) in [
+            ("CONFLICT", missing, StatusCode::CONFLICT),
             (
+                PROTECTED_WORKSPACE_CODE,
+                "the workspace is protected",
+                StatusCode::CONFLICT,
+            ),
+            (
+                "CONFLICT",
+                "the workspace is protected",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                "CONFLICT",
                 "attempt_already_completed",
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
         ] {
             let api = FakeApi {
-                started_conflict: Some(message),
+                started_conflict: Some((code, message)),
                 ..FakeApi::default()
             };
             let api_url = spawn_fake_api(api.clone()).await;
@@ -1587,7 +1604,7 @@ mod tests {
             let body: Value = serde_json::from_slice(&bytes).expect("JSON");
             if expected == StatusCode::CONFLICT {
                 assert_eq!(body["code"], "CONFLICT");
-                assert_eq!(body["message"], missing);
+                assert_eq!(body["message"], message);
             }
             assert_eq!(api.callbacks.lock().expect("callbacks").len(), 1);
         }

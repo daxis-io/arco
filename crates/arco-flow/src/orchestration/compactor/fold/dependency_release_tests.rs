@@ -12,10 +12,10 @@ use crate::orchestration::state::{
     OutputVisibilityStateView, RunStateView, TaskStateView, run_detail_from_state,
 };
 
-const RUN: &str = "run";
+pub(super) const RUN: &str = "run";
 const PARTITION: &str = "2026-11-30";
 
-fn event(data: OrchestrationEventData) -> OrchestrationEvent {
+pub(super) fn event(data: OrchestrationEventData) -> OrchestrationEvent {
     OrchestrationEvent::new("tenant", "workspace", data)
 }
 
@@ -35,7 +35,7 @@ fn run_with_labels(
     state
 }
 
-fn run_triggered(bound: bool, labels: HashMap<String, String>) -> OrchestrationEvent {
+pub(super) fn run_triggered(bound: bool, labels: HashMap<String, String>) -> OrchestrationEvent {
     let mut run_triggered = event(OrchestrationEventData::RunTriggered {
         run_id: RUN.into(),
         plan_id: "plan".into(),
@@ -56,7 +56,7 @@ fn run_triggered(bound: bool, labels: HashMap<String, String>) -> OrchestrationE
 }
 
 /// Each task is `(key, upstreams, requires_visible_output)`.
-fn plan_created(tasks: &[(&str, &[&str], bool)]) -> OrchestrationEvent {
+pub(super) fn plan_created(tasks: &[(&str, &[&str], bool)]) -> OrchestrationEvent {
     event(OrchestrationEventData::PlanCreated {
         run_id: RUN.into(),
         plan_id: "plan".into(),
@@ -75,7 +75,7 @@ fn plan_created(tasks: &[(&str, &[&str], bool)]) -> OrchestrationEvent {
     })
 }
 
-fn attempt_id(task_key: &str, attempt: u32) -> String {
+pub(super) fn attempt_id(task_key: &str, attempt: u32) -> String {
     format!("{task_key}-{attempt}")
 }
 
@@ -85,7 +85,7 @@ fn start(state: &mut FoldState, task_key: &str, attempt: u32) {
     }
 }
 
-fn start_events(task_key: &str, attempt: u32) -> [OrchestrationEvent; 2] {
+pub(super) fn start_events(task_key: &str, attempt: u32) -> [OrchestrationEvent; 2] {
     [
         event(OrchestrationEventData::DispatchRequested {
             run_id: RUN.into(),
@@ -118,7 +118,7 @@ fn complete(
     state.fold_event(&completion_event(task_key, attempt, outcome, visibility));
 }
 
-fn completion_event(
+pub(super) fn completion_event(
     task_key: &str,
     attempt: u32,
     outcome: TaskOutcome,
@@ -174,7 +174,7 @@ fn verify(state: &mut FoldState, task_key: &str, attempt: u32, result: OutputVis
     state.fold_event(&verification_event(task_key, attempt, result));
 }
 
-fn verification_event(
+pub(super) fn verification_event(
     task_key: &str,
     attempt: u32,
     result: OutputVisibilityState,
@@ -214,7 +214,7 @@ fn public_run(state: &FoldState) -> crate::orchestration::state::RunDetail {
     run_detail_from_state(state, RUN).expect("run detail")
 }
 
-const UP_DOWN: &[(&str, &[&str], bool)] = &[("up", &[], true), ("down", &["up"], true)];
+pub(super) const UP_DOWN: &[(&str, &[&str], bool)] = &[("up", &[], true), ("down", &["up"], true)];
 
 #[test]
 fn required_output_pending_holds_dependents_and_keeps_run_running() {
@@ -1007,7 +1007,7 @@ fn fold_order_does_not_change_the_materialization_or_the_run_completion() {
 
 /// Sets an event's ID within a fixed historical time range, so a test
 /// can give causally related facts IDs in any order.
-fn with_id(mut event: OrchestrationEvent, seq: u64) -> OrchestrationEvent {
+pub(super) fn with_id(mut event: OrchestrationEvent, seq: u64) -> OrchestrationEvent {
     event.event_id = Ulid::from_parts(1_700_000_000_000 + seq, u128::from(seq)).to_string();
     event
 }
@@ -1308,7 +1308,7 @@ fn gated_projection_does_not_depend_on_fold_order() {
 
 /// Retargets an event to `run` and recomputes its idempotency key, so a test
 /// can fold a second run's facts on the same asset and partition.
-fn for_run(mut event: OrchestrationEvent, run: &str) -> OrchestrationEvent {
+pub(super) fn for_run(mut event: OrchestrationEvent, run: &str) -> OrchestrationEvent {
     match &mut event.data {
         OrchestrationEventData::RunTriggered { run_id, .. }
         | OrchestrationEventData::PlanCreated { run_id, .. }

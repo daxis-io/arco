@@ -227,3 +227,49 @@ async fn root_token_orchestration_reads_never_list_or_read_ledger() -> TestResul
 
     Ok(())
 }
+
+#[tokio::test]
+async fn root_token_refuses_a_protected_manifest_and_names_a_damaged_one() -> TestResult {
+    use arco_flow::error::Error as FlowError;
+
+    let storage = scoped_storage(Arc::new(MemoryBackend::new()));
+    MicroCompactor::provision_workspace(&storage).await?;
+    let compactor = MicroCompactor::new(storage.clone());
+    let result = append_and_compact(&storage, &compactor, run_triggered_event("pinned")).await?;
+    let (pointer, _) = current_orchestration_head(&storage).await?;
+    let tx_id = "01JFLOWROOTTOKEN000000000002";
+    seed_root_token_for_orchestration(&storage, tx_id, &pointer, &result).await?;
+    let token = format!("root:{tx_id}");
+    let (pinned, _) = compactor.load_state_for_root_token(&token).await?;
+    assert_eq!(pinned.manifest_id, pointer.manifest_id);
+
+    let stored = storage.get_raw(&pointer.manifest_path).await?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&stored)?;
+    manifest["protected_origin_id"] = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+    for (bytes, protected) in [(manifest.to_string(), true), ("{".to_owned(), false)] {
+        storage
+            .put_raw(
+                &pointer.manifest_path,
+                Bytes::from(bytes),
+                WritePrecondition::None,
+            )
+            .await?;
+        let error = compactor
+            .load_state_for_root_token(&token)
+            .await
+            .expect_err("read a manifest that is protected or damaged");
+        if protected {
+            assert!(
+                matches!(error, FlowError::ProtectedWorkspace { .. }),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(&error, FlowError::Serialization { message }
+                    if message.starts_with("failed to parse pinned manifest: ")),
+                "{error:?}"
+            );
+        }
+    }
+    Ok(())
+}

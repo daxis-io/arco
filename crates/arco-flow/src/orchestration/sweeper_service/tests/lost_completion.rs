@@ -560,9 +560,10 @@ impl World {
         let reported = match schedule {
             Schedule::IdleRetry => {
                 let mut reported = None;
-                world
-                    .recover_idle_retry(async { reported = Some(world.report(worker).await) })
-                    .await;
+                Box::pin(
+                    world.recover_idle_retry(async { reported = Some(world.report(worker).await) }),
+                )
+                .await;
                 reported.expect("the report ran")
             }
             Schedule::Backfill => {

@@ -322,6 +322,9 @@ pub enum CallbackStorageError {
     /// The selected or pending orchestration pointer is missing.
     #[error("{0}")]
     MissingManifestPointer(String),
+    /// This build refuses the workspace, because it is protected.
+    #[error("{0}")]
+    ProtectedWorkspace(String),
     /// Any other failure to write or reload callback state.
     #[error("{0}")]
     Other(String),
@@ -356,6 +359,8 @@ pub enum CallbackResult<T> {
     NotFound(CallbackError),
     /// The orchestration pointer was lost (409).
     MissingManifestPointer(String),
+    /// This build refuses the workspace, because it is protected (409).
+    ProtectedWorkspace(String),
     /// Internal error (500).
     InternalError(String),
 }
@@ -369,6 +374,7 @@ impl<T> CallbackResult<T> {
             CallbackStorageError::MissingManifestPointer(message) => {
                 Self::MissingManifestPointer(message)
             }
+            CallbackStorageError::ProtectedWorkspace(message) => Self::ProtectedWorkspace(message),
             CallbackStorageError::Other(message) => fallback(message),
         }
     }
@@ -379,7 +385,9 @@ impl<T> CallbackResult<T> {
         match self {
             Self::Ok(_) => 200,
             Self::BadRequest(_) => 400,
-            Self::Conflict(_) | Self::MissingManifestPointer(_) => 409,
+            Self::Conflict(_) | Self::MissingManifestPointer(_) | Self::ProtectedWorkspace(_) => {
+                409
+            }
             Self::Gone(_) => 410,
             Self::Unauthorized(_) => 401,
             Self::NotFound(_) => 404,

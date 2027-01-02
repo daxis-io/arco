@@ -226,6 +226,9 @@ pub(in crate::orchestration) struct ClaimedPointer<'a> {
 }
 
 impl<'a> ClaimedPointer<'a> {
+    /// Claims without judging the selected manifest. Product code must judge it
+    /// first, with [`Self::acquire_checked`].
+    #[cfg(test)]
     pub(in crate::orchestration) async fn acquire(
         storage: &ScopedStorage,
         lease: impl Into<LeaseIdentity<'a>>,

@@ -52,13 +52,19 @@ pub(crate) async fn refresh_remote_capability(url: &str, route: &str) -> Result<
         .send()
         .await
         .map_err(|error| Error::dispatch(format!("capability refresh request failed: {error}")))?;
-    if !response.status().is_success() {
-        return Err(Error::dispatch(format!(
-            "capability refresh returned {}",
-            response.status()
-        )));
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
     }
-    Ok(())
+    // Callers go on without the capability after any other failure. Only a refused
+    // workspace must stop them, so only that answer keeps its type.
+    let body = response.text().await.unwrap_or_default();
+    if is_conflict_with_code(status, &body, crate::error::PROTECTED_WORKSPACE_CODE) {
+        return Err(map_http_error(status, &body));
+    }
+    Err(Error::dispatch(format!(
+        "capability refresh returned {status}"
+    )))
 }
 
 /// What a remote compactor answered to a lease expiry refresh, for the log only.
@@ -82,7 +88,9 @@ impl std::fmt::Display for LeaseExpiryRefreshAnswer {
 /// Asks the remote compactor to publish the lease expiry marker.
 ///
 /// Neither the answer nor an error carries text the remote side chose, because
-/// callers log both. No decision may depend on the code.
+/// callers log both. No decision may depend on the code in the answer. The one
+/// exception is a compactor that refuses the workspace as protected: that is
+/// [`Error::ProtectedWorkspace`], in fixed words, and it must stop the caller.
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 pub(crate) async fn refresh_remote_lease_expiry(url: &str) -> Result<LeaseExpiryRefreshAnswer> {
     let response = capability_refresh_request(url, "refresh-fold-capability")
@@ -109,12 +117,20 @@ pub(crate) async fn refresh_remote_lease_expiry(url: &str) -> Result<LeaseExpiry
         status: status.as_u16(),
     };
     if status.is_success() {
-        Ok(answer)
-    } else {
-        Err(Error::dispatch(format!(
-            "the compactor answered the lease expiry refresh with {answer}"
-        )))
+        return Ok(answer);
     }
+    let body = response.text().await.unwrap_or_default();
+    if is_conflict_with_code(status, &body, crate::error::PROTECTED_WORKSPACE_CODE) {
+        return Err(Error::ProtectedWorkspace {
+            message: format!(
+                "{}: the compactor refused the workspace",
+                crate::error::PROTECTED_WORKSPACE
+            ),
+        });
+    }
+    Err(Error::dispatch(format!(
+        "the compactor answered the lease expiry refresh with {answer}"
+    )))
 }
 
 /// The known code in the answer. Anything else is `unclassified`: no header, as
@@ -331,12 +347,15 @@ fn shared_http_client() -> Result<&'static reqwest::Client> {
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-fn is_concurrent_publish(status: reqwest::StatusCode, body: &str) -> bool {
+fn is_conflict_with_code(status: reqwest::StatusCode, body: &str, code: &str) -> bool {
     status == reqwest::StatusCode::CONFLICT
-        && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|body| {
-            body.get("code").and_then(serde_json::Value::as_str)
-                == Some(crate::error::CONCURRENT_PUBLISH_CODE)
-        })
+        && serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|body| body.get("code").and_then(serde_json::Value::as_str) == Some(code))
+}
+
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+fn is_concurrent_publish(status: reqwest::StatusCode, body: &str) -> bool {
+    is_conflict_with_code(status, body, crate::error::CONCURRENT_PUBLISH_CODE)
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
@@ -345,6 +364,9 @@ fn map_http_error(status: reqwest::StatusCode, body: &str) -> Error {
         return Error::ConcurrentPublish;
     }
     let message = extract_error_message(status, body);
+    if is_conflict_with_code(status, body, crate::error::PROTECTED_WORKSPACE_CODE) {
+        return Error::ProtectedWorkspace { message };
+    }
 
     match status.as_u16() {
         400 | 422 => Error::Core(arco_core::Error::InvalidInput(message)),
@@ -451,6 +473,30 @@ mod tests {
         assert_eq!(response.manifest_id, "manifest");
         assert_eq!(response.manifest_revision, "revision");
         server.abort();
+    }
+
+    #[test]
+    fn a_protected_workspace_keeps_its_type_and_other_conflicts_do_not_gain_it() {
+        let map = |status: u16, code: &str| {
+            // The three fields that `flow_conflict_response_with_code` writes.
+            let body = serde_json::json!({
+                "code": code,
+                "message": "protected",
+                "error": "protected",
+            })
+            .to_string();
+            map_http_error(reqwest::StatusCode::from_u16(status).unwrap(), &body)
+        };
+        let code = crate::error::PROTECTED_WORKSPACE_CODE;
+        assert!(matches!(
+            map(409, code),
+            Error::ProtectedWorkspace { message } if message == "protected"
+        ));
+        assert!(matches!(
+            map(409, "CONFLICT"),
+            Error::Core(arco_core::Error::PreconditionFailed { .. })
+        ));
+        assert!(!matches!(map(500, code), Error::ProtectedWorkspace { .. }));
     }
 
     #[tokio::test]

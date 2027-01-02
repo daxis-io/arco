@@ -34,7 +34,10 @@ use std::{
 };
 
 use arco_core::managed_delta_snapshot::{ManagedDeltaSnapshotBinding, SnapshotWorkspaceScope};
-use arco_core::{DistributedLock, Redacted, ScopedStorage, lock::DEFAULT_LOCK_TTL};
+use arco_core::{
+    DistributedLock, Redacted, ScopedStorage, StorageBackend,
+    lock::{DEFAULT_LOCK_TTL, LockGuard},
+};
 use arco_worker_contract::WorkerDispatchEnvelope;
 use chrono::{DateTime, TimeDelta, Utc};
 use hmac::{Hmac, Mac};
@@ -54,7 +57,7 @@ use super::{
         DispatchOutboxRow, DispatchStatus, FoldState, MicroCompactor, OrchestrationManifest,
         TaskRow, TaskState,
         pointer::claim::{ClaimedPointer, prepare_lock_floor},
-        service::DeltaTombstoneMode,
+        service::{DeltaTombstoneMode, refuse_durable_push_journal},
     },
     events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome},
     state::{CancelRunDisposition, CancelRunOutcome, CancelRunRequest, run_detail_from_state},
@@ -131,6 +134,15 @@ impl PullError {
     #[must_use]
     pub fn task_budget_exhausted(&self) -> bool {
         matches!(self, Self::Conflict(TASK_BUDGET_EXHAUSTED))
+    }
+
+    /// Returns the refusal of a workspace that stays refused until an operator acts.
+    #[must_use]
+    pub fn workspace_refusal_message(&self) -> Option<String> {
+        match self {
+            Self::Authority(error) => error.workspace_refusal_message(),
+            _ => None,
+        }
     }
 
     /// Returns the pointer-loss diagnostic when selected authority is missing.
@@ -1064,7 +1076,7 @@ impl WorkerPull {
         }
         let manifest = Self::before(Self::invocation_deadline(), async {
             if self.pointer_claim_enabled {
-                super::compactor::service::refuse_durable_push_journal(&self.storage).await?;
+                refuse_durable_push_journal(&self.storage).await?;
                 self.compactor.load_current_manifest_only().await
             } else {
                 self.compactor
@@ -1751,14 +1763,14 @@ impl WorkerPull {
                 work_deadline,
                 Box::pin(async {
                     let claim = if self.pointer_claim_enabled {
-                        Some(ClaimedPointer::acquire(&self.storage, &guard).await?)
+                        Some(self.claim_pointer(&guard).await?)
                     } else {
                         None
                     };
                     self.transact_locked(
                         sequence,
                         guard.fencing_token().sequence(),
-                        claim.as_ref(),
+                        claim,
                         preloaded.take(),
                         &mut decide,
                     )
@@ -1779,6 +1791,27 @@ impl WorkerPull {
         Err(PullError::Retryable(
             "worker-pull publication kept changing",
         ))
+    }
+
+    /// Claims the selected pointer, and returns the manifest that it selects.
+    ///
+    /// The manifest is read before the claim is written, so a workspace that this
+    /// build refuses keeps its pointer. The claim changes no logical byte, so the
+    /// caller uses this manifest instead of reading it again.
+    async fn claim_pointer<'a>(
+        &self,
+        guard: &'a LockGuard<dyn StorageBackend>,
+    ) -> crate::error::Result<(ClaimedPointer<'a>, OrchestrationManifest)> {
+        refuse_durable_push_journal(&self.storage).await?;
+        let mut selected = None;
+        let claim = ClaimedPointer::acquire_checked(&self.storage, guard, async |logical| {
+            selected = Some(self.compactor.manifest_for_pointer(logical).await?);
+            Ok(())
+        })
+        .await?;
+        let manifest = selected
+            .ok_or_else(|| Error::configuration("pointer claim did not read its manifest"))?;
+        Ok((claim, manifest))
     }
 
     fn validate_authority(&self, fold: &FoldState, authority: &PullState) -> PullResult<()> {
@@ -1809,13 +1842,9 @@ impl WorkerPull {
     async fn load_locked_projection(
         &self,
         preloaded: Option<(OrchestrationManifest, FoldState)>,
-        claim: Option<&ClaimedPointer<'_>>,
+        claimed: Option<(&ClaimedPointer<'_>, OrchestrationManifest)>,
     ) -> crate::error::Result<(OrchestrationManifest, FoldState)> {
-        if let Some(claim) = claim {
-            let manifest = self
-                .compactor
-                .manifest_for_pointer(&claim.decoded.logical)
-                .await?;
+        if let Some((claim, manifest)) = claimed {
             let fold = self.compactor.load_manifest_projection(&manifest).await?;
             claim.verify(&self.storage, &claim.version).await?;
             return Ok((manifest, fold));
@@ -1841,7 +1870,7 @@ impl WorkerPull {
         &self,
         sequence: bool,
         fence: u64,
-        claim: Option<&ClaimedPointer<'_>>,
+        claimed: Option<(ClaimedPointer<'_>, OrchestrationManifest)>,
         preloaded: Option<(OrchestrationManifest, FoldState)>,
         decide: &mut impl FnMut(
             &FoldState,
@@ -1850,7 +1879,10 @@ impl WorkerPull {
             u64,
         ) -> PullResult<Decision<T>>,
     ) -> PullResult<SelectedPull<T>> {
-        let (manifest, fold) = self.load_locked_projection(preloaded, claim).await?;
+        let (claim, claimed_manifest) = claimed.unzip();
+        let claim = claim.as_ref();
+        let (manifest, fold) =
+            Box::pin(self.load_locked_projection(preloaded, claim.zip(claimed_manifest))).await?;
         let mut authority = manifest
             .worker_pull
             .clone()

@@ -109,6 +109,16 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "CONFLICT", message)
     }
 
+    /// Refuses a Flow workspace that this build does not support (`409`, code
+    /// `PROTECTED_WORKSPACE`).
+    pub(crate) fn protected_flow_workspace(message: String) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            arco_flow::error::PROTECTED_WORKSPACE_CODE,
+            message,
+        )
+    }
+
     pub(crate) fn missing_flow_pointer(message: String) -> Self {
         Self {
             missing_flow_pointer: true,

@@ -91,6 +91,10 @@ pub mod names {
     /// Counter: Capability refresh failures and missing markers.
     pub const LEASE_EXPIRY_REFRESH_FAILED_TOTAL: &str =
         "arco_flow_lease_expiry_refresh_failed_total";
+    /// Counter: Events folded for a run whose counters already disagreed with its task rows.
+    pub const RUN_COUNTER_MISMATCH_TOTAL: &str = "arco_flow_run_counter_mismatch_total";
+    /// Counter: Plans refused because their idempotency key is not that of their run.
+    pub const PLAN_KEY_REFUSED_TOTAL: &str = "arco_flow_plan_key_refused_total";
     /// Counter: Unknown orchestration event folds by event type.
     pub const UNKNOWN_EVENT_FOLDS_TOTAL: &str = "arco_flow_unknown_event_folds_total";
     /// Histogram: Orchestration controller reconcile duration in seconds.
@@ -275,6 +279,14 @@ pub fn register_metrics() {
     describe_counter!(
         names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL,
         "Lease expiry capability refresh failures and missing markers"
+    );
+    describe_counter!(
+        names::RUN_COUNTER_MISMATCH_TOTAL,
+        "Events folded for a run whose counters already disagreed with its task rows"
+    );
+    describe_counter!(
+        names::PLAN_KEY_REFUSED_TOTAL,
+        "Plans refused because their idempotency key is not that of their run"
     );
     describe_counter!(
         names::UNKNOWN_EVENT_FOLDS_TOTAL,

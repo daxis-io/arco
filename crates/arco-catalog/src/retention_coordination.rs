@@ -919,9 +919,9 @@ impl RetentionMutationEpoch {
 ///
 /// # Errors
 ///
-/// Returns an error for an identity root or an armed hold publication, when `reason` is not a safe audit string, when the
-/// retention lease cannot be acquired (a live holder is still running), or when
-/// the record cannot be read or settled exactly.
+/// Returns an error for an identity root or an armed hold publication, when `reason` is not a
+/// safe audit string, when the retention lease cannot be acquired (a live holder is still
+/// running), or when the record cannot be read or settled exactly.
 pub async fn recover_stale_retention_epoch(
     storage: &RootStorage,
     reason: &str,

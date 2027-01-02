@@ -202,7 +202,10 @@ One answer stops the activation: a 409 whose body has the code
 `PROTECTED_WORKSPACE`. The caller then appends and enqueues nothing, answers 409
 itself, logs `lease expiry refresh refused; stopping this pass`, and increments
 the same counter. For the next minute, each process answers its other activations
-with the same 409 and sends no request.
+with the same 409 and sends no request. The message of such an answer ends with
+`(repeated from a refusal in the last minute; the compactor was not asked again)`.
+A message without these words is a fresh refusal. After you repair a workspace,
+wait one minute before you judge the result, or restart the process.
 
 ### After activation
 

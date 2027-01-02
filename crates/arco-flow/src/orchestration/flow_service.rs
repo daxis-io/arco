@@ -50,7 +50,12 @@ static REFUSED_REFRESHES: std::sync::Mutex<BTreeMap<RefreshTarget, (Instant, Str
 /// How long a refusal answers for the compactor.
 const REFUSED_REFRESH_WAIT: Duration = Duration::from_secs(60);
 
-/// Returns the refusal that still counts for `target` at `now`.
+/// Ends the message of a refusal that no request was sent for.
+const REPEATED_REFUSAL: &str =
+    " (repeated from a refusal in the last minute; the compactor was not asked again)";
+
+/// Returns the refusal that still counts for `target` at `now`. Its words say
+/// that it is a repeated one. A fresh refusal does not have them.
 fn remembered_refusal(target: &RefreshTarget, now: Instant) -> Option<crate::error::Error> {
     let mut refusals = REFUSED_REFRESHES
         .lock()
@@ -58,7 +63,9 @@ fn remembered_refusal(target: &RefreshTarget, now: Instant) -> Option<crate::err
     refusals.retain(|_, (until, _)| now < *until);
     let message = refusals.get(target).map(|(_, message)| message.clone());
     drop(refusals);
-    message.map(|message| crate::error::Error::ProtectedWorkspace { message })
+    message.map(|message| crate::error::Error::ProtectedWorkspace {
+        message: format!("{message}{REPEATED_REFUSAL}"),
+    })
 }
 
 fn remember_refusal(target: RefreshTarget, now: Instant, message: String) {
@@ -169,7 +176,7 @@ impl LeaseExpiryRefresh {
 /// Returns [`crate::error::Error::ProtectedWorkspace`] if the compactor or the
 /// reload refuses the workspace. The caller must stop before it appends or
 /// enqueues anything. For a minute, later calls return the same refusal without
-/// a request. This is not admission: a call that overlaps the refused one skips
+/// a request, and its message says so. This is not admission: a call that overlaps the refused one skips
 /// its refresh and returns `None`. A component that serves protected workspaces
 /// is admitted by its compactor before each append and enqueue instead.
 pub async fn refresh_lease_expiry_support(
@@ -591,7 +598,6 @@ pub(super) async fn load_repaired_cut(
     }
 
     let published = publish_unless_hiding(
-        ledger,
         compactor,
         orch_compactor_url,
         Vec::new(),
@@ -2030,7 +2036,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
 
-        for _ in 0..3 {
+        for pass in 0..3 {
             let error = refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest)
                 .await
                 .expect_err("the compactor refused the workspace");
@@ -2039,6 +2045,9 @@ mod tests {
                 "{error:?}"
             );
             assert!(!error.to_string().contains(SENTINEL), "{error}");
+            // Only the first one is fresh, and the words are added once.
+            let repeated = error.to_string().matches(REPEATED_REFUSAL).count();
+            assert_eq!(repeated, usize::from(pass > 0), "{error}");
         }
         assert_eq!(requests.load(AtomicOrdering::SeqCst), 1);
 

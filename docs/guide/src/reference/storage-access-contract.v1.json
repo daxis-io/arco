@@ -4108,7 +4108,7 @@
         },
         {
           "file": "crates/arco-catalog/src/gc/collector.rs",
-          "item": "fn load_protection_set",
+          "item": "fn load_protection_set_at",
           "shows": [
             "list"
           ]
@@ -4162,7 +4162,7 @@
         },
         {
           "file": "crates/arco-catalog/src/gc/collector.rs",
-          "item": "fn load_protection_set",
+          "item": "fn load_protection_set_at",
           "shows": [
             "read"
           ]

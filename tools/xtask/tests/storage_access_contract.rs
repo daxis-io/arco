@@ -3863,7 +3863,7 @@ fn retention_families() -> Vec<Family> {
                 does(
                     List,
                     GC_COLLECTOR,
-                    Item::Fn("load_protection_set"),
+                    Item::Fn("load_protection_set_at"),
                     r#".list_meta("retention/pins/")"#,
                 ),
                 caller(
@@ -3905,7 +3905,7 @@ fn retention_families() -> Vec<Family> {
                 does(
                     Read,
                     GC_COLLECTOR,
-                    Item::Fn("load_protection_set"),
+                    Item::Fn("load_protection_set_at"),
                     "let snapshot_path = snapshot_record_path(snapshot_id)?;",
                 ),
             ],

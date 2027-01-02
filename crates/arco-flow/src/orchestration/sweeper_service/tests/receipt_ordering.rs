@@ -27,6 +27,8 @@ use crate::orchestration::compactor::LEASE_EXPIRY_V1;
 use crate::orchestration::flow_service::establish_fold_capability_barrier;
 use crate::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
 
+mod retry_count;
+
 const CAPABILITIES: [&str; 2] = [LEASE_EXPIRY_V1, DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1];
 
 /// A publisher that holds its minted event until it may take the compaction lock.

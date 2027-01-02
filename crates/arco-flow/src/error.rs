@@ -7,7 +7,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) const CLAIMED_MANIFEST_POINTER: &str =
     "legacy Flow operation cannot use a claimed orchestration pointer";
+/// Starts every refusal of a protected workspace's stored forms.
+pub(crate) const PROTECTED_WORKSPACE: &str =
+    "this build does not support protected orchestration workspaces";
 pub(crate) const INVALID_POINTER_ENVELOPE_PREFIX: &str = "invalid orchestration pointer envelope: ";
+
+/// Response code of a conflict caused by [`Error::ProtectedWorkspace`].
+pub const PROTECTED_WORKSPACE_CODE: &str = "PROTECTED_WORKSPACE";
 
 /// Response code of a compactor conflict caused by [`Error::ConcurrentPublish`].
 pub const CONCURRENT_PUBLISH_CODE: &str = "CONCURRENT_PUBLISH";
@@ -101,6 +107,14 @@ pub enum Error {
     /// did not become visible.
     #[error("manifest publish failed - concurrent write")]
     ConcurrentPublish,
+
+    /// This build refuses the workspace, because a stored reservation, pointer
+    /// or manifest marks it as protected. Retrying cannot help.
+    #[error("{message}")]
+    ProtectedWorkspace {
+        /// Names the refused form, and says if it is unknown or damaged.
+        message: String,
+    },
 
     /// An attempted logical publication could not be acknowledged by the claimed push caller.
     #[error("claimed push publication {manifest_id} at revision {manifest_revision}: {status}")]
@@ -262,14 +276,25 @@ impl Error {
         }
     }
 
-    /// Reports a pointer envelope that cannot authorize legacy effects.
+    /// Returns the refusal of a workspace that stays refused until an operator
+    /// acts: its pointer is missing, or this build does not support it.
+    #[must_use]
+    pub fn workspace_refusal_message(&self) -> Option<String> {
+        match self {
+            Self::ProtectedWorkspace { message } => Some(message.clone()),
+            _ => self.missing_manifest_pointer_message(),
+        }
+    }
+
+    /// Reports a pointer envelope, or a protected workspace, that cannot authorize legacy effects.
     #[must_use]
     pub fn refuses_legacy_pointer_effects(&self) -> bool {
         match self {
             Self::Core(arco_core::Error::PreconditionFailed { message }) => {
                 message == CLAIMED_MANIFEST_POINTER
             }
-            Self::Core(arco_core::Error::UnsupportedOperation {
+            Self::ProtectedWorkspace { .. }
+            | Self::Core(arco_core::Error::UnsupportedOperation {
                 operation: "get_bounded_with_meta",
             }) => true,
             Self::Serialization { message } => message.starts_with(INVALID_POINTER_ENVELOPE_PREFIX),
@@ -298,6 +323,7 @@ impl Error {
             }
             Self::MissingManifestPointer { .. } => "manifest pointer is missing",
             Self::ConcurrentPublish => "another writer published first",
+            Self::ProtectedWorkspace { .. } => "protected workspace",
             Self::StaleFencingToken { .. } => "stale fencing token",
             Self::FencingLockUnavailable { .. } => "fencing lock is missing or expired",
             Self::Serialization { .. } | Self::Core(CoreError::Serialization { .. }) => {

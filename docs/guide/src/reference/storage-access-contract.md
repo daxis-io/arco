@@ -516,7 +516,7 @@ empty prefix covers the whole root.
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read, create, list | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | delete | `orchestration-repair` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read, create, overwrite | always |
-| `orchestration-bootstrap-reservation` | `workspace` | `state/orchestration/bootstrap-reservation.v1` | create | always |
+| `orchestration-bootstrap-reservation` | `workspace` | `state/orchestration/bootstrap-reservation.v1` | read, create | always |
 | `orchestration-retained-cuts` | `workspace` | `state/orchestration/recovery-cuts/` | read | always |
 
 ### `flow-dispatcher` (`arco_flow_dispatcher`)

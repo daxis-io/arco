@@ -85,6 +85,7 @@ use super::pointer::{
     self, DecodedPointer, LogicalPointer, ReadPointer,
     claim::{ClaimedPointer, LeaseIdentity, prepare_lock_floor_checked},
 };
+use super::protection::parse_manifest;
 mod durable_push;
 mod push_recovery;
 mod push_renewal;
@@ -2078,10 +2079,9 @@ impl MicroCompactor {
             let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
             let manifest = if self.storage.head_raw(legacy_path).await?.is_some() {
                 let bytes = self.storage.get_raw(legacy_path).await?;
-                let legacy: OrchestrationManifest =
-                    serde_json::from_slice(&bytes).map_err(|e| {
-                        Error::serialization(format!("failed to parse legacy manifest: {e}"))
-                    })?;
+                let legacy = parse_manifest(&bytes, |e| {
+                    Error::serialization(format!("failed to parse legacy manifest: {e}"))
+                })?;
                 if legacy.uses_worker_pull() {
                     return Err(arco_core::Error::PreconditionFailed {
                         message: "worker pull requires pointer-selected authority".into(),
@@ -2096,10 +2096,9 @@ impl MicroCompactor {
         };
 
         let manifest_data = self.storage.get_raw(&pointer.manifest_path).await?;
-        let mut manifest: OrchestrationManifest =
-            serde_json::from_slice(&manifest_data).map_err(|e| Error::Serialization {
-                message: format!("failed to parse manifest: {e}"),
-            })?;
+        let mut manifest = parse_manifest(&manifest_data, |e| {
+            Error::serialization(format!("failed to parse manifest: {e}"))
+        })?;
 
         if manifest.uses_worker_pull()
             && (manifest.manifest_id != pointer.manifest_id
@@ -2164,8 +2163,9 @@ impl MicroCompactor {
             })?;
 
         let manifest_bytes = self.storage.get_raw(&orchestration.manifest_path).await?;
-        serde_json::from_slice(&manifest_bytes)
-            .map_err(|e| Error::serialization(format!("failed to parse pinned manifest: {e}")))
+        parse_manifest(&manifest_bytes, |e| {
+            Error::serialization(format!("failed to parse pinned manifest: {e}"))
+        })
     }
 
     pub(crate) async fn selected_worker_pull_manifest(

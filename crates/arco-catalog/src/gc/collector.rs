@@ -41,7 +41,7 @@ pub async fn load_protection_set(
 }
 
 /// Like [`load_protection_set`], with a monitored clock for the deadlines of holds.
-pub(crate) async fn load_protection_set_at(
+pub async fn load_protection_set_at(
     storage: &ScopedStorage,
     now: DateTime<Utc>,
     clock: Option<ClockReading>,

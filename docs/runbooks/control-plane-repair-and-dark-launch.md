@@ -579,7 +579,19 @@ missing` or `the hold set differs from the epoch witness`. Then:
 Repair and control-store GC claim the epoch before they read the hold set. Without a witness in
 the epoch, that claim is refused first, with the general message `workspace is enrolled for
 managed Delta holds, but its retention mutation epoch has no hold set witness`. The
-retirement check of a managed table claims nothing, so it names the exact state.
+retirement check of a managed table reports every disagreement as `HoldObservations::Incomplete`,
+without the reason. To find the exact state, read the three objects and compare them with the
+state table in the #910 hold format.
+
+With a witness, every claim and every recovery first compares the epoch with the enrollment. The
+message `the epoch witness belongs to another enrollment` means that the epoch is not later than
+the enrollment, or names another one. `the enrollment is missing` means that only the
+epoch is left. The operator override refuses both, because settling the epoch would make it look
+valid. Leave all three objects as they are and escalate (#910).
+
+These reads accept an epoch of at most 256 KiB, also in a workspace that never enrolled. A
+larger epoch now stops repair, control-store GC and the GC mark. Arco never writes one that
+large, so find out what did before you change it.
 
 The API, the compactor and the control-store worker log one line `readable retention record
 versions` at start, with the fields `retention_epoch`, `hold_enrollment`, `hold_set` and
@@ -601,7 +613,8 @@ A repair pass that cannot delete one individual object counts it in `failed_coun
 settlement then returns an error and leaves the durable epoch `IN_FLIGHT`. The internal
 failure counts do not turn an ambiguous DELETE into a terminal outcome. Repair, GC, and
 publication remain excluded until operator recovery meets the prerequisites above. A repair
-with no eligible deletions may return a read-only no-op without clearing that epoch.
+with no eligible deletions may return a read-only no-op without clearing that epoch. It still
+fails if the managed Delta hold records do not agree.
 
 ## Production Cutover Sequence
 

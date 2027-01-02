@@ -705,6 +705,101 @@ mod tests {
         }
     }
 
+    /// A `pin_` hold keeps working after the workspace is enrolled. Only an unresolved
+    /// publication of the hold set stops it, until recovery settles that publication.
+    #[tokio::test]
+    async fn a_pin_hold_keeps_working_in_an_enrolled_workspace() {
+        use crate::managed_delta_holds::tests::workspace::{enrolled, put, root_vector};
+        use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
+
+        let (storage, descriptor, _) = fixture().await;
+        let (reference, pin) = retain_verified_snapshot(
+            &storage,
+            PLAN,
+            descriptor.catalog_id,
+            descriptor.input_identity,
+            descriptor.objects,
+            None,
+        )
+        .await
+        .unwrap();
+        let state = enrolled(root_vector("03-renewed.json"));
+        state.install(&storage).await;
+        let epoch = async || {
+            let bytes = storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await;
+            serde_json::from_slice::<Value>(&bytes.unwrap()).unwrap()
+        };
+        let disclose = async |hold: &str| {
+            reader_hold_for_disclosure(&storage, PLAN, hold, &reference, None).await
+        };
+        let deadline = async |hold: &str| {
+            reader_hold_deadline(&storage, PLAN, hold, &reference, Utc::now(), None).await
+        };
+        let release =
+            async |hold: &str| release_reader_hold(&storage, PLAN, hold, &reference, None).await;
+        let witness = epoch().await["hold_set_witness"].clone();
+        assert!(witness.is_object());
+
+        // No reader accepts an ID of the new kind before PR 4.
+        let hold = pin.replace("pin_", "hold_");
+        assert!(disclose(&hold).await.is_err());
+        assert!(deadline(&hold).await.is_err());
+        assert!(release(&hold).await.is_err());
+
+        let armed = root_vector("epoch-v4-armed-hold.json");
+        put(&storage, RETENTION_MUTATION_EPOCH_PATH, armed.clone()).await;
+        assert!(disclose(&pin).await.is_err());
+        assert!(release(&pin).await.is_err());
+        let after = storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await;
+        assert_eq!(after.unwrap(), armed, "the attempt is unchanged");
+
+        state.install(&storage).await;
+        assert!(disclose(&pin).await.unwrap().is_some());
+        assert!(deadline(&pin).await.unwrap().is_some());
+        release(&pin).await.unwrap();
+        assert!(disclose(&pin).await.unwrap().is_none());
+        let settled = epoch().await;
+        assert_eq!(settled["state"], "IDLE");
+        assert_eq!(settled["hold_set_witness"], witness);
+    }
+
+    /// The reclamation of an old pin deletes only while the hold state is sound.
+    #[tokio::test]
+    async fn pin_reclamation_deletes_nothing_in_any_block_state() {
+        use crate::managed_delta_holds::tests::workspace::{block_states, enrolled, root_vector};
+
+        let (storage, descriptor, _) = fixture().await;
+        let (reference, pin) = retain_fixture_snapshot(&storage, &descriptor, PLAN)
+            .await
+            .unwrap();
+        release_reader_hold(&storage, PLAN, &pin, &reference, None)
+            .await
+            .unwrap();
+        let later = Utc::now() + HOLD_TTL;
+        let pins = stored_paths(&storage, "retention/pins/").await;
+        for state in block_states() {
+            state.install(&storage).await;
+            let Err(error) = reclamation::reclaim_at(&storage, PLAN, &pin, &reference, later).await
+            else {
+                panic!("{}: reclaimed", state.name);
+            };
+            // These rows have an epoch that the claim accepts.
+            if [2, 11, 12].contains(&state.row) {
+                let error = error.to_string();
+                assert!(error.contains(state.refusal), "{}: {error}", state.name);
+            }
+            let after = stored_paths(&storage, "retention/pins/").await;
+            assert_eq!(after, pins, "{}", state.name);
+        }
+        enrolled(root_vector("03-renewed.json"))
+            .install(&storage)
+            .await;
+        let deleted = reclamation::reclaim_at(&storage, PLAN, &pin, &reference, later)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 3, "the selector and both revisions");
+    }
+
     async fn assert_hold_identity_fences(
         storage: &ScopedStorage,
         reference: &ManagedDeltaSnapshotRef,

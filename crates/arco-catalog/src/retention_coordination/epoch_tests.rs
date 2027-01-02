@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use super::*;
 use crate::managed_delta_holds::ENROLLMENT_PATH;
+use crate::managed_delta_holds::tests::workspace::{BUCKET, ENDPOINT};
 use crate::state_store::control_mvp::VerifiedRetainedPointer;
 
 const WITNESS_VECTORS: [&str; 3] = [
@@ -378,16 +379,34 @@ impl Recorder {
     fn take(&self) -> Vec<String> {
         std::mem::take(&mut self.requests.lock().unwrap())
     }
+
+    fn readable(&self, path: &str) -> arco_core::Result<()> {
+        let error = *self.enrollment_error.lock().unwrap();
+        match error {
+            Some(kind) if path.ends_with(ENROLLMENT_PATH) => {
+                Err(arco_core::Error::storage_with_source(
+                    "enrollment is unreadable",
+                    std::io::Error::from(kind),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl StorageBackend for Recorder {
+    fn matches_r2_authority(&self, endpoint: &str, bucket: &str) -> bool {
+        endpoint == ENDPOINT && bucket == BUCKET
+    }
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         self.note("GET", path);
+        self.readable(path)?;
         self.inner.get(path).await
     }
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
         self.note("GET", path);
+        self.readable(path)?;
         self.inner.get_range(path, range).await
     }
     async fn put(
@@ -416,15 +435,7 @@ impl StorageBackend for Recorder {
     }
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
         self.note("HEAD", path);
-        if path.ends_with(ENROLLMENT_PATH) {
-            let error = *self.enrollment_error.lock().unwrap();
-            if let Some(kind) = error {
-                return Err(arco_core::Error::storage_with_source(
-                    "enrollment is unreadable",
-                    std::io::Error::from(kind),
-                ));
-            }
-        }
+        self.readable(path)?;
         self.inner.head(path).await
     }
     async fn signed_url(
@@ -542,7 +553,7 @@ impl Claim {
     }
 
     /// The exact requests of one claim, without those for the lease.
-    fn requests(self, previous: bool, enrollment: bool) -> Vec<&'static str> {
+    fn requests(self, previous: bool, enrollment: Option<&'static str>) -> Vec<&'static str> {
         let mut requests = vec!["HEAD epoch"];
         if previous {
             requests.push("GET epoch");
@@ -550,16 +561,14 @@ impl Claim {
                 requests.push("HEAD epoch");
             }
         }
-        if enrollment {
-            requests.push("HEAD enrollment");
-        }
+        requests.extend(enrollment);
         requests.push("PUT epoch");
         requests
     }
 }
 
-/// A claim copies the witness. Without one it makes exactly one more request, for the
-/// enrollment, and refuses an enrolled workspace without writing.
+/// A claim makes exactly one request for the enrollment. With a witness it reads the floor.
+/// Without one it requires absence, and refuses an enrolled workspace without writing.
 async fn assert_claim(claim: Claim) {
     for (previous, number) in [
         (None, 1),
@@ -575,21 +584,25 @@ async fn assert_claim(claim: Claim) {
                 store(&root, RETENTION_MUTATION_EPOCH_PATH, vector(name)).await;
             }
             if enrolled {
-                store(&root, ENROLLMENT_PATH, vector("enrollment-memory.json")).await;
+                store(&root, ENROLLMENT_PATH, vector("enrollment-r2.json")).await;
             }
             let before = stored_bytes(&root).await;
             backend.take();
 
             let claimed = claim.run(&storage).await;
             let requests = backend.take();
-            if enrolled && !has_witness {
+            if enrolled != has_witness {
                 let Err(error) = claimed else {
                     panic!("{case}: claimed");
                 };
                 // Never a deferral: the worker must report this as a failure.
                 assert!(
                     matches!(&error, CatalogError::InvariantViolation { message }
-                        if message.contains("enrolled for managed Delta holds")),
+                    if message.contains(if enrolled {
+                        "enrolled for managed Delta holds"
+                    } else {
+                        "enrollment is missing"
+                    })),
                     "{case}: {error}"
                 );
                 assert!(!requests.contains(&"PUT epoch".to_owned()), "{case}");
@@ -599,7 +612,14 @@ async fn assert_claim(claim: Claim) {
             let claimed = claimed.unwrap_or_else(|error| panic!("{case}: {error}"));
             assert_eq!(
                 requests,
-                claim.requests(previous.is_some(), !has_witness),
+                claim.requests(
+                    previous.is_some(),
+                    Some(if has_witness {
+                        "GET enrollment"
+                    } else {
+                        "HEAD enrollment"
+                    })
+                ),
                 "{case}"
             );
             let record = stored(&root).await;
@@ -644,7 +664,11 @@ async fn every_claim_fails_when_the_enrollment_is_unreadable() {
         Claim::MaintenanceRoot,
         Claim::Bounded,
     ] {
-        for previous in [None, Some("epoch-v1-idle.json")] {
+        for (previous, request) in [
+            (None, "HEAD enrollment"),
+            (Some("epoch-v1-idle.json"), "HEAD enrollment"),
+            (Some("epoch-v4-idle.json"), "GET enrollment"),
+        ] {
             for kind in [PermissionDenied, TimedOut] {
                 let case = format!("{claim:?} after {previous:?}, {kind:?}");
                 let (backend, storage) = workspace();
@@ -663,7 +687,7 @@ async fn every_claim_fails_when_the_enrollment_is_unreadable() {
                     error.to_string().contains("enrollment is unreadable"),
                     "{case}: {error}"
                 );
-                let mut expected = claim.requests(previous.is_some(), true);
+                let mut expected = claim.requests(previous.is_some(), Some(request));
                 assert_eq!(expected.pop(), Some("PUT epoch"));
                 assert_eq!(backend.take(), expected, "{case}");
                 assert_eq!(stored_bytes(&root).await, before, "{case}");
@@ -680,7 +704,7 @@ async fn an_enrolled_maintenance_root_replay_needs_the_operator_override() {
         let (backend, storage) = workspace();
         let root = RootStorage::from(storage.clone());
         let epoch = Claim::MaintenanceRoot.run(&storage).await.unwrap();
-        store(&root, ENROLLMENT_PATH, vector("enrollment-memory.json")).await;
+        store(&root, ENROLLMENT_PATH, vector("enrollment-r2.json")).await;
         make_stale_unless(holder_lives, &root).await;
         let before = stored_bytes(&root).await;
         backend.take();
@@ -724,6 +748,9 @@ async fn claim_bounded_admits_the_enrollment_request() {
         let (_, storage) = workspace();
         let root = RootStorage::from(storage.clone());
         store(&root, RETENTION_MUTATION_EPOCH_PATH, vector(name)).await;
+        if name.contains("v4") {
+            store(&root, ENROLLMENT_PATH, vector("enrollment-r2.json")).await;
+        }
         let mut budget = WorkspaceIoBudget::new();
         let mut guard = budget
             .acquire_retention_lock(storage.clone(), "claim")
@@ -741,8 +768,11 @@ async fn claim_bounded_admits_the_enrollment_request() {
         .unwrap();
         budget.test_accounting().1 - before
     };
-    let with_witness = operations("epoch-v4-idle.json").await;
-    assert_eq!(operations("epoch-v1-idle.json").await, with_witness + 1);
+    // Three to read the epoch, one for the enrollment, one write, and three for each of
+    // two lease renewals.
+    for name in ["epoch-v1-idle.json", "epoch-v4-idle.json"] {
+        assert_eq!(operations(name).await, 3 + 1 + 1 + 6, "{name}");
+    }
 }
 
 /// An aged control GC epoch of an enrolled workspace is still settled. New work is not.
@@ -756,7 +786,7 @@ async fn adoption_settles_the_older_operation_before_a_claim_is_refused() {
         vector("epoch-v1-claimed.json"),
     )
     .await;
-    store(&root, ENROLLMENT_PATH, vector("enrollment-memory.json")).await;
+    store(&root, ENROLLMENT_PATH, vector("enrollment-r2.json")).await;
     make_stale(&root).await;
     assert!(Claim::Root.run(&storage).await.is_err());
     let record = stored(&root).await;
@@ -795,8 +825,8 @@ async fn other_roots_claim_without_an_enrollment_request() {
         };
         let mut guard = lease(&root).await;
         for expected in [
-            Claim::Root.requests(false, false),
-            Claim::Root.requests(true, false),
+            Claim::Root.requests(false, None),
+            Claim::Root.requests(true, None),
         ] {
             backend.take();
             let epoch = RetentionMutationEpoch::claim(
@@ -912,6 +942,263 @@ async fn the_bounded_path_refuses_version_4_outside_a_workspace() {
 }
 
 /// A workspace with a witness, and the lease and budget of its next operation.
+/// The enrollment of the vectors with this floor.
+fn with_floor(floor: u64) -> Vec<u8> {
+    changed("enrollment-r2.json", |record| {
+        record["epoch_floor"] = Value::from(floor);
+    })
+}
+
+#[track_caller]
+fn assert_foreign_epoch<T>(result: Result<T>, case: &str) {
+    let Err(error) = result else {
+        panic!("{case}: accepted an epoch at the floor");
+    };
+    assert!(
+        matches!(&error, CatalogError::InvariantViolation { message }
+            if message.contains("belongs to another enrollment")),
+        "{case}: {error}"
+    );
+}
+
+/// Row 13. Every claim raises the number, so a claim of an epoch at the floor would make it
+/// look valid to the next one. The first valid number is one above the floor.
+#[tokio::test]
+async fn no_claim_raises_an_epoch_at_the_floor() {
+    for claim in [
+        Claim::Root,
+        Claim::Workspace,
+        Claim::MaintenanceRoot,
+        Claim::Bounded,
+    ] {
+        for (floor, accepted) in [(11, false), (10, false), (9, true)] {
+            let case = format!("{claim:?}, floor {floor}");
+            let (_, storage) = workspace();
+            let root = RootStorage::from(storage.clone());
+            store(&root, ENROLLMENT_PATH, with_floor(floor)).await;
+            let idle = vector("epoch-v4-idle.json");
+            store(&root, RETENTION_MUTATION_EPOCH_PATH, idle.clone()).await;
+            let claimed = claim.run(&storage).await;
+            if accepted {
+                let claimed = claimed.unwrap_or_else(|error| panic!("{case}: {error}"));
+                claimed.settle().await.unwrap();
+                assert_eq!(stored(&root).await.epoch, 11, "{case}");
+            } else {
+                assert_foreign_epoch(claimed, &case);
+                assert_eq!(stored_bytes(&root).await.unwrap(), idle, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_claim_accepts_the_witness_of_another_allocation() {
+    let (_, storage) = workspace();
+    let root = RootStorage::from(storage.clone());
+    store(&root, ENROLLMENT_PATH, vector("enrollment-r2.json")).await;
+    let foreign = changed("epoch-v4-idle.json", |epoch| {
+        epoch["hold_set_witness"]["allocation_id"] =
+            Value::from(uuid::Uuid::from_u128(7).to_string());
+    });
+    store(&root, RETENTION_MUTATION_EPOCH_PATH, foreign.clone()).await;
+    for claim in [Claim::Root, Claim::Bounded] {
+        assert_foreign_epoch(claim.run(&storage).await, &format!("{claim:?}"));
+        assert_eq!(stored_bytes(&root).await.unwrap(), foreign);
+    }
+}
+
+/// An epoch in flight is one above the number that its claim found. Settling it would turn a
+/// number at the floor into a valid one.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one list of every path that takes over an epoch"
+)]
+async fn no_recovery_settles_an_epoch_that_was_claimed_at_the_floor() {
+    use RetentionMutationKind::{ControlGc, WorkspaceRestoreApply, WorkspaceSnapshotFinalize};
+    let ids = BTreeSet::from(["dead".to_owned()]);
+    let armed = with_witness(RetentionMutationEpochRecord {
+        armed_restore_publication: Some(Box::new(restore_intent())),
+        ..claimed(11, WorkspaceRestoreApply, "dead")
+    });
+    for (path, record) in [
+        ("adopt", with_witness(claimed(11, ControlGc, "dead"))),
+        ("override", with_witness(claimed(11, ControlGc, "dead"))),
+        (
+            "replay",
+            with_witness(claimed(11, Claim::MaintenanceRoot.kind(), "claim")),
+        ),
+        (
+            "terminal",
+            with_witness(claimed(11, WorkspaceRestoreApply, "dead")),
+        ),
+        (
+            "terminal bounded",
+            with_witness(claimed(11, WorkspaceRestoreApply, "dead")),
+        ),
+        (
+            "snapshot",
+            with_witness(claimed(11, WorkspaceSnapshotFinalize, SNAPSHOT)),
+        ),
+        ("restore", armed),
+    ] {
+        for (floor, accepted) in [(10, false), (9, true)] {
+            let case = format!("{path}, floor {floor}");
+            let mut fixture = Enrolled::with_epoch(encode_record(&record).unwrap()).await;
+            let root = fixture.root.clone();
+            store(&root, ENROLLMENT_PATH, with_floor(floor)).await;
+            make_stale(&root).await;
+            let before = stored_bytes(&root).await;
+            let storage = fixture.storage.clone();
+            let (guard, budget) = (&mut fixture.guard, &mut fixture.budget);
+            let result = match path {
+                "adopt" | "override" | "replay" => {
+                    fixture.guard.release().await.unwrap();
+                    match path {
+                        "adopt" => Claim::Root.run(&storage).await.map(|_| ()),
+                        "replay" => Claim::MaintenanceRoot.run(&storage).await.map(|_| ()),
+                        _ => recover_stale_retention_epoch(&root, "the holder is dead")
+                            .await
+                            .map(|recovered| assert!(recovered.is_some())),
+                    }
+                }
+                "terminal" => RetentionMutationEpoch::settle_terminal_matching_workspace(
+                    storage,
+                    guard,
+                    WorkspaceRestoreApply,
+                    &ids,
+                )
+                .await
+                .map(|settled| assert!(settled)),
+                "terminal bounded" => RetentionMutationEpoch::settle_terminal_matching_bounded(
+                    &storage,
+                    guard,
+                    WorkspaceRestoreApply,
+                    &ids,
+                    budget,
+                )
+                .await
+                .map(|settled| assert!(settled)),
+                "snapshot" => {
+                    RetentionMutationEpoch::load_snapshot_bounded(storage, SNAPSHOT, budget)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .settle_recovered_snapshot_bounded(None, guard, budget)
+                        .await
+                }
+                _ => {
+                    let plan = format!("sha256:{}", "11".repeat(32));
+                    RetentionMutationEpoch::load_armed_restore_bounded(storage, &ids, budget)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .settle_recovered_restore_bounded(None, &plan, "dead", guard, budget)
+                        .await
+                }
+            };
+            if accepted {
+                result.unwrap_or_else(|error| panic!("{case}: {error}"));
+                assert_ne!(stored_bytes(&root).await, before, "{case}");
+            } else {
+                assert_foreign_epoch(result, &case);
+                assert_eq!(stored_bytes(&root).await, before, "{case}");
+            }
+        }
+    }
+}
+
+/// Every path that takes over an epoch writes a small record. That must not hide from the
+/// next reader that the epoch was over the limit, which comes from no writer of this format.
+#[tokio::test]
+async fn no_path_replaces_an_oversized_workspace_epoch() {
+    use RetentionMutationKind::{ControlGc, WorkspaceRestoreApply};
+    let ids = BTreeSet::from(["dead".to_owned()]);
+    let settled = idle(claimed(7, ControlGc, "dead"));
+    let restore = claimed(7, WorkspaceRestoreApply, "dead");
+    for (path, record) in [
+        ("root", settled.clone()),
+        ("workspace", settled.clone()),
+        ("maintenance root", settled.clone()),
+        ("bounded", settled),
+        ("adopt", claimed(7, ControlGc, "dead")),
+        ("override", claimed(7, ControlGc, "dead")),
+        ("replay", claimed(7, Claim::MaintenanceRoot.kind(), "claim")),
+        ("terminal", restore.clone()),
+        ("terminal bounded", restore),
+    ] {
+        for (size, accepted) in [(ARMED_EPOCH_LIMIT, true), (ARMED_EPOCH_LIMIT + 1, false)] {
+            let case = format!("{path}, {size} bytes");
+            // The bounded paths refuse every layout but the canonical one, at any size.
+            let accepted = accepted && !path.contains("bounded");
+            let (_, storage) = workspace();
+            let root = RootStorage::from(storage.clone());
+            let epoch = encode_record(&record).unwrap();
+            store(&root, RETENTION_MUTATION_EPOCH_PATH, epoch).await;
+            if record.state == IN_FLIGHT {
+                make_stale(&root).await;
+            }
+            let mut before = stored_bytes(&root).await.unwrap().to_vec();
+            before.resize(size, b' ');
+            store(&root, RETENTION_MUTATION_EPOCH_PATH, before.clone()).await;
+            let result = match path {
+                "root" | "adopt" => Claim::Root.run(&storage).await.map(|_| ()),
+                "workspace" => Claim::Workspace.run(&storage).await.map(|_| ()),
+                "maintenance root" | "replay" => {
+                    Claim::MaintenanceRoot.run(&storage).await.map(|_| ())
+                }
+                "bounded" => Claim::Bounded.run(&storage).await.map(|_| ()),
+                "override" => recover_stale_retention_epoch(&root, "the holder is dead")
+                    .await
+                    .map(|recovered| assert!(recovered.is_some())),
+                "terminal" => RetentionMutationEpoch::settle_terminal_matching_workspace(
+                    storage.clone(),
+                    &mut lease(&storage).await,
+                    WorkspaceRestoreApply,
+                    &ids,
+                )
+                .await
+                .map(|settled| assert!(settled)),
+                _ => {
+                    let mut budget = WorkspaceIoBudget::new();
+                    let mut guard = budget
+                        .acquire_retention_lock(storage.clone(), "terminal")
+                        .await
+                        .unwrap();
+                    RetentionMutationEpoch::settle_terminal_matching_bounded(
+                        &storage,
+                        &mut guard,
+                        WorkspaceRestoreApply,
+                        &ids,
+                        &mut budget,
+                    )
+                    .await
+                    .map(|settled| assert!(settled))
+                }
+            };
+            assert_eq!(result.is_ok(), accepted, "{case}: {result:?}");
+            let kept = stored_bytes(&root).await.unwrap() == before;
+            assert_eq!(kept, !accepted, "{case}");
+        }
+    }
+}
+
+/// The limit protects the hold set. Roots without one keep their behaviour.
+#[tokio::test]
+async fn an_oversized_epoch_of_another_root_is_still_claimed() {
+    let root: RootStorage = IdentityStorage::new(Arc::new(MemoryBackend::new()), "tenant")
+        .unwrap()
+        .into();
+    let mut epoch = vector("epoch-v1-idle.json");
+    epoch.resize(ARMED_EPOCH_LIMIT + 1, b' ');
+    store(&root, RETENTION_MUTATION_EPOCH_PATH, epoch).await;
+    let mut guard = lease(&root).await;
+    let kind = RetentionMutationKind::IdentityReferencePublish;
+    let claim = RetentionMutationEpoch::claim(root.clone(), &mut guard, kind, "claim").await;
+    claim.unwrap().settle().await.unwrap();
+    guard.release().await.unwrap();
+}
+
 struct Enrolled {
     backend: Arc<Recorder>,
     storage: ScopedStorage,
@@ -928,7 +1215,7 @@ impl Enrolled {
     async fn with_epoch(epoch: Vec<u8>) -> Self {
         let (backend, storage) = workspace();
         let root = RootStorage::from(storage.clone());
-        store(&root, ENROLLMENT_PATH, vector("enrollment-memory.json")).await;
+        store(&root, ENROLLMENT_PATH, vector("enrollment-r2.json")).await;
         store(&root, RETENTION_MUTATION_EPOCH_PATH, epoch).await;
         let mut budget = WorkspaceIoBudget::new();
         let guard = budget
@@ -979,6 +1266,7 @@ async fn settle_copies_the_witness() {
         vector("epoch-v4-idle.json"),
     )
     .await;
+    store(&root, ENROLLMENT_PATH, vector("enrollment-r2.json")).await;
     let epoch = Claim::Root.run(&storage).await.unwrap();
     epoch.settle().await.unwrap();
     let record = stored(&root).await;
@@ -1010,6 +1298,7 @@ async fn adoption_of_a_stale_epoch_copies_the_witness() {
         encode_record(&dead).unwrap(),
     )
     .await;
+    store(&root, ENROLLMENT_PATH, vector("enrollment-r2.json")).await;
     make_stale(&root).await;
     let previous = stored(&root).await;
     let version = storage
@@ -1507,6 +1796,7 @@ async fn an_unarmed_hold_claim_settles_and_keeps_the_witness() {
         vector("epoch-v4-claimed.json"),
     )
     .await;
+    store(&root, ENROLLMENT_PATH, vector("enrollment-r2.json")).await;
     make_stale(&root).await;
     let before = stored_bytes(&root).await;
     assert!(Claim::Root.run(&storage).await.is_err());

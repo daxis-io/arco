@@ -1,10 +1,15 @@
 //! Shared fixtures. The writers here are the only ones, and exist only in tests.
 
+mod budget;
+mod history;
 mod limits;
+mod load;
 mod negative;
+mod protection;
 mod time;
 mod transitions;
 mod vectors;
+pub mod workspace;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

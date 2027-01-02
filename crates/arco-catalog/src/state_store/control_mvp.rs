@@ -4313,6 +4313,8 @@ impl ControlMvpMaintenanceWorker {
         let (mut plan, pointer) = self
             .inventory_gc_page_bounded(now, additional_protected_paths, continuation, &mut io)
             .await?;
+        let mut roots = RetainedAuthorityRoots::new(&self.lifecycle, now);
+        roots.require_hold_set_bounded(&mut io).await?;
         let candidates = &mut plan.candidates;
         if !candidates.is_empty() {
             let mut paths = candidates
@@ -4331,7 +4333,7 @@ impl ControlMvpMaintenanceWorker {
                 &mut retained::ReadBudget::for_gc(&mut io),
             )
             .await?;
-            self.protect_gc_workspace_roots(now, &mut paths, &mut io)
+            self.protect_gc_workspace_roots(roots, &mut paths, &mut io)
                 .await?;
             let mut budget = retained::ReadBudget::for_gc(&mut io);
             bounded::protect_gc_manifest(
@@ -4560,11 +4562,10 @@ impl ControlMvpMaintenanceWorker {
     #[cfg(any(test, feature = "test-utils"))]
     async fn protect_gc_workspace_roots(
         &self,
-        now: DateTime<Utc>,
+        mut roots: RetainedAuthorityRoots<'_>,
         candidates: &mut BTreeSet<String>,
         budget: &mut crate::workspace_io_budget::WorkspaceIoBudget,
     ) -> Result<()> {
-        let mut roots = RetainedAuthorityRoots::new(&self.lifecycle, now);
         let mut seen = 0_usize;
         while let Some(root) = roots.next_bounded(budget).await? {
             seen = seen
@@ -4799,9 +4800,12 @@ impl ControlMvpMaintenanceWorker {
         if let Some(page) = self.identity_reference_gc_page(now, continuation).await? {
             return Ok(page);
         }
+        // Both phases can return early without a look at the retained roots.
+        let mut roots = RetainedAuthorityRoots::new(&self.lifecycle, now);
+        roots.require_hold_set().await?;
         if let Some(cursor) = continuation
             && self.lifecycle.as_legacy_scoped().is_some()
-            && let Some(plan) = maintenance::expired_pin_page(self, now, cursor).await?
+            && let Some(plan) = maintenance::expired_pin_page(self, now, cursor, &mut roots).await?
         {
             return Ok(plan);
         }
@@ -4910,7 +4914,8 @@ impl ControlMvpMaintenanceWorker {
         candidates.retain(|candidate| !current_closure.contains(&candidate.path));
 
         // Caller-supplied paths are not a substitute for durable retained roots.
-        self.exclude_retained_roots(now, &mut candidates).await?;
+        self.exclude_retained_roots(now, roots, &mut candidates)
+            .await?;
 
         // Stream every retained root through a page-sized inventory and a
         // single-root closure. Only the bounded candidate page survives across
@@ -5047,11 +5052,11 @@ impl ControlMvpMaintenanceWorker {
 
     async fn exclude_retained_roots(
         &self,
-        now: DateTime<Utc>,
+        #[cfg_attr(not(feature = "test-utils"), allow(unused_variables))] now: DateTime<Utc>,
+        mut roots: RetainedAuthorityRoots<'_>,
         candidates: &mut Vec<ControlMvpGcCandidate>,
     ) -> Result<()> {
         if self.lifecycle.as_legacy_scoped().is_some() {
-            let mut roots = RetainedAuthorityRoots::new(&self.lifecycle, now);
             while let Some(root) = roots.next().await? {
                 // Workspace roots may include provider objects beyond authority.
                 candidates.retain(|candidate| !root.required_paths.contains(&candidate.path));

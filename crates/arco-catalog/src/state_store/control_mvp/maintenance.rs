@@ -740,6 +740,8 @@ impl PlanPage {
     }
 }
 
+#[cfg(test)]
+mod hold_set_tests;
 #[cfg(all(test, feature = "test-utils"))]
 mod tests;
 
@@ -1484,7 +1486,9 @@ impl ControlMvpMaintenanceWorker {
                 #[cfg(feature = "experimental-indexed-capture")]
                 RetainedRootKind::ExperimentalIndexedCapture => continue,
                 // A job's own source protection is not a reader pin.
-                RetainedRootKind::Maintenance | RetainedRootKind::ManagedDeltaSnapshot => continue,
+                RetainedRootKind::Maintenance
+                | RetainedRootKind::ManagedDeltaSnapshot
+                | RetainedRootKind::ManagedDeltaHoldSet => continue,
             };
             for reference in root.authorities {
                 if reference.scope() != &store.scope {
@@ -3459,6 +3463,7 @@ pub(super) async fn expired_pin_page(
     worker: &ControlMvpMaintenanceWorker,
     now: DateTime<Utc>,
     cursor: &str,
+    roots: &mut RetainedAuthorityRoots<'_>,
 ) -> Result<Option<ControlMvpGcPlan>> {
     if worker.lifecycle.as_legacy_scoped().is_none() {
         return Err(validation_failed(
@@ -3590,7 +3595,6 @@ pub(super) async fn expired_pin_page(
                 });
             }
         }
-        let mut roots = RetainedAuthorityRoots::new(&worker.lifecycle, now);
         while let Some(root) = roots.next().await? {
             candidates.retain(|candidate| {
                 !root.required_paths.contains(&candidate.path)

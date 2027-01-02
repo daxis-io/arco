@@ -296,7 +296,7 @@ fn authenticate(identity: &mut Value) {
 }
 
 /// Puts `entry` in place of the only descriptor. Every digest around it is correct.
-fn decode_with(entry: &DescriptorEntry) -> Result<HoldSet> {
+fn replace_descriptor(entry: &DescriptorEntry) -> HoldSet {
     let mut set = stored(TWO);
     for hold in &mut set.holds {
         hold.descriptor_sha256 = entry.sha256.clone();
@@ -306,8 +306,48 @@ fn decode_with(entry: &DescriptorEntry) -> Result<HoldSet> {
         receipt.snapshot_id = Some(snapshot_id(entry));
     }
     set.descriptors = vec![entry.clone()];
+    set
+}
+
+fn decode_with(entry: &DescriptorEntry) -> Result<HoldSet> {
+    let mut set = replace_descriptor(entry);
     set.accounting = set.measure(&storage())?;
     decode(&canonical(&set).unwrap())
+}
+
+/// The stored accounting stays as it was, so the fixture checks nothing itself. Only the
+/// decoder can refuse the descriptor, and it must do so before it compares the accounting.
+#[test]
+fn the_decoder_itself_refuses_malformed_descriptors() {
+    let table = Uuid::from_u128(1);
+    let file = |byte_size| vec![object("part-000.parquet", byte_size)];
+    let source = "invalid managed Delta snapshot descriptor";
+    let mut swapped = descriptor(&storage(), table, 1, file(1000))
+        .descriptor
+        .objects;
+    swapped.swap(0, 1);
+    let mut fingerprint = stored(TWO).descriptors.remove(0);
+    fingerprint.descriptor.input_identity["table_fingerprint"] = json!("short");
+    authenticate(&mut fingerprint.descriptor.input_identity);
+    fingerprint.sha256 = sha256_hex(&canonical(&fingerprint.descriptor).unwrap());
+    let mut forged = stored(TWO).descriptors.remove(0);
+    forged.sha256 = label("other");
+    for (entry, expected) in [
+        (descriptor(&storage(), table, 16, file(1000)), source),
+        (
+            descriptor(&storage(), table, 0, file(8 * 1024 * 1024)),
+            source,
+        ),
+        (describe(&storage(), table, 1, swapped), source),
+        (fingerprint, "fingerprint is not a raw SHA-256"),
+        (forged, "descriptor differs from its digest"),
+    ] {
+        let bytes = canonical(&replace_descriptor(&entry)).unwrap();
+        assert_refused(decode(&bytes), expected);
+    }
+    let valid = descriptor(&storage(), table, 2, file(1000));
+    let bytes = canonical(&replace_descriptor(&valid)).unwrap();
+    assert_refused(decode(&bytes), "accounting differs");
 }
 
 #[test]

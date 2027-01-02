@@ -12,6 +12,8 @@ use super::{
     placement_marker, placement_path,
 };
 use crate::authz::formats::{FormatAccess, load_format_gate};
+use crate::managed_delta_holds::load::load_hold_set;
+use crate::managed_delta_holds::time::current_reading;
 use crate::managed_delta_snapshot;
 use crate::manifest::{
     CatalogDomainManifest, DomainManifestPointer, compute_manifest_hash, parse_manifest_id,
@@ -97,7 +99,7 @@ impl RetirementEvidence {
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ObservedReaderHold {
-    /// Selected retention pin ID.
+    /// Selected retention pin ID, or the ID of a hold in the workspace's hold set.
     pub pin_id: String,
     /// Exclusive deadline of the selected hold.
     pub retained_until: DateTime<Utc>,
@@ -119,6 +121,9 @@ pub enum HoldObservations {
         revision: String,
         /// Verified active holds returned by the scan, ordered by pin ID.
         active: Vec<ObservedReaderHold>,
+        /// Generation of the workspace's hold set, also when it holds nothing for this table.
+        /// `None` in a workspace that never enrolled.
+        hold_set_generation: Option<u64>,
     },
 }
 
@@ -558,6 +563,21 @@ async fn observe_holds(
     let revision = settled_epoch_version(catalog, &mut budget).await?;
     let table_prefix = format!("{}/", DeltaPaths::legacy(id).table_root());
     let mut active = Vec::new();
+    let hold_set = load_hold_set(catalog, &mut budget).await?;
+    if let Some(hold_set) = &hold_set {
+        for hold in hold_set.live_holds(current_reading()) {
+            let paths = hold_set.source_paths(hold, catalog)?;
+            if paths.iter().any(|path| path.starts_with(&table_prefix)) {
+                let deadline = i64::try_from(hold.deadline_ms).ok();
+                active.push(ObservedReaderHold {
+                    pin_id: hold.hold_id.clone(),
+                    retained_until: deadline
+                        .and_then(DateTime::from_timestamp_millis)
+                        .ok_or_else(|| invalid("hold deadline is out of range"))?,
+                });
+            }
+        }
+    }
     let mut cursor = None;
     loop {
         let page = budget
@@ -603,7 +623,11 @@ async fn observe_holds(
         ));
     }
     active.sort_by(|a, b| a.pin_id.cmp(&b.pin_id));
-    Ok(HoldObservations::AtRetentionRevision { revision, active })
+    Ok(HoldObservations::AtRetentionRevision {
+        revision,
+        active,
+        hold_set_generation: hold_set.map(|hold_set| hold_set.witness.generation),
+    })
 }
 
 #[cfg(test)]

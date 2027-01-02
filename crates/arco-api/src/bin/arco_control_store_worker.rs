@@ -1703,6 +1703,7 @@ fn log_format_from_env() -> LogFormat {
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
+    arco_catalog::retention_coordination::log_readable_versions();
     let lifecycle = Lifecycle::from_env()?;
     lifecycle
         .install_signal_handlers()

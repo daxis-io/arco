@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use ulid::Ulid;
 
+use crate::boxed::boxed;
 use crate::error::{CatalogError, Result};
 use crate::retention_coordination::{
     ArmedRestorePublicationIntent, RetentionMutationEpoch, RetentionMutationKind,
@@ -1472,7 +1473,7 @@ impl WorkspaceRestoreService {
                 "restore request identity does not match its exact path",
             ));
         }
-        Box::pin(self.restore(&request, &mut io)).await
+        boxed(|| self.restore(&request, &mut io)).await
     }
 
     /// Reads current restore state by exact ID without mutation.
@@ -1496,7 +1497,7 @@ impl WorkspaceRestoreService {
         request: &WorkspaceRestoreRequestRecord,
         io: &mut RestoreInvocationIo<'_>,
     ) -> Result<WorkspaceRestoreOutcome> {
-        match Box::pin(self.restore(request, io)).await {
+        match boxed(|| self.restore(request, io)).await {
             Ok(outcome) => Ok(outcome),
             Err(original_error) => {
                 let Some((journal, _version)) =
@@ -1510,7 +1511,7 @@ impl WorkspaceRestoreService {
                 // Re-enter the normal terminal path once. It revalidates immutable
                 // request identity, selected attempt and receipts, and settles an
                 // exact matching retention epoch if the winner crashed after visibility.
-                Box::pin(self.restore(request, io)).await
+                boxed(|| self.restore(request, io)).await
             }
         }
     }
@@ -1881,15 +1882,16 @@ impl WorkspaceRestoreService {
                             .any(|entry| entry.domain == p.domain && entry.evidence.is_none())
                 });
                 if has_pending_plan7
-                    && let Some(outcome) = self
-                        .resume_selected_plan7(
+                    && let Some(outcome) = boxed(|| {
+                        self.resume_selected_plan7(
                             request,
                             attempt,
                             journal.clone(),
                             version.clone(),
                             io,
                         )
-                        .await?
+                    })
+                    .await?
                 {
                     return Ok(outcome);
                 }
@@ -1951,16 +1953,38 @@ impl WorkspaceRestoreService {
                     io,
                 )
                 .await?;
-                return self
-                    .resume_attempt(request, attempt, journal, version, io)
-                    .await;
+                return boxed(|| self.resume_attempt(request, attempt, journal, version, io)).await;
             }
             // Full source/participant preflight happens below before mutation.
             Some((journal, version))
         } else {
             None
         };
+        boxed(|| {
+            self.restore_after_preflight(
+                request,
+                request_bytes,
+                request_sha256,
+                journal_path,
+                applying_before_preflight,
+                io,
+            )
+        })
+        .await
+    }
 
+    /// The part of [`Self::restore`] that needs the source: a new attempt, or one that no
+    /// journal allows to resume directly.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+    async fn restore_after_preflight(
+        &self,
+        request: &WorkspaceRestoreRequestRecord,
+        request_bytes: Vec<u8>,
+        request_sha256: String,
+        journal_path: String,
+        applying_before_preflight: Option<(WorkspaceRestoreJournal, String)>,
+        io: &mut RestoreInvocationIo<'_>,
+    ) -> Result<WorkspaceRestoreOutcome> {
         let source = request.source()?;
         let now = if io.is_bounded() {
             self.now()
@@ -2296,12 +2320,10 @@ impl WorkspaceRestoreService {
                 return self.outcome(&winner, io).await;
             }
             journal = winner;
-            return self
-                .resume_attempt(request, attempt, journal, winner_version, io)
+            return boxed(|| self.resume_attempt(request, attempt, journal, winner_version, io))
                 .await;
         }
-        self.resume_attempt(request, attempt, journal, version, io)
-            .await
+        boxed(|| self.resume_attempt(request, attempt, journal, version, io)).await
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3388,9 +3410,8 @@ impl WorkspaceRestoreService {
                 RestoreParticipantInspection::Visible { evidence, .. } => evidence,
                 RestoreParticipantInspection::Ready => {
                     let selected_attempt_sha256 = journal.attempt_sha256.clone();
-                    // Boxed because debug builds copy this large future into every caller's frame.
-                    let (winner, winner_version) =
-                        Box::pin(self.apply_ready_participant_coordinated(
+                    let (winner, winner_version) = boxed(|| {
+                        self.apply_ready_participant_coordinated(
                             request,
                             &attempt,
                             participant,
@@ -3399,8 +3420,9 @@ impl WorkspaceRestoreService {
                             version,
                             journal_index,
                             io,
-                        ))
-                        .await?;
+                        )
+                    })
+                    .await?;
                     let winner_has_receipt = winner
                         .participants
                         .get(journal_index)
@@ -3517,7 +3539,7 @@ impl WorkspaceRestoreService {
             if winner.finalized_at != journal.finalized_at
                 || winner.read_manifest_sha256 != journal.read_manifest_sha256
             {
-                return Box::pin(self.resume_attempt(request, attempt, winner, winner_version, io))
+                return boxed(|| self.resume_attempt(request, attempt, winner, winner_version, io))
                     .await;
             }
             journal = winner;
@@ -4006,7 +4028,7 @@ impl WorkspaceRestoreService {
         if superseded || pending_legacy {
             return self.outcome(&journal, io).await.map(Some);
         }
-        self.resume_attempt(request, attempt, journal, version, io)
+        boxed(|| self.resume_attempt(request, attempt, journal, version, io))
             .await
             .map(Some)
     }
@@ -5901,6 +5923,11 @@ mod plan7_tests {
     #[cfg(feature = "test-utils")]
     #[async_trait::async_trait]
     impl arco_core::StorageBackend for RestoreHeadProbe {
+        fn matches_r2_authority(&self, endpoint: &str, bucket: &str) -> bool {
+            use crate::managed_delta_holds::tests::workspace::{BUCKET, ENDPOINT};
+            endpoint == ENDPOINT && bucket == BUCKET
+        }
+
         async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
             self.inner.get(path).await
         }
@@ -9047,5 +9074,67 @@ mod plan7_tests {
             result.expect("terminal selected repair").status(),
             WorkspaceRestoreStatus::RepairRequired
         );
+    }
+
+    /// Claim, arm, settlement and terminal recovery of a restore in an enrolled workspace.
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn a_restore_keeps_the_hold_set_and_its_witness() {
+        use crate::managed_delta_holds::tests::workspace::{enrolled_r2, root_vector};
+        use crate::managed_delta_holds::{ENROLLMENT_PATH, HOLD_SET_PATH};
+        use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
+
+        for conflict in [false, true] {
+            let backend = Arc::new(RestoreHeadProbe {
+                inner: arco_core::MemoryBackend::new(),
+                sends: AtomicUsize::new(0),
+                lose_next_response: std::sync::atomic::AtomicBool::new(false),
+                fail_next_send: std::sync::atomic::AtomicBool::new(false),
+                conflict_next_send: std::sync::atomic::AtomicBool::new(false),
+                conditions: std::sync::Mutex::new(Vec::new()),
+            });
+            let fixture = mixed_selected_resume_fixture_with_backend(
+                MixedAInspection::AdvanceNativeUnit,
+                backend.clone(),
+            )
+            .await;
+            fixture.v6.superseded_attempt.store(0, Ordering::SeqCst);
+            install_mixed_selected_attempt(&fixture, false).await;
+            let storage = &fixture.service.storage;
+            let state = enrolled_r2(root_vector("03-renewed.json"));
+            state.install(storage).await;
+            let epoch = async || {
+                let bytes = storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await;
+                serde_json::from_slice::<Value>(&bytes.expect("epoch")).expect("epoch json")
+            };
+            let before = epoch().await;
+
+            backend.conflict_next_send.store(conflict, Ordering::SeqCst);
+            for _ in 0..4 {
+                fixture
+                    .service
+                    .recover_restore(fixture.request.restore_id())
+                    .await
+                    .expect("restore unit");
+                let after = epoch().await;
+                assert_eq!(after["hold_set_witness"], before["hold_set_witness"]);
+            }
+            assert!(
+                !backend.conflict_next_send.load(Ordering::SeqCst),
+                "consumed"
+            );
+            assert!(backend.sends.load(Ordering::SeqCst) > 0, "{conflict}");
+            let after = epoch().await;
+            assert!(after["epoch"].as_u64() > before["epoch"].as_u64());
+            assert_eq!(after["operation_kind"], "workspace_restore_apply");
+            assert_eq!(after["state"], "IDLE", "{conflict}");
+            for (path, bytes) in [
+                (ENROLLMENT_PATH, &state.enrollment),
+                (HOLD_SET_PATH, &state.root),
+            ] {
+                let stored = storage.get_raw(path).await.expect("hold record");
+                assert_eq!(Some(stored.to_vec()), *bytes, "{path}");
+            }
+        }
     }
 }

@@ -3910,7 +3910,7 @@
       "root": "workspace",
       "prefix": "retention/managed-delta-holds/v1/enrollment.json",
       "key_template": "retention/managed-delta-holds/v1/enrollment.json",
-      "description": "a retention epoch claim without a hold set witness checks that the workspace is not enrolled; nothing writes the enrollment yet",
+      "description": "a retention epoch claim without a hold set witness checks that the workspace is not enrolled, and every collector reads the record before it deletes; nothing writes it yet",
       "conditions": {
         "create": [],
         "overwrite": []
@@ -3948,6 +3948,74 @@
           "item": "fn claim_inner",
           "shows": [
             "read"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/managed_delta_holds/load.rs",
+          "item": "fn load_hold_set",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "managed-delta-hold-set",
+      "root": "workspace",
+      "prefix": "retention/managed-delta-holds/v1/current.json",
+      "key_template": "retention/managed-delta-holds/v1/current.json",
+      "description": "every collector reads the selected hold set before its first delete; nothing writes it yet",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "control-store-worker",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read"
+          ],
+          "when": [
+            "catalog-repair"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/managed_delta_holds.rs",
+          "item": "const HOLD_SET_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/managed_delta_holds/load.rs",
+          "item": "fn load_hold_set",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/gc/reachability.rs",
+          "item": "fn load_hold_set_once",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/gc/collector.rs",
+          "item": "fn load_protection_set_at",
+          "shows": [
+            "caller"
           ]
         }
       ]
@@ -4040,7 +4108,7 @@
         },
         {
           "file": "crates/arco-catalog/src/gc/collector.rs",
-          "item": "fn load_protection_set",
+          "item": "fn load_protection_set_at",
           "shows": [
             "list"
           ]
@@ -4094,7 +4162,7 @@
         },
         {
           "file": "crates/arco-catalog/src/gc/collector.rs",
-          "item": "fn load_protection_set",
+          "item": "fn load_protection_set_at",
           "shows": [
             "read"
           ]

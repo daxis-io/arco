@@ -492,8 +492,12 @@ mod tests {
     }
 
     async fn fixture() -> (Arc<Backend>, ScopedStorage, IndexedCaptureStore) {
+        fixture_in("protected").await
+    }
+
+    async fn fixture_in(workspace: &str) -> (Arc<Backend>, ScopedStorage, IndexedCaptureStore) {
         let backend = Arc::new(Backend::default());
-        let storage = backend.storage("protected");
+        let storage = backend.storage(workspace);
         crate::CatalogWriter::new(storage.clone())
             .initialize()
             .await
@@ -999,5 +1003,41 @@ mod tests {
         // Unsupported source and malformed operation IDs never select another root.
         assert!(store.protect("missing", OTHER_PIN).await.is_err());
         assert!(store.protect("saved", "invalid").await.is_err());
+    }
+
+    /// Indexed captures and holds protect their own files and keep each other's records.
+    #[tokio::test]
+    async fn indexed_pins_and_holds_are_protected_together() {
+        use crate::managed_delta_holds::tests::workspace::{enrolled_r2, root_vector};
+        use crate::managed_delta_holds::{ENROLLMENT_PATH, HOLD_SET_PATH};
+
+        let (_, storage, store) = fixture_in("workspace").await;
+        enrolled_r2(root_vector("03-renewed.json"))
+            .install(&storage)
+            .await;
+        let epoch = async || {
+            let path = crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
+            serde_json::from_slice::<serde_json::Value>(&storage.get_raw(path).await.unwrap())
+                .unwrap()
+        };
+        let before = epoch().await;
+        store.protect("saved", PIN).await.unwrap();
+        let after = epoch().await;
+        assert_eq!(after["hold_set_witness"], before["hold_set_witness"]);
+        assert!(after["epoch"].as_u64() > before["epoch"].as_u64());
+
+        let root: RootStorage = storage.clone().into();
+        let mut roots = RetainedAuthorityRoots::new(&root, Utc::now());
+        let holds = roots.next().await.unwrap().unwrap().required_paths;
+        let indexed = roots.next().await.unwrap().unwrap().required_paths;
+        assert!(roots.next().await.unwrap().is_none());
+        assert!(holds.contains(ENROLLMENT_PATH) && holds.contains(HOLD_SET_PATH));
+        assert_eq!(holds.len(), 2 + 3, "one version with three files");
+        assert!(holds.is_disjoint(&indexed));
+        let protection = crate::gc::load_protection_set(&storage, Utc::now())
+            .await
+            .unwrap();
+        let mut all = holds.iter().chain(&indexed);
+        assert!(all.all(|path| protection.protects_object(path)));
     }
 }

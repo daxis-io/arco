@@ -4,7 +4,9 @@ use arco_core::ScopedStorage;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{MAX_ENROLLMENT_BYTES, decode_canonical, encode_canonical, is_ulid, require};
+#[cfg(test)]
+use super::encode_canonical;
+use super::{ENROLLMENT_VERSION, MAX_ENROLLMENT_BYTES, decode_canonical, is_ulid, require};
 use crate::error::Result;
 use crate::managed_delta_snapshot::supports_local_reader_holds;
 
@@ -40,6 +42,7 @@ impl Enrollment {
         Ok(record)
     }
 
+    #[cfg(test)]
     pub(crate) fn encode(&self, storage: &ScopedStorage) -> Result<Vec<u8>> {
         self.validate(storage)?;
         encode_canonical(self, MAX_ENROLLMENT_BYTES)
@@ -47,7 +50,7 @@ impl Enrollment {
 
     fn validate(&self, storage: &ScopedStorage) -> Result<()> {
         require(
-            self.record_type == RECORD_TYPE && self.version == 1,
+            self.record_type == RECORD_TYPE && self.version == ENROLLMENT_VERSION,
             "unsupported hold enrollment envelope",
         )?;
         require(

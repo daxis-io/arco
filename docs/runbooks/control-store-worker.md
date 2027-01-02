@@ -478,7 +478,9 @@ claim, even one with the same operation ID.
 
 This message does not prove that state. The check behind it sees only that an
 enrollment object exists. A malformed enrollment, a rewound epoch or a foreign
-hold set root gives the same message.
+hold set root gives the same message. The retirement check of a managed table does not
+separate them either: it reports every such state as `HoldObservations::Incomplete`,
+without the reason. So read the three records yourself in step 1.
 
 Remedy:
 

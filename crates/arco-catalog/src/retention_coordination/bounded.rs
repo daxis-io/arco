@@ -225,6 +225,9 @@ impl RetentionMutationEpoch {
                 "generic settlement cannot clear an armed publication intent",
             ));
         }
+        record
+            .require_after_enrollment(&storage.clone().into(), budget)
+            .await?;
         budget.extend_retention_lock(guard).await?;
         publish_epoch(
             storage,
@@ -303,6 +306,9 @@ impl RetentionMutationEpoch {
         {
             return Err(validation("armed restore settlement proof differs"));
         }
+        self.record
+            .require_after_enrollment(&self.storage, budget)
+            .await?;
         budget.extend_retention_lock(guard).await?;
         match read_epoch(self.bounded_storage()?, budget).await? {
             Some((record, version)) if record == self.record && version == self.claimed_version => {
@@ -372,6 +378,9 @@ impl RetentionMutationEpoch {
                 "armed snapshot recovery requires exact retained membership",
             ));
         }
+        self.record
+            .require_after_enrollment(&self.storage, budget)
+            .await?;
         budget.extend_retention_lock(guard).await?;
         match read_epoch(self.bounded_storage()?, budget).await? {
             Some((record, version)) if record == self.record && version == self.claimed_version => {
@@ -632,6 +641,9 @@ impl RetentionMutationEpoch {
                         message: "a retention mutation epoch is already in flight".into(),
                     });
                 }
+                previous
+                    .require_after_enrollment(&storage.clone().into(), budget)
+                    .await?;
                 let epoch =
                     previous
                         .epoch

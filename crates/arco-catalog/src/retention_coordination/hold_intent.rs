@@ -10,6 +10,8 @@ use crate::managed_delta_holds::{
     ENCODER, MAX_BATCH_MEMBERS, MAX_HOLD_SET_BYTES, is_ulid, portable, require,
 };
 
+/// The newest intent version that this build reads.
+pub const VERSION: u32 = 1;
 const INTENT_TYPE: &str = "arco.managed_delta_hold.publication-intent";
 const MAX_ETAG_BYTES: usize = 1024;
 
@@ -49,7 +51,7 @@ impl PlannedHoldSet {
 impl ArmedHoldPublicationIntent {
     pub(crate) fn validate(&self) -> Result<()> {
         require(
-            self.intent_type == INTENT_TYPE && self.version == 1 && self.encoder == ENCODER,
+            self.intent_type == INTENT_TYPE && self.version == VERSION && self.encoder == ENCODER,
             "unsupported hold publication intent envelope",
         )?;
         require(

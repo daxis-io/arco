@@ -116,6 +116,11 @@ impl Backend {
 
 #[async_trait]
 impl StorageBackend for Backend {
+    /// The fixture authority of hold enrollments, which need a provable store.
+    fn matches_r2_authority(&self, endpoint: &str, bucket: &str) -> bool {
+        endpoint == "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com"
+            && bucket == "test-bucket"
+    }
     fn verifies_put_body(&self) -> bool {
         !self.unverified.load(Ordering::SeqCst)
     }

@@ -9,6 +9,12 @@ pub struct ClockReading {
     pub(crate) reported_error_ms: u64,
 }
 
+/// The monitored clock of this process. No source exists yet, so collectors keep the files of
+/// every stored hold. The system clock is no substitute, because nothing bounds its error.
+pub const fn current_reading() -> Option<ClockReading> {
+    None
+}
+
 /// The true time lies between these bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClockBounds {
@@ -44,7 +50,10 @@ pub fn is_protected(deadline_ms: u64, attempt: Attempt, clock: Option<ClockBound
     attempt == Attempt::Unresolved || clock.is_none_or(|clock| clock.earliest_ms < deadline_ms)
 }
 
+/// No reader uses a hold of the set before PR 4.
+///
 /// Readers use the files only while the hold is definitely live.
+#[cfg(test)]
 pub fn is_readable(deadline_ms: u64, attempt: Attempt, clock: Option<ClockBounds>) -> bool {
     attempt == Attempt::Settled && clock.is_some_and(|clock| clock.latest_ms < deadline_ms)
 }

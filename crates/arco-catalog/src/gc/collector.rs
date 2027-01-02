@@ -16,10 +16,13 @@ use crate::gc::reachability::{
 };
 #[cfg(test)]
 use crate::gc::reachability::{pin_latest_path, pin_revision_path};
+use crate::managed_delta_holds::load::load_hold_set;
+use crate::managed_delta_holds::time::{ClockReading, current_reading};
 use crate::manifest::{
     CatalogDomainManifest, DomainManifestPointer, ExecutionsManifest, LineageManifest,
     RootManifest, SearchManifest,
 };
+use crate::workspace_io_budget::WorkspaceIoBudget;
 use crate::workspace_snapshot::{
     RetentionStatus, RetentionTarget, decode_export_manifest, decode_workspace_snapshot,
 };
@@ -34,6 +37,16 @@ pub async fn load_protection_set(
     storage: &ScopedStorage,
     now: DateTime<Utc>,
 ) -> Result<ProtectionSet> {
+    load_protection_set_at(storage, now, current_reading()).await
+}
+
+/// Like [`load_protection_set`], with a monitored clock for the deadlines of holds.
+pub async fn load_protection_set_at(
+    storage: &ScopedStorage,
+    now: DateTime<Utc>,
+    clock: Option<ClockReading>,
+) -> Result<ProtectionSet> {
+    let hold_set = load_hold_set(storage, &mut WorkspaceIoBudget::new()).await?;
     let retention = RootStorage::from(storage.clone());
     let current_heads = get_referenced_snapshots(storage)
         .await?
@@ -69,7 +82,10 @@ pub async fn load_protection_set(
     let mut snapshots = Vec::new();
     let mut exports = Vec::new();
     let mut loaded_targets = BTreeSet::new();
-    let mut delta_paths = BTreeSet::new();
+    let mut delta_paths = match &hold_set {
+        Some(hold_set) => hold_set.protected_paths(clock, storage)?,
+        None => BTreeSet::new(),
+    };
     for selected in &selected_pins {
         let target = selected.latest_revision()?.target().clone();
         if selected.status_at(now)? != RetentionStatus::Active
@@ -94,7 +110,7 @@ pub async fn load_protection_set(
                     storage,
                     selected.initial_revision()?,
                     selected.latest_revision()?,
-                    &mut crate::workspace_io_budget::WorkspaceIoBudget::new(),
+                    &mut WorkspaceIoBudget::new(),
                 )
                 .await?;
                 delta_paths.extend(paths);

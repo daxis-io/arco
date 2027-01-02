@@ -30,11 +30,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, Result};
 use crate::gc;
+use crate::managed_delta_holds::load::load_hold_set;
 use crate::manifest::{
     CatalogDomainManifest, DomainManifestPointer, ExecutionsManifest, LineageManifest, RootManifest,
 };
 use crate::reader::MAX_SNAPSHOT_URL_TTL_SECONDS;
 use crate::retention_coordination::{RetentionMutationEpoch, RetentionMutationKind};
+use crate::workspace_io_budget::WorkspaceIoBudget;
 use crate::workspace_snapshot::{
     RETENTION_GC_LOCK_MAX_RETRIES, RETENTION_GC_LOCK_PATH, RETENTION_GC_LOCK_TTL,
 };
@@ -437,6 +439,9 @@ impl Reconciler {
         let deletions = Self::eligible_deletions(report, scope, &protected_paths, &mut result);
 
         if deletions.is_empty() {
+            // Success must not hide a state that stops every repair. Nothing is deleted, so
+            // this needs no claim. Other repairs load the set under theirs.
+            load_hold_set(&self.storage, &mut WorkspaceIoBudget::new()).await?;
             return Ok(result);
         }
 
@@ -2197,5 +2202,149 @@ mod tests {
             .get_raw(&stale_path)
             .await
             .expect("no candidate may be deleted while a foreign epoch is in flight");
+    }
+
+    /// Repair reads the hold set after its claim and before its first delete.
+    #[tokio::test]
+    async fn repair_sees_a_hold_that_arrives_after_its_report() {
+        use crate::managed_delta_holds::tests::workspace::{Probe, enrolled_r2, root_vector};
+
+        let (backend, storage) = Probe::workspace();
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        let stale = seed_unversioned_orphan(&storage, "stale.parquet").await;
+        enrolled_r2(root_vector("01-genesis.json"))
+            .install(&storage)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let reconciler = reconciler_without_minimum_age(storage.clone());
+        let report = reconciler.check(CatalogDomain::Catalog).await.unwrap();
+
+        let next = enrolled_r2(root_vector("03-renewed.json"));
+        next.install(&storage).await;
+        backend.take();
+        let result = reconciler
+            .repair_with_scope(&report, RepairScope::Full)
+            .await
+            .unwrap();
+        assert_eq!(result.repaired_count, 1);
+        let requests = backend.take();
+        let at = |wanted: &str| {
+            let position = requests.iter().position(|request| request == wanted);
+            position.unwrap_or_else(|| panic!("{wanted} is missing from {requests:?}"))
+        };
+        let delete = requests
+            .iter()
+            .position(|request| request.starts_with("DELETE ") && request.ends_with(&stale))
+            .expect("deleted");
+        assert!(at("PUT epoch") < at("HEAD enrollment"));
+        assert!(at("GET root") < delete);
+        let root = storage
+            .get_raw(crate::managed_delta_holds::HOLD_SET_PATH)
+            .await
+            .unwrap();
+        assert_eq!(Some(root.to_vec()), next.root);
+    }
+
+    #[tokio::test]
+    async fn repair_deletes_nothing_in_any_block_state() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        let stale = seed_unversioned_orphan(&storage, "stale.parquet").await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let reconciler = reconciler_without_minimum_age(storage.clone());
+        let report = reconciler.check(CatalogDomain::Catalog).await.unwrap();
+        for state in crate::managed_delta_holds::tests::workspace::block_states() {
+            state.install(&storage).await;
+            let Err(error) = reconciler
+                .repair_with_scope(&report, RepairScope::Full)
+                .await
+            else {
+                panic!("{}: repaired", state.name);
+            };
+            // These rows have an epoch that the claim accepts.
+            if [2, 11, 12].contains(&state.row) {
+                let error = error.to_string();
+                assert!(error.contains(state.refusal), "{}: {error}", state.name);
+            }
+            let kept = storage.head_raw(&stale).await.unwrap();
+            assert!(kept.is_some(), "{}: deleted", state.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_deletes_nothing_and_keeps_an_oversized_epoch() {
+        use crate::managed_delta_holds::tests::workspace::{plain_of_size, put};
+        use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
+        use crate::workspace_io_budget::EPOCH_BYTES;
+
+        for (size, accepted) in [(EPOCH_BYTES, true), (EPOCH_BYTES + 1, false)] {
+            let storage =
+                ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+            seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+            let stale = seed_unversioned_orphan(&storage, "stale.parquet").await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let reconciler = reconciler_without_minimum_age(storage.clone());
+            let report = reconciler.check(CatalogDomain::Catalog).await.unwrap();
+            let epoch = plain_of_size(7, false, size);
+            put(&storage, RETENTION_MUTATION_EPOCH_PATH, epoch.clone()).await;
+            for pass in 1..=2 {
+                let repaired = reconciler
+                    .repair_with_scope(&report, RepairScope::Full)
+                    .await;
+                assert_eq!(repaired.is_ok(), accepted, "{size} bytes, pass {pass}");
+                let kept = storage.head_raw(&stale).await.unwrap().is_some();
+                assert_eq!(kept, !accepted, "{size} bytes, pass {pass}");
+                let stored = storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await;
+                assert_eq!(stored.unwrap() == epoch, !accepted, "{size}, pass {pass}");
+            }
+        }
+    }
+
+    /// A repair with nothing to delete reports success only when the hold state is sound.
+    #[tokio::test]
+    async fn repair_without_a_deletion_still_stops_at_a_block_state() {
+        use crate::managed_delta_holds::tests::workspace::{
+            block_states, enrolled, never_enrolled, root_vector,
+        };
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        seed_unversioned_orphan(&storage, "stale.parquet").await;
+        let reconciler = reconciler_without_minimum_age(storage.clone());
+        let filtered = {
+            let mut report = reconciler.check(CatalogDomain::Catalog).await.unwrap();
+            assert!(!report.issues.is_empty());
+            for issue in &mut report.issues {
+                issue.repairable = false;
+            }
+            report
+        };
+        let mut empty = filtered.clone();
+        empty.issues.clear();
+        for (case, report) in [("empty", &empty), ("filtered", &filtered)] {
+            for state in block_states() {
+                state.install(&storage).await;
+                let repaired = reconciler
+                    .repair_with_scope(report, RepairScope::Full)
+                    .await;
+                let Err(error) = repaired else {
+                    panic!("{}: repaired the {case} report", state.name);
+                };
+                let error = error.to_string();
+                assert!(error.contains(state.refusal), "{}: {error}", state.name);
+            }
+            for state in [
+                never_enrolled().remove(0),
+                enrolled(root_vector("03-renewed.json")),
+            ] {
+                state.install(&storage).await;
+                let result = reconciler
+                    .repair_with_scope(report, RepairScope::Full)
+                    .await
+                    .unwrap();
+                assert_eq!(result.repaired_count, 0, "{}", state.name);
+            }
+        }
     }
 }

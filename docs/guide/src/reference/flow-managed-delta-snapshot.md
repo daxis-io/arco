@@ -123,6 +123,19 @@ credentials authorize only the existing attempt's lifecycle callbacks.
   deadline. The selected-pin target and epoch kind are new enum values, so
   every GC or repair process for the workspace must understand both values.
 
+### Holds in an enrolled workspace
+
+A later profile stores all holds of a workspace in one hold set, which the retention
+epoch names. No released binary can enroll a workspace for it yet. The reader holds on
+this page have `pin_` IDs and stay as they are:
+
+- They keep working after an enrollment. Disclosure, deadline checks and release do not
+  read the hold set.
+- While a publication of the hold set is unresolved, disclosure and release return an
+  error. That error is unavailable evidence, not the end of the hold.
+- A `hold_` ID is refused.
+- Collectors protect the files of both kinds. A file that both name is counted once.
+
 ## Co-located Cloudflare R2 pilot
 
 The hosted profile defaults off. The existing process-local `MemoryBackend`

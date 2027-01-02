@@ -9,6 +9,7 @@ use super::{
     bootstrap, codec, coverage, decode_with_reservation, invariant_violation, own_selected_plan,
     physical, publication, window,
 };
+use crate::boxed::boxed;
 use crate::state_store::control_mvp::retained;
 use crate::state_store::{
     PersistedRestoreParticipantPlan, RestoreAdvanceContext, RestoreParticipantAdvance,
@@ -85,15 +86,17 @@ pub(in super::super) async fn advance(
         }
     };
     let Some(staged) = staged else {
-        return Box::pin(verify_terminal(
-            &mut io,
-            &mut payload,
-            &owned,
-            &expected,
-            &selected,
-            context,
-            persisted,
-        ))
+        return boxed(|| {
+            verify_terminal(
+                &mut io,
+                &mut payload,
+                &owned,
+                &expected,
+                &selected,
+                context,
+                persisted,
+            )
+        })
         .await;
     };
     // Journal-last refencing follows every awaited physical observation and

@@ -1608,6 +1608,7 @@ async fn main() -> Result<ExitCode> {
         )
         .json()
         .init();
+    arco_catalog::retention_coordination::log_readable_versions();
 
     let scoped = ScopedConfig::from_args(&args)?;
 

@@ -26,8 +26,10 @@ use arco_core::{
 
 use self::hold_intent::ArmedHoldPublicationIntent;
 use crate::error::{CatalogError, Result};
+use crate::managed_delta_holds::load::require_witness_after_enrollment;
 use crate::managed_delta_holds::{
-    ENROLLMENT_PATH, MAX_INTEGER, has_portable_integers, is_ulid, require,
+    ENROLLMENT_PATH, ENROLLMENT_VERSION, HOLD_SET_VERSION, MAX_INTEGER, has_portable_integers,
+    is_ulid, require,
 };
 use crate::workspace_io_budget::WorkspaceIoBudget;
 use crate::workspace_snapshot::{
@@ -39,13 +41,6 @@ const VERSION: u32 = 1;
 const ARMED_RESTORE_VERSION: u32 = 2;
 // Version 3 belongs to draft #675 and is never accepted.
 const WITNESS_VERSION: u32 = 4;
-/// Whether this build may read a version 4 epoch.
-///
-/// A build that accepts the witness but ignores the hold set could delete held files.
-/// The last task of PR 1A turns this on, when every collector reads the hold set. It is
-/// never a Cargo feature. `tests/managed_delta_hold_gate.rs` proves the refusal.
-const READS_WITNESS_VERSION: bool = cfg!(test);
-
 /// The one workspace-scoped durable exclusion record.
 pub const RETENTION_MUTATION_EPOCH_PATH: &str = "retention/coordination/mutation-epoch.json";
 
@@ -201,11 +196,11 @@ impl ArmedRetainedPointerIntent {
 /// which do not exist yet, may set another one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HoldSetWitness {
-    allocation_id: uuid::Uuid,
-    generation: u64,
-    publication_id: String,
-    root_sha256: String,
+pub struct HoldSetWitness {
+    pub(crate) allocation_id: uuid::Uuid,
+    pub(crate) generation: u64,
+    pub(crate) publication_id: String,
+    pub(crate) root_sha256: String,
 }
 
 impl HoldSetWitness {
@@ -276,7 +271,8 @@ impl RetentionMutationEpochRecord {
         Ok(record)
     }
 
-    /// Plain version 1 records have no limit here, as before.
+    /// Every version has the same limit in a workspace, but only these records have it in every
+    /// root. See [`decode_scoped_record`].
     const fn is_bounded(&self) -> bool {
         self.has_armed_intent() || self.hold_set_witness.is_some()
     }
@@ -296,6 +292,20 @@ impl RetentionMutationEpochRecord {
     fn with_derived_version(mut self) -> Self {
         self.version = self.derived_version();
         self
+    }
+
+    /// Call this before every write that replaces a record which this invocation did not claim.
+    async fn require_after_enrollment(
+        &self,
+        storage: &RootStorage,
+        budget: &mut WorkspaceIoBudget,
+    ) -> Result<()> {
+        let (Some(witness), Some(storage)) = (&self.hold_set_witness, storage.as_legacy_scoped())
+        else {
+            return Ok(());
+        };
+        let in_flight = self.state == RetentionMutationState::InFlight;
+        require_witness_after_enrollment(storage, witness, self.epoch, in_flight, budget).await
     }
 
     fn completed(&self) -> Result<Self> {
@@ -487,6 +497,9 @@ impl RetentionMutationEpoch {
             Some(meta) => {
                 let previous_bytes = storage.get_raw(RETENTION_MUTATION_EPOCH_PATH).await?;
                 let previous = decode_scoped_record(&previous_bytes, storage.scope())?;
+                previous
+                    .require_after_enrollment(&storage, &mut WorkspaceIoBudget::new())
+                    .await?;
                 witness.clone_from(&previous.hold_set_witness);
                 let mut observed_version = meta.version;
                 let identical_root = replay_maintenance_root
@@ -781,6 +794,9 @@ impl RetentionMutationEpoch {
             // boundary. This recovery helper does not adopt or rewrite it.
             return Ok(false);
         }
+        record
+            .require_after_enrollment(&storage, &mut WorkspaceIoBudget::new())
+            .await?;
 
         guard.extend(RETENTION_GC_LOCK_TTL).await.map_err(|error| {
             CatalogError::PreconditionFailed {
@@ -921,11 +937,13 @@ impl RetentionMutationEpoch {
 /// override after every remote mutation has been resolved.
 ///
 /// An armed hold publication is refused. Its root write may still arrive, so only hold
-/// recovery can settle it.
+/// recovery can settle it. In an enrolled workspace an epoch that is not later than the
+/// enrollment is refused too, because settling it would make it look valid.
 ///
 /// # Errors
 ///
-/// Returns an error for an identity root or an armed hold publication, when `reason` is not a
+/// Returns an error for an identity root, an armed hold publication, an epoch over 256 KiB or an
+/// epoch that does not follow its enrollment, when `reason` is not a
 /// safe audit string, when the retention lease cannot be acquired (a live holder is still
 /// running), or when the record cannot be read or settled exactly.
 pub async fn recover_stale_retention_epoch(
@@ -994,6 +1012,9 @@ async fn recover_stale_epoch_while_locked(
         record.armed_hold_publication.is_none(),
         "an armed hold publication requires hold recovery, not the operator override",
     )?;
+    record
+        .require_after_enrollment(storage, &mut WorkspaceIoBudget::new())
+        .await?;
     if !holds_live_retention_lease(storage, guard).await? {
         return Err(CatalogError::PreconditionFailed {
             message: "retention lease was lost before stale epoch recovery".to_string(),
@@ -1151,6 +1172,36 @@ pub(crate) async fn settled_epoch_version(
     Ok(version)
 }
 
+/// What the hold set loader needs to know about the epoch. It grants no claim.
+pub struct HoldSetEpoch {
+    pub(crate) version: String,
+    pub(crate) number: u64,
+    pub(crate) in_flight: bool,
+    pub(crate) witness: Option<HoldSetWitness>,
+    pub(crate) armed: Option<Box<ArmedHoldPublicationIntent>>,
+}
+
+/// Accepts a plain epoch in any layout up to the limit, as the unbounded claims do.
+pub(crate) async fn read_hold_set_epoch(
+    storage: &ScopedStorage,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<Option<HoldSetEpoch>> {
+    let Some((bytes, version)) = budget
+        .read_optional_exact_record(storage, RETENTION_MUTATION_EPOCH_PATH, ARMED_EPOCH_LIMIT)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let record = decode_scoped_record(&bytes, storage.scope())?;
+    Ok(Some(HoldSetEpoch {
+        version,
+        number: record.epoch,
+        in_flight: record.state == RetentionMutationState::InFlight,
+        witness: record.hold_set_witness,
+        armed: record.armed_hold_publication,
+    }))
+}
+
 fn encode_record(record: &RetentionMutationEpochRecord) -> Result<Vec<u8>> {
     record.validate()?;
     if record.hold_set_witness.is_some() {
@@ -1171,16 +1222,25 @@ fn encode_record(record: &RetentionMutationEpochRecord) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Logs the newest version of each hold record that this build reads.
+///
+/// Every binary that deletes or coordinates retention calls this at start. An operator compares
+/// the lines before an enrollment, because an older binary must not run beside a hold set.
+pub fn log_readable_versions() {
+    tracing::info!(
+        retention_epoch = WITNESS_VERSION,
+        hold_enrollment = ENROLLMENT_VERSION,
+        hold_set = HOLD_SET_VERSION,
+        hold_intent = hold_intent::VERSION,
+        "readable retention record versions"
+    );
+}
+
 fn decode_record(bytes: &[u8]) -> Result<RetentionMutationEpochRecord> {
     let record: RetentionMutationEpochRecord =
         serde_json::from_slice(bytes).map_err(|error| CatalogError::Serialization {
             message: format!("failed to deserialize retention mutation epoch: {error}"),
         })?;
-    if record.version == WITNESS_VERSION && !READS_WITNESS_VERSION {
-        return Err(validation(
-            "retention mutation epoch version 4 is not readable by this build",
-        ));
-    }
     record.validate()?;
     if record.is_bounded() && bytes.len() > ARMED_EPOCH_LIMIT {
         return Err(validation("bounded retention epoch exceeds 256 KiB"));
@@ -1192,11 +1252,19 @@ fn decode_record(bytes: &[u8]) -> Result<RetentionMutationEpochRecord> {
     Ok(record)
 }
 
-/// Decodes a record and checks that its version is legal for this root.
+/// Decodes a record and checks that its version and size are legal for this root.
+///
+/// Every claim, adoption, recovery and settlement reads the epoch through this function before
+/// it writes a small record. Without the size check, that write would hide an epoch which the
+/// hold set loader refuses.
 fn decode_scoped_record(
     bytes: &[u8],
     scope: &AuthorityScope,
 ) -> Result<RetentionMutationEpochRecord> {
+    require(
+        bytes.len() <= ARMED_EPOCH_LIMIT || !has_hold_set(scope),
+        "workspace retention epoch exceeds 256 KiB",
+    )?;
     let record = decode_record(bytes)?;
     require_epoch_scope(&record, scope)?;
     Ok(record)

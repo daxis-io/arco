@@ -10,6 +10,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use sha2::{Digest as _, Sha256};
 
+use crate::boxed::boxed;
 use crate::error::{CatalogError, Result};
 use crate::gc::reachability::load_selected_retention_pin;
 use crate::retention_coordination::{RetentionMutationEpoch, RetentionMutationKind};
@@ -1942,61 +1943,65 @@ impl WorkspaceSnapshotService {
         let mut guard = budget
             .acquire_retention_lock(self.storage.clone(), "workspace-snapshot-finalize")
             .await?;
-        let mut epoch = RetentionMutationEpoch::claim_bounded(
-            self.storage.clone(),
-            &mut guard,
-            RetentionMutationKind::WorkspaceSnapshotFinalize,
-            request.snapshot_id(),
-            &mut budget,
-        )
-        .await?;
-        let publication = async {
-            let (captured, prepared) = self
-                .capture_workspace_cut_bounded(request, &mut epoch, &mut budget)
-                .await?;
-            let snapshot = WorkspaceSnapshot::new(
+        // A bounded guard does not release on drop. So nothing returns between here and the
+        // release, and a refused claim or settlement leaves no lock to wait for.
+        let (held, io) = (&mut guard, &mut budget);
+        let result = boxed(move || async move {
+            let mut epoch = RetentionMutationEpoch::claim_bounded(
+                self.storage.clone(),
+                held,
+                RetentionMutationKind::WorkspaceSnapshotFinalize,
                 request.snapshot_id(),
-                request.pin_id(),
-                self.registry.scope().clone(),
-                request.created_at(),
-                request.retained_until(),
-                request.parent_snapshot_id().map(ToOwned::to_owned),
-                captured.domains,
-                captured.projections,
-                captured.archives,
-                captured.required_objects.into_values().collect(),
-                captured.compatibility.into_values().collect(),
-            )?;
-            let bytes = Bytes::from(encode_workspace_snapshot(&snapshot)?);
-            epoch
-                .put_immutable_bounded(&record_path, bytes, &mut budget)
-                .await?;
-            self.publish_initial_pin_bounded(
-                &mut epoch,
-                &Self::snapshot_initial_pin(&snapshot)?,
-                &mut budget,
+                io,
             )
             .await?;
-            for source in prepared {
-                source.publish(&mut epoch, &mut guard, &mut budget).await?;
-            }
-            Ok(snapshot)
-        }
-        .await;
-        let settled = match publication {
-            Ok(snapshot) => {
-                epoch.settle_bounded(&mut guard, &mut budget).await?;
+            let publication = async {
+                let (captured, prepared) = self
+                    .capture_workspace_cut_bounded(request, &mut epoch, io)
+                    .await?;
+                let snapshot = WorkspaceSnapshot::new(
+                    request.snapshot_id(),
+                    request.pin_id(),
+                    self.registry.scope().clone(),
+                    request.created_at(),
+                    request.retained_until(),
+                    request.parent_snapshot_id().map(ToOwned::to_owned),
+                    captured.domains,
+                    captured.projections,
+                    captured.archives,
+                    captured.required_objects.into_values().collect(),
+                    captured.compatibility.into_values().collect(),
+                )?;
+                let bytes = Bytes::from(encode_workspace_snapshot(&snapshot)?);
+                epoch.put_immutable_bounded(&record_path, bytes, io).await?;
+                self.publish_initial_pin_bounded(
+                    &mut epoch,
+                    &Self::snapshot_initial_pin(&snapshot)?,
+                    io,
+                )
+                .await?;
+                for source in prepared {
+                    source.publish(&mut epoch, held, io).await?;
+                }
                 Ok(snapshot)
             }
-            Err(error) => {
-                if epoch.can_settle_bounded() {
-                    epoch.settle_bounded(&mut guard, &mut budget).await?;
+            .await;
+            match publication {
+                Ok(snapshot) => {
+                    epoch.settle_bounded(held, io).await?;
+                    Ok(snapshot)
                 }
-                Err(error)
+                Err(error) => {
+                    if epoch.can_settle_bounded() {
+                        epoch.settle_bounded(held, io).await?;
+                    }
+                    Err(error)
+                }
             }
-        };
+        })
+        .await;
         let release = budget.release_retention_lock(guard).await;
-        match (settled, release) {
+        match (result, release) {
             (Ok(snapshot), Ok(())) => Ok(snapshot),
             (Err(error), _) | (Ok(_), Err(error)) => Err(error),
         }
@@ -3173,3 +3178,6 @@ fn validation(message: impl Into<String>) -> CatalogError {
         message: message.into(),
     }
 }
+
+#[cfg(all(test, feature = "test-utils"))]
+mod hold_set_tests;

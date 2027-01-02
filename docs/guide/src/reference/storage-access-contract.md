@@ -268,7 +268,8 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `orchestration-bootstrap-reservation` | `workspace` | `state/orchestration/bootstrap-reservation.v1` | if-absent | - | permanent create-only allocation record for operator provisioning and exact restore |
 | `orchestration-retained-cuts` | `workspace` | `state/orchestration/recovery-cuts/{sealed-cut}.json` | - | - | an operator uploads a previously exported sealed cut in an independent recovery domain; the compactor only reads it after the request pins its trusted digest |
 | `retention-mutation-epoch` | `workspace` | `retention/coordination/mutation-epoch.json` | if-absent | if-match | control-store GC, maintenance root publication and catalog repair claim the workspace retention epoch create-only, then by version match |
-| `managed-delta-hold-enrollment` | `workspace` | `retention/managed-delta-holds/v1/enrollment.json` | - | - | a retention epoch claim without a hold set witness checks that the workspace is not enrolled; nothing writes the enrollment yet |
+| `managed-delta-hold-enrollment` | `workspace` | `retention/managed-delta-holds/v1/enrollment.json` | - | - | a retention epoch claim without a hold set witness checks that the workspace is not enrolled, and every collector reads the record before it deletes; nothing writes it yet |
+| `managed-delta-hold-set` | `workspace` | `retention/managed-delta-holds/v1/current.json` | - | - | every collector reads the selected hold set before its first delete; nothing writes it yet |
 | `maintenance-retention-pins` | `workspace` | `retention/pins/{pin_id}/{latest\|revisions/{revision}}.json` | if-absent | - | maintenance activation publishes a source pin create-only under the retention epoch; GC lists pins to protect their targets and deletes expired ones; catalog repair lists them to build its protection set |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/{snapshot_id}.json` | - | - | workspace snapshot records that retention pins can target |
 | `workspace-export-records` | `workspace` | `retention/exports/{export_id}.json` | - | - | workspace export records that retention pins can target |
@@ -471,6 +472,7 @@ empty prefix covers the whole root.
 | `control-state-kernel` | `workspace` | `control/` | read, create, overwrite, delete, list | always |
 | `retention-mutation-epoch` | `workspace` | `retention/coordination/mutation-epoch.json` | read, create, overwrite | always |
 | `managed-delta-hold-enrollment` | `workspace` | `retention/managed-delta-holds/v1/enrollment.json` | read | always |
+| `managed-delta-hold-set` | `workspace` | `retention/managed-delta-holds/v1/current.json` | read | always |
 | `maintenance-retention-pins` | `workspace` | `retention/pins/` | read, create, delete, list | always |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/` | read | always |
 | `workspace-export-records` | `workspace` | `retention/exports/` | read | always |
@@ -489,6 +491,7 @@ empty prefix covers the whole root.
 | `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json`, `manifests/storage-identity.json` | always |
 | `retention-mutation-epoch` | `workspace` | `retention/coordination/mutation-epoch.json` | read, create, overwrite | `catalog-repair` |
 | `managed-delta-hold-enrollment` | `workspace` | `retention/managed-delta-holds/v1/enrollment.json` | read | `catalog-repair` |
+| `managed-delta-hold-set` | `workspace` | `retention/managed-delta-holds/v1/current.json` | read | `catalog-repair` |
 | `maintenance-retention-pins` | `workspace` | `retention/pins/` | read, list | `catalog-repair` |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/` | read | `catalog-repair` |
 | `workspace-export-records` | `workspace` | `retention/exports/` | read | `catalog-repair` |

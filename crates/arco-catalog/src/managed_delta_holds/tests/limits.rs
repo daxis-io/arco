@@ -11,12 +11,16 @@ use super::super::{
 use super::*;
 use crate::managed_delta_snapshot::MAX_DESCRIPTOR_BYTES;
 use crate::retention_coordination::hold_intent::{ArmedHoldPublicationIntent, PlannedHoldSet};
+use arco_core::storage::StorageBackend;
 
 const SHARE_BYTES: usize = 256 * 1024;
 
 fn wide_storage() -> ScopedStorage {
-    let (tenant, workspace) = ("t".repeat(128), "w".repeat(128));
-    ScopedStorage::new(Arc::new(MemoryBackend::new()), tenant, workspace).unwrap()
+    wide_scope(Arc::new(MemoryBackend::new()))
+}
+
+pub(super) fn wide_scope(backend: Arc<dyn StorageBackend>) -> ScopedStorage {
+    ScopedStorage::new(backend, "t".repeat(128), "w".repeat(128)).unwrap()
 }
 
 fn wide_enrollment() -> Enrollment {
@@ -156,7 +160,7 @@ fn assemble(
     draft.set
 }
 
-fn widest_set(named_holds: usize) -> HoldSet {
+pub(super) fn widest_set(named_holds: usize) -> HoldSet {
     let flow = full_share(1000, 64);
     let named = full_share(2000, named_holds);
     let mut holds = Vec::new();

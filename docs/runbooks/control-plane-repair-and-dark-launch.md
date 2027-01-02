@@ -539,6 +539,75 @@ archive, and compatibility artifacts outside that namespace. Existing records wi
 control objects retain GC protection until release or expiry, but publication/retry rejects
 the unsupported paths.
 
+### Managed Delta hold records
+
+A workspace that is enrolled for managed Delta holds has three records:
+
+```
+tenant=$TENANT/workspace=$WORKSPACE/retention/managed-delta-holds/v1/enrollment.json
+tenant=$TENANT/workspace=$WORKSPACE/retention/managed-delta-holds/v1/current.json
+tenant=$TENANT/workspace=$WORKSPACE/retention/coordination/mutation-epoch.json
+```
+
+The epoch names the exact hold set through its `hold_set_witness` field. No released binary
+can enroll a workspace yet, so today the first two keys are missing everywhere.
+
+Repair, control-store GC, the GC mark and the retirement check read all three records before
+their first delete. They need a real **404** for a missing key, so apply the permission check in
+`docs/runbooks/control-store-worker.md` to both keys and to every role that runs them. In a
+workspace that never enrolled, the read costs at most two HEAD requests and one read of the
+epoch for each traversal.
+
+If the three records do not agree, the operation deletes nothing and fails. The message names
+the disagreement, for example `a hold set exists without an enrollment`, `the enrollment is
+missing` or `the hold set differs from the epoch witness`. Then:
+
+1. Leave all three objects as they are. Never delete, restore or edit one of them to clear the
+   error. The disagreement is the only evidence that holds may exist, and the next pass would
+   delete files that a reader still uses.
+2. Do not use the operator override above for an epoch whose `operation_kind` is
+   `managed_delta_hold_publish`. That attempt needs hold recovery. The override refuses it
+   when the attempt is armed, because its write may still arrive. An attempt that is only
+   claimed is not refused, so check `operation_kind` yourself.
+   For every other kind, all prerequisites of the override still apply: verify the actual
+   state, confirm that the holder is dead, establish the terminal outcome of every remote
+   mutation it issued, and reconcile the retained root. If any evidence is unavailable, keep
+   the epoch unchanged and escalate. The override settles the epoch only. It does not repair a
+   disagreement between the records.
+3. Keep repair automation and control-store GC stopped for this workspace, and escalate (#910).
+
+Repair and control-store GC claim the epoch before they read the hold set. Without a witness in
+the epoch, that claim is refused first, with the general message `workspace is enrolled for
+managed Delta holds, but its retention mutation epoch has no hold set witness`. The
+retirement check of a managed table reports every disagreement as `HoldObservations::Incomplete`,
+without the reason. To find the exact state, read the three objects and compare them with the
+state table in the #910 hold format.
+
+With a witness, every claim and every recovery first compares the epoch with the enrollment. The
+message `the epoch witness belongs to another enrollment` means that the epoch is not later than
+the enrollment, or names another one. `the enrollment is missing` means that the
+epoch has a witness and the enrollment does not exist. The hold set may still exist, so inspect
+all three objects. The operator override refuses both, because settling the epoch would make it look
+valid. Leave all three objects as they are and escalate (#910).
+
+A workspace epoch is at most 256 KiB, also in a workspace that never enrolled. A larger epoch
+stops repair, control-store GC, the GC mark and every other operation that claims the epoch.
+The operator override refuses it too, and nothing replaces it. Arco never writes one that
+large. Keep the object, find out what wrote it, and escalate (#910).
+
+The API, the compactor and the control-store worker log one line `readable retention record
+versions` at start, with the fields `retention_epoch`, `hold_enrollment`, `hold_set` and
+`hold_intent`. Before an enrollment, compare the lines of every deployed binary. They must all
+show `4`, `1`, `1` and `1`. A binary without this line is too old to run beside a hold set. It
+refuses the epoch of an enrolled workspace, so a rollback stops its collectors and every claim.
+
+Snapshots, exports and restores never contain these records. A restore keeps the current hold
+set and its witness.
+
+GC mark seeds have version 2 since this change, because a seed names the hold set that it used.
+A build from before this change cannot continue a version 2 seed, and this build does not
+continue a version 1 seed. After an upgrade or a rollback, start a new mark.
+
 ### Related behavior
 
 A repair pass that cannot delete one individual object counts it in `failed_count`, logs it with
@@ -546,7 +615,8 @@ A repair pass that cannot delete one individual object counts it in `failed_coun
 settlement then returns an error and leaves the durable epoch `IN_FLIGHT`. The internal
 failure counts do not turn an ambiguous DELETE into a terminal outcome. Repair, GC, and
 publication remain excluded until operator recovery meets the prerequisites above. A repair
-with no eligible deletions may return a read-only no-op without clearing that epoch.
+with no eligible deletions may return a read-only no-op without clearing that epoch. It still
+fails if the managed Delta hold records do not agree.
 
 ## Production Cutover Sequence
 

@@ -8,7 +8,12 @@ use sha2::{Digest as _, Sha256};
 use arco_core::{RootStorage, StorageBackend};
 
 use crate::error::{CatalogError, Result};
+use crate::managed_delta_holds::load::{LoadedHoldSet, load_hold_set};
+use crate::managed_delta_holds::time::{ClockReading, current_reading};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::retention_coordination::HoldSetWitness;
 use crate::state_store::PersistedAuthorityReference;
+use crate::workspace_io_budget::WorkspaceIoBudget;
 use crate::workspace_snapshot::{
     EventArchiveCut, ExportManifest, RetentionPinLatest, RetentionPinRevision, RetentionStatus,
     RetentionTarget, WorkspaceSnapshot, decode_retention_pin_latest, decode_retention_pin_revision,
@@ -247,6 +252,8 @@ pub enum RetainedRootKind {
     Maintenance,
     /// A managed Delta descriptor and its exact table objects.
     ManagedDeltaSnapshot,
+    /// The live holds of an enrolled workspace, and the records that name them.
+    ManagedDeltaHoldSet,
     /// Experimental indexed revision closure, without token admission.
     #[cfg(feature = "experimental-indexed-capture")]
     ExperimentalIndexedCapture,
@@ -273,6 +280,10 @@ pub struct RetainedAuthorityRoots<'a> {
     pending: VecDeque<String>,
     exhausted: bool,
     record_versions: Vec<(String, String, u64)>,
+    clock: Option<ClockReading>,
+    hold_set: Option<Box<LoadedHoldSet>>,
+    hold_set_loaded: bool,
+    hold_set_yielded: bool,
 }
 
 impl<'a> RetainedAuthorityRoots<'a> {
@@ -284,12 +295,85 @@ impl<'a> RetainedAuthorityRoots<'a> {
             pending: VecDeque::new(),
             exhausted: false,
             record_versions: Vec::new(),
+            clock: current_reading(),
+            hold_set: None,
+            hold_set_loaded: false,
+            hold_set_yielded: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn with_clock(mut self, clock: Option<ClockReading>) -> Self {
+        self.clock = clock;
+        self
     }
 
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn take_record_versions(&mut self) -> Vec<(String, String, u64)> {
         std::mem::take(&mut self.record_versions)
+    }
+
+    async fn load_hold_set_once(&mut self, budget: Option<&mut WorkspaceIoBudget>) -> Result<()> {
+        if self.hold_set_loaded {
+            return Ok(());
+        }
+        if let Some(storage) = self.storage.as_legacy_scoped() {
+            let mut local_budget = WorkspaceIoBudget::new();
+            let io = budget.unwrap_or(&mut local_budget);
+            self.hold_set = load_hold_set(storage, io).await?.map(Box::new);
+        }
+        self.hold_set_loaded = true;
+        Ok(())
+    }
+
+    /// Loads the hold set before an early return, so that an empty page also stops at a state
+    /// that blocks collection. A later [`Self::next`] does not read it again.
+    pub(crate) async fn require_hold_set(&mut self) -> Result<()> {
+        self.load_hold_set_once(None).await
+    }
+
+    /// Like [`Self::require_hold_set`], on the caller's budget.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) async fn require_hold_set_bounded(
+        &mut self,
+        budget: &mut WorkspaceIoBudget,
+    ) -> Result<()> {
+        self.load_hold_set_once(Some(budget)).await
+    }
+
+    /// The selected set, once it is loaded. `None` if the workspace never enrolled.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn hold_set_witness(&self) -> Option<&HoldSetWitness> {
+        self.hold_set.as_ref().map(|hold_set| &hold_set.witness)
+    }
+
+    /// The one root of all live holds. It names its two records even without a hold.
+    fn hold_set_root(
+        &mut self,
+        budget: Option<&mut WorkspaceIoBudget>,
+    ) -> Result<Option<RetainedAuthorityRoot>> {
+        let (Some(hold_set), Some(storage), false) = (
+            &self.hold_set,
+            self.storage.as_legacy_scoped(),
+            self.hold_set_yielded,
+        ) else {
+            return Ok(None);
+        };
+        let required_paths = hold_set.protected_paths(self.clock, storage)?;
+        if let Some(budget) = budget {
+            for (path, version, _) in &hold_set.records {
+                budget.reserve_bytes(path.len() + version.len() + 128)?;
+            }
+            self.record_versions.extend(hold_set.records.clone());
+        }
+        self.hold_set_yielded = true;
+        Ok(Some(RetainedAuthorityRoot {
+            kind: RetainedRootKind::ManagedDeltaHoldSet,
+            id: hold_set.witness.root_sha256.clone(),
+            authorities: Vec::new(),
+            required_paths,
+            protected_prefixes: Vec::new(),
+        }))
     }
 
     pub(crate) async fn next(&mut self) -> Result<Option<RetainedAuthorityRoot>> {
@@ -298,7 +382,7 @@ impl<'a> RetainedAuthorityRoots<'a> {
 
     pub(crate) async fn next_bounded(
         &mut self,
-        budget: &mut crate::workspace_io_budget::WorkspaceIoBudget,
+        budget: &mut WorkspaceIoBudget,
     ) -> Result<Option<RetainedAuthorityRoot>> {
         self.next_inner(Some(budget)).await
     }
@@ -306,8 +390,12 @@ impl<'a> RetainedAuthorityRoots<'a> {
     #[allow(clippy::too_many_lines)] // Each retained-root variant is validated at the same streaming boundary.
     async fn next_inner(
         &mut self,
-        mut budget: Option<&mut crate::workspace_io_budget::WorkspaceIoBudget>,
+        mut budget: Option<&mut WorkspaceIoBudget>,
     ) -> Result<Option<RetainedAuthorityRoot>> {
+        self.load_hold_set_once(budget.as_deref_mut()).await?;
+        if let Some(root) = self.hold_set_root(budget.as_deref_mut())? {
+            return Ok(Some(root));
+        }
         loop {
             if let Some(pin_id) = self.pending.pop_front() {
                 let (initial, latest, selected) = if let Some(budget) = budget.as_deref_mut() {
@@ -329,7 +417,7 @@ impl<'a> RetainedAuthorityRoots<'a> {
                     if latest.status_at(self.now)? != RetentionStatus::Active {
                         continue;
                     }
-                    let mut local_budget = crate::workspace_io_budget::WorkspaceIoBudget::new();
+                    let mut local_budget = WorkspaceIoBudget::new();
                     let bounded = budget.is_some();
                     let io = budget.as_deref_mut().unwrap_or(&mut local_budget);
                     let (root, versions) =
@@ -371,7 +459,7 @@ impl<'a> RetainedAuthorityRoots<'a> {
                     let storage = self.storage.as_legacy_scoped().ok_or_else(|| {
                         validation("managed Delta protection requires a workspace")
                     })?;
-                    let mut local_budget = crate::workspace_io_budget::WorkspaceIoBudget::new();
+                    let mut local_budget = WorkspaceIoBudget::new();
                     let bounded = budget.is_some();
                     let io = budget.as_deref_mut().unwrap_or(&mut local_budget);
                     let (paths, record) =

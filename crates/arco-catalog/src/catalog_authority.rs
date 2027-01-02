@@ -3675,7 +3675,7 @@ pub enum CatalogTableReadCut {
     ControlV1(StateToken),
 }
 
-/// One selected legacy catalog snapshot for native table reads.
+/// One selected legacy catalog snapshot for native reads.
 ///
 /// Every lookup answers from the same catalog version and issues no storage
 /// request.
@@ -3685,6 +3685,28 @@ pub struct LegacyTableSnapshot {
 }
 
 impl LegacyTableSnapshot {
+    /// The catalog with a stable ID.
+    #[must_use]
+    pub fn catalog_by_id(&self, id: &str) -> Option<&Catalog> {
+        self.model.catalog_by_id(id)
+    }
+
+    /// The schema with a stable ID, after the current name of its catalog.
+    #[must_use]
+    pub fn schema_by_id(&self, id: &str) -> Option<(ObjectPath, &Schema)> {
+        self.model.schema_by_id(id)
+    }
+
+    /// The table with a stable ID, after the current name of its catalog and its
+    /// schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a table whose schema or catalog is missing.
+    pub fn table_by_id(&self, id: &str) -> Result<Option<(ObjectPath, &Table)>> {
+        self.model.table_by_id(id)
+    }
+
     /// Resolves a catalog name, and a schema name in it, to their stable IDs.
     #[must_use]
     pub fn resolve_path(&self, catalog: &str, schema: Option<&str>) -> ObjectPath {

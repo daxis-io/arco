@@ -286,6 +286,42 @@ async fn evidence_adds_no_storage_request() {
     }
 }
 
+/// An ordinary component appends as soon as it holds the lock. It reads the
+/// pointer once, for the compaction that follows, and never the reservation.
+#[tokio::test]
+async fn an_ordinary_append_is_not_preceded_by_an_admission_read() {
+    for operation in ["append", "append at an epoch"] {
+        let backend = Arc::new(Recorder::default());
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "a").expect("storage");
+        MicroCompactor::provision_workspace(&storage)
+            .await
+            .expect("provision");
+        let epoch = publish(&storage, "a1").await.epoch;
+        let ledger = LedgerWriter::new(storage.clone());
+        let mut event = sample_event("a2");
+        event.workspace_id = "a".into();
+        backend.take();
+        if operation == "append" {
+            append_events_and_compact(&ledger, None, vec![event])
+                .await
+                .expect("append");
+        } else {
+            let appended = append_events_at_epoch(&ledger, None, vec![event], epoch).await;
+            assert!(appended.expect("append"));
+        }
+        let requests = backend.take();
+        let appended = requests
+            .iter()
+            .position(|request| !request.ends_with(" lock"))
+            .expect("a request outside the lock");
+        assert_eq!(requests[appended], "put state", "{operation}: {requests:?}");
+        let pointer_reads = requests
+            .iter()
+            .filter(|request| *request == "bound pointer");
+        assert_eq!(pointer_reads.count(), 1, "{operation}: {requests:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_acquisition_that_appends_nothing_restores_the_entry() {
     let storage = memory_storage();
@@ -300,7 +336,7 @@ async fn an_acquisition_that_appends_nothing_restores_the_entry() {
     // The acquisition above left the epoch behind, so a guarded publish declines.
     let compactor = MicroCompactor::new(storage.clone());
     let guarded = vec![sample_event("guarded")];
-    let admitted = publish_unless_hiding(&ledger, &compactor, None, Vec::new(), guarded, |_| false);
+    let admitted = publish_unless_hiding(&compactor, None, Vec::new(), guarded, |_| false);
     assert!(!admitted.await.expect("decline"));
     assert_eq!(entry(&storage).await, Some((1, true)));
 }

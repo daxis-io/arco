@@ -95,6 +95,7 @@ pub mod idempotency;
 pub mod identity;
 pub mod lock;
 pub mod managed_delta;
+mod managed_delta_holds;
 pub mod managed_delta_snapshot;
 pub mod manifest;
 pub mod metastore;

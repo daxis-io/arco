@@ -15,9 +15,9 @@
 //! That is an epoch comparison, not proof that every durable event is folded.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arco_core::ScopedStorage;
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
@@ -39,6 +39,41 @@ use crate::orchestration::fold_capabilities;
 use crate::orchestration_compaction_lock_path;
 
 static NEXT_REFRESH: AtomicU64 = AtomicU64::new(0);
+
+/// The tenant, the workspace and the compactor URL of a remote refresh.
+type RefreshTarget = (String, String, String);
+
+/// Refused refreshes, with the end of the wait and the words of the refusal.
+static REFUSED_REFRESHES: std::sync::Mutex<BTreeMap<RefreshTarget, (Instant, String)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// How long a refusal answers for the compactor.
+const REFUSED_REFRESH_WAIT: Duration = Duration::from_mins(1);
+
+/// Ends the message of a refusal that no request was sent for.
+const REPEATED_REFUSAL: &str =
+    " (repeated from a refusal in the last minute; the compactor was not asked again)";
+
+/// Returns the refusal that still counts for `target` at `now`. Its words say
+/// that it is a repeated one. A fresh refusal does not have them.
+fn remembered_refusal(target: &RefreshTarget, now: Instant) -> Option<crate::error::Error> {
+    let mut refusals = REFUSED_REFRESHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    refusals.retain(|_, (until, _)| now < *until);
+    let message = refusals.get(target).map(|(_, message)| message.clone());
+    drop(refusals);
+    message.map(|message| crate::error::Error::ProtectedWorkspace {
+        message: format!("{message}{REPEATED_REFUSAL}"),
+    })
+}
+
+fn remember_refusal(target: RefreshTarget, now: Instant, message: String) {
+    REFUSED_REFRESHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(target, (now + REFUSED_REFRESH_WAIT, message));
+}
 
 /// Builds the canonical orchestration compaction lock.
 ///
@@ -140,8 +175,10 @@ impl LeaseExpiryRefresh {
 ///
 /// Returns [`crate::error::Error::ProtectedWorkspace`] if the compactor or the
 /// reload refuses the workspace. The caller must stop before it appends or
-/// enqueues anything. The next call then asks again without the usual wait,
-/// because a skipped refresh would let that pass go on.
+/// enqueues anything. For a minute, later calls return the same refusal without
+/// a request, and its message says so. This is not admission: a call that overlaps the refused one skips
+/// its refresh and returns `None`. A component that serves protected workspaces
+/// is admitted by its compactor before each append and enqueue instead.
 pub async fn refresh_lease_expiry_support(
     storage: &ScopedStorage,
     compactor: &MicroCompactor,
@@ -153,6 +190,19 @@ pub async fn refresh_lease_expiry_support(
         || manifest_supports(manifest, LEASE_EXPIRY_V1)
     {
         return Ok(None);
+    }
+    let target = orch_compactor_url.map(|url| {
+        (
+            storage.tenant_id().to_owned(),
+            storage.workspace_id().to_owned(),
+            url.to_owned(),
+        )
+    });
+    if let Some(refusal) = target
+        .as_ref()
+        .and_then(|target| remembered_refusal(target, Instant::now()))
+    {
+        return Err(refusal);
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -189,7 +239,17 @@ pub async fn refresh_lease_expiry_support(
         Ok((manifest, _)) if manifest_supports(manifest, LEASE_EXPIRY_V1) => {
             return refreshed.map(Some);
         }
-        Err(error @ crate::error::Error::ProtectedWorkspace { .. }) => {
+        Err(
+            error @ (crate::error::Error::ProtectedWorkspace { message }
+            | crate::error::Error::WorkspaceRequiresRecreation { message }
+            | crate::error::Error::ProtectedWorkspaceDamaged { message }),
+        ) => {
+            if let Some(target) = target
+                && matches!(error, crate::error::Error::ProtectedWorkspace { .. })
+            {
+                remember_refusal(target, Instant::now(), message.clone());
+            }
+            // The refusal is for this target. Another one may ask at once.
             NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
             tracing::warn!(%error, "lease expiry refresh refused; stopping this pass");
             metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
@@ -235,6 +295,10 @@ pub async fn establish_fold_capability_barrier(
         .await?;
     let fence = guard.fencing_token().sequence();
     let result = async {
+        let mut required = Box::pin(compactor.admit_effects())
+            .await?
+            .required_capabilities();
+        required.extend(capabilities.iter().cloned());
         let visible = if let Some(url) = orch_compactor_url {
             compact_orchestration_events_fenced_requiring(
                 url,
@@ -242,14 +306,14 @@ pub async fn establish_fold_capability_barrier(
                 fence,
                 lock_path,
                 None,
-                capabilities,
+                &required,
             )
             .await?
             .visibility_status
                 == arco_core::VisibilityStatus::Visible
         } else {
             compactor
-                .require_fold_capabilities_fenced(capabilities, fence, lock_path)
+                .require_fold_capabilities_fenced(&required, fence, lock_path)
                 .await?
                 .visibility_status
                 == CompactionVisibility::Visible
@@ -294,9 +358,18 @@ pub async fn publish_lease_expiry_marker(
             };
             (code, crate::error::Error::from(error))
         })?;
-    let result = compactor
-        .compact_events_fenced(vec![], guard.fencing_token().sequence(), lock_path)
-        .await;
+    let result = async {
+        let admission = Box::pin(compactor.admit_effects()).await?;
+        compactor
+            .compact_events_fenced_requiring(
+                vec![],
+                &admission.required_capabilities(),
+                guard.fencing_token().sequence(),
+                lock_path,
+            )
+            .await
+    }
+    .await;
     if let Err(error) = guard.release_unappended().await {
         let cause = crate::error::Error::from(error).log_safe_cause();
         tracing::warn!(
@@ -398,9 +471,9 @@ pub async fn append_events_and_compact_from_snapshot(
     if events.is_empty() {
         return Ok(());
     }
-    append_checked_events_and_compact(ledger, orch_compactor_url, async |storage| {
+    append_checked_events_and_compact(ledger, orch_compactor_url, async |compactor| {
         if let Some(manifest) = planned_from {
-            check_backfill_admissions(storage, manifest, &events).await?;
+            check_backfill_admissions(compactor, manifest, &events).await?;
         }
         Ok(events)
     })
@@ -408,17 +481,22 @@ pub async fn append_events_and_compact_from_snapshot(
     .map(|_| ())
 }
 
+/// Builds the in-process compactor that serves the same workspaces as `ledger`.
+fn compactor_for(ledger: &LedgerWriter) -> MicroCompactor {
+    MicroCompactor::new(ledger.storage()).with_workspace_mode(ledger.workspace_mode())
+}
+
 /// Admits an event batch under the same lock that fences its append and compaction.
 pub(super) async fn append_checked_events_and_compact(
     ledger: &LedgerWriter,
     orch_compactor_url: Option<&str>,
-    admit: impl AsyncFnOnce(&ScopedStorage) -> Result<Vec<OrchestrationEvent>>,
+    admit: impl AsyncFnOnce(&MicroCompactor) -> Result<Vec<OrchestrationEvent>>,
 ) -> Result<usize> {
-    let storage = ledger.storage();
-    let guard = orchestration_compaction_lock(&storage)
+    let guard = orchestration_compaction_lock(&ledger.storage())
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
-    let events = match admit(&storage).await {
+    let compactor = compactor_for(ledger);
+    let events = match admit(&compactor).await {
         Ok(events) => events,
         Err(error) => {
             if let Err(release_error) = guard.release_unappended().await {
@@ -428,8 +506,7 @@ pub(super) async fn append_checked_events_and_compact(
         }
     };
     let count = events.len();
-    let compactor = MicroCompactor::new(storage);
-    append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
+    append_with_guard(&compactor, orch_compactor_url, events, guard).await?;
     Ok(count)
 }
 
@@ -450,8 +527,8 @@ pub async fn append_events_at_epoch(
     else {
         return Ok(false);
     };
-    let compactor = MicroCompactor::new(ledger.storage());
-    append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
+    let compactor = compactor_for(ledger);
+    append_with_guard(&compactor, orch_compactor_url, events, guard).await?;
     Ok(true)
 }
 
@@ -521,7 +598,6 @@ pub(super) async fn load_repaired_cut(
     }
 
     let published = publish_unless_hiding(
-        ledger,
         compactor,
         orch_compactor_url,
         Vec::new(),
@@ -569,15 +645,13 @@ pub(super) async fn load_repaired_cut(
 /// happens only when an epoch is already open or no fenced publish has happened,
 /// so it never makes a current workspace stale.
 pub(super) async fn publish_unless_hiding(
-    ledger: &LedgerWriter,
     compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
     repairs: Vec<OrchestrationEvent>,
     guarded: Vec<OrchestrationEvent>,
     may_hide: impl Fn(&FoldState) -> bool + Send + Sync,
 ) -> Result<bool> {
-    let storage = ledger.storage();
-    let guard = orchestration_compaction_lock(&storage)
+    let guard = orchestration_compaction_lock(compactor.scoped_storage())
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
     let fence = guard.fencing_token().sequence();
@@ -609,7 +683,7 @@ pub(super) async fn publish_unless_hiding(
             tracing::warn!(%error, "failed to release compaction lock after declining to publish");
         }
     } else {
-        append_with_guard(ledger, orch_compactor_url, events, guard, compactor).await?;
+        append_with_guard(compactor, orch_compactor_url, events, guard).await?;
     }
     admitted
 }
@@ -625,18 +699,36 @@ fn repairable_unpublished_cut(
         && needs_cut(state)
 }
 
+/// Appends and compacts one batch under `guard`.
+///
+/// The workspace is the one of `local_compactor`. There is no second writer that
+/// could point to another one.
+///
+/// Every append of this module passes here. In protected mode the workspace is
+/// admitted first, and a refusal appends nothing. An ordinary component appends
+/// without reading the pointer, as it always did.
 async fn append_with_guard(
-    ledger: &LedgerWriter,
+    local_compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
     events: Vec<OrchestrationEvent>,
     guard: arco_core::lock::LockGuard<dyn StorageBackend>,
-    local_compactor: &MicroCompactor,
 ) -> Result<()> {
+    let admission = match Box::pin(local_compactor.admit_effects()).await {
+        Ok(admission) => admission,
+        Err(error) => {
+            if let Err(release_error) = guard.release_unappended().await {
+                tracing::warn!(%release_error, "failed to release compaction lock after a refused admission");
+            }
+            return Err(error);
+        }
+    };
     let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
-    let required_fold_capabilities = fold_capabilities::required_by(&events);
+    let protection = admission.required_capabilities();
+    let mut required_fold_capabilities = fold_capabilities::required_by(&events);
+    required_fold_capabilities.extend(protection.iter().cloned());
     let lock_path = orchestration_compaction_lock_path();
     let result: Result<bool> = async {
-        ledger.append_all(events).await?;
+        admission.append(events).await?;
         if let Some(url) = orch_compactor_url {
             let response = publish_fenced_compaction(
                 url,
@@ -655,8 +747,9 @@ async fn append_with_guard(
             }
             Ok(response.published)
         } else {
-            let result = Box::pin(local_compactor.compact_events_fenced(
+            let result = Box::pin(local_compactor.compact_events_fenced_requiring(
                 event_paths,
+                &protection,
                 guard.fencing_token().sequence(),
                 lock_path,
             ))
@@ -687,7 +780,7 @@ async fn append_with_guard(
 }
 
 async fn check_backfill_admissions(
-    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
     planned_from: &OrchestrationManifest,
     events: &[OrchestrationEvent],
 ) -> Result<()> {
@@ -708,7 +801,6 @@ async fn check_backfill_admissions(
     if !events.iter().any(|event| admission(event).is_some()) {
         return Ok(());
     }
-    let compactor = MicroCompactor::new(storage.clone());
     let current = compactor.load_current_manifest_only().await?;
     if current.revision_ulid == planned_from.revision_ulid {
         return Ok(());
@@ -1529,7 +1621,6 @@ mod tests {
         let paths = events.each_ref().map(LedgerWriter::event_path);
         let [repair, guarded] = events;
         let outcome = publish_unless_hiding(
-            &LedgerWriter::new(storage.clone()),
             &MicroCompactor::new(storage.clone()),
             None,
             vec![repair],
@@ -1615,7 +1706,6 @@ mod tests {
         assert_eq!(load_manifest(&storage).await.epoch, 0);
 
         let admitted = publish_unless_hiding(
-            &LedgerWriter::new(storage.clone()),
             &compactor,
             None,
             Vec::new(),
@@ -1919,8 +2009,8 @@ mod tests {
         );
     }
 
-    /// A refused workspace stops the caller, in fixed words. The minute between
-    /// two requests must not hide the refusal from the next pass.
+    /// A refused workspace stops the caller, in fixed words. One request a minute
+    /// is enough, and the passes that send none are refused too.
     #[tokio::test]
     #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
     async fn a_protected_refresh_answer_stops_every_pass() {
@@ -1930,18 +2020,23 @@ mod tests {
         let manifest = publish(&storage, "protected-answer").await;
         let lock = lock_record(&storage).await;
         let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(true);
-        let app = axum::Router::new().fallback(|| async {
-            crate::service::flow_conflict_response_with_code(
-                crate::error::PROTECTED_WORKSPACE_CODE,
-                SENTINEL,
-            )
+        let requests = Arc::new(AtomicU64::new(0));
+        let counter = requests.clone();
+        let app = axum::Router::new().fallback(move || {
+            counter.fetch_add(1, AtomicOrdering::SeqCst);
+            async {
+                crate::service::flow_conflict_response_with_code(
+                    crate::error::PROTECTED_WORKSPACE_CODE,
+                    SENTINEL,
+                )
+            }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         NEXT_REFRESH.store(0, AtomicOrdering::Relaxed);
 
-        for _ in 0..2 {
+        for pass in 0..3 {
             let error = refresh_lease_expiry_support(&storage, &compactor, Some(&url), &manifest)
                 .await
                 .expect_err("the compactor refused the workspace");
@@ -1950,7 +2045,21 @@ mod tests {
                 "{error:?}"
             );
             assert!(!error.to_string().contains(SENTINEL), "{error}");
+            // Only the first one is fresh, and the words are added once.
+            let repeated = error.to_string().matches(REPEATED_REFUSAL).count();
+            assert_eq!(repeated, usize::from(pass > 0), "{error}");
         }
+        assert_eq!(requests.load(AtomicOrdering::SeqCst), 1);
+
+        // The wait belongs to one workspace at one address, and it ends.
+        let other = ScopedStorage::new(storage.backend().clone(), "tenant", "other").unwrap();
+        let refused = refresh_lease_expiry_support(&other, &compactor, Some(&url), &manifest);
+        assert!(refused.await.is_err());
+        assert_eq!(requests.load(AtomicOrdering::SeqCst), 2);
+        let target = ("tenant".to_owned(), "workspace".to_owned(), url);
+        let asked = Instant::now();
+        assert!(remembered_refusal(&target, asked).is_some());
+        assert!(remembered_refusal(&target, asked + REFUSED_REFRESH_WAIT).is_none());
         server.abort();
         assert_eq!(lock_record(&storage).await, lock);
     }

@@ -100,7 +100,7 @@ fn two_started_tasks() -> Vec<OrchestrationEvent> {
     ]
 }
 
-fn heartbeat(ms: i64, server_version: Option<u32>) -> OrchestrationEvent {
+pub(super) fn heartbeat(ms: i64, server_version: Option<u32>) -> OrchestrationEvent {
     let mut heartbeat = event(
         OrchestrationEventData::TaskHeartbeat {
             run_id: "run_01".into(),
@@ -230,7 +230,10 @@ async fn record(name: &str) -> Result<MicroCompactor> {
     Ok(writer)
 }
 
-async fn publish(compactor: &MicroCompactor, events: Vec<OrchestrationEvent>) -> Result<()> {
+pub(super) async fn publish(
+    compactor: &MicroCompactor,
+    events: Vec<OrchestrationEvent>,
+) -> Result<()> {
     let paths = write_events(&compactor.storage, events).await?;
     compactor.compact_events(paths).await?;
     Ok(())

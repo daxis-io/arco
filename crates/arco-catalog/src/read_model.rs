@@ -320,6 +320,40 @@ impl CatalogReadModel {
         self.tables_by_id.get(table_id).cloned()
     }
 
+    /// The catalog with an ID.
+    pub(crate) fn catalog_by_id(&self, id: &str) -> Option<&Catalog> {
+        self.catalogs.iter().find(|catalog| catalog.id == id)
+    }
+
+    /// The schema with an ID, after its path.
+    pub(crate) fn schema_by_id(&self, id: &str) -> Option<(ObjectPath, &Schema)> {
+        let schema = self.namespaces.iter().find(|schema| schema.id == id)?;
+        let path = match &schema.catalog_id {
+            Some(id) => {
+                let catalog = self.catalog_by_id(id)?;
+                ObjectPath::catalog(&catalog.name, Some(catalog.id.clone()))
+            }
+            // A schema from before catalogs had records.
+            None => self.resolve_path("default", None),
+        };
+        Some((
+            path.with_schema(&schema.name, Some(schema.id.clone())),
+            schema,
+        ))
+    }
+
+    /// The table with an ID, after the path of its schema. A table whose schema or
+    /// catalog is missing is an error: nothing could authorize its use.
+    pub(crate) fn table_by_id(&self, id: &str) -> Result<Option<(ObjectPath, &Table)>> {
+        let Some(table) = self.tables_by_id.get(id) else {
+            return Ok(None);
+        };
+        let (path, _) = self
+            .schema_by_id(&table.namespace_id)
+            .ok_or_else(table_without_parents)?;
+        Ok(Some((path, table)))
+    }
+
     /// Resolves a catalog name, and a schema name in it, to their stable IDs.
     pub(crate) fn resolve_path(&self, catalog: &str, schema: Option<&str>) -> ObjectPath {
         ObjectPath::resolve(
@@ -337,31 +371,14 @@ impl CatalogReadModel {
         )
     }
 
-    /// The catalog and schema that hold a table. A table whose schema or catalog
-    /// is missing is an error: nothing could authorize its use.
+    /// The catalog and schema that hold a table.
     pub(crate) fn table_path(&self, table_id: &str) -> Result<Option<ObjectPath>> {
-        let Some(table) = self.tables_by_id.get(table_id) else {
-            return Ok(None);
-        };
-        self.schema_path(&table.namespace_id)
-            .map(Some)
-            .ok_or_else(table_without_parents)
+        Ok(self.table_by_id(table_id)?.map(|(path, _)| path))
     }
 
     /// The path of the schema with an ID, or `None` when it or its catalog is missing.
     pub(crate) fn schema_path(&self, schema_id: &str) -> Option<ObjectPath> {
-        let mut schemas = self.namespaces.iter();
-        let schema = schemas.find(|schema| schema.id == schema_id)?;
-        let path = match &schema.catalog_id {
-            Some(id) => {
-                let mut catalogs = self.catalogs.iter();
-                let catalog = catalogs.find(|catalog| &catalog.id == id)?;
-                ObjectPath::catalog(&catalog.name, Some(catalog.id.clone()))
-            }
-            // A schema from before catalogs had records.
-            None => self.resolve_path("default", None),
-        };
-        Some(path.with_schema(&schema.name, Some(schema.id.clone())))
+        self.schema_by_id(schema_id).map(|(path, _)| path)
     }
 
     pub(crate) fn explicit_table_catalog_id(

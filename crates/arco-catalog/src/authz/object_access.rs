@@ -241,6 +241,18 @@ impl ObjectPath {
         path.with_schema(schema, schema_id)
     }
 
+    /// The name of the catalog.
+    #[must_use]
+    pub fn catalog_name(&self) -> &str {
+        &self.catalog.name
+    }
+
+    /// The name of the schema, if the path has one.
+    #[must_use]
+    pub fn schema_name(&self) -> Option<&str> {
+        self.schema.as_ref().map(|schema| schema.name.as_str())
+    }
+
     /// The catalog's stable ID, if its name resolved.
     #[must_use]
     pub fn catalog_id(&self) -> Option<&str> {

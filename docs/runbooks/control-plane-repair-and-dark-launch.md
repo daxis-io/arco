@@ -210,8 +210,9 @@ for existing repair attempts. `current_head_only` remains for request/config com
 
 ### Flow orphans stay in storage
 
-Flow repair never deletes an orphan, in any mode or scope and for any report age. It counts each
-one in `deferred_paths`, and no setting enables deletion. Library callers can read
+Flow repair never deletes an orphan, in any mode or scope and for any report age, and no setting
+enables deletion. The `full` scope counts each orphan in `deferred_paths`. The `current_head_only`
+scope counts it in `skipped_paths`. Library callers can read
 `OrchestrationReconciler::DELETES_ORPHANS`, which is `false`. Orphans accumulate, so plan storage
 for them and use report-only reconcile to observe them. Repair needs no delete permission
 under `state/orchestration/`. On GCS, replacing the manifest pointer still does.
@@ -248,7 +249,6 @@ curl -fsS "${ARCO_FLOW_COMPACTOR_ORIGIN:?set the private Flow compactor origin}/
 - `arco_catalog_reconciler_issues_total`
 - `arco_catalog_reconciler_repairs_total`
 - `arco_flow_orch_reconciler_orphans_total`
-- `arco_flow_orch_reconciler_deletes_total`
 - `arco_flow_orch_reconciler_deferred_paths_total`
 - `arco_flow_orch_reconciler_skipped_paths_total`
 - `arco_catalog_repair_automation_runs_total`

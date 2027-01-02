@@ -104,10 +104,6 @@
           "legendFormat": "orphan {{reason}}"
         },
         {
-          "expr": "sum(increase(arco_flow_orch_reconciler_deletes_total[15m])) by (reason)",
-          "legendFormat": "delete {{reason}}"
-        },
-        {
           "expr": "sum(increase(arco_flow_orch_reconciler_deferred_paths_total[15m])) by (reason)",
           "legendFormat": "deferred {{reason}}"
         },
@@ -116,7 +112,7 @@
           "legendFormat": "skipped {{reason}}"
         }
       ],
-      "description": "Orchestration orphan discovery and cleanup activity over the last 15 minutes"
+      "description": "Orchestration orphans found, deferred and skipped over the last 15 minutes"
     },
     {
       "title": "Control-Plane Reconcile Findings (15m increase)",
@@ -135,20 +131,16 @@
       "description": "Repairable catalog findings and orchestration orphan findings from reconciler activity"
     },
     {
-      "title": "Catalog Repairs / Orch Deletes (15m increase)",
+      "title": "Catalog Repairs (15m increase)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
       "targets": [
         {
           "expr": "sum(increase(arco_catalog_reconciler_repairs_total[15m])) by (status)",
           "legendFormat": "catalog {{status}}"
-        },
-        {
-          "expr": "sum(increase(arco_flow_orch_reconciler_deletes_total[15m])) by (reason)",
-          "legendFormat": "orch delete {{reason}}"
         }
       ],
-      "description": "Catalog repair outcomes and orchestration cleanup deletes over the last 15 minutes"
+      "description": "Catalog repair outcomes over the last 15 minutes"
     },
     {
       "title": "Stale Fence Rejects (15m increase)",

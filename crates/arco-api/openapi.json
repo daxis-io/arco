@@ -2618,11 +2618,21 @@
             }
           },
           "409": {
-            "description": "Conflict (terminal state or attempt mismatch)",
+            "description": "Conflict (terminal state or attempt mismatch), or a refused workspace. A refused workspace answers with ApiErrorBody and the code PROTECTED_WORKSPACE, WORKSPACE_REQUIRES_RECREATION or PROTECTED_WORKSPACE_DAMAGED. Only a protected workspace, or a deployment that serves only protected workspaces, can return these codes. Do not retry them.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/CallbackErrorResponse",
+                      "description": "A conflict of this attempt."
+                    },
+                    {
+                      "$ref": "#/components/schemas/ApiErrorBody",
+                      "description": "The whole workspace is refused. `code` says why."
+                    }
+                  ],
+                  "description": "The two bodies of a 409 from a callback route."
                 }
               }
             }
@@ -2726,11 +2736,21 @@
             }
           },
           "409": {
-            "description": "Conflict (attempt mismatch)",
+            "description": "Conflict (attempt mismatch), or a refused workspace. A refused workspace answers with ApiErrorBody and the code PROTECTED_WORKSPACE, WORKSPACE_REQUIRES_RECREATION or PROTECTED_WORKSPACE_DAMAGED. Only a protected workspace, or a deployment that serves only protected workspaces, can return these codes. Do not retry them.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/CallbackErrorResponse",
+                      "description": "A conflict of this attempt."
+                    },
+                    {
+                      "$ref": "#/components/schemas/ApiErrorBody",
+                      "description": "The whole workspace is refused. `code` says why."
+                    }
+                  ],
+                  "description": "The two bodies of a 409 from a callback route."
                 }
               }
             }
@@ -3375,11 +3395,21 @@
             }
           },
           "409": {
-            "description": "Conflict (terminal state or attempt mismatch)",
+            "description": "Conflict (terminal state or attempt mismatch), or a refused workspace. A refused workspace answers with ApiErrorBody and the code PROTECTED_WORKSPACE, WORKSPACE_REQUIRES_RECREATION or PROTECTED_WORKSPACE_DAMAGED. Only a protected workspace, or a deployment that serves only protected workspaces, can return these codes. Do not retry them.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/CallbackErrorResponse",
+                      "description": "A conflict of this attempt."
+                    },
+                    {
+                      "$ref": "#/components/schemas/ApiErrorBody",
+                      "description": "The whole workspace is refused. `code` says why."
+                    }
+                  ],
+                  "description": "The two bodies of a 409 from a callback route."
                 }
               }
             }

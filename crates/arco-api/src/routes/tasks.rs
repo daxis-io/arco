@@ -583,6 +583,17 @@ fn fold_task_state_label(state: FoldTaskState) -> &'static str {
     }
 }
 
+/// The two bodies of a 409 from a callback route.
+#[allow(dead_code)] // It only describes them in the specification.
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+enum TaskCallbackConflict {
+    /// A conflict of this attempt.
+    Attempt(CallbackErrorResponse),
+    /// The whole workspace is refused. `code` says why.
+    Workspace(ApiErrorBody),
+}
+
 fn callback_error_response(error: CallbackError) -> CallbackErrorResponse {
     CallbackErrorResponse {
         error: error.error,
@@ -921,7 +932,7 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
         (status = 400, description = "Invalid request", body = CallbackErrorResponse),
         (status = 401, description = "Invalid or missing token", body = CallbackErrorResponse),
         (status = 404, description = "Task not found", body = CallbackErrorResponse),
-        (status = 409, description = "Conflict (terminal state or attempt mismatch)", body = CallbackErrorResponse),
+        (status = 409, description = "Conflict (terminal state or attempt mismatch), or a refused workspace. A refused workspace answers with ApiErrorBody and the code PROTECTED_WORKSPACE, WORKSPACE_REQUIRES_RECREATION or PROTECTED_WORKSPACE_DAMAGED. Only a protected workspace, or a deployment that serves only protected workspaces, can return these codes. Do not retry them.", body = inline(TaskCallbackConflict)),
         (status = 410, description = "Task attempt no longer exists", body = CallbackErrorResponse),
         (status = 500, description = "Internal error", body = ApiErrorBody),
     ),
@@ -988,7 +999,7 @@ pub(crate) async fn task_started(
         (status = 400, description = "Invalid request", body = CallbackErrorResponse),
         (status = 401, description = "Invalid or missing token", body = CallbackErrorResponse),
         (status = 404, description = "Task not found", body = CallbackErrorResponse),
-        (status = 409, description = "Conflict (attempt mismatch)", body = CallbackErrorResponse),
+        (status = 409, description = "Conflict (attempt mismatch), or a refused workspace. A refused workspace answers with ApiErrorBody and the code PROTECTED_WORKSPACE, WORKSPACE_REQUIRES_RECREATION or PROTECTED_WORKSPACE_DAMAGED. Only a protected workspace, or a deployment that serves only protected workspaces, can return these codes. Do not retry them.", body = inline(TaskCallbackConflict)),
         (status = 410, description = "Task no longer active", body = CallbackErrorResponse),
         (status = 500, description = "Internal error", body = ApiErrorBody),
     ),
@@ -1053,7 +1064,7 @@ pub(crate) async fn task_heartbeat(
         (status = 400, description = "Invalid request", body = CallbackErrorResponse),
         (status = 401, description = "Invalid or missing token", body = CallbackErrorResponse),
         (status = 404, description = "Task not found", body = CallbackErrorResponse),
-        (status = 409, description = "Conflict (terminal state or attempt mismatch)", body = CallbackErrorResponse),
+        (status = 409, description = "Conflict (terminal state or attempt mismatch), or a refused workspace. A refused workspace answers with ApiErrorBody and the code PROTECTED_WORKSPACE, WORKSPACE_REQUIRES_RECREATION or PROTECTED_WORKSPACE_DAMAGED. Only a protected workspace, or a deployment that serves only protected workspaces, can return these codes. Do not retry them.", body = inline(TaskCallbackConflict)),
         (status = 410, description = "Task attempt no longer exists", body = CallbackErrorResponse),
         (status = 500, description = "Internal error", body = ApiErrorBody),
     ),

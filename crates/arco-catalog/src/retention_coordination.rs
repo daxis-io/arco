@@ -3,6 +3,8 @@
 mod bounded;
 // Codec only. The epoch version that carries this intent removes the gate.
 #[cfg(test)]
+mod epoch_tests;
+#[cfg(test)]
 pub(crate) mod hold_intent;
 mod restore_intent;
 pub(crate) use bounded::{BoundedMutation, RetainedPointerSend};
